@@ -480,13 +480,13 @@ mod tests {
     fn rejects_bad_notes() {
         let mut p = base();
         let pat = &mut p.patterns[0];
-        pat.lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(0), pitch: 60, velocity: 0.5, channel: 0 });
+        pat.lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(0), pitch: 60, velocity: 0.5, channel: 0, arpeggiated: false });
         assert!(matches!(validate(&p), Err(ValidationError::InvalidValue(_))));
         let mut p = base();
-        p.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(3800), duration_ticks: Tick(100), pitch: 60, velocity: 0.5, channel: 0 });
+        p.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(3800), duration_ticks: Tick(100), pitch: 60, velocity: 0.5, channel: 0, arpeggiated: false });
         assert!(matches!(validate(&p), Err(ValidationError::InvalidValue(_))));
         let mut p = base();
-        p.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(100), pitch: 60, velocity: 0.0, channel: 0 });
+        p.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(100), pitch: 60, velocity: 0.0, channel: 0, arpeggiated: false });
         assert!(validate(&p).is_err());
         let mut p = base();
         let ch = p.channels[0].id;

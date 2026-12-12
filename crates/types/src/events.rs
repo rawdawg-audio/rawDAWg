@@ -114,6 +114,10 @@ impl NoteExpression {
 /// no note ids; the low 7 bits hold the pitch.
 pub const PITCH_NOTE_ID: u32 = 0x8000_0000;
 
+/// Flag on the id of a pattern note (source `Transport`) that the piano roll's Arpeggiate wrote
+/// out (`Note::arpeggiated`): the channel's arpeggiator passes it as it is (CORE-09).
+pub const WRITTEN_NOTE_ID: u32 = 0x4000_0000;
+
 /// The note id for a note known only by its pitch.
 pub fn pitch_note_id(pitch: u8) -> u32 {
     u32::from(pitch & 0x7F) | PITCH_NOTE_ID

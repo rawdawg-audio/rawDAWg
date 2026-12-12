@@ -51,8 +51,10 @@ impl HostHandlers for RawdawgHost {
     }
 }
 
-/// Maximum events forwarded to a plugin per block (bounded, preallocated).
-pub const MAX_EVENTS: usize = 4096;
+/// Maximum events forwarded to a plugin per block (bounded, preallocated): a channel's event
+/// stage (4096 by default) and the releases its arpeggiator can owe on top
+/// (`rawdawg_audio_engine::arp::Arp::delivery_bound`, checked in `tests/arpeggiator.rs`).
+pub const MAX_EVENTS: usize = 4096 + 512;
 /// Maximum parameter sets queued from the non-RT `set_param` path between blocks.
 const MAX_PENDING_PARAMS: usize = 512;
 /// Opaque state larger than this is refused (PROJECT_FORMAT.md: 64 MiB per instance).

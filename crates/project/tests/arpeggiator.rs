@@ -187,3 +187,19 @@ fn undoing_a_channel_deletion_brings_back_the_mappings_of_its_instrument_and_its
     assert_eq!(p.midi_mappings, before.midi_mappings, "both mappings come back");
     assert_eq!(p, before);
 }
+
+#[test]
+fn a_written_out_step_keeps_its_mark_and_other_notes_save_as_before() {
+    use rawdawg_project::Note;
+    use rawdawg_types::NoteId;
+    let mut p = Project::new_default("written", serde_json::json!({}));
+    let plain = Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(120), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false };
+    p.patterns[0].lanes[0].notes.push(plain);
+    let json = String::from_utf8(project_to_json(&p)).unwrap();
+    assert!(!json.contains("arpeggiated"), "a note as before: no field");
+    p.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(240), arpeggiated: true, ..plain });
+    rawdawg_project::validate(&p).unwrap();
+    let back = parse_project(&project_to_json(&p)).unwrap();
+    assert_eq!(back.patterns[0].lanes[0].notes, p.patterns[0].lanes[0].notes, "the mark reopens");
+    assert_eq!(back.patterns[0].lanes[0].notes.iter().filter(|n| n.arpeggiated).count(), 1);
+}

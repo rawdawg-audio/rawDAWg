@@ -169,6 +169,9 @@ pressed at frame 0 with the transport playing from tick 0. Note-ons C4 at 0, E4 
   sustained as the foot says.
 - While off, the stage passes every event on unchanged. It still keeps the held keys, so that
   On can take them over.
+- The instrument's pedal is settled once a frame's switches and inputs are in: up while on, the
+  player's while off. A switch and a pedal event of the same frame end as the player has the
+  pedal, whichever source sent it.
 
 ### What passes through
 
@@ -182,7 +185,8 @@ pressed at frame 0 with the transport playing from tick 0. Note-ons C4 at 0, E4 
 | Parameter and modulation events for the instrument | pass, in order |
 | Polyphonic pressure, per-note expression of a held key | not applied (accepted limitation) |
 | `AllNotesOff { source: Some(s) }` (a source's cancellation) | clear that source's keys and end the arpeggio's notes of it with note-offs; not passed (nothing of that source sounds directly while on, and a hosted plugin cannot be told one source's all-notes-off) |
-| `AllNotesOff { source: None }` (a panic), `Reset` | clear every key, then pass |
+| `AllNotesOff { source: None }` (a panic), `Reset` | end the arpeggio's notes with note-offs on their MIDI channels, clear every key, then pass |
+| A note Arpeggiate wrote out (`Note::arpeggiated`) | passes as it is, on or off |
 
 The arpeggio's notes carry the source and MIDI channel of the key they play, and ids from the
 stage's own counter. Direct notes and arpeggio notes never sound at the same time on one stage
@@ -364,7 +368,13 @@ browser's and Evolve's previews that do not play through a channel.
 - The exported CLAP/VST3 synth has no arpeggiator, and synth presets do not carry its settings
   (decision 1).
 - Patterns, takes and MIDI export hold chords, not steps; Arpeggiate (slice 5) writes the steps
-  as notes on request. A note it writes ends at the pattern's end at the latest.
+  as notes on request. It writes one pass from the pattern's start (a latched arpeggio carried
+  over a loop wrap is not part of it), a note it writes ends at the pattern's end at the latest,
+  and with only some notes selected the others are arpeggiated without them afterwards. A
+  written note plays as it is; nothing turns it back into a key for the arpeggiator.
+- In a block whose input fills the channel's event stage (thousands of events at once), new
+  arpeggio notes and pedal presses wait for room and a switch to On waits for the next block
+  (counted); releases always go out.
 - Polyphonic pressure and per-note expression of a held key are not applied to the arpeggio's
   notes.
 - Replay matches live within the take's tick resolution: a chord's first step, and a step that
@@ -410,8 +420,11 @@ checkpoint.
 4. **Hosted instruments.** A18 with rawDAWg's exported synth hosted as CLAP and VST3. Docs:
    what a hosted plugin receives (notes with ids per `host_note_id`, no CC 64 while on).
 5. **Write the arpeggio as notes** (separable; decision 6). Piano roll **Arpeggiate** on the
-   selected notes (or all): one undo step replaces them with the steps the stage would play,
-   with the channel's settings and the pattern's tempo, through the same generator. Test A21.
+   selected notes (or all): one undo step replaces them with the steps the stage plays in
+   Pattern mode (the lane's controllers and the pattern's automation of the arpeggiator
+   included), through the stage itself. The written notes are marked (`Note::arpeggiated`) and
+   the arpeggiator passes them as they are, so the pattern sounds as before and the arpeggiator
+   stays as it is. Test A21 renders the pattern before and after the edit.
 
 ## Verification criteria
 

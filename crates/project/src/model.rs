@@ -257,6 +257,14 @@ pub struct Note {
     pub velocity: f32,
     #[serde(default)]
     pub channel: u8,
+    /// Written out by the piano roll's Arpeggiate (CORE-09): one of the steps the channel's
+    /// arpeggiator played. It plays as it is, past the arpeggiator. Stored only when set.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub arpeggiated: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 impl Note {

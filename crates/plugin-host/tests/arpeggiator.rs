@@ -67,6 +67,24 @@ fn native() -> Box<dyn Processor> {
 /// Events by block: (block, event).
 type Timeline = Vec<(usize, TimedEvent)>;
 
+/// A latched chord of two devices on MIDI channels 1 and 2 whose keys have come up, then a panic
+/// (every source's all-notes-off, sent on MIDI channel 0 as the engine's is) while one of the
+/// arpeggio's notes sounds: a hosted VST3 plugin takes no all-notes-off and a CLAP plugin takes
+/// it on channel 0 only, so the stage's note-offs are what end that note there.
+fn panic_scenario() -> (Timeline, Timeline) {
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    let at = |block: usize, frame: u32, source: EventSource, channel: u8, kind: EventKind| (block, TimedEvent::new(frame, source, channel, kind));
+    let input = vec![
+        at(0, 3, a, 1, EventKind::NoteOn { note_id: 1, pitch: 57, velocity: 0.8 }),
+        at(0, 9, b, 2, EventKind::NoteOn { note_id: 1, pitch: 64, velocity: 0.9 }),
+        at(10, 0, a, 1, EventKind::NoteOff { note_id: 1, pitch: 57 }),
+        at(10, 0, b, 2, EventKind::NoteOff { note_id: 1, pitch: 64 }),
+        // the step at 18 000 sounds; the panic comes 6 frames into it
+        at(70, 86, EventSource::Transport, 0, EventKind::AllNotesOff { source: None }),
+    ];
+    (input, Vec::new())
+}
+
 fn scenario() -> (Timeline, Timeline) {
     let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
     let at = |block: usize, frame: u32, source: EventSource, channel: u8, kind: EventKind| (block, TimedEvent::new(frame, source, channel, kind));
@@ -90,11 +108,14 @@ fn scenario() -> (Timeline, Timeline) {
 /// The scenario through an arpeggiator stage into `p`; returns left then right, and the notes
 /// the stage sent (note-ons, note-offs).
 fn render(p: &mut dyn Processor, arpeggiated: bool) -> (Vec<f32>, usize, usize) {
-    let settings = ArpSettings { on: arpeggiated, mode: Mode::UpDown, rate: Rate::Sixteenth, octaves: 2, gate: 0.6, latch: false };
+    render_scenario(p, arpeggiated, false, scenario())
+}
+
+fn render_scenario(p: &mut dyn Processor, arpeggiated: bool, latch: bool, (input, params): (Timeline, Timeline)) -> (Vec<f32>, usize, usize) {
+    let settings = ArpSettings { on: arpeggiated, mode: Mode::UpDown, rate: Rate::Sixteenth, octaves: 2, gate: 0.6, latch };
     let mut arp = Arp::new(settings);
     arp.prepare_for(4096, BLOCK, SR);
     let tempo = TempoMap::constant(UsPerQuarter(500_000));
-    let (input, params) = scenario();
     let transport = TransportView::stopped(SR);
     let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
     let (mut out_l, mut out_r) = (Vec::new(), Vec::new());
@@ -133,6 +154,16 @@ fn check(format: &str, hosted: &mut dyn Processor) {
     let d = max_diff(&got, &reference);
     assert!(d < 1e-5, "{format}: the hosted synth plays the arpeggio as the native one (max diff {d})");
     assert_eq!(ons, offs, "every note the stage starts, it ends");
+    // a panic stops a latched arpeggio in the plugin too
+    hosted.reset();
+    let (got, ons, offs) = render_scenario(hosted, true, true, panic_scenario());
+    assert!(ons >= 3, "{format}: the latched arpeggio played: {ons}");
+    assert_eq!(ons, offs, "{format}: the panic ends the note sounding with a note-off");
+    let n = got.len() / 2;
+    assert!(got[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "{format}: nothing hangs after the panic");
+    let (reference, _, _) = render_scenario(native().as_mut(), true, true, panic_scenario());
+    let d = max_diff(&got, &reference);
+    assert!(d < 1e-5, "{format}: after the panic as the native synth (max diff {d})");
 }
 
 #[test]
@@ -161,4 +192,13 @@ fn vst3_a_hosted_instrument_plays_the_arpeggio_as_the_native_one() {
     let mut synth = Vst3Instance::new(loaded, &desc).expect("instantiate");
     let mut rt = synth.activate_for_rt(&spec()).expect("activate");
     check("VST3", &mut rt);
+}
+
+#[test]
+fn a_hosted_plugin_takes_everything_an_arpeggiator_can_deliver_in_a_block() {
+    // review 6315721402 (2): the stage gives an instrument at most the channel's event stage
+    // and the releases it can owe; the adapters' event lists hold that many
+    let bound = Arp::delivery_bound(rawdawg_types::limits::EngineLimits::DEFAULT.max_scheduled_events_per_block as usize);
+    assert!(rawdawg_plugin_host::clap::MAX_EVENTS >= bound, "CLAP takes {} of {bound}", rawdawg_plugin_host::clap::MAX_EVENTS);
+    assert!(rawdawg_plugin_host::vst3::MAX_EVENTS >= bound, "VST3 takes {} of {bound}", rawdawg_plugin_host::vst3::MAX_EVENTS);
 }

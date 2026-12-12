@@ -12,7 +12,7 @@ use rawdawg_types::{ChannelId, NoteId, PatternId};
 use std::path::Path;
 
 fn fixed_note(seed: u128, tick: i64, dur: i64, pitch: u8, vel: f32) -> Note {
-    Note { id: NoteId::from_u128(seed), tick: Tick(tick), duration_ticks: Tick(dur), pitch, velocity: vel, channel: 0 }
+    Note { id: NoteId::from_u128(seed), tick: Tick(tick), duration_ticks: Tick(dur), pitch, velocity: vel, channel: 0, arpeggiated: false }
 }
 
 /// The demo project: one bar, a simple motif on the default synth. Stable IDs

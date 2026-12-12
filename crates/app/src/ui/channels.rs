@@ -103,7 +103,7 @@ mod tests {
         let ch = p.channels[0].id;
         let lane = p.patterns[0].lanes.iter_mut().find(|l| l.channel_id == ch).unwrap();
         for (t, k) in [(0, 60), (960, 64)] {
-            lane.notes.push(Note { id: NoteId::new(), tick: Tick(t), duration_ticks: Tick(480), pitch: k, velocity: 0.8, channel: 0 });
+            lane.notes.push(Note { id: NoteId::new(), tick: Tick(t), duration_ticks: Tick(480), pitch: k, velocity: 0.8, channel: 0, arpeggiated: false });
         }
         p
     }

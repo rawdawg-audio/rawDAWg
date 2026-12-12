@@ -1239,7 +1239,7 @@ fn projects_save_as_autosave_recover_lock_and_relink() {
     h.app.apply(Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(480), pitch: 64, velocity: 0.7, channel: 0 }],
+        notes: vec![Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(480), pitch: 64, velocity: 0.7, channel: 0, arpeggiated: false }],
     });
     assert!(h.app.history.is_dirty());
     h.app.autosave_now(&dir);
@@ -3524,7 +3524,7 @@ fn a_live_morph_plays_every_wavetable_frame_freeze_keeps() {
     let instance = h.app.project.channels[0].instrument.id;
     let pid = h.app.project.selected_pattern.unwrap();
     let ch = h.app.project.channels[0].id;
-    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0 };
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0, arpeggiated: false };
     h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: ch, notes: vec![note] });
     h.app.editor_view = EditorView::Synth;
     // corners of two wavetable frames, played at Motion 100% (the second frame): silent in A, B and
@@ -3664,7 +3664,7 @@ fn a_live_morph_reaches_the_running_synth_and_cancel_rebuilds_it() {
 fn play_a_held_note(h: &mut Harness) {
     let pid = h.app.project.selected_pattern.unwrap();
     let ch = h.app.project.channels[0].id;
-    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0 };
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0, arpeggiated: false };
     h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: ch, notes: vec![note] });
     h.key(egui::Key::Space, egui::Modifiers::NONE);
 }
@@ -4777,6 +4777,7 @@ fn evolve_previews_are_level_matched_for_listening_only() {
         pitch: 60,
         velocity: 0.8,
         channel: 0,
+        arpeggiated: false,
     };
     h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: ch.id, notes: vec![note] });
     let loudness = |p: &rawdawg_project::Project| {
@@ -4841,6 +4842,7 @@ fn incompatible_corners_become_a_morph_rack_whose_pad_and_xy_automation_work() {
         pitch: 57,
         velocity: 0.8,
         channel: 0,
+        arpeggiated: false,
     };
     h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: ch.id, notes: vec![note] });
     let a = h.app.synth_mirrors[&instance].patch().clone();
@@ -5106,7 +5108,7 @@ fn the_recovery_offer_compares_the_autosave_and_plays_either_version_before_choo
     h.app.apply(Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(960), pitch: 60, velocity: 0.8, channel: 0 }],
+        notes: vec![Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(960), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false }],
     });
     h.app.apply(Command::RenameChannel { id: cid, name: "Lead".into() });
     // a sample imported after the save (only the autosave knows it)
@@ -5583,7 +5585,15 @@ fn midi_export_follows_the_scope_and_refuses_an_empty_file() {
     let notes = [60u8, 64, 67]
         .iter()
         .enumerate()
-        .map(|(i, p)| rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(i as i64 * 480), duration_ticks: Tick(240), pitch: *p, velocity: 0.8, channel: 0 })
+        .map(|(i, p)| rawdawg_project::Note {
+            id: rawdawg_types::NoteId::new(),
+            tick: Tick(i as i64 * 480),
+            duration_ticks: Tick(240),
+            pitch: *p,
+            velocity: 0.8,
+            channel: 0,
+            arpeggiated: false,
+        })
         .collect();
     h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: cid, notes });
     assert!(h.app.project.clips.is_empty());
@@ -5626,7 +5636,7 @@ fn export_asks_before_replacing_and_its_path_belongs_to_the_project() {
     h.app.apply(rawdawg_project::Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0 }],
+        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false }],
     });
     h.app.export.open = true;
     h.app.export.song = false;
@@ -5651,7 +5661,15 @@ fn export_asks_before_replacing_and_its_path_belongs_to_the_project() {
     h.app.apply(rawdawg_project::Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(480), duration_ticks: Tick(960), pitch: 72, velocity: 0.5, channel: 0 }],
+        notes: vec![rawdawg_project::Note {
+            id: rawdawg_types::NoteId::new(),
+            tick: Tick(480),
+            duration_ticks: Tick(960),
+            pitch: 72,
+            velocity: 0.5,
+            channel: 0,
+            arpeggiated: false,
+        }],
     });
     h.app.export.path = shared.display().to_string();
     h.frame(vec![]);
@@ -5809,7 +5827,7 @@ fn save_and_close_on_a_new_project_closes_after_the_save_as() {
     h.app.apply(rawdawg_project::Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0 }],
+        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false }],
     });
     let click = |h: &mut Harness, text: &str| {
         h.frame(vec![]);
@@ -6573,7 +6591,7 @@ fn a_quantize_preview_is_applied_or_cancelled_before_saving_or_switching_project
     let root = std::env::temp_dir().join(format!("rawdawg-ui-quantize-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let off_grid = |tick| Note { id: rawdawg_types::NoteId::new(), tick: Tick(tick), duration_ticks: Tick(200), pitch: 60, velocity: 0.8, channel: 0 };
+    let off_grid = |tick| Note { id: rawdawg_types::NoteId::new(), tick: Tick(tick), duration_ticks: Tick(200), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false };
     let ticks = |h: &Harness| h.lane_notes().iter().map(|n| n.tick.0).collect::<Vec<_>>();
     let set_notes = |h: &mut Harness, notes: Vec<Note>| {
         let (pattern_id, channel_id) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
@@ -6676,7 +6694,7 @@ fn automatic_writes_record_the_committed_project_not_a_quantize_preview() {
     let root = std::env::temp_dir().join(format!("rawdawg-ui-committed-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let off_grid = |tick| Note { id: rawdawg_types::NoteId::new(), tick: Tick(tick), duration_ticks: Tick(200), pitch: 60, velocity: 0.8, channel: 0 };
+    let off_grid = |tick| Note { id: rawdawg_types::NoteId::new(), tick: Tick(tick), duration_ticks: Tick(200), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false };
     let ticks_of = |p: &rawdawg_project::Project, cid| {
         p.pattern(p.selected_pattern.unwrap()).unwrap().lanes.iter().filter(|l| l.channel_id == cid).flat_map(|l| l.notes.iter().map(|n| n.tick.0)).collect::<Vec<_>>()
     };
@@ -6776,7 +6794,7 @@ fn a_save_in_the_middle_of_a_drag_writes_the_committed_project() {
     let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     let mut h = Harness::new(None);
     let (pattern_id, channel_id) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
-    let note = Note { id: rawdawg_types::NoteId::new(), tick: Tick(960), duration_ticks: Tick(480), pitch: 64, velocity: 0.8, channel: 0 };
+    let note = Note { id: rawdawg_types::NoteId::new(), tick: Tick(960), duration_ticks: Tick(480), pitch: 64, velocity: 0.8, channel: 0, arpeggiated: false };
     h.app.apply(Command::AddNotes { pattern_id, channel_id, notes: vec![note] });
     let dir = root.join("A.rawdawg");
     h.app.save_project_as(dir.clone());
@@ -6839,7 +6857,7 @@ fn a_control_dragged_during_a_quantize_preview_never_resolves_it() {
     let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     let mut h = Harness::new(None);
     let (pattern_id, channel_id) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
-    let note = Note { id: rawdawg_types::NoteId::new(), tick: Tick(130), duration_ticks: Tick(200), pitch: 60, velocity: 0.8, channel: 0 };
+    let note = Note { id: rawdawg_types::NoteId::new(), tick: Tick(130), duration_ticks: Tick(200), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false };
     h.app.apply(Command::AddNotes { pattern_id, channel_id, notes: vec![note] });
     let dir = root.join("A.rawdawg");
     h.app.save_project_as(dir.clone());
@@ -7919,7 +7937,7 @@ fn with_audio_off_the_toolbar_shows_the_playhead_and_paste_goes_into_view() {
     h.app.key_target = super::KeyTarget::PianoRoll;
     let (pid, cid) = (h.app.project.patterns[0].id, h.app.project.channels[0].id);
     h.app.apply(Command::SetPatternLength { id: pid, length_ticks: Tick(8 * 3840), steps: 16 * 8, step_ticks: Tick(240) });
-    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0 };
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false };
     h.app.apply(Command::AddNotes { pattern_id: pid, channel_id: cid, notes: vec![note] });
     h.app.seek(0);
     h.app.piano_roll.clipboard = vec![rawdawg_project::Note { tick: Tick(0), ..note }];
@@ -7976,7 +7994,7 @@ fn export_replaces_only_what_it_named_and_its_path_follows_the_project() {
     h.app.apply(Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0 }],
+        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false }],
     });
     h.app.export.song = false;
     std::fs::write(root.join("a.mid"), b"old a").unwrap();
@@ -8085,7 +8103,7 @@ fn transpose_moves_one_oscillator_by_whole_semitones_apart_from_its_octave_and_i
     assert_eq!(saved(&h).layers.len(), 2);
     let pattern = h.app.project.selected_pattern.unwrap();
     let channel = h.app.project.channels[0].id;
-    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(960), pitch: 57, velocity: 0.8, channel: 0 };
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(960), pitch: 57, velocity: 0.8, channel: 0, arpeggiated: false };
     h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pattern, channel_id: channel, notes: vec![note] });
     let render = |p: &rawdawg_project::Project| render_project(p, &OfflineOptions { tail_seconds: 0.0, ..OfflineOptions::default() }).expect("render").0;
     let untransposed = render(&h.app.project);
@@ -8345,7 +8363,15 @@ fn saved_song(root: &std::path::Path, name: &str, notes: usize, revision: u64) -
     let mut p = rawdawg_project::Project::new_default(name, serde_json::to_value(rawdawg_synthesizer::Patch::default()).unwrap());
     p.revision = revision;
     p.patterns[0].lanes[0].notes = (0..notes)
-        .map(|i| rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(i as i64 * 240), duration_ticks: Tick(120), pitch: 60, velocity: 0.8, channel: 0 })
+        .map(|i| rawdawg_project::Note {
+            id: rawdawg_types::NoteId::new(),
+            tick: Tick(i as i64 * 240),
+            duration_ticks: Tick(120),
+            pitch: 60,
+            velocity: 0.8,
+            channel: 0,
+            arpeggiated: false,
+        })
         .collect();
     rawdawg_project::save_project_dir(&dir, &p).unwrap();
     dir
@@ -8356,7 +8382,15 @@ fn add_note(h: &mut Harness, tick: i64) {
     h.app.apply(Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(tick), duration_ticks: Tick(120), pitch: 64, velocity: 0.8, channel: 0 }],
+        notes: vec![rawdawg_project::Note {
+            id: rawdawg_types::NoteId::new(),
+            tick: Tick(tick),
+            duration_ticks: Tick(120),
+            pitch: 64,
+            velocity: 0.8,
+            channel: 0,
+            arpeggiated: false,
+        }],
     });
 }
 
@@ -9228,7 +9262,7 @@ fn export_creates_a_folder_typed_with_the_name() {
     h.app.apply(Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(480), pitch: 60, velocity: 0.8, channel: 0 }],
+        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(480), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false }],
     });
     h.app.project_path = Some(root.clone());
     h.app.export.song = false;
@@ -14103,7 +14137,7 @@ fn volume_changes_made_while_playing_are_heard_at_once_and_exported_as_heard() {
     let pid = h.app.project.selected_pattern.unwrap();
     let ch = h.app.project.channels[0].clone();
     // a note held for most of the bar: every loop starts and ends in silence
-    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0 };
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0, arpeggiated: false };
     h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: ch.id, notes: vec![note] });
     h.key(egui::Key::Space, egui::Modifiers::NONE);
     let exported = |h: &Harness| {
@@ -14176,7 +14210,7 @@ fn playing_note() -> Harness {
 fn playing_note_in(mut h: Harness) -> Harness {
     let pid = h.app.project.selected_pattern.unwrap();
     let cid = h.app.project.channels[0].id;
-    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0 };
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0, arpeggiated: false };
     h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: cid, notes: vec![note] });
     h.key(egui::Key::Space, egui::Modifiers::NONE);
     h.listen_loop();
@@ -14275,7 +14309,7 @@ fn a_master_change_for_a_synth_whose_plan_is_still_queued_is_heard_once_it_plays
     let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::MASTER_GAIN).unwrap();
     super::synth_panel::apply_edits(&mut h.app, instance, vec![(d.id, d.to_normalized(-30.0), true, true)]);
     let pid = h.app.project.selected_pattern.unwrap();
-    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 60, velocity: 0.9, channel: 0 };
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 60, velocity: 0.9, channel: 0, arpeggiated: false };
     h.app.apply(Command::AddNotes { pattern_id: pid, channel_id: ch, notes: vec![note] });
     assert!(h.app.plan_error.is_none(), "{:?}", h.app.plan_error);
     h.audio_held = false;
@@ -16541,7 +16575,7 @@ fn deleting_a_channel_and_undoing_it_brings_back_its_recorded_expression() {
     let channel = h.app.selected_channel.expect("a channel");
     let pid = h.app.project.patterns[0].id;
     let lane = h.app.project.patterns[0].lanes.iter_mut().find(|l| l.channel_id == channel).expect("its lane");
-    lane.notes = vec![Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(960), pitch: 60, velocity: 0.9, channel: 0 }];
+    lane.notes = vec![Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(960), pitch: 60, velocity: 0.9, channel: 0, arpeggiated: false }];
     let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
     lane.controllers = vec![ctl(100, ControllerKind::PitchBend { value: 0.5 }), ctl(200, ControllerKind::Cc { cc: 64, value: 1.0 })];
     let before = lane.clone();
@@ -17502,61 +17536,84 @@ fn the_status_line_says_when_an_arpeggiator_ignores_keys() {
 }
 
 #[test]
-fn arpeggiate_writes_the_steps_the_arpeggiator_plays_in_one_undo_step() {
+fn arpeggiate_writes_what_the_arpeggiator_plays_and_the_pattern_sounds_as_before() {
     use rawdawg_audio_engine::offline::{OfflineOptions, render_project};
-    use rawdawg_types::arp::{ArpSettings, Mode, Rate};
-    // A21: C major then A minor, half a bar each, arpeggiated Up-down over two octaves in eighths
+    use rawdawg_project::{AutomationCurve, AutomationMode, AutomationPoint, AutomationTarget, ControllerEvent, ControllerKind, Interpolation};
+    use rawdawg_types::arp::{ArpSettings, Mode};
+    // A21 against playback (review 6315721402, 5): the pattern's notes, its sustain lane and its
+    // automation of the arpeggiator all shape what plays; written out, it sounds the same
     let mut h = Harness::new(None);
     let channel = h.app.project.channels[0].id;
-    let settings = ArpSettings { on: true, mode: Mode::UpDown, rate: Rate::Eighth, octaves: 2, gate: 0.5, latch: false };
-    h.app.project.channels[0].arpeggiator = Some(Box::new(rawdawg_project::Instance::native(rawdawg_types::arp::TYPE_ID, serde_json::to_value(settings).unwrap())));
+    // two octaves: arpeggiating the written steps again would add octave jumps to each
+    let arp = rawdawg_project::Instance::native(
+        rawdawg_types::arp::TYPE_ID,
+        serde_json::to_value(ArpSettings { on: true, mode: Mode::Up, octaves: 2, ..ArpSettings::default() }).unwrap(),
+    );
+    let arp_id = arp.id;
+    h.app.project.channels[0].arpeggiator = Some(Box::new(arp));
+    let pid = h.app.project.patterns[0].id;
+    let note = |tick: i64, len: i64, pitch: u8| rawdawg_project::Note {
+        id: rawdawg_types::NoteId::new(),
+        tick: Tick(tick),
+        duration_ticks: Tick(len),
+        pitch,
+        velocity: 0.8,
+        channel: 0,
+        arpeggiated: false,
+    };
+    let pedal = |tick: i64, value: f32| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind: ControllerKind::Cc { cc: 64, value } };
     let lane = h.app.project.patterns[0].lanes.iter_mut().find(|l| l.channel_id == channel).unwrap();
-    for (tick, pitches) in [(0, [60u8, 64, 67]), (1920, [57, 60, 64])] {
-        for p in pitches {
-            lane.notes.push(rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(tick), duration_ticks: Tick(1920), pitch: p, velocity: 0.8, channel: 0 });
-        }
-    }
+    // the review's case: C let go at tick 120, the pedal down until 960, so it plays four sixteenths
+    lane.notes.push(note(0, 120, 60));
+    lane.controllers = vec![pedal(0, 1.0), pedal(960, 0.0)];
+    // then a chord, and a note after the automation switches the arpeggiator off at tick 2880
+    lane.notes.extend([note(1920, 960, 64), note(1920, 960, 67), note(3000, 480, 62)]);
+    let point = |t: i64, v: f32| AutomationPoint { id: rawdawg_types::PointId::new(), tick: Tick(t), value: v, interpolation: Interpolation::Step };
+    h.app.project.automation.push(AutomationCurve {
+        id: rawdawg_types::CurveId::new(),
+        name: "Arp On".into(),
+        target: AutomationTarget { instance_id: arp_id, param_id: rawdawg_types::arp::P_ON },
+        points: vec![point(0, 1.0), point(2880, 0.0)],
+        mode: AutomationMode::Read,
+        disabled: false,
+        pattern_id: Some(pid),
+    });
     rawdawg_project::validate(&h.app.project).unwrap();
-    let chords = h.app.project.clone();
+    let before = h.app.project.clone();
     h.app.editor_view = EditorView::PianoRoll;
     h.frame(vec![]);
     let steps = h.app.history.undo_len();
     click(&mut h, "Arpeggiate");
-    assert_eq!(h.app.history.undo_len(), steps + 1, "one undo step");
-    let mut notes: Vec<(i64, i64, u8)> =
-        h.app.project.patterns[0].lanes.iter().find(|l| l.channel_id == channel).unwrap().notes.iter().map(|n| (n.tick.0, n.duration_ticks.0, n.pitch)).collect();
-    notes.sort();
-    let expected: Vec<(i64, i64, u8)> = [60u8, 64, 67, 72, 57, 60, 64, 69].iter().enumerate().map(|(k, p)| (k as i64 * 480, 240, *p)).collect();
-    assert_eq!(notes, expected, "the steps, written out");
-    assert!(!arp_settings(&h).unwrap().on, "the arpeggiator is off: the notes play as written");
-    assert!(h.app.status_line.starts_with("Arpeggiated into 8 notes"), "{}", h.app.status_line);
-    // written out, the pattern sounds as the arpeggiator played the chords, bit for bit
+    assert_eq!(h.app.history.undo_len(), steps + 1, "one undo step: {}", h.app.status_line);
+    let mut notes: Vec<(i64, i64, u8, bool)> =
+        h.app.project.patterns[0].lanes.iter().find(|l| l.channel_id == channel).unwrap().notes.iter().map(|n| (n.tick.0, n.duration_ticks.0, n.pitch, n.arpeggiated)).collect();
+    notes.sort_by_key(|n| (n.0, n.2));
+    let c4: Vec<(i64, i64, u8, bool)> = (0..4).map(|k| (k * 240, 120, [60, 72][k as usize % 2], true)).collect();
+    assert_eq!(notes[..4], c4[..], "the pedal held C: four sixteenths, over two octaves");
+    assert!(notes.contains(&(3000, 480, 62, true)), "past the switch-off the note plays as it is: {notes:?}");
+    assert!(arp_settings(&h).unwrap().on, "the arpeggiator stays as it is");
+    assert_eq!(h.app.project.patterns[0].lanes[0].controllers.len(), 2, "the pedal lane stays");
+    // it sounds as it did, bit for bit (the arpeggiator passes the written notes)
     let opts = OfflineOptions { tail_seconds: 0.5, ..Default::default() };
-    let (arpeggiated, _, _) = render_project(&chords, &opts).unwrap();
-    let (written, _, _) = render_project(&h.app.project, &opts).unwrap();
-    assert!(arpeggiated.iter().any(|s| s.abs() > 0.01));
-    assert!(arpeggiated == written, "the same sound");
+    let (a, _, _) = render_project(&before, &opts).unwrap();
+    let (b, _, _) = render_project(&h.app.project, &opts).unwrap();
+    assert!(a.iter().any(|s| s.abs() > 0.01));
+    assert!(a == b, "the same sound before and after Arpeggiate");
+    // again: the written notes are not arpeggiated twice
+    click(&mut h, "Arpeggiate");
+    assert!(h.app.status_line.starts_with("Nothing arpeggiated"), "{}", h.app.status_line);
+    // undo brings the notes back as they were
     h.key(egui::Key::Z, egui::Modifiers::CTRL);
-    assert_eq!(h.app.project.patterns, chords.patterns, "undo brings the chords back");
-    assert!(arp_settings(&h).unwrap().on);
-    // a channel without an arpeggiator: the defaults (Up, sixteenths, one octave)
+    assert_eq!(h.app.project.patterns, before.patterns);
+    // nothing to write without an arpeggiator, or with it off for the pattern
+    h.app.project.automation.clear();
+    h.app.apply(rawdawg_project::Command::SetInstanceState { instance_id: arp_id, state_version: 1, state: serde_json::to_value(ArpSettings::default()).unwrap() });
+    click(&mut h, "Arpeggiate");
+    assert!(h.app.status_line.contains("does not play these notes"), "{}", h.app.status_line);
     h.app.apply(rawdawg_project::Command::SetChannelArpeggiator { channel_id: channel, arpeggiator: None });
     click(&mut h, "Arpeggiate");
-    let mut notes: Vec<(i64, u8)> = h.app.project.patterns[0].lanes.iter().find(|l| l.channel_id == channel).unwrap().notes.iter().map(|n| (n.tick.0, n.pitch)).collect();
-    notes.sort();
-    let expected: Vec<(i64, u8)> = (0..16).map(|k| (k * 240, if k < 8 { [60u8, 64, 67][k as usize % 3] } else { [57u8, 60, 64][(k as usize - 8) % 3] })).collect();
-    assert_eq!(notes, expected);
-    assert_eq!(h.app.status_line, "Arpeggiated into 16 notes");
-    // only the selected notes: the first chord; the second stays as it is
-    h.key(egui::Key::Z, egui::Modifiers::CTRL);
-    let first: Vec<rawdawg_types::NoteId> =
-        h.app.project.patterns[0].lanes.iter().find(|l| l.channel_id == channel).unwrap().notes.iter().filter(|n| n.tick.0 == 0).map(|n| n.id).collect();
-    h.app.piano_roll.selection = first.into_iter().collect();
-    click(&mut h, "Arpeggiate");
-    let mut notes: Vec<(i64, u8)> = h.app.project.patterns[0].lanes.iter().find(|l| l.channel_id == channel).unwrap().notes.iter().map(|n| (n.tick.0, n.pitch)).collect();
-    notes.sort();
-    let expected: Vec<(i64, u8)> = (0..8).map(|k| (k * 240, [60u8, 64, 67][k as usize % 3])).chain([(1920, 57), (1920, 60), (1920, 64)]).collect();
-    assert_eq!(notes, expected);
+    assert!(h.app.status_line.contains("no arpeggiator"), "{}", h.app.status_line);
+    assert_eq!(h.app.project.patterns, before.patterns, "nothing changed");
 }
 
 #[test]

@@ -161,6 +161,7 @@ pub(crate) fn step_row(app: &mut App, ui: &mut egui::Ui, channel_id: ChannelId, 
                             pitch,
                             velocity: 0.8,
                             channel: 0,
+                            arpeggiated: false,
                         }],
                     });
                     app.piano_roll.selection.clear();

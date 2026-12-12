@@ -164,7 +164,7 @@ impl Take {
         let ch = channel.min(15);
         let on_tick = self.tick_of(on_frame);
         let dur = self.duration(on_frame, off_clock - on_clock);
-        self.notes.push(Note { id: NoteId::new(), tick: Tick(on_tick), duration_ticks: Tick(dur), pitch, velocity: velocity.clamp(0.01, 1.0), channel: ch });
+        self.notes.push(Note { id: NoteId::new(), tick: Tick(on_tick), duration_ticks: Tick(dur), pitch, velocity: velocity.clamp(0.01, 1.0), channel: ch, arpeggiated: false });
     }
 
     /// The length in ticks of a note that began at `on_frame` and lasted `held` frames of the

@@ -20,7 +20,7 @@ fn project_with_notes(notes: &[(i64, i64, u8)]) -> Project {
     let mut p = Project::new_default("t", serde_json::json!({}));
     let lane = &mut p.patterns[0].lanes[0];
     for (tick, dur, pitch) in notes {
-        lane.notes.push(Note { id: NoteId::new(), tick: Tick(*tick), duration_ticks: Tick(*dur), pitch: *pitch, velocity: 0.9, channel: 0 });
+        lane.notes.push(Note { id: NoteId::new(), tick: Tick(*tick), duration_ticks: Tick(*dur), pitch: *pitch, velocity: 0.9, channel: 0, arpeggiated: false });
     }
     p
 }
@@ -429,7 +429,7 @@ fn editing_notes_while_playing_keeps_note_offs_and_picks_up_new_notes() {
     // edit: the sounding note is deleted, a new note starts at beat 3 (tick 1920 = frame 48000)
     let mut p2 = p.clone();
     p2.patterns[0].lanes[0].notes.clear();
-    p2.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(1920), duration_ticks: Tick(480), pitch: 72, velocity: 0.9, channel: 0 });
+    p2.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(1920), duration_ticks: Tick(480), pitch: 72, velocity: 0.9, channel: 0, arpeggiated: false });
     let second = compile(&p2, 2, 256, &limits, &live, &rawdawg_audio_engine::NoAssets).unwrap();
     assert!(second.plan.channels[0].carry_over, "instrument untouched: voices carry over");
     assert!(handle.publish_plan(second.plan).is_ok());
@@ -1329,7 +1329,15 @@ fn swap_test_project() -> Project {
     second.instrument.id = rawdawg_types::InstanceId::new();
     second.name = "Second".into();
     second.mixer_id = plain;
-    let notes = [(480, 1440, 48), (2400, 1200, 55)].map(|(t, d, k)| Note { id: NoteId::new(), tick: Tick(t), duration_ticks: Tick(d), pitch: k, velocity: 0.8, channel: 0 });
+    let notes = [(480, 1440, 48), (2400, 1200, 55)].map(|(t, d, k)| Note {
+        id: NoteId::new(),
+        tick: Tick(t),
+        duration_ticks: Tick(d),
+        pitch: k,
+        velocity: 0.8,
+        channel: 0,
+        arpeggiated: false,
+    });
     p.patterns[0].lanes.push(Lane { channel_id: second.id, notes: notes.to_vec(), controllers: vec![] });
     p.channels.push(second);
     rawdawg_project::validate(&p).unwrap();
@@ -1443,7 +1451,7 @@ fn gain_test_project() -> Project {
     second.instrument.id = rawdawg_types::InstanceId::new();
     second.name = "Second".into();
     second.mixer_id = strip_b;
-    let note = Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(3600), pitch: 55, velocity: 0.8, channel: 0 };
+    let note = Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(3600), pitch: 55, velocity: 0.8, channel: 0, arpeggiated: false };
     p.patterns[0].lanes.push(Lane { channel_id: second.id, notes: vec![note], controllers: vec![] });
     p.channels.push(second);
     rawdawg_project::validate(&p).unwrap();
@@ -3992,7 +4000,7 @@ fn a_late_clip_entry_carries_in_states_but_not_commands() {
     let mut held = p.patterns[0].clone();
     held.id = rawdawg_types::PatternId::new();
     held.lanes[0].controllers.clear();
-    held.lanes[0].notes = vec![Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3000), pitch: 48, velocity: 0.9, channel: 0 }];
+    held.lanes[0].notes = vec![Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3000), pitch: 48, velocity: 0.9, channel: 0, arpeggiated: false }];
     let held_id = held.id;
     p.patterns.push(held);
     let track = rawdawg_types::TrackId::new();

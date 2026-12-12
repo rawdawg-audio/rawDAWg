@@ -516,20 +516,29 @@ fn a_cancelled_source_loses_its_keys_and_the_others_play_on() {
 // ---- A10 + A14 (unit): note pairing under anything ----
 
 /// What an instrument holds: a note-on must not reuse a sounding id, a note-off must end a
-/// sounding note, and the ends a source, a channel or everything get are applied.
+/// sounding note, and the ends a source, a channel or everything get are applied. A panic
+/// (every source's all-notes-off, `Reset`) is followed in its frame by a note-off for each of the
+/// stage's notes (a hosted plugin takes no panic): those end notes the panic already ended.
+type Sounding = BTreeSet<(EventSource, u8, u32)>;
+
 #[derive(Default)]
 struct Instrument {
-    sounding: BTreeSet<(EventSource, u8, u32)>,
+    sounding: Sounding,
+    panicked: Option<(i64, Sounding)>,
 }
 
 impl Instrument {
     fn apply(&mut self, at: i64, e: &TimedEvent) {
         match e.kind {
             EventKind::NoteOn { note_id, .. } => assert!(self.sounding.insert((e.source, e.channel, note_id)), "note id {note_id} reused while sounding at {at}"),
-            EventKind::NoteOff { note_id, .. } => assert!(self.sounding.remove(&(e.source, e.channel, note_id)), "stray note-off {e:?} at {at}"),
+            EventKind::NoteOff { note_id, .. } => {
+                let key = (e.source, e.channel, note_id);
+                let after_panic = self.panicked.as_mut().is_some_and(|(t, ended)| *t == at && ended.remove(&key));
+                assert!(self.sounding.remove(&key) || after_panic, "stray note-off {e:?} at {at}");
+            }
             EventKind::Control { cc: 120 | 123, .. } => self.sounding.retain(|(s, c, _)| !(*s == e.source && *c == e.channel)),
             EventKind::AllNotesOff { source: Some(src) } => self.sounding.retain(|(s, _, _)| *s != src),
-            EventKind::AllNotesOff { source: None } | EventKind::Reset => self.sounding.clear(),
+            EventKind::AllNotesOff { source: None } | EventKind::Reset => self.panicked = Some((at, std::mem::take(&mut self.sounding))),
             _ => {}
         }
     }
@@ -833,18 +842,18 @@ fn parameters_map_onto_the_settings_and_read_as_musicians_say_them() {
 fn arpeggiate_writes_the_steps_and_a_latched_chord_plays_to_the_patterns_end() {
     let chord: Vec<WrittenNote> = [60u8, 64, 67].iter().map(|&pitch| WrittenNote { tick: 0, duration: 240, pitch, velocity: 0.8, channel: 0 }).collect();
     // held for one step: one note
-    let w = arpeggiate(&chord, ArpSettings::default(), &bpm120(), SR, 3840);
+    let w = arpeggiate(&chord, on_with(Mode::Up), &bpm120(), SR, 3840);
     assert_eq!(w, [WrittenNote { tick: 0, duration: 120, pitch: 60, velocity: 0.8, channel: 0 }]);
     // latched: every sixteenth to the pattern's end, and no further
-    let w = arpeggiate(&chord, ArpSettings { latch: true, ..ArpSettings::default() }, &bpm120(), SR, 3840);
+    let w = arpeggiate(&chord, ArpSettings { latch: true, ..on_with(Mode::Up) }, &bpm120(), SR, 3840);
     let got: Vec<(i64, i64, u8)> = w.iter().map(|n| (n.tick, n.duration, n.pitch)).collect();
     assert_eq!(got, (0..16).map(|k| (k * 240, 120, [60u8, 64, 67][k as usize % 3])).collect::<Vec<_>>());
     // a note longer than what is left of the pattern ends at its end
-    let w = arpeggiate(&chord, ArpSettings { latch: true, gate: 1.0, rate: Rate::Whole, ..ArpSettings::default() }, &bpm120(), SR, 3000);
+    let w = arpeggiate(&chord, ArpSettings { latch: true, gate: 1.0, rate: Rate::Whole, ..on_with(Mode::Up) }, &bpm120(), SR, 3000);
     assert_eq!(w.iter().map(|n| (n.tick, n.duration)).collect::<Vec<_>>(), [(0, 3000)]);
     // at 97 BPM the steps are the tempo map's frames, written back as their ticks
     let tempo = tempo_map(&[(0, 618_557)]);
-    let w = arpeggiate(&chord, ArpSettings { latch: true, rate: Rate::SixteenthTriplet, ..ArpSettings::default() }, &tempo, SR, 3840);
+    let w = arpeggiate(&chord, ArpSettings { latch: true, rate: Rate::SixteenthTriplet, ..on_with(Mode::Up) }, &tempo, SR, 3840);
     assert_eq!(w.iter().map(|n| n.tick).collect::<Vec<_>>(), (0..24).map(|k| k * 160).collect::<Vec<_>>());
     assert!(w.iter().all(|n| (79..=81).contains(&n.duration)), "half a step, to the nearest tick");
 }
@@ -912,4 +921,105 @@ fn stopped_at_a_full_gate_each_note_ends_on_the_next_steps_frame() {
     for k in 0..on.len() - 1 {
         assert_eq!(off[k].0, on[k + 1].0, "step {k}: the note ends where the next starts");
     }
+}
+
+// ---- review 6315721402 ----
+
+/// The instrument's sustain pedal per MIDI channel after `out`, applied in order (the last
+/// write of a frame wins, as in an instrument).
+fn instrument_pedals(out: &[Abs]) -> [bool; 16] {
+    let mut down = [false; 16];
+    for (_, e) in out {
+        match e.kind {
+            EventKind::Control { cc: 64, value } => down[usize::from(e.channel & 15)] = value >= 0.5,
+            EventKind::Control { cc: 121, .. } => down[usize::from(e.channel & 15)] = false,
+            EventKind::AllNotesOff { source: None } | EventKind::Reset => down = [false; 16],
+            _ => {}
+        }
+    }
+    down
+}
+
+#[test]
+fn switching_on_and_off_hundreds_of_times_a_block_fits_and_ends_every_note() {
+    // every MIDI channel's pedal down, a key held, then 900 alternating On/Off changes: in one
+    // frame, and at frames of their own
+    let mut input: Vec<Abs> = (0..16u8).map(|ch| (0, TimedEvent::new(0, DEV, ch, EventKind::Control { cc: 64, value: 1.0 }))).collect();
+    input.push(key(0, KB, 60));
+    for spread in [false, true] {
+        let params: Vec<Abs> = (0..900).map(|k| param(if spread { 100 + k } else { 100 }, P_ON, if k % 2 == 0 { 1.0 } else { 0.0 })).collect();
+        let mut a = arp_with(ArpSettings::default(), SR);
+        let out = render(&mut a, &bpm120(), playing(), &input, &params, 2048, 2048);
+        assert!(out.len() <= Arp::delivery_bound(DEFAULT_INPUT_CAPACITY), "spread {spread}: {} events", out.len());
+        // in one frame only the result counts: nothing refused; at frames of their own the pedal
+        // presses and new notes past the room are refused (counted), never a release
+        if spread {
+            assert!(a.overflows() > 0, "spread: the refusals are counted");
+        } else {
+            assert_eq!(a.overflows(), 0, "one frame: nothing refused");
+            assert_eq!(out.iter().filter(|(t, e)| *t == 100 && matches!(e.kind, EventKind::Control { cc: 64, .. })).count(), 0, "one frame: no pedal write, it ends where it was");
+        }
+        assert!(!a.settings().on, "ends Off, the last change");
+        let mut model = Instrument::default();
+        for (t, e) in &out {
+            model.apply(*t, e);
+        }
+        // the next block: the key comes up; every note has ended, every pedal is where the player has it
+        let mut next = a;
+        let tail = render(&mut next, &bpm120(), playing(), &[key_up(0, KB, 60)], &[], 64, 64);
+        for (t, e) in &tail {
+            model.apply(*t + 2048, e);
+        }
+        assert!(model.sounding.is_empty(), "spread {spread}: {:?}", model.sounding);
+        let all: Vec<Abs> = input.iter().map(|(_, e)| (0, *e)).filter(|(_, e)| matches!(e.kind, EventKind::Control { .. })).chain(out).chain(tail).collect();
+        assert_eq!(instrument_pedals(&all), [true; 16], "spread {spread}: the instrument's pedals follow the player's again");
+    }
+}
+
+#[test]
+fn switching_off_with_a_pedal_event_in_the_same_frame_leaves_the_pedal_as_the_player_has_it() {
+    // a device holds the pedal while the arpeggiator plays; at the Off frame another lifts it (or
+    // presses it), from a source that sorts before or after the holder
+    for (holder, other) in [(EventSource::MidiDevice(1), EventSource::MidiDevice(0)), (EventSource::MidiDevice(0), EventSource::MidiDevice(1))] {
+        for (value, down) in [(0.0, false), (1.0, true)] {
+            let input = vec![
+                (0, TimedEvent::new(0, holder, 0, EventKind::Control { cc: 64, value: 1.0 })),
+                key(0, KB, 60),
+                (3000, TimedEvent::new(0, other, 0, EventKind::Control { cc: 64, value })),
+            ];
+            let mut a = arp_with(on_with(Mode::Up), SR);
+            let out = render(&mut a, &bpm120(), playing(), &input, &[param(3000, P_ON, 0.0)], STEP, 512);
+            assert_eq!(instrument_pedals(&out)[0], down, "{holder:?} holds, {other:?} sends {value} at Off: {out:?}");
+        }
+    }
+}
+
+#[test]
+fn keys_passed_on_and_switched_over_again_and_again_never_exceed_what_an_instrument_takes() {
+    // 31 times in one block: 128 keys pressed while off (passed on), On (their notes end), CC 123
+    // (their presses go), Off. Each round sends the instrument two events for each key: without
+    // the wait for room, the block would hold twice its input
+    let (mut input, mut params) = (Vec::new(), Vec::new());
+    for round in 0..31u32 {
+        let base = i64::from(round) * 4;
+        input.extend((0..128u8).map(|k| (base, TimedEvent::note_on(0, KB, 0, round * 128 + u32::from(k) + 1, k, 0.5))));
+        params.push(param(base + 1, P_ON, 1.0));
+        input.push(cc(base + 2, KB, 123, 0.0));
+        params.push(param(base + 3, P_ON, 0.0));
+    }
+    let mut a = arp_with(ArpSettings::default(), SR);
+    let out = render(&mut a, &bpm120(), playing(), &input, &params, 2048, 2048);
+    assert!(out.len() <= Arp::delivery_bound(DEFAULT_INPUT_CAPACITY), "{} events", out.len());
+    assert!(a.overflows() > 0, "a switch that did not fit waited, counted");
+    let mut model = Instrument::default();
+    for (t, e) in &out {
+        model.apply(*t, e);
+    }
+    let mut next = a;
+    let tail = render(&mut next, &bpm120(), playing(), &[], &[], 2048, 2048);
+    for (t, e) in &tail {
+        model.apply(*t + 2048, e);
+    }
+    assert!(!next.settings().on, "the last change, Off, applied");
+    assert!(model.sounding.is_empty(), "{} notes left sounding", model.sounding.len());
 }

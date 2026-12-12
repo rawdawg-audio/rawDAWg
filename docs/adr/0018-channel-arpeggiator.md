@@ -162,8 +162,26 @@ which is the acceptance reference.
 - A plan swap carries the stage by channel. When the arpeggiator's stored state is unchanged
   (its fingerprint matches what plays), the stage keeps the settings it plays, live parameter
   changes included; otherwise the new settings apply at the next block as parameter changes.
-- `rawdawg_audio_engine::arp::arpeggiate` runs the stage over notes to write the arpeggio out
-  (the piano roll's Arpeggiate), so the notes are the ones it plays.
+- `rawdawg_audio_engine::arp::arpeggiate_pattern` writes the arpeggio out (the piano roll's
+  Arpeggiate): it runs the stage over what Pattern mode schedules on the channel (the chosen
+  notes, the lane's controllers, the pattern's automation of the arpeggiator), from the stored
+  settings, so the notes are the ones it plays. They are marked (`Note::arpeggiated`, scheduled
+  with `WRITTEN_NOTE_ID`) and the stage passes them as they are: the pattern sounds as it did
+  (rendered before and after the edit, bit for bit), the arpeggiator stays as it is for the
+  channel's other notes and patterns, and automation of On does not arpeggiate them again.
+- Review 6315721402 (owner, 2026-12-12):
+  - A panic or `Reset` ends the stage's own notes with note-offs on their MIDI channels before it
+    passes (a hosted VST3 plugin takes no all-notes-off, a CLAP plugin only on the event's
+    channel).
+  - The stage gives an instrument at most the channel's event stage plus the releases it can owe
+    (`Arp::delivery_bound`): new notes and pedal presses are refused while the block's output and
+    remaining input fill the stage, and a switch to On that would not fit waits for the next
+    block with every change after it (counted). The hosting adapters take that many events a
+    block (`MAX_EVENTS`).
+  - The instrument's sustain pedal is settled once per frame after that frame's switches and
+    inputs (`settle_pedals`): up while on, the player's while off, so the sort's order of a switch
+    and a pedal event of one frame no longer decides it.
+  - A stage whose arpeggiator was removed keeps filtering until every taken key has come up.
 
 ## Verification
 

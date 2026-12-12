@@ -13,8 +13,11 @@ pub struct ScheduledNote {
     pub pitch: u8,
     pub velocity: f32,
     pub midi_channel: u8,
-    /// Deterministic unique id within the schedule (index).
+    /// Deterministic unique id within the schedule (index), with
+    /// [`rawdawg_types::events::WRITTEN_NOTE_ID`] for a note Arpeggiate wrote out.
     pub id: u32,
+    /// `Note::arpeggiated`: the channel's arpeggiator passes it as it is.
+    pub written: bool,
 }
 
 /// A recorded controller (CC, pitch bend, channel pressure of a pattern's expression lane) to
@@ -209,7 +212,16 @@ impl Schedule {
             for n in &lane.notes {
                 let on = constant.tick_to_frame(n.tick, rate);
                 let off = constant.tick_to_frame(n.end_tick(), rate).max(on + 1);
-                notes.push(ScheduledNote { on_frame: on, off_frame: off, channel_index: ci as u16, pitch: n.pitch, velocity: n.velocity, midi_channel: n.channel, id: 0 });
+                notes.push(ScheduledNote {
+                    on_frame: on,
+                    off_frame: off,
+                    channel_index: ci as u16,
+                    pitch: n.pitch,
+                    velocity: n.velocity,
+                    midi_channel: n.channel,
+                    id: 0,
+                    written: n.arpeggiated,
+                });
             }
             // the lane's expression, inside the pattern (it loops with it)
             for c in lane.controllers.iter().filter(|c| (0..pat.length_ticks.0.max(1)).contains(&c.tick.0)) {
@@ -350,7 +362,16 @@ impl Schedule {
                         let off_tick = Tick(clip.start_tick.0 + local_off);
                         let on = tempo.tick_to_frame(on_tick, rate);
                         let off = tempo.tick_to_frame(off_tick, rate).max(on + 1);
-                        notes.push(ScheduledNote { on_frame: on, off_frame: off, channel_index: ci as u16, pitch: n.pitch, velocity: n.velocity, midi_channel: n.channel, id: 0 });
+                        notes.push(ScheduledNote {
+                            on_frame: on,
+                            off_frame: off,
+                            channel_index: ci as u16,
+                            pitch: n.pitch,
+                            velocity: n.velocity,
+                            midi_channel: n.channel,
+                            id: 0,
+                            written: n.arpeggiated,
+                        });
                     }
                     // the lane's expression, placed and repeated as its notes are
                     for c in &playable {
@@ -634,7 +655,7 @@ fn emit_curve(curve: &rawdawg_project::AutomationCurve, slot: u16, at: &Placemen
 fn finish(notes: &mut [ScheduledNote]) {
     notes.sort_by_key(|n| (n.on_frame, n.channel_index, n.pitch, n.midi_channel));
     for (i, n) in notes.iter_mut().enumerate() {
-        n.id = i as u32;
+        n.id = i as u32 | if n.written { rawdawg_types::events::WRITTEN_NOTE_ID } else { 0 };
     }
 }
 
@@ -649,8 +670,8 @@ mod tests {
         let mut p = Project::new_default("t", serde_json::json!({}));
         let pid = p.patterns[0].id;
         let lane = &mut p.patterns[0].lanes[0];
-        lane.notes.push(Note { id: NoteId::new(), tick: Tick(960), duration_ticks: Tick(480), pitch: 60, velocity: 0.5, channel: 0 });
-        lane.notes.push(Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 64, velocity: 0.5, channel: 0 });
+        lane.notes.push(Note { id: NoteId::new(), tick: Tick(960), duration_ticks: Tick(480), pitch: 60, velocity: 0.5, channel: 0, arpeggiated: false });
+        lane.notes.push(Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 64, velocity: 0.5, channel: 0, arpeggiated: false });
         let s = Schedule::for_pattern(&p, pid, &p.tempo_map().unwrap(), SampleRate(48_000));
         assert_eq!(s.notes.len(), 2);
         assert_eq!(s.notes[0].on_frame, 0);

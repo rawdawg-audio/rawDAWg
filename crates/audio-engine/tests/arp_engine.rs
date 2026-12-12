@@ -197,7 +197,7 @@ fn on_with(mode: Mode) -> ArpSettings {
 fn project(arp: Option<ArpSettings>, notes: &[(i64, i64, u8)]) -> Project {
     let mut p = Project::new_default("t", serde_json::json!({}));
     for &(tick, dur, pitch) in notes {
-        p.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(dur), pitch, velocity: 0.8, channel: 0 });
+        p.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(dur), pitch, velocity: 0.8, channel: 0, arpeggiated: false });
     }
     p.channels[0].arpeggiator = arp.map(|s| Box::new(arp_instance(s)));
     rawdawg_project::validate(&p).unwrap();
@@ -548,7 +548,7 @@ fn rate_automation_changes_the_step_length_from_its_point_on() {
     let mut p = project(Some(on_with(Mode::Up)), &[]);
     p.patterns[0].length_ticks = Tick(7680);
     for pitch in [60, 64, 67] {
-        p.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(7680), pitch, velocity: 0.8, channel: 0 });
+        p.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(7680), pitch, velocity: 0.8, channel: 0, arpeggiated: false });
     }
     let norm = |r: Rate| ArpSettings { rate: r, ..ArpSettings::default() }.normalized(arp::P_RATE).unwrap();
     let point = |t: i64, v: f32| AutomationPoint { id: PointId::new(), tick: Tick(t), value: v, interpolation: Interpolation::Step };
@@ -655,4 +655,56 @@ fn switched_on_by_a_plan_swap_while_playing_the_chord_starts_at_the_swap() {
     rig.run_to(BAR, &mut || 256);
     let after: Vec<(u64, u8)> = rig.ons(0).into_iter().filter(|(t, _)| *t >= swap).collect();
     assert_eq!(after, [(swap, 60), (48_000, 64), (72_000, 67)], "the first step at the swap, then every beat");
+}
+
+#[test]
+fn switched_off_as_a_pedal_lifts_the_synth_does_not_keep_sustaining() {
+    // review 6315721402 (3): one device holds the pedal, the arpeggiator goes off at the frame
+    // another device lifts it, the two in either source order; a note played afterwards ends
+    for (holder, lifter) in [(EventSource::MidiDevice(1), EventSource::MidiDevice(0)), (EventSource::MidiDevice(0), EventSource::MidiDevice(1))] {
+        let p = project(Some(on_with(Mode::Up)), &[]);
+        let ch = p.channels[0].id;
+        let arp = p.channels[0].arpeggiator.as_ref().unwrap().id;
+        let mut rig = Rig::new(&p, 256);
+        let at = |rig: &mut Rig, frame: u64, e: TimedEvent| rig.send(EngineCommand::LiveAt { channel: ch, event: e, stream_frame: frame });
+        at(&mut rig, 1000, TimedEvent::new(0, holder, 0, EventKind::Control { cc: 64, value: 1.0 }));
+        at(&mut rig, 1100, TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 60, 0.8));
+        at(&mut rig, 20_000, TimedEvent::note_off(0, EventSource::TypingKeyboard, 0, 1, 60));
+        rig.run_to(25_600, &mut || 256);
+        // Off and the lift in the same frame (the block's first)
+        rig.send(EngineCommand::Param { instance: arp, id: ParamId(arp::P_ON), value: 0.0 });
+        at(&mut rig, 25_600, TimedEvent::new(0, lifter, 0, EventKind::Control { cc: 64, value: 0.0 }));
+        // then a direct note, let go
+        at(&mut rig, 30_000, TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 2, 67, 0.8));
+        at(&mut rig, 31_000, TimedEvent::note_off(0, EventSource::TypingKeyboard, 0, 2, 67));
+        rig.run_to(31_000 + 48_000, &mut || 256);
+        let voices = rig.engine.status().active_voices.load(Ordering::Relaxed);
+        assert_eq!(voices, 0, "{holder:?} held, {lifter:?} lifted at Off: the note is not sustained");
+        let tail = &rig.left[(31_000 + 24_000) as usize..];
+        assert!(tail.iter().all(|s| s.abs() < 1e-6), "{holder:?} / {lifter:?}: silent a second after the key came up");
+    }
+}
+
+#[test]
+fn removing_the_arpeggiator_keeps_a_taken_keys_release_from_the_instrument() {
+    // review 6315721402 (4): a key held with the arpeggiator on, a panic, the arpeggiator removed
+    // (undo of its creation), then the key comes up in a later block
+    let base = project(None, &[]);
+    let mut with = base.clone();
+    with.channels[0].arpeggiator = Some(Box::new(arp_instance(on_with(Mode::Up))));
+    let ch = with.channels[0].id;
+    let mut rig = Rig::new(&with, 256);
+    rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 7, 60, 0.8) });
+    rig.run_to(10_000, &mut || 256);
+    rig.send(EngineCommand::Panic { source: None });
+    rig.run_to(12_000, &mut || 256);
+    rig.install(&base);
+    rig.run_to(20_000, &mut || 256);
+    let up = rig.left.len() as u64;
+    rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_off(0, EventSource::TypingKeyboard, 0, 7, 60) });
+    rig.run_to(40_000, &mut || 256);
+    let late: Vec<(u64, TimedEvent)> = rig.events(0).into_iter().filter(|(t, e)| *t >= up && matches!(e.kind, EventKind::NoteOff { .. })).collect();
+    assert!(late.is_empty(), "the instrument never got that key: its release stays with the stage: {late:?}");
+    let model = Instrument::play(&rig.events(0));
+    model.assert_clean("removed after a panic");
 }
