@@ -85,6 +85,28 @@ fn panic_scenario() -> (Timeline, Timeline) {
     (input, Vec::new())
 }
 
+/// Review 6316106932: a written-out C4 (Arpeggiate, index 1) starts while the arpeggio's own C4
+/// (the first note it generates, id 1) sounds and lasts past that note's gate; with `panic`, a
+/// panic in a later block, before the written note's end. A plugin must tell the two apart and
+/// release the written note at the panic (the engine drops the schedule's releases then).
+fn written_scenario(panic: bool) -> (Timeline, Timeline) {
+    let written = rawdawg_types::events::WRITTEN_NOTE_ID | 1;
+    let t = EventSource::Transport;
+    let at = |block: usize, frame: u32, kind: EventKind| (block, TimedEvent::new(frame, t, 0, kind));
+    let mut input = vec![
+        at(0, 0, EventKind::NoteOn { note_id: 7, pitch: 60, velocity: 0.8 }),
+        // tick 60 = frame 1500; the key comes up at frame 2000; the generated note ends at 3000
+        at(5, 220, EventKind::NoteOn { note_id: written, pitch: 60, velocity: 0.7 }),
+        at(7, 208, EventKind::NoteOff { note_id: 7, pitch: 60 }),
+    ];
+    if panic {
+        input.push(at(40, 30, EventKind::AllNotesOff { source: None }));
+    } else {
+        input.push(at(46, 224, EventKind::NoteOff { note_id: written, pitch: 60 }));
+    }
+    (input, Vec::new())
+}
+
 fn scenario() -> (Timeline, Timeline) {
     let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
     let at = |block: usize, frame: u32, source: EventSource, channel: u8, kind: EventKind| (block, TimedEvent::new(frame, source, channel, kind));
@@ -164,6 +186,18 @@ fn check(format: &str, hosted: &mut dyn Processor) {
     let (reference, _, _) = render_scenario(native().as_mut(), true, true, panic_scenario());
     let d = max_diff(&got, &reference);
     assert!(d < 1e-5, "{format}: after the panic as the native synth (max diff {d})");
+    // a written-out note and a generated one on the same key sound side by side, and a panic
+    // releases the written one too
+    for panic in [false, true] {
+        hosted.reset();
+        let (got, _, _) = render_scenario(hosted, true, false, written_scenario(panic));
+        let (reference, _, _) = render_scenario(native().as_mut(), true, false, written_scenario(panic));
+        let d = max_diff(&got, &reference);
+        assert!(d < 1e-5, "{format}, panic {panic}: the written note plays as in the native synth (max diff {d})");
+        let n = got.len() / 2;
+        assert!(got[40 * BLOCK..44 * BLOCK].iter().any(|s| s.abs() > 0.01) || panic, "{format}: the written note still sounds after the generated one ended");
+        assert!(got[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "{format}, panic {panic}: nothing hangs");
+    }
 }
 
 #[test]

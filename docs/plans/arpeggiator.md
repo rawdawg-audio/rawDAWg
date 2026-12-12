@@ -186,7 +186,7 @@ pressed at frame 0 with the transport playing from tick 0. Note-ons C4 at 0, E4 
 | Polyphonic pressure, per-note expression of a held key | not applied (accepted limitation) |
 | `AllNotesOff { source: Some(s) }` (a source's cancellation) | clear that source's keys and end the arpeggio's notes of it with note-offs; not passed (nothing of that source sounds directly while on, and a hosted plugin cannot be told one source's all-notes-off) |
 | `AllNotesOff { source: None }` (a panic), `Reset` | end the arpeggio's notes with note-offs on their MIDI channels, clear every key, then pass |
-| A note Arpeggiate wrote out (`Note::arpeggiated`) | passes as it is, on or off |
+| A note Arpeggiate wrote out (`Note::arpeggiated`) | passes as it is, on or off; a panic ends it with a note-off (the engine drops the schedule's releases then) |
 
 The arpeggio's notes carry the source and MIDI channel of the key they play, and ids from the
 stage's own counter. Direct notes and arpeggio notes never sound at the same time on one stage
@@ -424,7 +424,11 @@ checkpoint.
    Pattern mode (the lane's controllers and the pattern's automation of the arpeggiator
    included), through the stage itself. The written notes are marked (`Note::arpeggiated`) and
    the arpeggiator passes them as they are, so the pattern sounds as before and the arpeggiator
-   stays as it is. Test A21 renders the pattern before and after the edit.
+   stays as it is. Each written note starts where the step did; it ends on the nearest tick (a
+   note's length is whole ticks), within half a tick of where the step ended. The conversion has
+   playback's event budget and writes nothing when it could not write the arpeggio whole. Test
+   A21 renders the pattern before and after the edit (bit-identical where gates end on ticks)
+   and bounds the ends of a gate between ticks.
 
 ## Verification criteria
 

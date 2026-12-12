@@ -167,8 +167,15 @@ which is the acceptance reference.
   notes, the lane's controllers, the pattern's automation of the arpeggiator), from the stored
   settings, so the notes are the ones it plays. They are marked (`Note::arpeggiated`, scheduled
   with `WRITTEN_NOTE_ID`) and the stage passes them as they are: the pattern sounds as it did
-  (rendered before and after the edit, bit for bit), the arpeggiator stays as it is for the
+  (rendered before and after the edit, bit for bit where gates end on ticks; a gate between ticks
+  ends on the nearest tick, within half a tick), the arpeggiator stays as it is for the
   channel's other notes and patterns, and automation of On does not arpeggiate them again.
+- Review 6316106932 (owner, 2026-12-12): written and generated notes can sound together, so
+  they keep apart in a hosted plugin (the stage's ids stay below 2^23, a written note's host id
+  carries bit 23); the stage keeps a release for each written note sounding and sends it at a
+  panic; the conversion has playback's event budget and refuses to write an arpeggio it could
+  not write whole; Arpeggiate takes the lane's selected notes (a selection of written notes
+  alone arpeggiates nothing); a pedal handed back at Off is an owed release, never put off.
 - Review 6315721402 (owner, 2026-12-12):
   - A panic or `Reset` ends the stage's own notes with note-offs on their MIDI channels before it
     passes (a hosted VST3 plugin takes no all-notes-off, a CLAP plugin only on the event's

@@ -17657,3 +17657,41 @@ fn a_strip_drag_released_unseen_is_kept_and_the_next_click_on_another_arpeggiato
     assert!(arp_of(&h, second).unwrap().latch, "the click is kept");
     assert_eq!(h.app.history.undo_len(), steps + 1);
 }
+
+#[test]
+fn arpeggiate_twice_on_a_selection_never_reaches_the_notes_outside_it() {
+    // review 6316106932 (5): one of two chords selected, Arpeggiate clicked twice without changing
+    // the selection: the second click finds only written notes selected and leaves the other chord
+    use rawdawg_types::arp::{ArpSettings, Mode};
+    let mut h = Harness::new(None);
+    let channel = h.app.project.channels[0].id;
+    let settings = ArpSettings { on: true, mode: Mode::Up, ..ArpSettings::default() };
+    h.app.project.channels[0].arpeggiator = Some(Box::new(rawdawg_project::Instance::native(rawdawg_types::arp::TYPE_ID, serde_json::to_value(settings).unwrap())));
+    let lane = h.app.project.patterns[0].lanes.iter_mut().find(|l| l.channel_id == channel).unwrap();
+    for (tick, pitches) in [(0, [60u8, 64, 67]), (1920, [57, 60, 64])] {
+        for p in pitches {
+            lane.notes.push(rawdawg_project::Note {
+                id: rawdawg_types::NoteId::new(),
+                tick: Tick(tick),
+                duration_ticks: Tick(1920),
+                pitch: p,
+                velocity: 0.8,
+                channel: 0,
+                arpeggiated: false,
+            });
+        }
+    }
+    rawdawg_project::validate(&h.app.project).unwrap();
+    let second: Vec<rawdawg_project::Note> = h.app.project.patterns[0].lanes[0].notes.iter().filter(|n| n.tick.0 == 1920).copied().collect();
+    h.app.piano_roll.selection = h.app.project.patterns[0].lanes[0].notes.iter().filter(|n| n.tick.0 == 0).map(|n| n.id).collect();
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    click(&mut h, "Arpeggiate");
+    assert!(h.app.status_line.starts_with("Arpeggiated into 8 notes"), "{}", h.app.status_line);
+    let steps = h.app.history.undo_len();
+    click(&mut h, "Arpeggiate");
+    assert!(h.app.status_line.starts_with("Nothing arpeggiated"), "{}", h.app.status_line);
+    assert_eq!(h.app.history.undo_len(), steps, "no second edit");
+    let still: Vec<rawdawg_project::Note> = h.app.project.patterns[0].lanes[0].notes.iter().filter(|n| n.tick.0 == 1920 && !n.arpeggiated).copied().collect();
+    assert_eq!(still, second, "the unselected chord is left as it was");
+}

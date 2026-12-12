@@ -370,15 +370,16 @@ pub(crate) fn arpeggiate_command(app: &App, pid: PatternId, cid: ChannelId) -> R
     if app.project.channel(cid).is_some_and(|c| c.arpeggiator.is_none()) {
         return Err("this channel has no arpeggiator: switch it on (the Arp row, F8) first".into());
     }
-    // the selected notes of the lane, or all when none of them is selected (a selection left by
-    // notes an undo took away selects nothing); never one written out before, nor one past the
-    // pattern's end (a valid pattern holds none)
+    // the lane's selected notes, or all when none of the lane's notes is selected (a selection
+    // left by notes an undo took away selects nothing); of those, the ones not written out before
+    // (and none past the pattern's end: a valid pattern holds none). A selection of written-out
+    // notes alone arpeggiates nothing: it never reaches past itself to the lane's other notes
     let length = pattern.length_ticks;
-    let free = |n: &&Note| !n.arpeggiated && n.tick < length;
-    let selected: Vec<&Note> = lane.notes.iter().filter(free).filter(|n| app.piano_roll.selection.contains(&n.id)).collect();
-    let chosen: Vec<&Note> = if selected.is_empty() { lane.notes.iter().filter(free).collect() } else { selected };
+    let selected: Vec<&Note> = lane.notes.iter().filter(|n| app.piano_roll.selection.contains(&n.id)).collect();
+    let pool: Vec<&Note> = if selected.is_empty() { lane.notes.iter().collect() } else { selected };
+    let chosen: Vec<&Note> = pool.into_iter().filter(|n| !n.arpeggiated && n.tick < length).collect();
     if chosen.is_empty() {
-        return Err("draw or select notes first".into());
+        return Err("no note to arpeggiate: the notes are written out already, or there are none (draw or select notes first)".into());
     }
     let ids: std::collections::HashSet<NoteId> = chosen.iter().map(|n| n.id).collect();
     let steps = rawdawg_audio_engine::arp::arpeggiate_pattern(&app.project, pid, cid, &|n: &Note| ids.contains(&n.id))?;

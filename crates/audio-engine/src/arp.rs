@@ -39,12 +39,18 @@ const MIN_STEP_SECONDS: f64 = Rate::MIN_TICKS as f64 / PPQ as f64 * 0.15;
 const UNTRACKED_SOURCES: usize = 8;
 /// Keys taken while on that the stage no longer tracks but whose key-up is still to come.
 const TAKEN_KEYS: usize = 64;
-/// The most releases the stage can owe at once: a note-off for each note of its own and each
-/// key it passed on, a pedal lift per MIDI channel, an all-notes-off per source it could not
-/// track (and one for all). Its output is the channel's input capacity plus this: new notes and
+/// Written-out notes (Arpeggiate) sounding at once that the stage keeps a release for.
+const MAX_WRITTEN: usize = 128;
+/// The stage's own note ids stay below this: in a hosted plugin's 24-bit note-id space
+/// (`host_note_id`) they never meet a written-out note's, which keeps its mark in bit 23.
+const GENERATED_ID_LIMIT: u32 = 0x0080_0000;
+/// The most releases the stage can owe at once: a note-off for each note of its own, each key it
+/// passed on and each written-out note sounding, a pedal lift and a pedal press per MIDI channel
+/// (a switch hands the pedal over), an all-notes-off per source it could not track (and one for
+/// all). Its output is the channel's input capacity plus this: new notes and
 /// pedal presses are refused, and a switch to On waits for the next block, before releases could
 /// lack room ([`Arp::delivery_bound`]).
-const OWED_BOUND: usize = MAX_PENDING + MAX_PRESSES + 16 + UNTRACKED_SOURCES + 1 + 8;
+const OWED_BOUND: usize = MAX_PENDING + MAX_PRESSES + MAX_WRITTEN + 16 + 16 + UNTRACKED_SOURCES + 1 + 8;
 
 /// Parse and validate a stored state (`Instance.state`); missing fields take their defaults.
 pub fn parse_settings(bytes: &[u8]) -> Result<ArpSettings, String> {
@@ -237,6 +243,10 @@ pub struct Arp {
     inst_pedal: [Option<EventSource>; 16],
     /// Settle the pedals (and step a chord started before the loop) at the next frame looked at.
     settle_now: bool,
+    /// Written-out notes passed on and sounding (source, MIDI channel, id, pitch): a panic, which
+    /// discards the schedule's releases, ends them with note-offs (a hosted VST3 plugin takes no
+    /// all-notes-off).
+    written: [Option<(EventSource, u8, u32, u8)>; MAX_WRITTEN],
     /// Events a block's input may hold (the channel's event stage), and how many of this block's
     /// are still to come: new notes are sent only while the output and those fit in it.
     input_capacity: usize,
@@ -292,6 +302,7 @@ impl Arp {
             silent: false,
             inst_pedal: [None; 16],
             settle_now: false,
+            written: [None; MAX_WRITTEN],
             input_capacity: 0,
             rem_in: 0,
         }
@@ -453,7 +464,8 @@ impl Arp {
     /// Bring the instrument's sustain pedal on every MIDI channel to what it should be: up while
     /// on (the stage holds the keys), the player's while off. Called once a frame's switches and
     /// inputs are in, so a switch and a pedal event of one frame settle to their result whatever
-    /// order the sort gives them; a press waits for room (a lift never does).
+    /// order the sort gives them. Neither a lift nor a press waits for room: both are owed (a
+    /// press put off would let a key-up after it release a note the pedal holds).
     fn settle_pedals(&mut self, f: u32) {
         for ch in 0..16 {
             let want = if self.settings.on { None } else { self.pedal[ch] };
@@ -462,7 +474,7 @@ impl Arp {
                     self.emit(TimedEvent::new(f, s, ch as u8, EventKind::Control { cc: 64, value: 0.0 }));
                     self.inst_pedal[ch] = None;
                 }
-                (None, Some(s)) if self.room() || self.silent => {
+                (None, Some(s)) => {
                     self.emit(TimedEvent::new(f, s, ch as u8, EventKind::Control { cc: 64, value: 1.0 }));
                     self.inst_pedal[ch] = Some(s);
                 }
@@ -531,11 +543,22 @@ impl Arp {
         let on = self.settings.on;
         let ch = usize::from(ev.channel & 15);
         // a step Arpeggiate wrote out plays as it is, whether the arpeggiator is on or off
-        if let EventKind::NoteOn { note_id, .. } | EventKind::NoteOff { note_id, .. } = ev.kind
+        if let EventKind::NoteOn { note_id, pitch, .. } | EventKind::NoteOff { note_id, pitch } = ev.kind
             && ev.source == EventSource::Transport
             && note_id & WRITTEN_NOTE_ID != 0
             && note_id & PITCH_NOTE_ID == 0
         {
+            let key = (ev.source, ev.channel & 15, note_id, pitch & 127);
+            let slot = self.written.iter().position(|w| w.is_some_and(|w| (w.0, w.1, w.2) == (key.0, key.1, key.2)));
+            if ev.kind.is_note_on() {
+                match slot.or_else(|| self.written.iter().position(Option::is_none)) {
+                    Some(i) => self.written[i] = Some(key),
+                    // more written notes at once than the stage keeps: a panic cannot end this one
+                    None => self.overflows += 1,
+                }
+            } else if let Some(i) = slot {
+                self.written[i] = None;
+            }
             self.emit(ev);
             return;
         }
@@ -632,6 +655,12 @@ impl Arp {
                 // hosted VST3 plugin takes no all-notes-off, a CLAP plugin only on the event's
                 // channel), then the event passes and the instrument lifts every pedal
                 self.end_pending(f, |_| true);
+                // the written-out notes too: the engine drops the schedule's releases at a panic
+                for i in 0..MAX_WRITTEN {
+                    if let Some((source, channel, id, pitch)) = self.written[i].take() {
+                        self.emit(TimedEvent::note_off(f, source, channel, id, pitch));
+                    }
+                }
                 self.clear_all();
                 self.emit(ev);
                 self.inst_pedal = [None; 16];
@@ -1227,7 +1256,7 @@ impl Arp {
             }
         }
         let id = self.next_id;
-        self.next_id = if id >= 0x7FFF_FFFE { 1 } else { id + 1 };
+        self.next_id = if id + 1 >= GENERATED_ID_LIMIT { 1 } else { id + 1 };
         self.emit(TimedEvent::note_on(f, p.source, p.channel, id, value, p.velocity));
         if let Some(slot) = self.pending.iter().position(Option::is_none) {
             self.pending[slot] = Some(Pending { at: c + gate_frames, source: p.source, channel: p.channel, note_id: id, pitch: value });
@@ -1253,6 +1282,7 @@ impl Arp {
         std::mem::swap(&mut self.taken, &mut old.taken);
         self.taken_next = old.taken_next;
         self.inst_pedal = old.inst_pedal;
+        std::mem::swap(&mut self.written, &mut old.written);
         std::mem::swap(&mut self.pending, &mut old.pending);
         self.n_pending = std::mem::take(&mut old.n_pending);
         self.pos = old.pos;
@@ -1296,7 +1326,7 @@ pub fn arpeggiate(notes: &[WrittenNote], settings: ArpSettings, tempo: &TempoMap
         input.push((on, TimedEvent::note_on(0, EventSource::Transport, n.channel & 15, id, n.pitch & 127, n.velocity)));
         input.push((off, TimedEvent::note_off(0, EventSource::Transport, n.channel & 15, id, n.pitch & 127)));
     }
-    write_out(input, Vec::new(), settings, tempo, rate, length)
+    write_out(input, Vec::new(), settings, tempo, rate, length).0
 }
 
 /// What the stage plays of a pattern's channel, written out as notes (the piano roll's
@@ -1304,8 +1334,9 @@ pub fn arpeggiate(notes: &[WrittenNote], settings: ArpSettings, tempo: &TempoMap
 /// before: those play as they are), with every controller of the lane (the sustain pedal holds
 /// keys in the stage) and the pattern's automation of the arpeggiator, played once from the
 /// pattern's start at its tempo, as Pattern mode schedules them, through a stage with the
-/// stored settings. `Err` names why there is nothing to run (no such pattern or channel, no
-/// arpeggiator). Off the audio thread (allocates).
+/// stored settings and the event budget of playback. `Err` names why nothing is written: no such
+/// pattern or channel, no arpeggiator, or an arpeggio too dense to write out whole (a step or
+/// note the stage refused for lack of room). Off the audio thread (allocates).
 pub fn arpeggiate_pattern(
     project: &rawdawg_project::Project,
     pattern_id: rawdawg_types::PatternId,
@@ -1342,21 +1373,42 @@ pub fn arpeggiate_pattern(
         .collect();
     // Pattern mode plays the pattern at the tempo at tick 0
     let constant = TempoMap::constant(tempo.tempo_at(Tick::ZERO));
-    Ok(write_out(input, params, settings, &constant, rate, pattern.length_ticks.0))
+    let (notes, lost) = write_out(input, params, settings, &constant, rate, pattern.length_ticks.0);
+    if lost > 0 {
+        return Err(format!("{lost} of its steps or notes would not fit (too many at once to write out whole)"));
+    }
+    Ok(notes)
 }
 
 /// Run `input` and the arpeggiator's `params` (absolute frames) through a stage with
 /// `settings`, the transport playing from tick 0 at `tempo` up to `length` ticks, and write the
 /// notes it sends out: each on its frame's tick, its end rounded to the nearest tick (at least
 /// one tick long). At `length` the stage is switched off, which ends the notes still sounding
-/// there (a written note ends at the pattern's end at the latest).
-fn write_out(mut input: Vec<(i64, TimedEvent)>, mut params: Vec<(i64, TimedEvent)>, settings: ArpSettings, tempo: &TempoMap, rate: SampleRate, length: i64) -> Vec<WrittenNote> {
+/// there (a written note ends at the pattern's end at the latest). The stage gets the event
+/// budget of a channel in playback (at least [`DEFAULT_INPUT_CAPACITY`] a block, more if a block
+/// of `input` holds more); also returns how many steps and notes it refused or dropped for lack
+/// of room (zero when the result is whole).
+fn write_out(
+    mut input: Vec<(i64, TimedEvent)>,
+    mut params: Vec<(i64, TimedEvent)>,
+    settings: ArpSettings,
+    tempo: &TempoMap,
+    rate: SampleRate,
+    length: i64,
+) -> (Vec<WrittenNote>, u64) {
     const BLOCK: u32 = 4096;
     let end = tempo.tick_to_frame(Tick(length.max(1)), rate).max(1);
     input.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.schedule_cmp(&b.1)));
     params.sort_by_key(|p| p.0);
+    let busiest = {
+        let mut counts = std::collections::HashMap::<i64, usize>::new();
+        for (frame, _) in input.iter().chain(params.iter()) {
+            *counts.entry(frame.div_euclid(i64::from(BLOCK))).or_default() += 1;
+        }
+        counts.into_values().max().unwrap_or(0)
+    };
     let mut arp = Arp::new(settings);
-    arp.prepare_for(input.len() + params.len() + 16, BLOCK as usize, rate.as_f64());
+    arp.prepare_for(DEFAULT_INPUT_CAPACITY.max(busiest), BLOCK as usize, rate.as_f64());
     let mut started: Vec<((EventSource, u8, u32), i64, TimedEvent)> = Vec::new();
     let mut written: Vec<(i64, i64, TimedEvent)> = Vec::new();
     let (mut at, mut next, mut next_param) = (0i64, 0usize, 0usize);
@@ -1398,9 +1450,10 @@ fn write_out(mut input: Vec<(i64, TimedEvent)>, mut params: Vec<(i64, TimedEvent
     }
     // notes passed on that nothing ended before the pattern's end (the stage was off there)
     written.extend(started.into_iter().map(|(_, on, ev)| (on, end, ev)));
+    let lost = arp.overflows() + arp.dropped_steps();
     written.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.schedule_cmp(&b.2)));
     let tick_of = |frame: i64| tempo.first_tick_at_or_after_frame(frame, rate).0;
-    written
+    let notes = written
         .into_iter()
         .filter(|(on, _, _)| *on < end)
         .filter_map(|(on, off, ev)| {
@@ -1409,7 +1462,8 @@ fn write_out(mut input: Vec<(i64, TimedEvent)>, mut params: Vec<(i64, TimedEvent
             let off_tick = (tempo.frame_to_tick_f64(off, rate).round() as i64).min(length);
             Some(WrittenNote { tick, duration: (off_tick - tick).max(1), pitch, velocity, channel: ev.channel })
         })
-        .collect()
+        .collect();
+    (notes, lost)
 }
 
 impl Processor for Arp {

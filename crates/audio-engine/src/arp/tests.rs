@@ -1023,3 +1023,19 @@ fn keys_passed_on_and_switched_over_again_and_again_never_exceed_what_an_instrum
     assert!(!next.settings().on, "the last change, Off, applied");
     assert!(model.sounding.is_empty(), "{} notes left sounding", model.sounding.len());
 }
+
+#[test]
+fn the_pedal_handed_back_at_off_in_a_full_block_is_down_before_the_next_key_comes_up() {
+    // (6) the player's pedal down while the arpeggiator plays; Off arrives in a block whose input
+    // fills the channel's stage; the next block, a key comes up at its first frame
+    let mut a = arp_with(on_with(Mode::Up), SR);
+    let tempo = bpm120();
+    let warm = [TimedEvent::new(0, DEV, 0, EventKind::Control { cc: 64, value: 1.0 }), TimedEvent::note_on(0, KB, 0, 1, 60, 0.8)];
+    let _ = a.run(&warm, &[], &StepClock::playing(256, 0, &tempo, SR)).to_vec();
+    let full: Vec<TimedEvent> = (0..DEFAULT_INPUT_CAPACITY as u32).map(|i| TimedEvent::new(i % 256, DEV, 1, EventKind::PitchBend { value: 0.1 })).collect();
+    let off = [TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id: ParamId(P_ON), value: 0.0 })];
+    let block = a.run(&full, &off, &StepClock::playing(256, 256, &tempo, SR)).to_vec();
+    let pressed = block.iter().any(|e| e.channel == 0 && matches!(e.kind, EventKind::Control { cc: 64, value } if value >= 0.5));
+    assert!(pressed, "the pedal goes back down in the block of the Off, room or not");
+    assert!(block.len() <= Arp::delivery_bound(DEFAULT_INPUT_CAPACITY));
+}

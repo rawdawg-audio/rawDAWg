@@ -127,8 +127,10 @@ pub fn pitch_note_id(pitch: u8) -> u32 {
 /// expressions and its release. A plugin is told no source, and every MIDI device numbers its
 /// notes from 1: two keyboards playing one key would otherwise give the plugin one note, and
 /// ending one keyboard would release the other's. The source takes the top 7 bits (MIDI
-/// devices beyond 122 share a tag), the note id the low 24 (it wraps after 16 million notes of
-/// one source). A pitch id (a note without an id) is kept as it is: it is addressed by its key.
+/// devices beyond 122 share a tag), bit 23 marks a note Arpeggiate wrote out
+/// ([`WRITTEN_NOTE_ID`]: it can sound beside the notes a channel's arpeggiator generates, whose
+/// ids stay below 2^23), and the note id takes the low 23 bits (it wraps after 8 million notes
+/// of one source). A pitch id (a note without an id) is kept as it is: it is addressed by its key.
 pub fn host_note_id(source: EventSource, note_id: u32) -> u32 {
     if note_id & PITCH_NOTE_ID != 0 {
         return note_id;
@@ -141,7 +143,10 @@ pub fn host_note_id(source: EventSource, note_id: u32) -> u32 {
         EventSource::Host => 4,
         EventSource::MidiDevice(n) => 5 + u32::from(n) % 123,
     };
-    (tag << 24) | (note_id & 0x00FF_FFFF)
+    // a written-out note (Arpeggiate) keeps its mark in bit 23, so it never meets a note the
+    // arpeggiator generates (their ids stay below it) while both sound
+    let written = if note_id & WRITTEN_NOTE_ID != 0 { 0x0080_0000 } else { 0 };
+    (tag << 24) | written | (note_id & 0x007F_FFFF)
 }
 
 impl EventKind {

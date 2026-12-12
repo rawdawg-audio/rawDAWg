@@ -708,3 +708,69 @@ fn removing_the_arpeggiator_keeps_a_taken_keys_release_from_the_instrument() {
     let model = Instrument::play(&rig.events(0));
     model.assert_clean("removed after a panic");
 }
+
+// ---- review 6316106932 ----
+
+#[test]
+fn arpeggiate_writes_a_sparse_fast_chord_arpeggio_whole_as_playback_plays_it() {
+    // (3) three keys held for a bar, Chord mode at 1/32T and 400 BPM: 48 steps of three notes
+    let mut p = project(Some(ArpSettings { rate: Rate::ThirtySecondTriplet, gate: 0.5, ..on_with(Mode::Chord) }), &CEG_BAR);
+    p.tempo[0].us_per_quarter = UsPerQuarter(150_000);
+    let (pid, ch) = (p.patterns[0].id, p.channels[0].id);
+    let written = rawdawg_audio_engine::arp::arpeggiate_pattern(&p, pid, ch, &|_| true).expect("written whole");
+    assert_eq!(written.len(), 48 * 3);
+    // what playback plays, one pass
+    let mut rig = Rig::new(&p, 256);
+    rig.send(EngineCommand::Play);
+    let tempo = rawdawg_transport::TempoMap::constant(UsPerQuarter(150_000));
+    let bar = tempo.tick_to_frame(Tick(3840), SR) as u64;
+    rig.run_to(bar, &mut || 256);
+    let mut played: Vec<(i64, u8)> = rig.ons(0).into_iter().map(|(t, p)| (tempo.first_tick_at_or_after_frame(t as i64, SR).0, p)).collect();
+    played.sort();
+    let mut wrote: Vec<(i64, u8)> = written.iter().map(|w| (w.tick, w.pitch)).collect();
+    wrote.sort();
+    assert_eq!(wrote, played, "the same steps as playback");
+}
+
+#[test]
+fn a_gate_between_ticks_is_written_out_within_half_a_tick() {
+    // (4) a 33 % gate of a sixteenth ends at frame 1980 at 120 BPM, 3/5 of a tick past tick 79:
+    // the written note ends on the nearest tick, half a tick at most from what plays
+    let p = project(Some(ArpSettings { gate: 0.33, ..on_with(Mode::Up) }), &CEG_BAR);
+    let (pid, ch) = (p.patterns[0].id, p.channels[0].id);
+    let written = rawdawg_audio_engine::arp::arpeggiate_pattern(&p, pid, ch, &|_| true).unwrap();
+    let mut rig = Rig::new(&p, 256);
+    rig.send(EngineCommand::Play);
+    rig.run_to(BAR, &mut || 256);
+    let offs: Vec<u64> = rig.events(0).iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. })).map(|(t, _)| *t).collect();
+    assert_eq!(offs.len(), written.len());
+    let tempo = p.tempo_map().unwrap();
+    for (w, played) in written.iter().zip(&offs) {
+        let end = tempo.tick_to_frame(Tick(w.tick + w.duration), SR);
+        assert!((end - *played as i64).abs() * 2 <= 25, "written end {end} vs played {played}: within half a tick (25 frames)");
+    }
+    assert_eq!(written.iter().map(|w| w.tick).collect::<Vec<_>>(), (0..16).map(|k| k * 240).collect::<Vec<_>>(), "starts exact");
+}
+
+#[test]
+fn arpeggiate_refuses_to_write_an_arpeggio_it_could_not_write_whole() {
+    // (3) 4093 recorded controller events in the first 65 ticks and a three-key chord fill the
+    // stage's 4096 events of the first block; Chord mode at 1/32T and 400 BPM steps again 600
+    // frames in, in the same block, with no room left: nothing is written rather than an
+    // arpeggio with holes
+    let mut p = project(Some(ArpSettings { rate: Rate::ThirtySecondTriplet, ..on_with(Mode::Chord) }), &CEG_BAR);
+    p.tempo[0].us_per_quarter = UsPerQuarter(150_000);
+    // (each a plain controller, 0–62, of its own tick and number: the schedule keeps one per pair)
+    p.patterns[0].lanes[0].controllers = (0..4093u32)
+        .map(|k| rawdawg_project::ControllerEvent {
+            id: rawdawg_types::ControllerEventId::new(),
+            tick: Tick(i64::from(k / 63)),
+            channel: 0,
+            kind: rawdawg_project::ControllerKind::Cc { cc: (k % 63) as u8, value: 0.5 },
+        })
+        .collect();
+    rawdawg_project::validate(&p).unwrap();
+    let (pid, ch) = (p.patterns[0].id, p.channels[0].id);
+    let err = rawdawg_audio_engine::arp::arpeggiate_pattern(&p, pid, ch, &|_| true).expect_err("not whole");
+    assert!(err.contains("would not fit"), "{err}");
+}
