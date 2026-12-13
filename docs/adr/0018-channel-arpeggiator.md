@@ -184,6 +184,13 @@ which is the acceptance reference.
   where the pattern is denser within a block's span than playback takes (256 recorded
   controllers across the pattern, 4096 events on the channel or in the arpeggiator's
   automation), and tells an arpeggiator that played nothing from the notes it generated.
+- Review 6317198777 (owner, 2026-12-13): the scheduler attacks a note only with its release
+  owned (staged beside it, or room kept in `active`/`releasing`, which together never hold more
+  than `releasing` takes); an attack it could not release is refused and counted. Arpeggiate
+  counts the instrument's automation with the channel's events, as playback stages them (in its
+  check and in the stage's room), runs in playback's largest block (8192 frames) so it is never
+  more lenient than playback, and skips whole quiet blocks, so a short note in the longest
+  pattern takes moments.
 - Review 6315721402 (owner, 2026-12-12):
   - A panic or `Reset` ends the stage's own notes with note-offs on their MIDI channels before it
     passes (a hosted VST3 plugin takes no all-notes-off, a CLAP plugin only on the event's

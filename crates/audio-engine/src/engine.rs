@@ -576,6 +576,10 @@ impl EventStage {
     fn has_room(&self, channel: usize) -> bool {
         self.events.get(channel).is_some_and(|v| v.len() < v.capacity())
     }
+    /// How many more events `channel`'s stage takes this block.
+    fn free(&self, channel: usize) -> usize {
+        self.events.get(channel).map_or(0, |v| v.capacity() - v.len())
+    }
     /// Whether `channel`'s stage has room for one more event once [`Self::purge_channel`] of
     /// `source` dropped what it drops (bounded by the stage's capacity).
     fn has_room_after_purge(&self, channel: usize, source: Option<EventSource>) -> bool {
@@ -2244,19 +2248,29 @@ impl Engine {
                     continue; // behind the playhead (after a seek): skip, no retroactive attack
                 }
                 let on_at = (n.on_frame - start) as u32 + block_offset as u32;
+                // a note is attacked only with its release owned (review 6317198777): staged in
+                // this span beside it, or kept to be released later (`active`, `releasing`,
+                // which together never hold more than `releasing` can take, so every release
+                // kept finds room there when its block's stage is full). Otherwise the attack
+                // is refused and counted, never sent without a release
+                let ends_here = n.off_frame < end;
+                let owed = self.active.len() + self.releasing.len();
+                let owned = if ends_here {
+                    self.stage.free(n.channel_index as usize) >= 2 || owed < self.releasing.capacity()
+                } else {
+                    self.active.len() < self.active.capacity() && owed < self.releasing.capacity()
+                };
                 let ev = TimedEvent::note_on(on_at, EventSource::Transport, n.midi_channel, n.id, n.pitch, n.velocity);
-                if !self.stage.push(n.channel_index as usize, ev) {
+                if !owned || !self.stage.push(n.channel_index as usize, ev) {
                     self.status.dropped_events.incr();
                     continue;
                 }
-                if n.off_frame < end {
+                if ends_here {
                     // note ends within this span as well
                     let off_at = (n.off_frame - start) as u32 + block_offset as u32;
                     self.release_scheduled(n, off_at.max(on_at));
-                } else if self.active.len() < self.active.capacity() {
-                    self.active.push(n);
                 } else {
-                    self.status.dropped_events.incr();
+                    self.active.push(n);
                 }
             }
             if block_offset == 0 {

@@ -819,3 +819,123 @@ fn a_panic_releases_every_written_note_on_its_own_with_or_without_an_arpeggiator
         assert_eq!(released, count, "arpeggiator {}: each written note released at the panic", arp.is_some());
     }
 }
+
+// ---- review 6317198777 ----
+
+#[test]
+fn the_scheduler_attacks_a_note_only_with_its_release_owned() {
+    // (1) 2049 written notes start in one block and end in a later one: the scheduler keeps 2048
+    // releases for later, so the 2049th attack is refused (counted), and a panic releases every
+    // note it did attack (a VST3 plugin takes no all-notes-off)
+    let mut p = project(None, &[]);
+    p.patterns[0].lanes[0].notes = (0..2049usize)
+        .map(|k| Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(3000), pitch: (k % 128) as u8, velocity: 0.8, channel: ((k / 128) % 16) as u8, arpeggiated: true })
+        .collect();
+    rawdawg_project::validate(&p).unwrap();
+    let mut rig = Rig::new(&p, 256);
+    rig.send(EngineCommand::Play);
+    rig.run_to(10_000, &mut || 256);
+    let attacked = rig.ons(0).len();
+    assert_eq!(attacked, 2048, "an attack with no release owned is refused");
+    assert!(rig.engine.status().dropped_events.get() >= 1, "and counted");
+    let panic = rig.left.len() as u64;
+    rig.send(EngineCommand::Panic { source: None });
+    rig.run_to(panic + 4096, &mut || 256);
+    let released = rig.events(0).iter().filter(|(t, e)| *t >= panic && matches!(e.kind, EventKind::NoteOff { .. })).count();
+    assert_eq!(released, attacked, "every attack gets its own release at the panic");
+}
+
+/// A key at tick 12 (Up, sixteenths), and `points` step points of automation at tick 12 on the
+/// instrument's master gain (`on_instrument`) or on the arpeggiator's gate.
+fn automation_boundary_project(points: usize, on_instrument: bool) -> Project {
+    use rawdawg_project::{AutomationCurve, AutomationMode, AutomationPoint, AutomationTarget, Interpolation};
+    let mut p = project(Some(on_with(Mode::Up)), &[(12, 960, 60)]);
+    let target = if on_instrument {
+        AutomationTarget { instance_id: p.channels[0].instrument.id, param_id: rawdawg_synthesizer::params::MASTER_GAIN }
+    } else {
+        AutomationTarget { instance_id: p.channels[0].arpeggiator.as_ref().unwrap().id, param_id: arp::P_GATE }
+    };
+    p.automation.push(AutomationCurve {
+        id: rawdawg_types::CurveId::new(),
+        name: "many".into(),
+        target,
+        points: (0..points)
+            .map(|k| AutomationPoint { id: rawdawg_types::PointId::new(), tick: Tick(12), value: 0.5 + (k % 2) as f32 * 0.1, interpolation: Interpolation::Step })
+            .collect(),
+        mode: rawdawg_project::AutomationMode::Read,
+        disabled: false,
+        pattern_id: Some(p.patterns[0].id),
+    });
+    let _ = AutomationMode::Read;
+    rawdawg_project::validate(&p).unwrap();
+    p
+}
+
+#[test]
+fn arpeggiate_counts_the_instruments_automation_and_its_own_apart() {
+    // (2) the instrument's automation shares the channel's stage with the key: 4100 writes at the
+    // key's frame fill it, playback drops the key, and nothing is written. The arpeggiator's own
+    // automation has a stage of its own: 4100 writes there refuse the conversion too
+    for on_instrument in [true, false] {
+        let p = automation_boundary_project(4100, on_instrument);
+        let (pid, ch) = (p.patterns[0].id, p.channels[0].id);
+        let err = rawdawg_audio_engine::arp::arpeggiate_pattern(&p, pid, ch, &|_| true, usize::MAX).expect_err("denser than playback");
+        assert!(err.contains("more events at once"), "instrument {on_instrument}: {err}");
+    }
+    // 4000 writes on the instrument beside a 32-key chord in Chord mode at 1/32T: they fit the
+    // channel's stage, but in a block they leave too little room for every step's notes, as in
+    // playback; counted in the conversion, it refuses rather than write notes playback drops
+    let mut dense = automation_boundary_project(4000, true);
+    dense.channels[0].arpeggiator = Some(Box::new(arp_instance(ArpSettings { rate: Rate::ThirtySecondTriplet, ..on_with(Mode::Chord) })));
+    dense.patterns[0].lanes[0].notes =
+        (0..32u8).map(|k| Note { id: NoteId::new(), tick: Tick(12), duration_ticks: Tick(960), pitch: 40 + k, velocity: 0.8, channel: 0, arpeggiated: false }).collect();
+    rawdawg_project::validate(&dense).unwrap();
+    let (pid, ch) = (dense.patterns[0].id, dense.channels[0].id);
+    let err = rawdawg_audio_engine::arp::arpeggiate_pattern(&dense, pid, ch, &|_| true, usize::MAX).expect_err("the steps do not all fit");
+    assert!(err.contains("would not fit"), "{err}");
+    // a hundred writes on the instrument: they pass through the arpeggiator beside the key, and
+    // the written steps are those playback plays
+    let p = automation_boundary_project(100, true);
+    let (pid, ch) = (p.patterns[0].id, p.channels[0].id);
+    let written = rawdawg_audio_engine::arp::arpeggiate_pattern(&p, pid, ch, &|_| true, usize::MAX).expect("fits");
+    let mut rig = Rig::new(&p, 256);
+    rig.send(EngineCommand::Play);
+    rig.run_to(BAR, &mut || 256);
+    let played: Vec<(i64, u8)> = rig.ons(0).into_iter().map(|(t, p)| ((t / 25) as i64, p)).collect();
+    assert_eq!(written.iter().map(|w| (w.tick, w.pitch)).collect::<Vec<_>>(), played);
+    assert_eq!(played.len(), 5, "the key held from tick 12 to 972: five sixteenths");
+}
+
+#[test]
+fn arpeggiate_skips_the_quiet_time_of_a_pattern_of_the_longest_length() {
+    // (3) one short note at the start of a pattern of 2^40 ticks (and, the second time, one near
+    // its end): written in moments, not one block of 4096 frames after another to the end
+    for late in [false, true] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let length = rawdawg_project::validate::MAX_TICK;
+            let mut p = project(Some(on_with(Mode::Up)), &[(0, 120, 60)]);
+            p.patterns[0].length_ticks = Tick(length);
+            if late {
+                p.patterns[0].lanes[0].notes.push(Note {
+                    id: NoteId::new(),
+                    tick: Tick(length - 960),
+                    duration_ticks: Tick(480),
+                    pitch: 64,
+                    velocity: 0.8,
+                    channel: 0,
+                    arpeggiated: false,
+                });
+            }
+            rawdawg_project::validate(&p).unwrap();
+            let (pid, ch) = (p.patterns[0].id, p.channels[0].id);
+            let _ = tx.send(rawdawg_audio_engine::arp::arpeggiate_pattern(&p, pid, ch, &|_| true, usize::MAX));
+        });
+        let written = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("finished in moments").expect("written");
+        let length = rawdawg_project::validate::MAX_TICK;
+        // (2^40 is 16 ticks past a sixteenth's grid line: the late key's later steps fall on the
+        // grid, 224 and 464 ticks after it)
+        let expected: Vec<(i64, u8)> = if late { vec![(0, 60), (length - 960, 64), (length - 960 + 224, 64), (length - 960 + 464, 64)] } else { vec![(0, 60)] };
+        assert_eq!(written.iter().map(|w| (w.tick, w.pitch)).collect::<Vec<_>>(), expected, "late {late}");
+    }
+}

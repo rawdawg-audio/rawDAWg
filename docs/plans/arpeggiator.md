@@ -378,7 +378,9 @@ browser's and Evolve's previews that do not play through a channel.
 - Arpeggiate refuses a pattern denser within a block's span (8192 frames) than playback takes:
   more than 256 recorded controllers, or 4096 events on the channel or in the arpeggiator's
   automation (playback then puts some off by the block, so what it plays depends on the audio
-  buffer). It also refuses a lane that would hold more than 200 000 notes.
+  buffer). It also refuses a lane that would hold more than 200 000 notes. It counts room as
+  playback's largest block (8192 frames) does, so in a pattern dense enough to fill one it may
+  refuse what playback with a small buffer would play.
 - Polyphonic pressure and per-note expression of a held key are not applied to the arpeggio's
   notes.
 - Replay matches live within the take's tick resolution: a chord's first step, and a step that

@@ -1351,13 +1351,15 @@ pub fn arpeggiate_pattern(
     if most_within(&controllers, span) > crate::engine::MAX_CONTROLLERS_PER_BLOCK {
         return Err(format!("the pattern has more recorded controllers at once than playback takes in a block ({})", crate::engine::MAX_CONTROLLERS_PER_BLOCK));
     }
-    // (every note of the channel's lane counts: in playback they share its stage)
+    // (every note of the channel's lane, its controllers and the instrument's automation count:
+    // in playback they share the channel's stage, the instrument's slot)
     let channel_events: Vec<i64> = full
         .notes
         .iter()
         .filter(|n| n.channel_index == ch)
         .flat_map(|n| [n.on_frame, n.off_frame])
         .chain(full.controllers.iter().filter(|c| c.channel_index == ch).map(|c| c.frame))
+        .chain(full.params.iter().filter(|p| p.slot == ch).map(|p| p.frame))
         .collect();
     let automation: Vec<i64> = schedule.params.iter().filter(|p| Some(p.slot) == slot).map(|p| p.frame).collect();
     let stage = limits.max_scheduled_events_per_block as usize;
@@ -1371,6 +1373,11 @@ pub fn arpeggiate_pattern(
     }
     for c in schedule.controllers.iter().filter(|c| c.channel_index == ch) {
         input.push((c.frame, c.event(0)));
+    }
+    // the instrument's automation reaches the stage with the channel's events and passes on, as
+    // in playback: it takes room there
+    for p in schedule.params.iter().filter(|p| p.slot == ch) {
+        input.push((p.frame, TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id: p.id, value: p.value })));
     }
     let params: Vec<(i64, TimedEvent)> = schedule
         .params
@@ -1433,7 +1440,8 @@ fn write_out(
     length: i64,
     max_notes: usize,
 ) -> WriteOut {
-    const BLOCK: u32 = 4096;
+    // playback's largest block: where a block's room runs short, it does no later than there
+    const BLOCK: u32 = rawdawg_types::limits::EngineLimits::DEFAULT.max_block_frames;
     let end = tempo.tick_to_frame(Tick(length.max(1)), rate).max(1);
     input.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.schedule_cmp(&b.1)));
     params.sort_by_key(|p| p.0);
@@ -1452,7 +1460,26 @@ fn write_out(
     let (mut block, mut block_params): (Vec<TimedEvent>, Vec<TimedEvent>) = (Vec::new(), Vec::new());
     loop {
         let playing = at < end;
-        let n = if playing { (end - at).min(i64::from(BLOCK)) as u32 } else { 1 };
+        // no step can come before the next input, parameter or note-off (off, or no key): the
+        // span up to it is one quiet block, however long (a short note in a long pattern costs a
+        // few blocks, not one per 4096 frames)
+        // Blocks stay aligned to multiples of BLOCK: the stage's room is counted per block, so a
+        // block holding events must be the one playback's largest block would be
+        let quiet = !arp.settings.on || arp.n_presses == 0;
+        let block_end = ((at.div_euclid(i64::from(BLOCK)) + 1) * i64::from(BLOCK)).min(end);
+        let n = if !playing {
+            1
+        } else if quiet && arp.queued.is_none() {
+            let next_in = input.get(next).map_or(end, |e| e.0);
+            let next_param = params.get(next_param).map_or(end, |e| e.0);
+            let next_off = if arp.n_pending > 0 { arp.pending.iter().flatten().map(|p| p.at - arp.now + at).min().unwrap_or(end) } else { end };
+            let until = next_in.min(next_param).min(next_off).min(end);
+            // the whole blocks before the one `until` falls in hold nothing: one quiet block
+            let quiet_to = (until.div_euclid(i64::from(BLOCK)) * i64::from(BLOCK)).min(at + i64::from(u32::MAX >> 1) / i64::from(BLOCK) * i64::from(BLOCK));
+            if quiet_to > at { (quiet_to - at) as u32 } else { (block_end - at) as u32 }
+        } else {
+            (block_end - at) as u32
+        };
         block.clear();
         block_params.clear();
         while playing && next < input.len() && input[next].0 < at + i64::from(n) {
