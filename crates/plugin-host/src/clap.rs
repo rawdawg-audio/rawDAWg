@@ -51,10 +51,11 @@ impl HostHandlers for RawdawgHost {
     }
 }
 
-/// Maximum events forwarded to a plugin per block (bounded, preallocated): a channel's event
-/// stage (4096 by default) and the releases its arpeggiator can owe on top
-/// (`rawdawg_audio_engine::arp::Arp::delivery_bound`, checked in `tests/arpeggiator.rs`).
-pub const MAX_EVENTS: usize = 4096 + 512;
+/// Maximum events forwarded to a plugin per block (bounded, preallocated): what rawDAWg's own
+/// plugins take ([`rawdawg_types::limits::MAX_BLOCK_EVENTS`]): a channel's event stage, the
+/// releases its arpeggiator can owe on top and a panic's pedal lifts (checked in
+/// `tests/arpeggiator.rs`).
+pub const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS;
 /// Maximum parameter sets queued from the non-RT `set_param` path between blocks.
 const MAX_PENDING_PARAMS: usize = 512;
 /// Opaque state larger than this is refused (PROJECT_FORMAT.md: 64 MiB per instance).
@@ -588,6 +589,7 @@ impl ClapInstance {
                 max_frames: spec.max_frames,
                 problems: this.problems.clone(),
                 values: this.values.clone(),
+                pedals: 0,
             }
         };
         if self.active.is_some() {
@@ -797,6 +799,9 @@ pub struct ClapProcessor {
     max_frames: usize,
     problems: Arc<std::sync::atomic::AtomicU32>,
     values: Vec<f32>,
+    /// MIDI channels whose sustain pedal this adapter passed down (bit per channel): a panic
+    /// lifts them, as it lifts every pedal of a native instrument (review 6318754212).
+    pedals: u16,
 }
 
 /// A note on `pitch`: with its id (one per source: `host_note_id`), or (a pitch id: the note
@@ -848,13 +853,29 @@ impl ClapProcessor {
                 EventKind::AllNotesOff { source: Some(_) } => {}
                 EventKind::AllNotesOff { source: None } | EventKind::Reset => {
                     if self.layout.accepts_midi {
+                        // a panic lifts every pedal (a note-off held under one would sound on),
+                        // then ends the notes: at most 16 lifts, each of a pedal passed down
+                        // before (`MAX_EVENTS` keeps room for them)
+                        for pch in 0..16u8 {
+                            if self.pedals & (1 << pch) != 0 && (self.events_in.len() as usize) < MAX_EVENTS {
+                                self.events_in.push(&MidiEvent::new(t, 0, [0xB0 | pch, 64, 0]));
+                            }
+                        }
+                        self.pedals = 0;
                         self.events_in.push(&MidiEvent::new(t, 0, [0xB0 | ch as u8, 123, 0]));
                     } else if self.layout.accepts_clap_notes {
                         self.events_in.push(&NoteOffEvent::new(t, Pckn::new(0u16, ch, Match::<u16>::All, Match::<u32>::All), 0.0));
                     }
                 }
                 EventKind::Control { cc, value } if self.layout.accepts_midi => {
-                    self.events_in.push(&MidiEvent::new(t, 0, [0xB0 | ch as u8, cc & 0x7F, (value * 127.0).round().clamp(0.0, 127.0) as u8]));
+                    let byte = (value * 127.0).round().clamp(0.0, 127.0) as u8;
+                    match cc & 0x7F {
+                        64 if byte >= 64 => self.pedals |= 1 << ch,
+                        // a pedal-up, or Reset All Controllers, which lifts it
+                        64 | 121 => self.pedals &= !(1 << ch),
+                        _ => {}
+                    }
+                    self.events_in.push(&MidiEvent::new(t, 0, [0xB0 | ch as u8, cc & 0x7F, byte]));
                 }
                 EventKind::PitchBend { value } if self.layout.accepts_midi => {
                     let v = rawdawg_types::events::bend_to_midi(value);
@@ -935,6 +956,7 @@ impl Processor for ClapProcessor {
             self.audio = prev.audio.take();
             self.steady_time = prev.steady_time;
             self.latency = prev.latency;
+            self.pedals = prev.pedals;
         }
     }
     fn descriptors(&self) -> &'static [ParamDescriptor] {
@@ -1035,6 +1057,7 @@ impl Processor for ClapProcessor {
             a.reset();
         }
         self.pending.clear();
+        self.pedals = 0;
     }
     fn latency_frames(&self) -> u32 {
         self.latency

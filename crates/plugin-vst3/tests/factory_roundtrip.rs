@@ -443,7 +443,18 @@ fn exercise(factory: ComPtr<IPluginFactory>) {
         let f = dominant_frequency(sounding, SR);
         assert!((f - 440.0).abs() < 0.5, "{f}");
         let mut r = Vec::new();
-        let out = run(&processor, &[], None, vec![], vec![note_event(0, 69, false)], 60, false, &mut r);
+        // a host sending more than rawDAWg's does in one block (review 6318754212): past what the
+        // synth takes it keeps the release, so the note still ends
+        let mut flood: Vec<Event> = (0..rawdawg_types::limits::MAX_BLOCK_EVENTS + 100)
+            .map(|_| {
+                let mut e: Event = std::mem::zeroed();
+                e.r#type = Event_::EventTypes_::kPolyPressureEvent as uint16;
+                e.__field0.polyPressure = PolyPressureEvent { channel: 0, pitch: 69, pressure: 0.0, noteId: 7 };
+                e
+            })
+            .collect();
+        flood.push(note_event(0, 69, false));
+        let out = run(&processor, &[], None, vec![], flood, 60, false, &mut r);
         assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "note released after note-off");
         let stream = MemStream::new(vec![]);
         let stream_ptr: ComPtr<IBStream> = stream.to_com_ptr().unwrap();

@@ -40,8 +40,9 @@ const UNTRACKED_SOURCES: usize = 8;
 /// Keys taken while on that the stage no longer tracks but whose key-up is still to come.
 const TAKEN_KEYS: usize = 64;
 /// The stage's own note ids stay below this: in a hosted plugin's 24-bit note-id space
-/// (`host_note_id`) they never meet a written-out note's, which keeps its mark in bit 23.
-const GENERATED_ID_LIMIT: u32 = 0x0080_0000;
+/// (`host_note_id`) they never meet a written-out note's, which keeps its mark in bit 23, nor a
+/// scheduled key's or written note's, whose ids start here (review 6318754212).
+const GENERATED_ID_LIMIT: u32 = rawdawg_types::events::SCHEDULED_NOTE_ID_BASE;
 /// The most releases the stage can owe at once: a note-off for each note of its own and each key
 /// it passed on, a pedal lift and a pedal press per MIDI channel
 /// (a switch hands the pedal over), an all-notes-off per source it could not track (and one for

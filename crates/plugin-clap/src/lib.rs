@@ -37,8 +37,9 @@ use std::sync::{Arc, Mutex};
 pub use rawdawg_plugin_api::exported::{FX_CLAP_ID_PREFIX, SYNTH_CLAP_ID, URL, VENDOR, clap_id_for_native, native_type_id_for_clap};
 pub use rawdawg_plugin_api::wrap::{WRAP_BYPASS, WRAP_MIX};
 
-/// Maximum events translated per process call (bounded, preallocated).
-const MAX_EVENTS: usize = 4096;
+/// Maximum events translated per process call (bounded, preallocated): what rawDAWg's host
+/// sends at most, then room for releases alone.
+const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS + rawdawg_types::limits::RELEASE_RESERVE;
 /// Maximum frames per process call we prepare for; larger host blocks are split.
 const MAX_FRAMES: usize = 8192;
 /// Hard cap for host-provided state blobs.
@@ -432,13 +433,31 @@ fn note_expression_of(t: clack_plugin::events::event_types::NoteExpressionType) 
     })
 }
 
+/// Whether a host event ends a note: a note-off, a choke, a note-on of velocity 0 or a MIDI
+/// note-off.
+fn is_release(ev: &clack_plugin::events::UnknownEvent) -> bool {
+    use clack_plugin::events::event_types::{MidiEvent, NoteChokeEvent, NoteOffEvent, NoteOnEvent};
+    if ev.as_event::<NoteOffEvent>().is_some() || ev.as_event::<NoteChokeEvent>().is_some() {
+        return true;
+    }
+    if let Some(n) = ev.as_event::<NoteOnEvent>() {
+        return n.as_raw().velocity <= 0.0;
+    }
+    ev.as_event::<MidiEvent>().is_some_and(|m| {
+        let d = m.data();
+        d[0] & 0xF0 == 0x80 || (d[0] & 0xF0 == 0x90 && d[2] == 0)
+    })
+}
+
 fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, frames: u32, discrete: &[(u32, f64, f64)]) {
     use clack_plugin::events::Match;
     use clack_plugin::events::event_types::{MidiEvent, NoteChokeEvent, NoteExpressionEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent};
     out.clear();
     for ev in input.iter() {
-        if out.len() >= MAX_EVENTS {
-            break;
+        // past what rawDAWg's host sends, only the end of a note (the reserve): a note that
+        // sounds is never left without its release
+        if out.len() >= MAX_EVENTS || (out.len() >= rawdawg_types::limits::MAX_BLOCK_EVENTS && !is_release(ev)) {
+            continue;
         }
         let time = ev.header().time().min(frames.saturating_sub(1));
         if let Some(n) = ev.as_event::<NoteOnEvent>() {

@@ -1249,3 +1249,42 @@ fn arpeggiate_keeps_room_for_a_restore_an_edit_while_playing_writes() {
     let (pid, ch) = (p.patterns[0].id, p.channels[0].id);
     rawdawg_audio_engine::arp::arpeggiate_pattern(&p, pid, ch, &|_| true, usize::MAX).expect("room kept for the restore");
 }
+
+#[test]
+fn an_edit_while_playing_never_gives_a_sounding_notes_id_to_another() {
+    // review 6318754212 (1): two C4s on one MIDI channel, ticks 0–2000 and 300–2600. The first
+    // is deleted while it sounds, before the second starts: the edited schedule's first note is
+    // the second one. Each attack keeps its own id, so the first's release at tick 2000 ends
+    // the first and the second plays to tick 2600 (written out or not, arpeggiator or none)
+    for written in [true, false] {
+        for arp in [None, Some(ArpSettings { on: false, ..ArpSettings::default() })] {
+            let what = format!("written {written}, arpeggiator {}", arp.is_some());
+            let c4 =
+                |tick: i64, end: i64| Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(end - tick), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: written };
+            let mut p = project(arp, &[]);
+            p.patterns[0].lanes[0].notes = vec![c4(0, 2000), c4(300, 2600)];
+            rawdawg_project::validate(&p).unwrap();
+            let mut rig = Rig::new(&p, 256);
+            rig.send(EngineCommand::Play);
+            rig.run_to(5_000, &mut || 256);
+            p.patterns[0].lanes[0].notes.remove(0);
+            rig.install(&p);
+            rig.run_to(70_000, &mut || 256);
+            let events = rig.events(0);
+            let model = Instrument::play(&events);
+            model.assert_clean(&what);
+            assert!(model.sounding.is_empty(), "{what}: both ended: {:?}", model.sounding);
+            let id_at = |frame: u64, on: bool| {
+                events.iter().find_map(|(t, e)| match e.kind {
+                    EventKind::NoteOn { note_id, .. } if on && *t == frame => Some(note_id),
+                    EventKind::NoteOff { note_id, .. } if !on && *t == frame => Some(note_id),
+                    _ => None,
+                })
+            };
+            let (first, second) = (id_at(0, true).expect("first attack"), id_at(7_500, true).expect("second attack"));
+            assert_ne!(first, second, "{what}: the second attack has an id of its own");
+            assert_eq!(id_at(50_000, false), Some(first), "{what}: the first's release at tick 2000 ends the first");
+            assert_eq!(id_at(65_000, false), Some(second), "{what}: the second plays to tick 2600");
+        }
+    }
+}

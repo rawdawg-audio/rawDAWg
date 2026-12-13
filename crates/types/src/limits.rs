@@ -77,6 +77,17 @@ impl Default for EngineLimits {
     }
 }
 
+/// The events rawDAWg gives a hosted plugin in one block at most, and the events its exported
+/// plugins take in one process call whatever they are: a channel's event stage (4096 by
+/// default), the releases its arpeggiator can owe on top
+/// (`rawdawg_audio_engine::arp::Arp::delivery_bound`) and the pedal lifts a panic adds.
+pub const MAX_BLOCK_EVENTS: usize = 4096 + 512;
+
+/// Room the exported plugins keep past [`MAX_BLOCK_EVENTS`] for releases alone (note-offs,
+/// chokes, MIDI note-offs): a host that sends more in a block loses events, never the end of a
+/// note that already sounds (review 6318754212).
+pub const RELEASE_RESERVE: usize = 512;
+
 #[cfg(test)]
 mod tests {
     use super::*;

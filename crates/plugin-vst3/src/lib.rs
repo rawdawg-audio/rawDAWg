@@ -39,8 +39,9 @@ pub use rawdawg_plugin_api::wrap::{WRAP_BYPASS as WRAP_BYPASS_ID, WRAP_MIX as WR
 pub const SDK_VERSION: &str = "VST 3.7.9";
 /// Maximum frames per process call we prepare for; larger host blocks are split.
 const MAX_FRAMES: usize = 8192;
-/// Maximum events accepted per process call (bounded, preallocated).
-const MAX_EVENTS: usize = 4096;
+/// Maximum events accepted per process call (bounded, preallocated): what rawDAWg's host sends
+/// at most, then room for releases alone.
+const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS + rawdawg_types::limits::RELEASE_RESERVE;
 /// Hard cap for host-provided state blobs.
 const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -250,6 +251,14 @@ impl Component {
                 if unsafe { list.getEvent(i, &mut e) } != kResultOk {
                     continue;
                 }
+                // past what rawDAWg's host sends, only the end of a note (the reserve): a note
+                // that sounds is never left without its release
+                // SAFETY: `noteOn` is read only for a note-on event (its type says which field holds it)
+                let release = e.r#type as Event_::EventTypes == Event_::EventTypes_::kNoteOffEvent
+                    || (e.r#type as Event_::EventTypes == Event_::EventTypes_::kNoteOnEvent && unsafe { e.__field0.noteOn }.velocity <= 0.0);
+                if st.events.len() >= rawdawg_types::limits::MAX_BLOCK_EVENTS && !release {
+                    continue;
+                }
                 let t = clamp_t(e.sampleOffset);
                 match e.r#type as Event_::EventTypes {
                     Event_::EventTypes_::kNoteOnEvent => {
@@ -296,7 +305,7 @@ impl Component {
                 let id = unsafe { q.getParameterId() };
                 let points = unsafe { q.getPointCount() };
                 for p in 0..points {
-                    if st.events.len() >= MAX_EVENTS {
+                    if st.events.len() >= rawdawg_types::limits::MAX_BLOCK_EVENTS {
                         break;
                     }
                     let mut off = 0;

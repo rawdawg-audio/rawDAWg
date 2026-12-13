@@ -118,6 +118,11 @@ pub const PITCH_NOTE_ID: u32 = 0x8000_0000;
 /// out (`Note::arpeggiated`): the channel's arpeggiator passes it as it is (CORE-09).
 pub const WRITTEN_NOTE_ID: u32 = 0x4000_0000;
 
+/// The first id the scheduler gives its attacks (source `Transport`): each takes the next of
+/// 2^22 ids from here, kept until its release, so an edit of the schedule never gives a note
+/// sounding's id to another. A channel's arpeggiator numbers its own notes below it.
+pub const SCHEDULED_NOTE_ID_BASE: u32 = 0x0040_0000;
+
 /// The note id for a note known only by its pitch.
 pub fn pitch_note_id(pitch: u8) -> u32 {
     u32::from(pitch & 0x7F) | PITCH_NOTE_ID
@@ -129,8 +134,8 @@ pub fn pitch_note_id(pitch: u8) -> u32 {
 /// ending one keyboard would release the other's. The source takes the top 7 bits (MIDI
 /// devices beyond 122 share a tag), bit 23 marks a note Arpeggiate wrote out
 /// ([`WRITTEN_NOTE_ID`]: it can sound beside the notes a channel's arpeggiator generates, whose
-/// ids stay below 2^23), and the note id takes the low 23 bits (it wraps after 8 million notes
-/// of one source). A pitch id (a note without an id) is kept as it is: it is addressed by its key.
+/// ids stay below 2^22, as scheduled attacks' stay in 2^22..2^23), and the note id takes the low
+/// 23 bits (it wraps after 8 million notes of one source). A pitch id (a note without an id) is kept as it is: it is addressed by its key.
 pub fn host_note_id(source: EventSource, note_id: u32) -> u32 {
     if note_id & PITCH_NOTE_ID != 0 {
         return note_id;

@@ -167,6 +167,11 @@ fn exercise_synth(entry: &PluginEntry) {
             in_events_buf.push(&note_on);
         }
         if block == 60 {
+            // a host sending more than rawDAWg's does in one block (review 6318754212): past
+            // what the synth takes it keeps the release, so the note still ends
+            for _ in 0..rawdawg_types::limits::MAX_BLOCK_EVENTS + 100 {
+                in_events_buf.push(&ParamValueEvent::new(0, cutoff, Pckn::match_all(), v));
+            }
             in_events_buf.push(&note_off);
         }
         let in_events = InputEvents::from_buffer(&in_events_buf);

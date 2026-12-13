@@ -110,6 +110,36 @@ fn written_scenario(panic: bool) -> (Timeline, Timeline) {
     (input, Vec::new())
 }
 
+/// Review 6318754212 (2): the arpeggio's first note (a key at frame 0, up at once) sounds when a
+/// later block brings 4096 writes of the instrument's parameter `id` (its own value `value`, so
+/// the sound is unchanged) before the note's gate ends 16 frames into it: the stage passes the
+/// writes and the release it owes, 4097 events, and the plugin must take the release.
+fn saturated_scenario(id: ParamId, value: f32) -> (Timeline, Timeline) {
+    let a = EventSource::MidiDevice(0);
+    let mut input = vec![
+        (0, TimedEvent::new(0, a, 0, EventKind::NoteOn { note_id: 1, pitch: 60, velocity: 0.8 })),
+        (1, TimedEvent::new(0, a, 0, EventKind::NoteOff { note_id: 1, pitch: 60 })),
+    ];
+    // the gate (0.6 of a sixteenth, 3600 frames) ends 16 frames into block 14
+    input.extend((0..4096).map(|_| (14, TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id, value }))));
+    (input, Vec::new())
+}
+
+/// Review 6318754212 (3): the arpeggiator off, a written note on MIDI channel 1 under that
+/// channel's sustain pedal, then a panic (on channel 0, as the engine's) with the note's own
+/// release (`Engine::cancel`). The release is held by the pedal: the panic must lift it.
+fn pedal_panic_scenario() -> (Timeline, Timeline) {
+    let written = rawdawg_types::events::WRITTEN_NOTE_ID | 5;
+    let t = EventSource::Transport;
+    let input = vec![
+        (0, TimedEvent::new(0, t, 1, EventKind::Control { cc: 64, value: 1.0 })),
+        (0, TimedEvent::new(10, t, 1, EventKind::NoteOn { note_id: written, pitch: 64, velocity: 0.8 })),
+        (20, TimedEvent::new(0, t, 0, EventKind::AllNotesOff { source: None })),
+        (20, TimedEvent::new(0, t, 1, EventKind::NoteOff { note_id: written, pitch: 64 })),
+    ];
+    (input, Vec::new())
+}
+
 fn scenario() -> (Timeline, Timeline) {
     let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
     let at = |block: usize, frame: u32, source: EventSource, channel: u8, kind: EventKind| (block, TimedEvent::new(frame, source, channel, kind));
@@ -201,6 +231,27 @@ fn check(format: &str, hosted: &mut dyn Processor) {
         assert!(got[40 * BLOCK..44 * BLOCK].iter().any(|s| s.abs() > 0.01) || panic, "{format}: the written note still sounds after the generated one ended");
         assert!(got[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "{format}, panic {panic}: nothing hangs");
     }
+    // a block of 4096 parameter writes and the release the stage owes: the plugin takes the
+    // release, and the note ends as in the native synth
+    let d = hosted.descriptors().iter().find(|d| !d.flags.hidden && !d.flags.is_bypass).expect("a parameter");
+    let (id, value) = (d.id, hosted.param(d.id).expect("its value"));
+    hosted.reset();
+    let (got, ons, offs) = render_scenario(hosted, true, false, saturated_scenario(id, value));
+    assert_eq!((ons, offs), (1, 1), "{format}: one note, and its release in the saturated block");
+    let n = got.len() / 2;
+    assert!(got[16 * BLOCK..18 * BLOCK].iter().any(|s| s.abs() > 1e-4), "{format}: the note's release tail");
+    assert!(got[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "{format}: the release in the saturated block reached the plugin");
+    let (reference, _, _) = render_scenario(native().as_mut(), true, false, saturated_scenario(id, value));
+    let d = max_diff(&got, &reference);
+    assert!(d < 1e-5, "{format}: the saturated block as in the native synth (max diff {d})");
+    // a pedal held on MIDI channel 1 when a panic comes: the panic lifts it
+    hosted.reset();
+    let (got, _, _) = render_scenario(hosted, false, false, pedal_panic_scenario());
+    let n = got.len() / 2;
+    assert!(got[10 * BLOCK..20 * BLOCK].iter().any(|s| s.abs() > 0.01), "{format}: the written note sounds");
+    assert!(got[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "{format}: the panic lifted the pedal that held the note");
+    let (reference, _, _) = render_scenario(native().as_mut(), false, false, pedal_panic_scenario());
+    assert!(reference[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "the native synth falls silent too");
 }
 
 #[test]
@@ -234,8 +285,11 @@ fn vst3_a_hosted_instrument_plays_the_arpeggio_as_the_native_one() {
 #[test]
 fn a_hosted_plugin_takes_everything_an_arpeggiator_can_deliver_in_a_block() {
     // review 6315721402 (2): the stage gives an instrument at most the channel's event stage
-    // and the releases it can owe; the adapters' event lists hold that many
-    let bound = Arp::delivery_bound(rawdawg_types::limits::EngineLimits::DEFAULT.max_scheduled_events_per_block as usize);
+    // and the releases it can owe; the adapters' event lists hold that many, and a panic's 16
+    // pedal lifts (review 6318754212), and rawDAWg's own plugins take what they send (the
+    // saturated block above shows it through the hosted synth)
+    let bound = Arp::delivery_bound(rawdawg_types::limits::EngineLimits::DEFAULT.max_scheduled_events_per_block as usize) + 16;
+    assert!(rawdawg_types::limits::MAX_BLOCK_EVENTS >= bound, "rawDAWg's plugins take {} of {bound}", rawdawg_types::limits::MAX_BLOCK_EVENTS);
     assert!(rawdawg_plugin_host::clap::MAX_EVENTS >= bound, "CLAP takes {} of {bound}", rawdawg_plugin_host::clap::MAX_EVENTS);
     assert!(rawdawg_plugin_host::vst3::MAX_EVENTS >= bound, "VST3 takes {} of {bound}", rawdawg_plugin_host::vst3::MAX_EVENTS);
 }

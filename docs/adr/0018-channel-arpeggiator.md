@@ -192,6 +192,20 @@ which is the acceptance reference.
   whole quiet blocks, so a short note in the longest pattern takes moments. (Running in the
   largest block did not make it as strict as playback: other alignments, other channels and
   the loop could leave less room; see review 6317460712.)
+- Review 6318754212 (owner, 2026-12-13):
+  - A scheduled note's id was its place in the schedule, so an edit while it sounded could give
+    it to another note, whose release then ended the first. The scheduler now gives each attack
+    its own id (2^22 onward, with the written mark for a written note), kept with its release
+    whatever the schedule becomes; an id comes back after 4 194 304 later attacks. The stage's
+    own ids stay below 2^22, so they never meet a scheduled note's in a hosted plugin either.
+  - The exported plugins took 4096 events a process call while the host sends up to 4608: a
+    release behind 4096 parameter writes was lost. Host and plugins now share
+    `rawdawg_types::limits::MAX_BLOCK_EVENTS` (4608), and the plugins keep 512 more for note-offs
+    alone.
+  - At a panic the CLAP adapter sent all-notes-off on channel 0 only and no pedal lift, so a
+    note-off held under a pedal on another channel sounded on. It now lifts every sustain pedal
+    it passed down first, as a native instrument does; the stage's forgetting its pedals at a
+    panic is then true downstream too. (VST3 plugins get no pedal from the adapters.)
 - Review 6317460712 (owner, 2026-12-13):
   - A plan swap moves the sounding scheduled notes (`active`, `releasing`) to their channel's
     index in the new plan, as every other per-channel list of the engine already keeps channel

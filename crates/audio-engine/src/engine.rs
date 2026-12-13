@@ -12,6 +12,7 @@ use rawdawg_rt::handoff::{Handoff, HandoffConsumer, HandoffProducer};
 use rawdawg_rt::queue::{ControlQueue, QueueConsumer, QueueProducer};
 use rawdawg_rt::shared::{AtomicF32, AtomicF64, Counter};
 use rawdawg_types::ChannelId;
+use rawdawg_types::events::SCHEDULED_NOTE_ID_BASE;
 use rawdawg_types::events::{EventKind, EventSource, TimedEvent, sort_events_with};
 use rawdawg_types::limits::EngineLimits;
 use rawdawg_types::units::SampleRate;
@@ -789,6 +790,8 @@ pub struct Engine {
     /// Scheduled notes whose release did not fit in its block's stage: staged first in the
     /// next block, before anything else can take the room. Preallocated, bounded.
     releasing: Vec<ScheduledNote>,
+    /// Attacks made so far, modulo 2^22: the next attack's id ([`Self::attack_id`]).
+    attack_serial: u32,
     cursor: usize,
     param_cursor: usize,
     /// Next recorded controller of the schedule to play.
@@ -1012,6 +1015,7 @@ impl Engine {
             stage: EventStage::new(limits.max_mixer_channels as usize, limits.max_scheduled_events_per_block as usize),
             active: Vec::with_capacity(MAX_ACTIVE_SCHEDULED),
             releasing: Vec::with_capacity(2 * MAX_ACTIVE_SCHEDULED),
+            attack_serial: 0,
             cursor: 0,
             param_cursor: 0,
             ctrl_cursor: 0,
@@ -2011,6 +2015,16 @@ impl Engine {
         }
     }
 
+    /// The id of the next scheduled attack: the next of [`SCHEDULED_NOTE_ID_BASE`]'s 2^22 ids,
+    /// with [`rawdawg_types::events::WRITTEN_NOTE_ID`] for a note Arpeggiate wrote out. An id
+    /// comes back only after 4 194 304 later attacks, and never meets the ids a channel's
+    /// arpeggiator gives its own notes (below the base) in a hosted plugin's note-id space.
+    fn attack_id(&mut self, written: bool) -> u32 {
+        let id = SCHEDULED_NOTE_ID_BASE + self.attack_serial;
+        self.attack_serial = (self.attack_serial + 1) % SCHEDULED_NOTE_ID_BASE;
+        id | if written { rawdawg_types::events::WRITTEN_NOTE_ID } else { 0 }
+    }
+
     fn release_all_scheduled(&mut self) {
         // note-offs for every active scheduled note at frame 0
         while let Some(n) = self.active.pop() {
@@ -2267,6 +2281,10 @@ impl Engine {
                 } else {
                     self.active.len() < self.active.capacity() && owed < self.releasing.capacity()
                 };
+                // the attack's own id, kept with its release whatever the schedule becomes: a
+                // schedule's ids are its notes' places, which an edit gives to other notes
+                // (review 6318754212)
+                let n = ScheduledNote { id: self.attack_id(n.written), ..n };
                 let ev = TimedEvent::note_on(on_at, EventSource::Transport, n.midi_channel, n.id, n.pitch, n.velocity);
                 if !owned || !self.stage.push(n.channel_index as usize, ev) {
                     self.status.dropped_events.incr();
