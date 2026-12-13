@@ -3714,6 +3714,7 @@ dependencies = [
  "rawdawg-plugin-api",
  "rawdawg-plugin-clap",
  "rawdawg-project",
+ "rawdawg-rt",
  "rawdawg-synthesizer",
  "rawdawg-transport",
  "rawdawg-types",

@@ -433,8 +433,9 @@ fn note_expression_of(t: clack_plugin::events::event_types::NoteExpressionType) 
     })
 }
 
-/// Whether a host event ends a note: a note-off, a choke, a note-on of velocity 0 or a MIDI
-/// note-off.
+/// Whether a host event can end a sounding voice: a note-off, a choke, a note-on of velocity 0,
+/// a MIDI note-off, a sustain or sostenuto pedal lifted (review 6322210675: a voice the pedal
+/// holds ends there), All Sound Off, Reset All Controllers or All Notes Off.
 fn is_release(ev: &clack_plugin::events::UnknownEvent) -> bool {
     use clack_plugin::events::event_types::{MidiEvent, NoteChokeEvent, NoteOffEvent, NoteOnEvent};
     if ev.as_event::<NoteOffEvent>().is_some() || ev.as_event::<NoteChokeEvent>().is_some() {
@@ -445,7 +446,12 @@ fn is_release(ev: &clack_plugin::events::UnknownEvent) -> bool {
     }
     ev.as_event::<MidiEvent>().is_some_and(|m| {
         let d = m.data();
-        d[0] & 0xF0 == 0x80 || (d[0] & 0xF0 == 0x90 && d[2] == 0)
+        match d[0] & 0xF0 {
+            0x80 => true,
+            0x90 => d[2] == 0,
+            0xB0 => matches!(d[1], 64 | 66 if d[2] < 64) || matches!(d[1], 120 | 121 | 123),
+            _ => false,
+        }
     })
 }
 
@@ -453,8 +459,11 @@ fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, frames: 
     use clack_plugin::events::Match;
     use clack_plugin::events::event_types::{MidiEvent, NoteChokeEvent, NoteExpressionEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent};
     out.clear();
-    for ev in input.iter() {
-        // past what rawDAWg's host sends, only the end of a note (the reserve): a note that
+    // a bounded look at the host's list: past `MAX_INSPECTED_EVENTS` the rest is not read, and
+    // the block ends every note and lifts every pedal instead (a release there would be missed)
+    let over = input.len() as usize > rawdawg_types::limits::MAX_INSPECTED_EVENTS;
+    for ev in input.iter().take(rawdawg_types::limits::MAX_INSPECTED_EVENTS) {
+        // past what rawDAWg's host sends, only what ends a voice (the reserve): a note that
         // sounds is never left without its release
         if out.len() >= MAX_EVENTS || (out.len() >= rawdawg_types::limits::MAX_BLOCK_EVENTS && !is_release(ev)) {
             continue;
@@ -510,6 +519,10 @@ fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, frames: 
                 out.push(TimedEvent::new(time, EventSource::Host, channel, kind));
             }
         }
+    }
+    if over {
+        // its own room past `MAX_EVENTS`: always taken
+        out.push(TimedEvent::new(frames.saturating_sub(1), EventSource::Host, 0, EventKind::AllNotesOff { source: None }));
     }
     sort_events(out);
 }
@@ -600,7 +613,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
         let discrete = integer_table(processor.descriptors());
         Ok(Self {
             processor,
-            events: Vec::with_capacity(MAX_EVENTS),
+            events: Vec::with_capacity(MAX_EVENTS + 1),
             in_l: scratch(fx_len),
             in_r: scratch(fx_len),
             sc_l: scratch(fx_len),

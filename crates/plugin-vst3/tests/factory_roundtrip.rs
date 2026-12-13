@@ -456,6 +456,22 @@ fn exercise(factory: ComPtr<IPluginFactory>) {
         flood.push(note_event(0, 69, false));
         let out = run(&processor, &[], None, vec![], flood, 60, false, &mut r);
         assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "note released after note-off");
+        // review 6322210675 (4): a key held, then a list longer than the synth looks at with no
+        // release in it: the block ends every note instead
+        let mut r = Vec::new();
+        let out = run(&processor, &[], None, vec![], vec![note_event(0, 69, true)], 20, false, &mut r);
+        assert!(rms(&out[4096..]) > 0.02, "the key sounds");
+        let flood: Vec<Event> = (0..rawdawg_types::limits::MAX_INSPECTED_EVENTS + 10)
+            .map(|_| {
+                let mut e: Event = std::mem::zeroed();
+                e.r#type = Event_::EventTypes_::kPolyPressureEvent as uint16;
+                e.__field0.polyPressure = PolyPressureEvent { channel: 0, pitch: 69, pressure: 0.0, noteId: 7 };
+                e
+            })
+            .collect();
+        let mut r = Vec::new();
+        let out = run(&processor, &[], None, vec![], flood, 60, false, &mut r);
+        assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "a list longer than the synth reads ends every note");
         let stream = MemStream::new(vec![]);
         let stream_ptr: ComPtr<IBStream> = stream.to_com_ptr().unwrap();
         assert_eq!(component.getState(stream_ptr.as_ptr()), kResultOk);

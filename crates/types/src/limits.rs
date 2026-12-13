@@ -88,6 +88,12 @@ pub const MAX_BLOCK_EVENTS: usize = 4096 + 512;
 /// note that already sounds (review 6318754212).
 pub const RELEASE_RESERVE: usize = 512;
 
+/// The most host events (and parameter points) the exported plugins look at in one process
+/// call (review 6322210675): a host list longer than this is not read to its end. Since a
+/// release past it would be missed, such a block ends with every note ended and every pedal
+/// lifted (an all-notes-off of every source), so nothing is left sounding.
+pub const MAX_INSPECTED_EVENTS: usize = 4 * MAX_BLOCK_EVENTS;
+
 #[cfg(test)]
 mod tests {
     use super::*;

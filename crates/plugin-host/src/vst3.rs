@@ -40,6 +40,10 @@ use vst3::{Class, ComPtr, ComWrapper, Interface};
 /// releases its arpeggiator can owe on top and a panic's pedal lifts (checked in
 /// `tests/arpeggiator.rs`).
 pub const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS;
+/// Notes passed to a plugin and not yet ended that the adapter keeps (channel, pitch, note id):
+/// VST3 has no all-notes-off, so a global panic ends each with its own note-off (review
+/// 6322210675). The event list keeps this much room past [`MAX_EVENTS`] for them.
+const SOUNDING_NOTES: usize = 512;
 /// Maximum parameter points queued per block.
 const MAX_POINTS: usize = 4096;
 /// Opaque state larger than this is refused (PROJECT_FORMAT.md: 64 MiB per instance).
@@ -1461,6 +1465,9 @@ pub struct Vst3Processor {
     sample_rate: f64,
     max_frames: usize,
     problems: Arc<std::sync::atomic::AtomicU32>,
+    /// The notes passed on and not ended (channel, pitch, note id), at most [`SOUNDING_NOTES`]:
+    /// what a global panic ends. Preallocated.
+    sounding: Vec<(i16, i16, i32)>,
 }
 
 // SAFETY: raw channel pointers point into our own scratch vectors (owned by this struct) and
@@ -1502,7 +1509,7 @@ impl Vst3Processor {
             out_ptrs,
             in_buses,
             out_buses,
-            events_in: ComWrapper::new(HostEvents { events: UnsafeCell::new(Vec::with_capacity(MAX_EVENTS)) }),
+            events_in: ComWrapper::new(HostEvents { events: UnsafeCell::new(Vec::with_capacity(MAX_EVENTS + SOUNDING_NOTES)) }),
             events_out: ComWrapper::new(HostEvents { events: UnsafeCell::new(Vec::with_capacity(MAX_EVENTS)) }),
             changes: ComWrapper::new(HostChanges { queues, wrappers, active: UnsafeCell::new(Vec::with_capacity(inst.descriptors.len().max(1))) }),
             sink: ComWrapper::new(SinkChanges),
@@ -1513,6 +1520,7 @@ impl Vst3Processor {
             sample_rate: spec.sample_rate,
             max_frames: n,
             problems: inst.problems.clone(),
+            sounding: Vec::with_capacity(SOUNDING_NOTES),
         };
         p.rewire(n);
         p
@@ -1580,8 +1588,15 @@ impl Vst3Processor {
                     let mut ev: Event = unsafe { std::mem::zeroed() };
                     ev.sampleOffset = t;
                     ev.r#type = Event_::EventTypes_::kNoteOnEvent as u16;
-                    ev.__field0.noteOn = NoteOnEvent { channel: ch, pitch: i16::from(pitch), tuning: 0.0, velocity, length: 0, noteId: vst3_note_id(e.source, note_id) };
+                    let id = vst3_note_id(e.source, note_id);
+                    ev.__field0.noteOn = NoteOnEvent { channel: ch, pitch: i16::from(pitch), tuning: 0.0, velocity, length: 0, noteId: id };
                     list.push(ev);
+                    if self.sounding.len() < SOUNDING_NOTES {
+                        self.sounding.push((ch, i16::from(pitch), id));
+                    } else {
+                        // a panic cannot end it (counted)
+                        self.problems.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 EventKind::NoteOff { note_id, pitch } if self.layout.event_input => {
                     if list.len() >= MAX_EVENTS {
@@ -1593,8 +1608,27 @@ impl Vst3Processor {
                     let mut ev: Event = unsafe { std::mem::zeroed() };
                     ev.sampleOffset = t;
                     ev.r#type = Event_::EventTypes_::kNoteOffEvent as u16;
-                    ev.__field0.noteOff = NoteOffEvent { channel: ch, pitch: i16::from(pitch), velocity: 0.0, noteId: vst3_note_id(e.source, note_id), tuning: 0.0 };
+                    let id = vst3_note_id(e.source, note_id);
+                    ev.__field0.noteOff = NoteOffEvent { channel: ch, pitch: i16::from(pitch), velocity: 0.0, noteId: id, tuning: 0.0 };
                     list.push(ev);
+                    if let Some(k) = self.sounding.iter().position(|n| *n == (ch, i16::from(pitch), id)) {
+                        self.sounding.swap_remove(k);
+                    }
+                }
+                // a panic ends every note passed on with its own note-off (VST3 has no
+                // all-notes-off; a live key held has no note-off coming). Within the room kept
+                // past `MAX_EVENTS`: nothing else goes on at or past it, and only notes passed on
+                // since the last panic are left to end
+                EventKind::AllNotesOff { source: None } | EventKind::Reset if self.layout.event_input => {
+                    for &(channel, pitch, id) in &self.sounding {
+                        // SAFETY: as above, a plain C struct; every field the type uses is written.
+                        let mut ev: Event = unsafe { std::mem::zeroed() };
+                        ev.sampleOffset = t;
+                        ev.r#type = Event_::EventTypes_::kNoteOffEvent as u16;
+                        ev.__field0.noteOff = NoteOffEvent { channel, pitch, velocity: 0.0, noteId: id, tuning: 0.0 };
+                        list.push(ev);
+                    }
+                    self.sounding.clear();
                 }
                 EventKind::NotePressure { note_id, value } | EventKind::NoteExpression { note_id, expression: NoteExpression::Pressure, value } if self.layout.event_input => {
                     if list.len() >= MAX_EVENTS {
@@ -1658,6 +1692,8 @@ impl Processor for Vst3Processor {
             self.processor = prev.processor.take();
             self.steady_frame = prev.steady_frame;
             self.latency = prev.latency;
+            // (both preallocated to the same capacity: no allocation)
+            std::mem::swap(&mut self.sounding, &mut prev.sounding);
         }
     }
     fn descriptors(&self) -> &'static [ParamDescriptor] {

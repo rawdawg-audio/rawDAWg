@@ -201,7 +201,7 @@ impl Component {
         let state = AudioState {
             processor,
             wrapper: EffectWrapper::new(plugin.has_mix),
-            events: Vec::with_capacity(MAX_EVENTS),
+            events: Vec::with_capacity(MAX_EVENTS + 1),
             in_l: Vec::new(),
             in_r: Vec::new(),
             sc_l: Vec::new(),
@@ -241,11 +241,21 @@ impl Component {
     fn collect_events(&self, pd: &ProcessData, st: &mut AudioState, frames: u32) {
         st.events.clear();
         let clamp_t = |t: i32| (t.max(0) as u32).min(frames.saturating_sub(1));
+        // a bounded look at the host's lists (events, parameter queues and their points): past
+        // `MAX_INSPECTED_EVENTS` the rest is not read, and the block ends every note instead (a
+        // release there would be missed), review 6322210675
+        let mut budget = rawdawg_types::limits::MAX_INSPECTED_EVENTS;
+        let mut over = false;
         if let Some(list) = unsafe { ComRef::from_raw(pd.inputEvents) } {
             let n = unsafe { list.getEventCount() };
-            for i in 0..n {
-                if st.events.len() >= MAX_EVENTS {
+            for i in 0..n.max(0) {
+                if budget == 0 {
+                    over = true;
                     break;
+                }
+                budget -= 1;
+                if st.events.len() >= MAX_EVENTS {
+                    continue;
                 }
                 let mut e: Event = unsafe { std::mem::zeroed() };
                 if unsafe { list.getEvent(i, &mut e) } != kResultOk {
@@ -300,14 +310,25 @@ impl Component {
         }
         if let Some(changes) = unsafe { ComRef::from_raw(pd.inputParameterChanges) } {
             let n = unsafe { changes.getParameterCount() };
-            for i in 0..n {
+            'queues: for i in 0..n.max(0) {
+                if budget == 0 {
+                    over = true;
+                    break;
+                }
+                budget -= 1;
                 let Some(q) = (unsafe { ComRef::from_raw(changes.getParameterData(i)) }) else { continue };
                 let id = unsafe { q.getParameterId() };
                 let points = unsafe { q.getPointCount() };
-                for p in 0..points {
+                for p in 0..points.max(0) {
                     if st.events.len() >= rawdawg_types::limits::MAX_BLOCK_EVENTS {
-                        break;
+                        // parameter points past the allowance are dropped unread
+                        continue 'queues;
                     }
+                    if budget == 0 {
+                        over = true;
+                        break 'queues;
+                    }
+                    budget -= 1;
                     let mut off = 0;
                     let mut v = 0.0;
                     if unsafe { q.getPoint(p, &mut off, &mut v) } == kResultTrue && v.is_finite() {
@@ -315,6 +336,10 @@ impl Component {
                     }
                 }
             }
+        }
+        if over {
+            // its own room past `MAX_EVENTS`: always taken
+            st.events.push(TimedEvent::new(frames.saturating_sub(1), EventSource::Host, 0, EventKind::AllNotesOff { source: None }));
         }
         sort_events(&mut st.events);
     }

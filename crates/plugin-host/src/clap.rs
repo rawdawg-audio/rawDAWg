@@ -56,6 +56,11 @@ impl HostHandlers for RawdawgHost {
 /// releases its arpeggiator can owe on top and a panic's pedal lifts (checked in
 /// `tests/arpeggiator.rs`).
 pub const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS;
+/// Room past [`MAX_EVENTS`] for a global panic's whole expansion (review 6322210675): a lift per
+/// pedal down and an all-notes-off per MIDI channel. Taken by one panic between two other
+/// events at most (a later one with nothing new to end adds nothing), so the event list never
+/// grows on the audio thread.
+const PANIC_EVENTS: usize = 32;
 /// Maximum parameter sets queued from the non-RT `set_param` path between blocks.
 const MAX_PENDING_PARAMS: usize = 512;
 /// Opaque state larger than this is refused (PROJECT_FORMAT.md: 64 MiB per instance).
@@ -580,7 +585,7 @@ impl ClapInstance {
                 out_bufs: (0..out_ch).map(|_| vec![0.0f32; spec.max_frames]).collect(),
                 in_ports: AudioPorts::with_capacity(in_ch, this.layout.inputs.len()),
                 out_ports: AudioPorts::with_capacity(out_ch, this.layout.outputs.len()),
-                events_in: EventBuffer::with_capacity(MAX_EVENTS),
+                events_in: EventBuffer::with_capacity(MAX_EVENTS + PANIC_EVENTS),
                 events_out: EventBuffer::with_capacity(MAX_EVENTS),
                 pending: Vec::with_capacity(MAX_PENDING_PARAMS),
                 steady_time: 0,
@@ -590,6 +595,7 @@ impl ClapInstance {
                 problems: this.problems.clone(),
                 values: this.values.clone(),
                 pedals: 0,
+                fresh: true,
             }
         };
         if self.active.is_some() {
@@ -802,6 +808,9 @@ pub struct ClapProcessor {
     /// MIDI channels whose sustain pedal this adapter passed down (bit per channel): a panic
     /// lifts them, as it lifts every pedal of a native instrument (review 6318754212).
     pedals: u16,
+    /// Something a panic must end may have come since the last panic this block sent on (set at
+    /// each block's start and by every other event passed on).
+    fresh: bool,
 }
 
 /// A note on `pitch`: with its id (one per source: `host_note_id`), or (a pitch id: the note
@@ -825,9 +834,15 @@ fn expression_target(ch: u16, source: rawdawg_types::events::EventSource, note_i
 
 impl ClapProcessor {
     fn push_note_events(&mut self, events: &[TimedEvent]) {
+        self.fresh = true;
         for e in events {
-            if self.events_in.len() as usize >= MAX_EVENTS {
-                break;
+            let panic = matches!(e.kind, EventKind::AllNotesOff { source: None } | EventKind::Reset);
+            if !panic {
+                // full: a later panic still goes on (its room is kept apart)
+                if self.events_in.len() as usize >= MAX_EVENTS {
+                    continue;
+                }
+                self.fresh = true;
             }
             let t = e.frame;
             let ch = u16::from(e.channel & 0x0F);
@@ -851,20 +866,26 @@ impl ClapProcessor {
                 // it on would also cut the other devices' notes. The device's own note-offs
                 // come before it; only an all-notes-off of every source (a panic) goes through.
                 EventKind::AllNotesOff { source: Some(_) } => {}
-                EventKind::AllNotesOff { source: None } | EventKind::Reset => {
+                // a panic ends every note on every channel, as in a native instrument (a live key
+                // held has no note-off of its own coming, review 6322210675): every pedal it
+                // passed down lifted first (a note held under one would sound on), then an
+                // all-notes-off per MIDI channel, or one note-off for every note. Always within
+                // `PANIC_EVENTS`: nothing else was passed on at or past `MAX_EVENTS`, and a panic
+                // with nothing new since the last adds nothing
+                EventKind::AllNotesOff { source: None } | EventKind::Reset if self.fresh => {
+                    self.fresh = false;
                     if self.layout.accepts_midi {
-                        // a panic lifts every pedal (a note-off held under one would sound on),
-                        // then ends the notes: at most 16 lifts, each of a pedal passed down
-                        // before (`MAX_EVENTS` keeps room for them)
                         for pch in 0..16u8 {
-                            if self.pedals & (1 << pch) != 0 && (self.events_in.len() as usize) < MAX_EVENTS {
+                            if self.pedals & (1 << pch) != 0 {
                                 self.events_in.push(&MidiEvent::new(t, 0, [0xB0 | pch, 64, 0]));
                             }
                         }
                         self.pedals = 0;
-                        self.events_in.push(&MidiEvent::new(t, 0, [0xB0 | ch as u8, 123, 0]));
+                        for pch in 0..16u8 {
+                            self.events_in.push(&MidiEvent::new(t, 0, [0xB0 | pch, 123, 0]));
+                        }
                     } else if self.layout.accepts_clap_notes {
-                        self.events_in.push(&NoteOffEvent::new(t, Pckn::new(0u16, ch, Match::<u16>::All, Match::<u32>::All), 0.0));
+                        self.events_in.push(&NoteOffEvent::new(t, Pckn::new(0u16, Match::<u16>::All, Match::<u16>::All, Match::<u32>::All), 0.0));
                     }
                 }
                 EventKind::Control { cc, value } if self.layout.accepts_midi => {

@@ -192,6 +192,20 @@ which is the acceptance reference.
   whole quiet blocks, so a short note in the longest pattern takes moments. (Running in the
   largest block did not make it as strict as playback: other alignments, other channels and
   the loop could leave less room; see review 6317460712.)
+- Review 6322210675 (owner, 2026-12-14):
+  - A global panic reached a hosted CLAP plugin as All Notes Off on channel 0 only, and a VST3
+    plugin not at all: a live key held on another channel, which has no note-off of its own at
+    a panic, sounded on. The CLAP adapter now sends All Notes Off on all 16 channels (after
+    lifting the pedals it passed down), and the VST3 adapter ends every note it passed on and
+    not ended (512 at most) with its own note-off.
+  - The panic's expansion could push the CLAP adapter's event list past its preallocated size
+    on the audio thread. Both adapters keep the expansion's whole room past `MAX_EVENTS`, and
+    a later panic with nothing new to end adds nothing; tests run the full block under the
+    allocation guard.
+  - The exported plugins' release reserve now takes everything that ends a voice (a sustain
+    or sostenuto pedal lifted, All Notes Off, All Sound Off, Reset All Controllers, besides
+    note-offs and chokes), and they look at no more than `MAX_INSPECTED_EVENTS` host events a
+    call: a longer list ends every note and lifts every pedal in that block instead.
 - Review 6318754212 (owner, 2026-12-13):
   - A scheduled note's id was its place in the schedule, so an edit while it sounded could give
     it to another note, whose release then ended the first. The scheduler now gives each attack
