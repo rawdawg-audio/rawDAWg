@@ -382,12 +382,9 @@ pub(crate) fn arpeggiate_command(app: &App, pid: PatternId, cid: ChannelId) -> R
         return Err("no note to arpeggiate: the notes are written out already, or there are none (draw or select notes first)".into());
     }
     let ids: std::collections::HashSet<NoteId> = chosen.iter().map(|n| n.id).collect();
-    let steps = rawdawg_audio_engine::arp::arpeggiate_pattern(&app.project, pid, cid, &|n: &Note| ids.contains(&n.id))?;
-    // the arpeggiator passed every note as it came (off throughout): nothing to write
-    let same = |w: &rawdawg_audio_engine::arp::WrittenNote, n: &Note| (w.tick, w.duration, w.pitch) == (n.tick.0, n.duration_ticks.0, n.pitch);
-    if steps.len() == chosen.len() && steps.iter().all(|w| chosen.iter().any(|n| same(w, n))) {
-        return Err("the arpeggiator does not play these notes (it is off for this pattern)".into());
-    }
+    // what the lane has room for once the chosen notes are gone (a lane holds at most so many)
+    let room = rawdawg_project::validate::Limits::default().max_notes_per_lane.saturating_sub(lane.notes.len() - chosen.len());
+    let steps = rawdawg_audio_engine::arp::arpeggiate_pattern(&app.project, pid, cid, &|n: &Note| ids.contains(&n.id), room)?;
     let notes: Vec<Note> = steps
         .iter()
         .map(|w| Note { id: NoteId::new(), tick: Tick(w.tick), duration_ticks: Tick(w.duration), pitch: w.pitch, velocity: w.velocity, channel: w.channel, arpeggiated: true })
@@ -405,7 +402,8 @@ fn arpeggiate_notes(app: &mut App, pid: PatternId, cid: ChannelId) {
             let count = ids.len();
             if app.try_apply(cmd) {
                 app.piano_roll.selection = ids.into_iter().collect();
-                app.status_line = format!("Arpeggiated into {count} notes; they play as written, past the arpeggiator");
+                let notes = if count == 1 { "1 note".to_owned() } else { format!("{count} notes") };
+                app.status_line = format!("Arpeggiated into {notes}; they play as written, past the arpeggiator");
             }
         }
     }

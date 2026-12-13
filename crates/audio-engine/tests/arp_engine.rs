@@ -717,7 +717,7 @@ fn arpeggiate_writes_a_sparse_fast_chord_arpeggio_whole_as_playback_plays_it() {
     let mut p = project(Some(ArpSettings { rate: Rate::ThirtySecondTriplet, gate: 0.5, ..on_with(Mode::Chord) }), &CEG_BAR);
     p.tempo[0].us_per_quarter = UsPerQuarter(150_000);
     let (pid, ch) = (p.patterns[0].id, p.channels[0].id);
-    let written = rawdawg_audio_engine::arp::arpeggiate_pattern(&p, pid, ch, &|_| true).expect("written whole");
+    let written = rawdawg_audio_engine::arp::arpeggiate_pattern(&p, pid, ch, &|_| true, usize::MAX).expect("written whole");
     assert_eq!(written.len(), 48 * 3);
     // what playback plays, one pass
     let mut rig = Rig::new(&p, 256);
@@ -738,7 +738,7 @@ fn a_gate_between_ticks_is_written_out_within_half_a_tick() {
     // the written note ends on the nearest tick, half a tick at most from what plays
     let p = project(Some(ArpSettings { gate: 0.33, ..on_with(Mode::Up) }), &CEG_BAR);
     let (pid, ch) = (p.patterns[0].id, p.channels[0].id);
-    let written = rawdawg_audio_engine::arp::arpeggiate_pattern(&p, pid, ch, &|_| true).unwrap();
+    let written = rawdawg_audio_engine::arp::arpeggiate_pattern(&p, pid, ch, &|_| true, usize::MAX).unwrap();
     let mut rig = Rig::new(&p, 256);
     rig.send(EngineCommand::Play);
     rig.run_to(BAR, &mut || 256);
@@ -752,25 +752,70 @@ fn a_gate_between_ticks_is_written_out_within_half_a_tick() {
     assert_eq!(written.iter().map(|w| w.tick).collect::<Vec<_>>(), (0..16).map(|k| k * 240).collect::<Vec<_>>(), "starts exact");
 }
 
-#[test]
-fn arpeggiate_refuses_to_write_an_arpeggio_it_could_not_write_whole() {
-    // (3) 4093 recorded controller events in the first 65 ticks and a three-key chord fill the
-    // stage's 4096 events of the first block; Chord mode at 1/32T and 400 BPM steps again 600
-    // frames in, in the same block, with no room left: nothing is written rather than an
-    // arpeggio with holes
-    let mut p = project(Some(ArpSettings { rate: Rate::ThirtySecondTriplet, ..on_with(Mode::Chord) }), &CEG_BAR);
-    p.tempo[0].us_per_quarter = UsPerQuarter(150_000);
-    // (each a plain controller, 0–62, of its own tick and number: the schedule keeps one per pair)
-    p.patterns[0].lanes[0].controllers = (0..4093u32)
-        .map(|k| rawdawg_project::ControllerEvent {
-            id: rawdawg_types::ControllerEventId::new(),
-            tick: Tick(i64::from(k / 63)),
-            channel: 0,
-            kind: rawdawg_project::ControllerKind::Cc { cc: (k % 63) as u8, value: 0.5 },
-        })
-        .collect();
+/// Review 6316874561 (3): `extra` plain controllers (CC 0–62) in ticks 0–4, the pedal down at
+/// tick 10, a key at ticks 12–16, the pedal up at tick 960; Up at sixteenths.
+fn controller_boundary_project(extra: u32) -> Project {
+    let mut p = project(Some(on_with(Mode::Up)), &[(12, 4, 60)]);
+    let cc = |tick: i64, cc: u8, value: f32| rawdawg_project::ControllerEvent {
+        id: rawdawg_types::ControllerEventId::new(),
+        tick: Tick(tick),
+        channel: 0,
+        kind: rawdawg_project::ControllerKind::Cc { cc, value },
+    };
+    let mut controllers: Vec<rawdawg_project::ControllerEvent> = (0..extra).map(|k| cc(i64::from(k / 63) % 5, (k % 63) as u8, 0.5)).collect();
+    controllers.extend([cc(10, 64, 1.0), cc(960, 64, 0.0)]);
+    p.patterns[0].lanes[0].controllers = controllers;
     rawdawg_project::validate(&p).unwrap();
-    let (pid, ch) = (p.patterns[0].id, p.channels[0].id);
-    let err = rawdawg_audio_engine::arp::arpeggiate_pattern(&p, pid, ch, &|_| true).expect_err("not whole");
-    assert!(err.contains("would not fit"), "{err}");
+    p
+}
+
+#[test]
+fn arpeggiate_refuses_a_pattern_denser_than_playback_takes_and_matches_it_up_to_that() {
+    // (3) playback takes 256 recorded controllers a block and puts the rest off: 256 plain ones
+    // and the pedal-down make 257 in the first ticks, the pedal-down could come after the key in
+    // a 512-frame block, and nothing is written
+    let over = controller_boundary_project(256);
+    let (pid, ch) = (over.patterns[0].id, over.channels[0].id);
+    let err = rawdawg_audio_engine::arp::arpeggiate_pattern(&over, pid, ch, &|_| true, usize::MAX).expect_err("denser than playback");
+    assert!(err.contains("more recorded controllers at once"), "{err}");
+    // one fewer: all fit a block, and the written steps are those playback plays, also in
+    // 512-frame blocks (the pedal holds the key: four sixteenths to tick 960)
+    let fits = controller_boundary_project(255);
+    let (pid, ch) = (fits.patterns[0].id, fits.channels[0].id);
+    let written = rawdawg_audio_engine::arp::arpeggiate_pattern(&fits, pid, ch, &|_| true, usize::MAX).expect("fits");
+    let mut rig = Rig::new(&fits, 512);
+    rig.send(EngineCommand::Play);
+    rig.run_to(BAR, &mut || 512);
+    let played: Vec<(i64, u8)> = rig.ons(0).into_iter().map(|(t, p)| ((t / 25) as i64, p)).collect();
+    let wrote: Vec<(i64, u8)> = written.iter().map(|w| (w.tick, w.pitch)).collect();
+    assert_eq!(wrote, played, "the same steps as playback");
+    assert_eq!(wrote, [(12, 60), (240, 60), (480, 60), (720, 60)]);
+}
+
+#[test]
+fn a_panic_releases_every_written_note_on_its_own_with_or_without_an_arpeggiator() {
+    // review 6316874561 (1): written-out steps (Arpeggiate's, or pasted onto a channel with no
+    // arpeggiator), 130 of them sounding on one with: a panic in a later block, before their
+    // ends, gives each its own note-off (a VST3 plugin takes no all-notes-off)
+    for (arp, count) in [(None, 1usize), (Some(on_with(Mode::Up)), 130)] {
+        let mut p = project(arp, &[]);
+        p.patterns[0].lanes[0].notes = (0..count)
+            .map(|k| Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(3000), pitch: (k % 128) as u8, velocity: 0.8, channel: (k / 128) as u8, arpeggiated: true })
+            .collect();
+        rawdawg_project::validate(&p).unwrap();
+        let mut rig = Rig::new(&p, 256);
+        rig.send(EngineCommand::Play);
+        rig.run_to(10_000, &mut || 256);
+        let started = rig.ons(0).len();
+        assert_eq!(started, count, "every written note sounds");
+        let panic = rig.left.len() as u64;
+        rig.send(EngineCommand::Panic { source: None });
+        rig.run_to(panic + 2048, &mut || 256);
+        let released = rig
+            .events(0)
+            .iter()
+            .filter(|(t, e)| *t >= panic && matches!(e.kind, EventKind::NoteOff { note_id, .. } if note_id & rawdawg_types::events::WRITTEN_NOTE_ID != 0))
+            .count();
+        assert_eq!(released, count, "arpeggiator {}: each written note released at the panic", arp.is_some());
+    }
 }

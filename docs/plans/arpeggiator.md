@@ -373,8 +373,12 @@ browser's and Evolve's previews that do not play through a channel.
   and with only some notes selected the others are arpeggiated without them afterwards. A
   written note plays as it is; nothing turns it back into a key for the arpeggiator.
 - In a block whose input fills the channel's event stage (thousands of events at once), new
-  arpeggio notes and pedal presses wait for room and a switch to On waits for the next block
-  (counted); releases always go out.
+  arpeggio notes wait for room and a switch to On waits for the next block (counted); releases
+  and the pedal's hand-back always go out.
+- Arpeggiate refuses a pattern denser within a block's span (8192 frames) than playback takes:
+  more than 256 recorded controllers, or 4096 events on the channel or in the arpeggiator's
+  automation (playback then puts some off by the block, so what it plays depends on the audio
+  buffer). It also refuses a lane that would hold more than 200 000 notes.
 - Polyphonic pressure and per-note expression of a held key are not applied to the arpeggio's
   notes.
 - Replay matches live within the take's tick resolution: a chord's first step, and a step that

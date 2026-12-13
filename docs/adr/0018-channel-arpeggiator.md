@@ -176,6 +176,14 @@ which is the acceptance reference.
   panic; the conversion has playback's event budget and refuses to write an arpeggio it could
   not write whole; Arpeggiate takes the lane's selected notes (a selection of written notes
   alone arpeggiates nothing); a pedal handed back at Off is an owed release, never put off.
+- Review 6316874561 (owner, 2026-12-13): the scheduler owns the releases of the notes it plays,
+  written ones included. At a global panic the engine now sends a note-off for every scheduled
+  note sounding (owed to the next block when its channel's stage is full) instead of dropping
+  them, on every channel, with an arpeggiator or not; the stage keeps no list of its own.
+  Arpeggiate writes at most what the lane has room for (200 000 notes with the others), refuses
+  where the pattern is denser within a block's span than playback takes (256 recorded
+  controllers across the pattern, 4096 events on the channel or in the arpeggiator's
+  automation), and tells an arpeggiator that played nothing from the notes it generated.
 - Review 6315721402 (owner, 2026-12-12):
   - A panic or `Reset` ends the stage's own notes with note-offs on their MIDI channels before it
     passes (a hosted VST3 plugin takes no all-notes-off, a CLAP plugin only on the event's

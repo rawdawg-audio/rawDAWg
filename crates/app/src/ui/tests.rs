@@ -17609,7 +17609,7 @@ fn arpeggiate_writes_what_the_arpeggiator_plays_and_the_pattern_sounds_as_before
     h.app.project.automation.clear();
     h.app.apply(rawdawg_project::Command::SetInstanceState { instance_id: arp_id, state_version: 1, state: serde_json::to_value(ArpSettings::default()).unwrap() });
     click(&mut h, "Arpeggiate");
-    assert!(h.app.status_line.contains("does not play these notes"), "{}", h.app.status_line);
+    assert!(h.app.status_line.contains("plays nothing of these notes"), "{}", h.app.status_line);
     h.app.apply(rawdawg_project::Command::SetChannelArpeggiator { channel_id: channel, arpeggiator: None });
     click(&mut h, "Arpeggiate");
     assert!(h.app.status_line.contains("no arpeggiator"), "{}", h.app.status_line);
@@ -17694,4 +17694,73 @@ fn arpeggiate_twice_on_a_selection_never_reaches_the_notes_outside_it() {
     assert_eq!(h.app.history.undo_len(), steps, "no second edit");
     let still: Vec<rawdawg_project::Note> = h.app.project.patterns[0].lanes[0].notes.iter().filter(|n| n.tick.0 == 1920 && !n.arpeggiated).copied().collect();
     assert_eq!(still, second, "the unselected chord is left as it was");
+}
+
+/// A project whose channel has an arpeggiator (Up, sixteenths, half-step gate) and, in its pattern,
+/// C4 at tick 0 lasting `len` ticks, after `filler` other notes spread two ticks apart.
+fn arpeggiate_project(h: &mut Harness, len: i64, filler: usize) -> (rawdawg_types::PatternId, rawdawg_types::ChannelId, rawdawg_types::NoteId) {
+    use rawdawg_types::arp::{ArpSettings, Mode};
+    let channel = h.app.project.channels[0].id;
+    let settings = ArpSettings { on: true, mode: Mode::Up, ..ArpSettings::default() };
+    h.app.project.channels[0].arpeggiator = Some(Box::new(rawdawg_project::Instance::native(rawdawg_types::arp::TYPE_ID, serde_json::to_value(settings).unwrap())));
+    let note = |tick: i64, len: i64, pitch: u8| rawdawg_project::Note {
+        id: rawdawg_types::NoteId::new(),
+        tick: Tick(tick),
+        duration_ticks: Tick(len),
+        pitch,
+        velocity: 0.8,
+        channel: 0,
+        arpeggiated: false,
+    };
+    let c = note(0, len, 60);
+    let pattern = &mut h.app.project.patterns[0];
+    pattern.length_ticks = Tick((4000 + 2 * filler as i64).max(3840));
+    let pid = pattern.id;
+    let lane = pattern.lanes.iter_mut().find(|l| l.channel_id == channel).unwrap();
+    lane.notes = std::iter::once(c).chain((0..filler).map(|k| note(4000 + 2 * k as i64, 1, 30 + (k % 40) as u8))).collect();
+    rawdawg_project::validate(&h.app.project).unwrap();
+    (pid, channel, c.id)
+}
+
+#[test]
+fn arpeggiate_never_fills_a_lane_past_what_a_project_holds() {
+    // review 6316874561 (2): C held for four sixteenths becomes four notes; with the lane's other
+    // notes that is the limit exactly (written), or one past it (refused before any change)
+    let limit = rawdawg_project::validate::Limits::default().max_notes_per_lane;
+    for (filler, fits) in [(limit - 4, true), (limit - 3, false)] {
+        let mut h = Harness::new(None);
+        let (pid, cid, c) = arpeggiate_project(&mut h, 960, filler);
+        h.app.piano_roll.selection = [c].into_iter().collect();
+        let (before, steps) = (h.app.project.clone(), h.app.history.undo_len());
+        match super::piano_roll::arpeggiate_command(&h.app, pid, cid) {
+            Ok((cmd, ids)) => {
+                assert!(fits, "{filler} other notes: refused");
+                assert_eq!(ids.len(), 4);
+                h.app.apply(cmd);
+                assert_eq!(h.app.project.patterns[0].lanes[0].notes.len(), limit, "exactly the limit");
+                rawdawg_project::validate(&h.app.project).expect("the project still saves");
+            }
+            Err(why) => {
+                assert!(!fits, "{filler} other notes: {why}");
+                assert!(why.contains("room"), "{why}");
+                assert!(h.app.project == before && h.app.history.undo_len() == steps, "nothing changed");
+            }
+        }
+    }
+}
+
+#[test]
+fn arpeggiate_writes_a_step_that_keeps_its_timing_as_a_written_note() {
+    // review 6316874561 (4): a 120-tick note on the grid at sixteenths and a half-step gate plays
+    // as one step of the same time and length; written out, it no longer follows later rate,
+    // gate or octave changes, so it is written, not refused as if the arpeggiator were off
+    let mut h = Harness::new(None);
+    let (_, channel, _) = arpeggiate_project(&mut h, 120, 0);
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    click(&mut h, "Arpeggiate");
+    assert!(h.app.status_line.starts_with("Arpeggiated into 1 note;"), "{}", h.app.status_line);
+    let notes: Vec<(i64, i64, u8, bool)> =
+        h.app.project.patterns[0].lanes.iter().find(|l| l.channel_id == channel).unwrap().notes.iter().map(|n| (n.tick.0, n.duration_ticks.0, n.pitch, n.arpeggiated)).collect();
+    assert_eq!(notes, [(0, 120, 60, true)]);
 }

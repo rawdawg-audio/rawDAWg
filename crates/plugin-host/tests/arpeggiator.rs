@@ -87,8 +87,8 @@ fn panic_scenario() -> (Timeline, Timeline) {
 
 /// Review 6316106932: a written-out C4 (Arpeggiate, index 1) starts while the arpeggio's own C4
 /// (the first note it generates, id 1) sounds and lasts past that note's gate; with `panic`, a
-/// panic in a later block, before the written note's end. A plugin must tell the two apart and
-/// release the written note at the panic (the engine drops the schedule's releases then).
+/// panic in a later block, before the written note's end. A plugin must tell the two apart, and
+/// the written note's release at the panic (the schedule's, `Engine::cancel`) must reach it.
 fn written_scenario(panic: bool) -> (Timeline, Timeline) {
     let written = rawdawg_types::events::WRITTEN_NOTE_ID | 1;
     let t = EventSource::Transport;
@@ -100,7 +100,10 @@ fn written_scenario(panic: bool) -> (Timeline, Timeline) {
         at(7, 208, EventKind::NoteOff { note_id: 7, pitch: 60 }),
     ];
     if panic {
+        // what the engine sends at a panic: the all-notes-off, and the release of every note the
+        // schedule has sounding (`Engine::cancel`), which a VST3 plugin needs
         input.push(at(40, 30, EventKind::AllNotesOff { source: None }));
+        input.push(at(40, 30, EventKind::NoteOff { note_id: written, pitch: 60 }));
     } else {
         input.push(at(46, 224, EventKind::NoteOff { note_id: written, pitch: 60 }));
     }

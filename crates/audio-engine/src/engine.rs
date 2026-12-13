@@ -1465,8 +1465,11 @@ impl Engine {
         self.owed_pedal_lifts.retain(|(_, e, _)| survives_cancel(e, source));
         self.echo.retain(|(_, e)| survives_cancel(e, source));
         if source.is_none() {
-            self.active.clear();
-            self.releasing.clear();
+            // every scheduled note gets its own release at the panic, not only the all-notes-off:
+            // a hosted VST3 plugin takes no all-notes-off, a CLAP plugin only on MIDI channel 0
+            // (review 6316874561). Releases with no room now stay owed (`releasing`), first in
+            // the next block
+            self.release_all_scheduled();
         }
         self.release(source);
     }
