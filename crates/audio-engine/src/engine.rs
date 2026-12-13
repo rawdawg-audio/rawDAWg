@@ -614,7 +614,12 @@ impl EventStage {
     }
 }
 
-const MAX_ACTIVE_SCHEDULED: usize = 2048;
+/// The most automated parameter values a restore (Play, a seek, a loop) writes, every slot's.
+pub(crate) const CHASED_PARAMS: usize = 64;
+
+/// The scheduler's pool of sounding notes, every channel's: an attack that would need a place
+/// there with none left is refused (counted).
+pub(crate) const MAX_ACTIVE_SCHEDULED: usize = 2048;
 
 /// The real-time engine. Lives on the audio thread (or the offline render loop).
 /// Timed live events an engine holds for later blocks (MIDI arrives a little ahead of when it
@@ -1098,6 +1103,7 @@ impl Engine {
         // (review 6199423390: it replaced this one at the next block)
         self.deferred_plan = None;
         plan.migrate_from(&mut self.plan);
+        move_scheduled(&plan, &mut self.plan, &mut self.active, &mut self.releasing);
         let old = std::mem::replace(&mut self.plan, plan);
         self.on_plan_changed();
         old
@@ -1108,9 +1114,10 @@ impl Engine {
         self.status.plan_revision.store(self.plan.revision, Ordering::Release);
         self.status.output_latency.store(self.plan.output_latency, Ordering::Relaxed);
         self.publish_tempo();
-        // Keep playing and keep the list of sounding scheduled notes: carried-over
-        // processors still hold those voices and need their note-offs. Channels that
-        // were rebuilt start silent and simply ignore the eventual note-off.
+        // Keep playing and keep the list of sounding scheduled notes (moved to their channel's
+        // new index by `move_scheduled`): carried-over processors still hold those voices and
+        // need their note-offs. Channels that were rebuilt start silent and simply ignore the
+        // eventual note-off.
         // a restore a Play, seek or loop wrap left pending goes on writing the pedal; otherwise
         // this swap's restore leaves it
         let musical_pending = self.ctrl_chase && self.chase_keep_pedal.iter().all(|w| *w == 0);
@@ -2077,7 +2084,7 @@ impl Engine {
             // automation chase: the latest value per target before the playhead (bounded scan)
             if self.chase_params {
                 self.chase_params = false;
-                let mut seen: [(u16, u32); 64] = [(u16::MAX, u32::MAX); 64];
+                let mut seen: [(u16, u32); CHASED_PARAMS] = [(u16::MAX, u32::MAX); CHASED_PARAMS];
                 let mut n_seen = 0usize;
                 let mut i = self.param_cursor;
                 while i > 0 && n_seen < seen.len() {
@@ -2646,11 +2653,16 @@ impl Engine {
         // 0. a plan installed directly while the last block was prepared (see `install_plan`)
         if let Some(mut plan) = self.deferred_plan.take() {
             plan.migrate_from(&mut self.plan);
+            move_scheduled(&plan, &mut self.plan, &mut self.active, &mut self.releasing);
             self.replaced_plan = Some(std::mem::replace(&mut self.plan, plan));
             self.on_plan_changed();
         }
         // 1. plan swap at block boundary (refused when retirement is full)
-        if self.plans.try_swap_with(&mut self.plan, |new, old| new.migrate_from(old)) {
+        let (active, releasing) = (&mut self.active, &mut self.releasing);
+        if self.plans.try_swap_with(&mut self.plan, |new, old| {
+            new.migrate_from(old);
+            move_scheduled(new, old, active, releasing);
+        }) {
             self.on_plan_changed();
         }
         let refused = self.plans.refused_swaps();
@@ -3099,6 +3111,25 @@ impl Engine {
     }
     pub fn is_playing(&self) -> bool {
         self.playing
+    }
+}
+
+/// RT-safe, bounded, no allocation: at a plan swap, point the sounding scheduled notes and the
+/// releases kept for the next block at their channel's index in `new`. A reorder moves a channel
+/// to another row: its note-offs (a panic's included) must reach that channel's note stage and
+/// instrument, which carry over by channel and instance id, not whatever now has the old row
+/// (review 6317460712). A note of a channel `new` does not have is retired: its instrument and
+/// note stage went with the channel. A channel whose instrument was rebuilt keeps its notes:
+/// its note stage still holds their keys, and the new instrument ignores a note-off it never
+/// started.
+fn move_scheduled(new: &Plan, old: &mut Plan, active: &mut Vec<ScheduledNote>, releasing: &mut Vec<ScheduledNote>) {
+    new.record_moves(old);
+    let to = |ci: u16| old.channels.get(ci as usize).map_or(u16::MAX, |c| c.moved_to);
+    for list in [active, releasing] {
+        list.retain_mut(|n| {
+            n.channel_index = to(n.channel_index);
+            n.channel_index != u16::MAX
+        });
     }
 }
 

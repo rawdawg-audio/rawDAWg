@@ -58,6 +58,9 @@ pub struct ChannelNode {
     pub comp: [DelayLine; 2],
     /// The note stage between the channel's events and its instrument (CORE-09).
     pub arp: ArpNode,
+    /// Scratch of a plan swap: this channel's index in the plan replacing this one (`u16::MAX`:
+    /// that plan has no such channel). Written by [`Plan::record_moves`].
+    pub moved_to: u16,
 }
 
 /// A channel's arpeggiator stage (CORE-09, ADR 0018). Every channel has one. With an
@@ -766,6 +769,7 @@ pub fn compile_with(
             comp_frames: 0,
             comp: [DelayLine::new(0), DelayLine::new(0)],
             arp,
+            moved_to: u16::MAX,
         });
     }
     // the arpeggiators' parameter slots, after the inserts (`slot_layout`)
@@ -997,6 +1001,15 @@ impl Plan {
 
     pub fn channel_index(&self, id: ChannelId) -> Option<usize> {
         self.channels.iter().position(|c| c.id == id)
+    }
+
+    /// RT-safe, bounded (`old`'s channels times this plan's, once a swap): record in each of
+    /// `old`'s channels its index in this plan ([`ChannelNode::moved_to`]), for the engine to
+    /// move what it keeps by channel index (a reorder moves a channel to another row).
+    pub fn record_moves(&self, old: &mut Plan) {
+        for c in old.channels.iter_mut() {
+            c.moved_to = self.channel_index(c.id).map_or(u16::MAX, |i| i as u16);
+        }
     }
 
     /// RT-safe, bounded linear scan: processor slot of an instance.

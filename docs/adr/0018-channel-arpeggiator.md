@@ -188,9 +188,26 @@ which is the acceptance reference.
   owned (staged beside it, or room kept in `active`/`releasing`, which together never hold more
   than `releasing` takes); an attack it could not release is refused and counted. Arpeggiate
   counts the instrument's automation with the channel's events, as playback stages them (in its
-  check and in the stage's room), runs in playback's largest block (8192 frames) so it is never
-  more lenient than playback, and skips whole quiet blocks, so a short note in the longest
-  pattern takes moments.
+  check and in the stage's room), runs in playback's largest block (8192 frames), and skips
+  whole quiet blocks, so a short note in the longest pattern takes moments. (Running in the
+  largest block did not make it as strict as playback: other alignments, other channels and
+  the loop could leave less room; see review 6317460712.)
+- Review 6317460712 (owner, 2026-12-13):
+  - A plan swap moves the sounding scheduled notes (`active`, `releasing`) to their channel's
+    index in the new plan, as every other per-channel list of the engine already keeps channel
+    ids: a reorder sent their note-offs, a panic's included, to whatever channel took the row.
+    A note of a removed channel is retired; a channel whose instrument was rebuilt keeps its
+    notes (its note stage still holds their keys).
+  - Arpeggiate's checks no longer depend on the blocks it happens to run. They hold for any
+    block of up to 8192 frames, cut anywhere and across the loop (counts over every window of
+    the looping pattern). The stage records where it tests for room (conversion only: `None`, no
+    allocation, in playback), and each test must pass with the output of a block before it and
+    the input of a block after it. The channel's stage and that room keep what a restore writes
+    (recorded controllers, automated values) after an edit while playing or a seek. The
+    scheduler's pool of sounding notes (2048, every channel's) must have room for every key and,
+    with the arpeggio written in, for every written note, counting the notes that start before
+    a block after it and end after two blocks before it. The pattern as it will be passes the
+    channel's stage check too.
 - Review 6315721402 (owner, 2026-12-12):
   - A panic or `Reset` ends the stage's own notes with note-offs on their MIDI channels before it
     passes (a hosted VST3 plugin takes no all-notes-off, a CLAP plugin only on the event's

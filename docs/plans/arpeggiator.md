@@ -375,12 +375,16 @@ browser's and Evolve's previews that do not play through a channel.
 - In a block whose input fills the channel's event stage (thousands of events at once), new
   arpeggio notes wait for room and a switch to On waits for the next block (counted); releases
   and the pedal's hand-back always go out.
-- Arpeggiate refuses a pattern denser within a block's span (8192 frames) than playback takes:
-  more than 256 recorded controllers, or 4096 events on the channel or in the arpeggiator's
-  automation (playback then puts some off by the block, so what it plays depends on the audio
-  buffer). It also refuses a lane that would hold more than 200 000 notes. It counts room as
-  playback's largest block (8192 frames) does, so in a pattern dense enough to fill one it may
-  refuse what playback with a small buffer would play.
+- Arpeggiate refuses a pattern denser than playback takes in a block of any size up to 8192
+  frames, cut anywhere and across the loop: more than 256 recorded controllers, or 4096 events
+  on the channel (less what a restore of its recorded controllers and automated values writes
+  after an edit while playing or a seek) or in the arpeggiator's automation, before or after the
+  edit; more notes sounding across the pattern's channels than the scheduler keeps (2048);
+  steps whose block, wherever playback cuts it, would leave them no room (playback then puts
+  some off or drops them, so what it plays depends on the audio buffer). It also refuses a lane
+  that would hold more than 200 000 notes. Its bounds keep a margin (a block either side of a
+  step, two blocks before a note for the release a full stage puts off), so in a pattern dense
+  enough to come near them it may refuse what playback with some buffers would play.
 - Polyphonic pressure and per-note expression of a held key are not applied to the arpeggio's
   notes.
 - Replay matches live within the take's tick resolution: a chord's first step, and a step that

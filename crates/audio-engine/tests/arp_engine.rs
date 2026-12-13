@@ -939,3 +939,313 @@ fn arpeggiate_skips_the_quiet_time_of_a_pattern_of_the_longest_length() {
         assert_eq!(written.iter().map(|w| (w.tick, w.pitch)).collect::<Vec<_>>(), expected, "late {late}");
     }
 }
+
+// ---- review 6317460712 ----
+
+/// Rack A (the default synth, row 0, the arpeggiator `arp`) with a pattern key that ends at tick
+/// 960, a written note and a pattern key that sound past tick 1600; rack B (a synth, row 1)
+/// with a key that sounds past it too.
+fn two_racks(arp: Option<ArpSettings>) -> Project {
+    let note =
+        |tick: i64, dur: i64, pitch: u8, arpeggiated: bool| Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(dur), pitch, velocity: 0.8, channel: 0, arpeggiated };
+    let mut p = project(arp, &[]);
+    p.patterns[0].lanes[0].notes = vec![note(0, 960, 60, false), note(0, 3000, 64, true), note(0, 3000, 67, false)];
+    let b = rawdawg_project::Channel {
+        id: rawdawg_types::ChannelId::new(),
+        name: "B".into(),
+        color: None,
+        instrument: Instance::native(rawdawg_types::ids::native_types::SYNTH, serde_json::json!({})),
+        gain_db: rawdawg_types::units::Db::UNITY,
+        pan: rawdawg_types::units::Pan::CENTER,
+        mute: false,
+        solo: false,
+        mixer_id: p.channels[0].mixer_id,
+        arpeggiator: None,
+    };
+    p.patterns[0].lanes.push(rawdawg_project::Lane { channel_id: b.id, notes: vec![note(0, 3000, 48, false)], controllers: vec![] });
+    p.channels.push(b);
+    rawdawg_project::validate(&p).unwrap();
+    p
+}
+
+/// What instrument `probe` (by the row it was built at) did with its events as a VST3 plugin
+/// does: it takes no all-notes-off, so only each note's own note-off ends it.
+fn as_vst3(rig: &Rig, probe: usize) -> Instrument {
+    let events: Vec<(u64, TimedEvent)> = rig.events(probe).into_iter().filter(|(_, e)| !matches!(e.kind, EventKind::AllNotesOff { .. } | EventKind::Reset)).collect();
+    Instrument::play(&events)
+}
+
+#[test]
+fn a_moved_rack_gets_its_own_note_offs_and_a_removed_ones_go_to_no_other() {
+    // review 6317460712 (1): rack A moves below rack B (or is removed) while its notes sound; a
+    // key ends at its time after that, and a panic ends the rest. Each note-off reaches the
+    // instrument (and note stage) that started the note, which as a VST3 plugin takes no
+    // all-notes-off: nothing is left sounding and no instrument gets another one's note-off
+    for arp in [None, Some(on_with(Mode::Up))] {
+        for remove in [false, true] {
+            let what = format!("arpeggiator {}, {}", arp.is_some(), if remove { "removed" } else { "moved" });
+            let mut p = two_racks(arp);
+            let a = p.channels[0].id;
+            let mut rig = Rig::new(&p, 256);
+            rig.send(EngineCommand::Play);
+            rig.run_to(10_000, &mut || 256);
+            let edit = if remove { Command::RemoveChannel { id: a } } else { Command::MoveChannel { id: a, to_index: 1 } };
+            History::new().apply(&mut p, edit).unwrap();
+            rig.install(&p);
+            rig.run_to(40_000, &mut || 256);
+            rig.send(EngineCommand::Panic { source: None });
+            rig.run_to(44_096, &mut || 256);
+            let b = as_vst3(&rig, 1);
+            b.assert_clean(&format!("{what}: rack B"));
+            assert!(b.sounding.is_empty(), "{what}: rack B's key ended: {:?}", b.sounding);
+            if !remove {
+                let a = as_vst3(&rig, 0);
+                a.assert_clean(&format!("{what}: rack A"));
+                assert!(a.sounding.is_empty(), "{what}: every note of rack A ended by its own note-off: {:?}", a.sounding);
+                let late = rig.ons(0).into_iter().filter(|(t, p)| *t >= 24_100 && *p == 60).count();
+                assert_eq!(late, 0, "{what}: the key that ended at tick 960 left rack A's note stage");
+            }
+        }
+    }
+}
+
+#[test]
+fn arpeggiate_counts_the_notes_every_channel_keeps_sounding() {
+    // review 6317460712 (2): the scheduler keeps a place for each note sounding, every channel's
+    // (2048). Rack B holds `others` notes from tick 0 to 3000; rack A's key comes at tick 12
+    let pattern = |others: usize| {
+        let mut p = two_racks(Some(on_with(Mode::Up)));
+        p.patterns[0].lanes[0].notes = vec![Note { id: NoteId::new(), tick: Tick(12), duration_ticks: Tick(960), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false }];
+        p.patterns[0].lanes[1].notes = (0..others)
+            .map(|k| Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(3000), pitch: (k % 128) as u8, velocity: 0.8, channel: (k / 128) as u8, arpeggiated: false })
+            .collect();
+        rawdawg_project::validate(&p).unwrap();
+        p
+    };
+    let played = |p: &Project| {
+        let mut rig = Rig::new(p, 256);
+        rig.send(EngineCommand::Play);
+        rig.run_to(30_000, &mut || 256);
+        rig.ons(0).into_iter().map(|(t, pitch)| ((t / 25) as i64, pitch)).collect::<Vec<_>>()
+    };
+    // 2048 on B take every place: playback refuses A's key and plays nothing there, so nothing
+    // is written for it
+    let full = pattern(2048);
+    assert!(played(&full).is_empty(), "the key finds no place in playback");
+    let (pid, a) = (full.patterns[0].id, full.channels[0].id);
+    let err = rawdawg_audio_engine::arp::arpeggiate_pattern(&full, pid, a, &|_| true, usize::MAX).expect_err("the pool is full");
+    assert!(err.contains("notes sounding at once across its channels"), "{err}");
+    // with room kept (a block after the key, two before it), the key plays and the arpeggio
+    // written is what played; written in, it plays the same
+    let mut fits = pattern(2000);
+    let before = played(&fits);
+    assert_eq!(before.len(), 5, "the key held from tick 12 to 972: five sixteenths");
+    let (pid, a) = (fits.patterns[0].id, fits.channels[0].id);
+    let written = rawdawg_audio_engine::arp::arpeggiate_pattern(&fits, pid, a, &|_| true, usize::MAX).expect("room kept");
+    assert_eq!(written.iter().map(|w| (w.tick, w.pitch)).collect::<Vec<_>>(), before);
+    fits.pattern_mut(pid).unwrap().lanes[0].notes = written
+        .iter()
+        .map(|w| Note { id: NoteId::new(), tick: Tick(w.tick), duration_ticks: Tick(w.duration), pitch: w.pitch, velocity: w.velocity, channel: w.channel, arpeggiated: true })
+        .collect();
+    assert_eq!(played(&fits), before, "the written notes find their places too");
+    // four short keys a thousand ticks apart, each a whole note's step that sounds on: one key
+    // at a time takes a place, but written in, the four notes would sound together. With 2046
+    // notes on B (ticks 1500 to 3000) each key finds its place, the written notes would not
+    let spaced = |others: usize| {
+        let mut p = two_racks(Some(ArpSettings { rate: Rate::Whole, gate: 1.0, ..on_with(Mode::Up) }));
+        p.patterns[0].lanes[0].notes = [0, 1000, 2000, 2900]
+            .iter()
+            .map(|&t| Note { id: NoteId::new(), tick: Tick(t), duration_ticks: Tick(20), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false })
+            .collect();
+        p.patterns[0].lanes[1].notes = (0..others)
+            .map(|k| Note { id: NoteId::new(), tick: Tick(1500), duration_ticks: Tick(1500), pitch: (k % 128) as u8, velocity: 0.8, channel: (k / 128) as u8, arpeggiated: false })
+            .collect();
+        rawdawg_project::validate(&p).unwrap();
+        p
+    };
+    let whole_bar = |p: &Project| {
+        let mut rig = Rig::new(p, 256);
+        rig.send(EngineCommand::Play);
+        rig.run_to(BAR - 1, &mut || 256);
+        rig.ons(0).len()
+    };
+    let crowded = spaced(2046);
+    assert_eq!(whole_bar(&crowded), 4, "each key's step plays: the stage's notes take no place");
+    let (pid, a) = (crowded.patterns[0].id, crowded.channels[0].id);
+    let err = rawdawg_audio_engine::arp::arpeggiate_pattern(&crowded, pid, a, &|_| true, usize::MAX).expect_err("written, they would not all find a place");
+    assert!(err.contains("written out, its notes would sound with more notes at once"), "{err}");
+    let alone = spaced(0);
+    let steps = rawdawg_audio_engine::arp::arpeggiate_pattern(&alone, alone.patterns[0].id, alone.channels[0].id, &|_| true, usize::MAX).expect("alone it fits");
+    assert_eq!(steps.len(), 4);
+    let mut forced = crowded.clone();
+    forced.patterns[0].lanes[0].notes = steps
+        .iter()
+        .map(|w| Note { id: NoteId::new(), tick: Tick(w.tick), duration_ticks: Tick(w.duration), pitch: w.pitch, velocity: w.velocity, channel: w.channel, arpeggiated: true })
+        .collect();
+    assert!(whole_bar(&forced) < 4, "written in anyway, a note finds no place in playback");
+}
+
+/// Rack A's `keys` (from C4 up) held from tick 0 in `mode` (quarter-note steps, half gate)
+/// and `writes` writes of the instrument's gain at tick 984 (frame 24 600): a point more (the
+/// first sets the value the curve starts with, written at tick 0).
+fn pressure_project(writes: usize, keys: u8, mode: Mode) -> Project {
+    use rawdawg_project::{AutomationCurve, AutomationMode, AutomationPoint, AutomationTarget, Interpolation};
+    let notes: Vec<(i64, i64, u8)> = (0..keys).map(|k| (0, 3840, 60 + k)).collect();
+    let mut p = project(Some(ArpSettings { rate: Rate::Quarter, gate: 0.5, ..on_with(mode) }), &notes);
+    p.automation.push(AutomationCurve {
+        id: rawdawg_types::CurveId::new(),
+        name: "pressure".into(),
+        target: AutomationTarget { instance_id: p.channels[0].instrument.id, param_id: rawdawg_synthesizer::params::MASTER_GAIN },
+        points: (0..=writes)
+            .map(|k| AutomationPoint { id: rawdawg_types::PointId::new(), tick: Tick(984), value: 0.5 + (k % 2) as f32 * 0.1, interpolation: Interpolation::Step })
+            .collect(),
+        mode: AutomationMode::Read,
+        disabled: false,
+        pattern_id: Some(p.patterns[0].id),
+    });
+    rawdawg_project::validate(&p).unwrap();
+    p
+}
+
+/// The instrument's note-ons (tick, pitch) of a bar of `p` played in blocks of `size` frames.
+fn ons_in_blocks(p: &Project, size: usize) -> Vec<(i64, u8)> {
+    let mut rig = Rig::new(p, 8192);
+    rig.send(EngineCommand::Play);
+    rig.run_to(BAR, &mut || size);
+    rig.ons(0).into_iter().map(|(t, pitch)| ((t / 25) as i64, pitch)).collect()
+}
+
+#[test]
+fn arpeggiate_bounds_every_block_playback_could_cut_not_only_its_own() {
+    // review 6317460712 (3): a step falls at frame 24 000 (tick 960) and the writes at 24 600:
+    // the conversion's blocks (8192 frames from 0) part them at 24 576, but a playback block of
+    // 8000 frames from 24 000 holds both. With 4096 writes there, no room is left for the step
+    let one = pressure_project(4096, 1, Mode::Up);
+    assert!(!ons_in_blocks(&one, 8000).contains(&(960, 60)), "the block of 8000 frames from 24 000 has no room for the step");
+    assert!(ons_in_blocks(&one, 8192).contains(&(960, 60)), "the conversion's blocks do");
+    let (pid, ch) = (one.patterns[0].id, one.channels[0].id);
+    rawdawg_audio_engine::arp::arpeggiate_pattern(&one, pid, ch, &|_| true, usize::MAX).expect_err("a block of playback can refuse the step");
+    // a chord of four keys (Chord mode) beside 4093 writes: the channel's stage takes them, but
+    // a block of playback holding both has room for three of the chord's notes only
+    let chord = pressure_project(4093, 4, Mode::Chord);
+    let at_960 = |ons: &[(i64, u8)]| ons.iter().filter(|(t, _)| *t == 960).count();
+    assert_eq!(at_960(&ons_in_blocks(&chord, 8000)), 3, "the block from 24 000 drops a note of the chord");
+    assert_eq!(at_960(&ons_in_blocks(&chord, 8192)), 4);
+    let (pid, ch) = (chord.patterns[0].id, chord.channels[0].id);
+    let err = rawdawg_audio_engine::arp::arpeggiate_pattern(&chord, pid, ch, &|_| true, usize::MAX).expect_err("a block of playback can refuse a note");
+    assert!(err.contains("near tick 960") && err.contains("no room in a block of playback"), "{err}");
+    // with fewer writes every block has room for the chord (an edit's restore of the
+    // automated value included): written whole, as every partition plays it
+    let p = pressure_project(4091, 4, Mode::Chord);
+    let (pid, ch) = (p.patterns[0].id, p.channels[0].id);
+    let written = rawdawg_audio_engine::arp::arpeggiate_pattern(&p, pid, ch, &|_| true, usize::MAX).expect("room in every block");
+    let mut written: Vec<(i64, u8)> = written.iter().map(|w| (w.tick, w.pitch)).collect();
+    written.sort_unstable();
+    assert_eq!(written.len(), 16, "four chords of four");
+    for size in [8000, 8192, 256, 7777] {
+        let mut played = ons_in_blocks(&p, size);
+        played.sort_unstable();
+        assert_eq!(played, written, "blocks of {size}");
+    }
+    // across the loop: at 400 BPM a key held for the first half of the pattern steps every 600
+    // frames (1/32T), and 4090 writes fall at tick 3830, after it, just before the loop. The
+    // channel's stage takes them with the key's press at the loop, and the first pass plays
+    // every step, but in the next pass a block of 8192 frames from 24 576 holds the writes and
+    // its first steps, with room for three; blocks that start at the loop (7200 frames) leave
+    // every step its room
+    let mut wrap = pressure_project(4090, 1, Mode::Up);
+    wrap.tempo[0].us_per_quarter = UsPerQuarter(150_000);
+    wrap.channels[0].arpeggiator = Some(Box::new(arp_instance(ArpSettings { rate: Rate::ThirtySecondTriplet, gate: 0.5, ..on_with(Mode::Up) })));
+    wrap.patterns[0].lanes[0].notes[0].duration_ticks = Tick(2000);
+    for pt in wrap.automation[0].points.iter_mut() {
+        pt.tick = Tick(3830);
+    }
+    rawdawg_project::validate(&wrap).unwrap();
+    let second_pass = |size: usize| {
+        let mut rig = Rig::new(&wrap, 8192);
+        rig.send(EngineCommand::Play);
+        rig.run_to(28_800 + 4000, &mut || size);
+        rig.ons(0).into_iter().filter(|(t, _)| (28_800..28_800 + 4000).contains(t)).count()
+    };
+    assert_eq!(second_pass(7200), 7, "blocks that start at the loop: every step of the next pass");
+    assert_eq!(second_pass(8192), 3, "the block across the loop has room for three");
+    let mut rig = Rig::new(&wrap, 8192);
+    rig.send(EngineCommand::Play);
+    rig.run_to(28_800, &mut || 8192);
+    assert_eq!(rig.ons(0).len(), 25, "the first pass plays every step (2000 ticks of 80)");
+    let (pid, ch) = (wrap.patterns[0].id, wrap.channels[0].id);
+    let err = rawdawg_audio_engine::arp::arpeggiate_pattern(&wrap, pid, ch, &|_| true, usize::MAX).expect_err("a block across the loop can refuse a step");
+    // (one step sooner than these blocks: an edit while playing may restore the automated gain there)
+    assert!(err.contains("near tick 160") && err.contains("no room in a block of playback"), "{err}");
+}
+
+#[test]
+fn arpeggiate_refuses_written_notes_that_would_crowd_the_channel_where_the_steps_did_not() {
+    // review 6317460712 (3), the pattern as it will be: a chord of 32 keys (Chord, quarter
+    // notes, the shortest gate) and 4050 writes at tick 984. The arpeggio fits (its notes go to
+    // the instrument past the channel's stage, the keys come at tick 0), but written in, a block
+    // from frame 24 000 would stage the chord's 32 notes, their 32 ends and the writes: more than
+    // the stage takes
+    let with_gate = |writes: usize| {
+        let mut p = pressure_project(writes, 32, Mode::Chord);
+        p.channels[0].arpeggiator = Some(Box::new(arp_instance(ArpSettings { rate: Rate::Quarter, gate: arp::MIN_GATE, ..on_with(Mode::Chord) })));
+        rawdawg_project::validate(&p).unwrap();
+        p
+    };
+    let p = with_gate(4050);
+    let at_960 = |ons: &[(i64, u8)]| ons.iter().filter(|(t, _)| *t == 960).count();
+    assert_eq!(at_960(&ons_in_blocks(&p, 8000)), 32, "as it is, every block plays the chord");
+    let (pid, ch) = (p.patterns[0].id, p.channels[0].id);
+    let err = rawdawg_audio_engine::arp::arpeggiate_pattern(&p, pid, ch, &|_| true, usize::MAX).expect_err("written, they would crowd the stage");
+    assert!(err.contains("written out, its notes would put more events at once on the channel"), "{err}");
+    // written in anyway (the arpeggio does not depend on the writes), the block drops notes
+    let quiet = with_gate(0);
+    let steps = rawdawg_audio_engine::arp::arpeggiate_pattern(&quiet, quiet.patterns[0].id, quiet.channels[0].id, &|_| true, usize::MAX).expect("without the writes");
+    let mut forced = p.clone();
+    forced.patterns[0].lanes[0].notes = steps
+        .iter()
+        .map(|w| Note { id: NoteId::new(), tick: Tick(w.tick), duration_ticks: Tick(w.duration), pitch: w.pitch, velocity: w.velocity, channel: w.channel, arpeggiated: true })
+        .collect();
+    assert!(at_960(&ons_in_blocks(&forced, 8000)) < 32, "written in, the block from 24 000 cannot stage the whole chord");
+}
+
+#[test]
+fn arpeggiate_keeps_room_for_a_restore_an_edit_while_playing_writes() {
+    // review 6317460712 (3): an edit while playing (or a seek) restores the lane's recorded
+    // controllers (ten here, set at tick 0) and the automated gain in the next block, wherever
+    // it falls. A chord of four (Chord, quarter notes) beside `writes` writes at tick 984: with
+    // the edit just before the block from frame 24 000, the restore takes room the chord needs
+    let with_controllers = |writes: usize| {
+        let mut p = pressure_project(writes, 4, Mode::Chord);
+        p.patterns[0].lanes[0].controllers = (20..30u8)
+            .map(|cc| rawdawg_project::ControllerEvent {
+                id: rawdawg_types::ControllerEventId::new(),
+                tick: Tick(0),
+                channel: 0,
+                kind: rawdawg_project::ControllerKind::Cc { cc, value: 0.5 },
+            })
+            .collect();
+        rawdawg_project::validate(&p).unwrap();
+        p
+    };
+    let chord_at_960 = |p: &Project, edit: bool| {
+        let mut rig = Rig::new(p, 8192);
+        rig.send(EngineCommand::Play);
+        rig.run_to(24_000, &mut || 8000);
+        if edit {
+            rig.install(p);
+        }
+        rig.run_to(BAR, &mut || 8000);
+        rig.ons(0).into_iter().filter(|(t, _)| *t == 24_000).count()
+    };
+    let p = with_controllers(4082);
+    assert_eq!(chord_at_960(&p, false), 4, "without an edit the block has room for the chord");
+    assert_eq!(chord_at_960(&p, true), 3, "an edit's restore takes the room of a note");
+    let (pid, ch) = (p.patterns[0].id, p.channels[0].id);
+    let err = rawdawg_audio_engine::arp::arpeggiate_pattern(&p, pid, ch, &|_| true, usize::MAX).expect_err("a restore can take a step's room");
+    assert!(err.contains("no room in a block of playback"), "{err}");
+    let p = with_controllers(4081);
+    assert_eq!(chord_at_960(&p, true), 4, "one write fewer: room for the restore and the chord");
+    let (pid, ch) = (p.patterns[0].id, p.channels[0].id);
+    rawdawg_audio_engine::arp::arpeggiate_pattern(&p, pid, ch, &|_| true, usize::MAX).expect("room kept for the restore");
+}

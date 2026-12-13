@@ -247,6 +247,10 @@ pub struct Arp {
     /// are still to come: new notes are sent only while the output and those fit in it.
     input_capacity: usize,
     rem_in: usize,
+    /// Where this block tested for room (frame, and whether for a switch to On, which counts the
+    /// input of its own frame): kept only for Arpeggiate ([`Self::record_room_checks`]), which
+    /// bounds every block playback could cut around them. `None` in playback: never allocates.
+    room_checks: Option<Vec<(u32, bool)>>,
 }
 
 fn splitmix(mut x: u64) -> u64 {
@@ -301,6 +305,7 @@ impl Arp {
             settle_now: false,
             input_capacity: 0,
             rem_in: 0,
+            room_checks: None,
         }
     }
 
@@ -308,6 +313,17 @@ impl Arp {
     /// stage holds `input_capacity`: a hosted plugin's event list must take this many.
     pub fn delivery_bound(input_capacity: usize) -> usize {
         input_capacity + OWED_BOUND
+    }
+
+    /// Keep where each block tests for room, for [`Self::take_room_checks`] (off the audio
+    /// thread: allocates).
+    fn record_room_checks(&mut self) {
+        self.room_checks = Some(Vec::new());
+    }
+
+    /// The room tests of the blocks run since the last call, in order.
+    fn take_room_checks(&mut self) -> Vec<(u32, bool)> {
+        self.room_checks.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     /// Room for one more new note or pedal press: the output so far and the input still to come
@@ -854,6 +870,13 @@ impl Arp {
 
     fn apply_settings(&mut self, s: ArpSettings, f: u32, clock: &StepClock<'_>) {
         let old = self.settings;
+        if s.on
+            && !old.on
+            && !self.silent
+            && let Some(checks) = self.room_checks.as_mut()
+        {
+            checks.push((f, true));
+        }
         if s.on && !old.on && self.out.len() + self.rem_in > self.input_capacity && !self.silent {
             // what switching on sends (note-offs of the keys sounding directly, pedal lifts) may
             // not fit this block's output with the releases still owed: it switches on at the
@@ -1221,6 +1244,9 @@ impl Arp {
     /// and velocity) and schedule its note-off.
     fn play(&mut self, f: u32, c: i64, value: u8, pitch: u8, gate_frames: i64) {
         let Some(p) = self.presses.iter().flatten().filter(|p| p.pitch == pitch).max_by_key(|p| p.order).copied() else { return };
+        if let Some(checks) = self.room_checks.as_mut() {
+            checks.push((f, false));
+        }
         if !self.room() {
             // the block's input and the releases owed take the rest of the output (counted)
             self.overflows += 1;
@@ -1318,8 +1344,9 @@ pub fn arpeggiate(notes: &[WrittenNote], settings: ArpSettings, tempo: &TempoMap
 /// stored settings and the event budget of playback. At most `max_notes` are written (what the
 /// lane has room for). `Err` names why nothing is written: no such pattern or channel, no
 /// arpeggiator, an arpeggiator that plays nothing of these notes, more notes than `max_notes`,
-/// a pattern denser than playback takes in a block (so playback could differ), or an arpeggio
-/// the stage could not write out whole. Off the audio thread (allocates).
+/// a pattern (before or after the edit) denser than playback takes in a block of any size cut
+/// anywhere, across its channels and its loop (so playback could differ), or an arpeggio the
+/// stage could not write out whole. Off the audio thread (allocates).
 pub fn arpeggiate_pattern(
     project: &rawdawg_project::Project,
     pattern_id: rawdawg_types::PatternId,
@@ -1341,30 +1368,32 @@ pub fn arpeggiate_pattern(
     let schedule = crate::schedule::Schedule::for_pattern(&only, pattern_id, &tempo, rate);
     let slot = crate::plan::slot_layout(&only).iter().position(|id| *id == arp.id).map(|i| i as u16);
     let ch = ci as u16;
-    // playback takes at most so many of a block's scheduled events (the rest it drops or puts
-    // off): where the pattern holds more within a block's span, what plays depends on the block
-    // size and could differ from what is written, so nothing is
+    // Playback takes at most so many of a block's scheduled events (the rest it drops or puts
+    // off), in blocks of any size up to its largest and cut anywhere, the pattern looping: where
+    // the pattern could hold more within a block, what plays depends on the blocks and could
+    // differ from what is written, so nothing is (review 6317460712: every window, across the
+    // loop, not the blocks the conversion happens to run)
     let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
-    let span = i64::from(limits.max_block_frames);
+    let block = i64::from(limits.max_block_frames);
     let full = crate::schedule::Schedule::for_pattern(project, pattern_id, &tempo, rate);
-    let controllers: Vec<i64> = full.controllers.iter().map(|c| c.frame).collect();
-    if most_within(&controllers, span) > crate::engine::MAX_CONTROLLERS_PER_BLOCK {
+    let period = full.loop_end_frame.max(1);
+    let controllers = Looped::new(full.controllers.iter().map(|c| c.frame), period);
+    if controllers.most_within(block) > crate::engine::MAX_CONTROLLERS_PER_BLOCK {
         return Err(format!("the pattern has more recorded controllers at once than playback takes in a block ({})", crate::engine::MAX_CONTROLLERS_PER_BLOCK));
     }
-    // (every note of the channel's lane, its controllers and the instrument's automation count:
-    // in playback they share the channel's stage, the instrument's slot)
-    let channel_events: Vec<i64> = full
-        .notes
-        .iter()
-        .filter(|n| n.channel_index == ch)
-        .flat_map(|n| [n.on_frame, n.off_frame])
-        .chain(full.controllers.iter().filter(|c| c.channel_index == ch).map(|c| c.frame))
-        .chain(full.params.iter().filter(|p| p.slot == ch).map(|p| p.frame))
-        .collect();
-    let automation: Vec<i64> = schedule.params.iter().filter(|p| Some(p.slot) == slot).map(|p| p.frame).collect();
-    let stage = limits.max_scheduled_events_per_block as usize;
-    if most_within(&channel_events, span) > stage || most_within(&automation, span) > stage {
+    // the channel's stage, less what a restore writes there (at Play, a seek, a loop or an edit
+    // while playing: in any block): the lane's controllers, the instrument's automated values
+    let reserve = restore_writes(&full, ch) + chased_params(&full, ch);
+    let stage = (limits.max_scheduled_events_per_block as usize).saturating_sub(reserve);
+    let own = slot.map_or(0, |s| (limits.max_scheduled_events_per_block as usize).saturating_sub(chased_params(&full, s)));
+    let automation = Looped::new(schedule.params.iter().filter(|p| Some(p.slot) == slot).map(|p| p.frame), period);
+    if channel_events(&full, ch, period).most_within(block) > stage || automation.most_within(block) > own {
         return Err(format!("the channel has more events at once than playback takes in a block ({stage})"));
+    }
+    // the scheduler keeps a place for each note sounding, every channel's: a key that finds none
+    // never reaches the stage
+    if !pool_has_room(&full.notes, period, block, schedule.notes.iter().filter(|n| n.channel_index == ch).map(|n| n.on_frame)) {
+        return Err(format!("the pattern has more notes sounding at once across its channels than playback keeps ({})", crate::engine::MAX_ACTIVE_SCHEDULED));
     }
     let mut input: Vec<(i64, TimedEvent)> = Vec::new();
     for n in schedule.notes.iter().filter(|n| n.channel_index == ch) {
@@ -1379,6 +1408,7 @@ pub fn arpeggiate_pattern(
     for p in schedule.params.iter().filter(|p| p.slot == ch) {
         input.push((p.frame, TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id: p.id, value: p.value })));
     }
+    let inputs = Looped::new(input.iter().map(|e| e.0), period);
     let params: Vec<(i64, TimedEvent)> = schedule
         .params
         .iter()
@@ -1397,29 +1427,121 @@ pub fn arpeggiate_pattern(
     if out.generated == 0 {
         return Err("the arpeggiator plays nothing of these notes (it is off for them)".into());
     }
+    // every test for room the conversion's blocks passed passes in any block playback could cut
+    // around it: the output of a block before it and the input of a block after it fit
+    let outputs = Looped::new(out.outputs.iter().copied(), period);
+    let room = DEFAULT_INPUT_CAPACITY.saturating_sub(reserve);
+    if let Some(&(f, _)) = out.checks.iter().find(|&&(f, switch)| outputs.count(f - block + 1, f + 1) + inputs.count(if switch { f } else { f + 1 }, f + block) > room) {
+        let tick = constant.first_tick_at_or_after_frame(f, rate).0;
+        return Err(format!("its steps near tick {tick} could find no room in a block of playback (the channel's events around them leave too little of its {room})"));
+    }
+    // and the pattern as it will be, the written notes in place of the keys, plays them all
+    let mut after = project.clone();
+    if let Some(lane) = after.pattern_mut(pattern_id).and_then(|p| p.lanes.iter_mut().find(|l| l.channel_id == channel_id)) {
+        lane.notes.retain(|n| n.arpeggiated || !chosen(n));
+        lane.notes.extend(out.notes.iter().map(|w| rawdawg_project::Note {
+            id: rawdawg_types::NoteId::new(),
+            tick: Tick(w.tick),
+            duration_ticks: Tick(w.duration),
+            pitch: w.pitch,
+            velocity: w.velocity,
+            channel: w.channel,
+            arpeggiated: true,
+        }));
+    }
+    let written = crate::schedule::Schedule::for_pattern(&after, pattern_id, &tempo, rate);
+    if channel_events(&written, ch, period).most_within(block) > stage {
+        return Err(format!("written out, its notes would put more events at once on the channel than playback takes in a block ({stage})"));
+    }
+    if !pool_has_room(&written.notes, period, block, written.notes.iter().filter(|n| n.channel_index == ch && n.written).map(|n| n.on_frame)) {
+        return Err(format!(
+            "written out, its notes would sound with more notes at once across the pattern's channels than playback keeps ({})",
+            crate::engine::MAX_ACTIVE_SCHEDULED
+        ));
+    }
     Ok(out.notes)
 }
 
-/// The most of `frames` within any `span` frames.
-fn most_within(frames: &[i64], span: i64) -> usize {
-    let mut f = frames.to_vec();
-    f.sort_unstable();
-    let (mut most, mut lo) = (0, 0);
-    for hi in 0..f.len() {
-        while f[hi] - f[lo] >= span {
-            lo += 1;
-        }
-        most = most.max(hi + 1 - lo);
+/// The frames of a pattern that loops every `period` frames: one pass's, ascending, each in
+/// `[0, period)` (a later one is where the loop ends: its last frame).
+struct Looped {
+    frames: Vec<i64>,
+    period: i64,
+}
+
+impl Looped {
+    fn new(frames: impl Iterator<Item = i64>, period: i64) -> Self {
+        let mut frames: Vec<i64> = frames.map(|f| f.clamp(0, period - 1)).collect();
+        frames.sort_unstable();
+        Self { frames, period }
     }
-    most
+
+    /// Every pass's frames before `t`, counted from a fixed origin (only differences mean anything).
+    fn below(&self, t: i64) -> i64 {
+        t.div_euclid(self.period) * self.frames.len() as i64 + self.frames.partition_point(|f| *f < t.rem_euclid(self.period)) as i64
+    }
+
+    /// How many of every pass's frames fall in `[a, b)`.
+    fn count(&self, a: i64, b: i64) -> usize {
+        (self.below(b) - self.below(a)).max(0) as usize
+    }
+
+    /// The most within any `span` frames, across the loop.
+    fn most_within(&self, span: i64) -> usize {
+        self.frames.iter().map(|&f| self.count(f, f + span)).max().unwrap_or(0)
+    }
+}
+
+/// Every event the scheduler stages on channel `ch` of a pattern looping every `period`: its
+/// notes' starts and ends (those that start in the pattern), its controllers, its instrument's
+/// automation.
+fn channel_events(sched: &crate::schedule::Schedule, ch: u16, period: i64) -> Looped {
+    let notes = sched.notes.iter().filter(|n| n.channel_index == ch && n.on_frame < period).flat_map(|n| [n.on_frame, n.off_frame]);
+    let controllers = sched.controllers.iter().filter(|c| c.channel_index == ch).map(|c| c.frame);
+    let params = sched.params.iter().filter(|p| p.slot == ch).map(|p| p.frame);
+    Looped::new(notes.chain(controllers).chain(params), period)
+}
+
+/// The most a restore of the recorded controllers writes on channel `ch` in a block: a value a
+/// controller, the defaults of a reset (at most [`crate::schedule::MAX_CHASED_CONTROLLERS`]).
+fn restore_writes(sched: &crate::schedule::Schedule, ch: u16) -> usize {
+    let writes: usize = sched.controller_chase_keys.iter().take(crate::schedule::MAX_CHASED_CONTROLLERS).filter(|k| k.0 == ch).map(|k| if k.2 == 121 { 8 } else { 1 }).sum();
+    writes.min(crate::schedule::MAX_CHASED_CONTROLLERS)
+}
+
+/// The most values of automation a restore writes into `slot`'s stage in a block: one per
+/// parameter of it automated in the pattern (the scheduler restores 64 at most).
+fn chased_params(sched: &crate::schedule::Schedule, slot: u16) -> usize {
+    let mut ids: Vec<u32> = sched.params.iter().filter(|p| p.slot == slot).map(|p| p.id.0).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.len().min(crate::engine::CHASED_PARAMS)
+}
+
+/// Whether the scheduler finds a place in its pool of sounding notes (every channel's,
+/// [`crate::engine::MAX_ACTIVE_SCHEDULED`]) for a note at each of `starts`, however playback
+/// cuts its blocks: fewer other notes of `notes` (every pass's, a pass's ending at the loop) can
+/// hold one then. A note holds its place from its block until its release is staged, at most a
+/// block after the one it ends in: so the others counted start before a block after it and end
+/// after two blocks before it.
+fn pool_has_room(notes: &[crate::schedule::ScheduledNote], period: i64, block: i64, mut starts: impl Iterator<Item = i64>) -> bool {
+    let playing = || notes.iter().filter(|n| n.on_frame < period);
+    let ons = Looped::new(playing().map(|n| n.on_frame), period);
+    let ends = Looped::new(playing().map(|n| n.off_frame.min(period - 1).max(n.on_frame)), period);
+    // (each note ends at or after it starts: the ones ended by then started by then too; the
+    // note itself is one of them)
+    starts.all(|at| ons.below(at + block) - ends.below(at - 2 * block) <= crate::engine::MAX_ACTIVE_SCHEDULED as i64)
 }
 
 /// What [`write_out`] wrote, what the stage refused or dropped for lack of room, and how many
-/// notes of its own it sent.
+/// notes of its own it sent; where it tested for room (frame, and whether for a switch to On)
+/// and the frame of every event it sent.
 struct WriteOut {
     notes: Vec<WrittenNote>,
     lost: u64,
     generated: u64,
+    checks: Vec<(i64, bool)>,
+    outputs: Vec<i64>,
 }
 
 /// Run `input` and the arpeggiator's `params` (absolute frames) through a stage with
@@ -1454,6 +1576,8 @@ fn write_out(
     };
     let mut arp = Arp::new(settings);
     arp.prepare_for(DEFAULT_INPUT_CAPACITY.max(busiest), BLOCK as usize, rate.as_f64());
+    arp.record_room_checks();
+    let (mut checks, mut outputs): (Vec<(i64, bool)>, Vec<i64>) = (Vec::new(), Vec::new());
     let mut started: Vec<((EventSource, u8, u32), i64, TimedEvent)> = Vec::new();
     let mut written: Vec<(i64, i64, TimedEvent)> = Vec::new();
     let (mut at, mut next, mut next_param) = (0i64, 0usize, 0usize);
@@ -1496,6 +1620,7 @@ fn write_out(
         let clock = if playing { StepClock::playing(n, at, tempo, rate) } else { StepClock::stopped(n, at, tempo, rate) };
         for e in arp.run(&block, &block_params, &clock) {
             let frame = at + i64::from(e.frame);
+            outputs.push(frame);
             match e.kind {
                 EventKind::NoteOn { note_id, .. } => started.push(((e.source, e.channel, note_id), frame, *e)),
                 EventKind::NoteOff { note_id, .. } => {
@@ -1507,6 +1632,7 @@ fn write_out(
                 _ => {}
             }
         }
+        checks.extend(arp.take_room_checks().into_iter().map(|(f, switch)| (at + i64::from(f), switch)));
         if !playing || written.len() > max_notes {
             break;
         }
@@ -1527,7 +1653,7 @@ fn write_out(
             Some(WrittenNote { tick, duration: (off_tick - tick).max(1), pitch, velocity, channel: ev.channel })
         })
         .collect();
-    WriteOut { notes, lost, generated }
+    WriteOut { notes, lost, generated, checks, outputs }
 }
 
 impl Processor for Arp {
