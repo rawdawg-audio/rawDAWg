@@ -20,6 +20,7 @@ vst3 = { workspace = true }
 
 [dev-dependencies]
 libloading = { workspace = true }
+rawdawg-rt = { path = "../rt", features = ["alloc-guard"] }
 rawdawg-effects = { path = "../effects" }
 rawdawg-synthesizer = { path = "../synthesizer" }
 serde_json = { workspace = true }

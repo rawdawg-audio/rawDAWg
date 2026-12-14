@@ -192,6 +192,12 @@ which is the acceptance reference.
   whole quiet blocks, so a short note in the longest pattern takes moments. (Running in the
   largest block did not make it as strict as playback: other alignments, other channels and
   the loop could leave less room; see review 6317460712.)
+- Review 6323958831 (owner, 2026-12-14): the adapters count what a block's panics add apart
+  from their 4608-event allowance, so a panic early in a block never takes the room of a release
+  later in it (the CLAP adapter sends all-notes-off only on channels played since the last
+  panic, which bounds a block's expansions by the events passed on); and the exported plugins
+  sort their events through preallocated scratch (`sort_events_with`) instead of the standard
+  sort, which allocates for large blocks.
 - Review 6323692355 (owner, 2026-12-14): the VST3 adapter refuses (and counts) a note-on it
   could not keep a panic release for, rather than send it; the exported plugins also end every
   note in a block with a release their reserve had no room for, and put that ending after every

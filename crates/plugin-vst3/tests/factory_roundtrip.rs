@@ -13,6 +13,9 @@ use vst3::Steinberg::Vst::*;
 use vst3::Steinberg::*;
 use vst3::{Class, ComPtr, ComWrapper, Interface};
 
+#[global_allocator]
+static GLOBAL: rawdawg_rt::alloc_guard::GuardAllocator = rawdawg_rt::alloc_guard::GuardAllocator;
+
 fn built_module_path() -> std::path::PathBuf {
     let status = std::process::Command::new(env!("CARGO")).args(["build", "-q", "-p", "rawdawg-plugin-vst3"]).status().expect("cargo build");
     assert!(status.success());
@@ -235,7 +238,11 @@ unsafe fn run(
         data.inputParameterChanges = if b == 0 { changes_ptr.as_ptr() } else { empty_ptr.as_ptr() };
         data.inputEvents = if b == 0 { events_ptr.as_ptr() } else { no_events_ptr.as_ptr() };
         data.processContext = &mut ctx;
-        assert_eq!(unsafe { processor.process(&mut data) }, kResultOk);
+        // the plugin (in process here) allocates nothing on the audio thread, dense blocks
+        // included (review 6323958831: their sort)
+        let (status, allocs) = rawdawg_rt::alloc_guard::measure_rt(|| unsafe { processor.process(&mut data) });
+        assert_eq!(status, kResultOk);
+        assert_eq!(allocs, 0, "the plugin's processing allocates nothing");
         out.extend_from_slice(&ol);
         out_r.extend_from_slice(&or);
     }

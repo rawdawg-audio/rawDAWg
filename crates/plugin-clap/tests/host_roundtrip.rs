@@ -13,6 +13,9 @@ use rawdawg_clap::{RawdawgEntry, SYNTH_CLAP_ID, WRAP_BYPASS, WRAP_MIX, exported_
 use rawdawg_dsp::analysis::dominant_frequency;
 use rawdawg_dsp::math::{peak, rms};
 
+#[global_allocator]
+static GLOBAL: rawdawg_rt::alloc_guard::GuardAllocator = rawdawg_rt::alloc_guard::GuardAllocator;
+
 struct Shared;
 impl<'a> SharedHandler<'a> for Shared {
     fn request_restart(&self) {}
@@ -185,8 +188,11 @@ fn exercise_synth(entry: &PluginEntry) {
     // review 6322210675 (3, 4): a voice the pedal holds, then a full block whose pedal-up comes
     // past what the synth takes (the reserve keeps it); and a key held, then a list longer than
     // the synth looks at, with no release in it (the block ends every note instead)
+    // each block's processing measured: the plugin (in process here) allocates nothing on the
+    // audio thread, dense blocks included (review 6323958831: their sort)
     let mut render = |events: &dyn Fn(usize, &mut EventBuffer), blocks: usize| {
         let mut out = Vec::new();
+        let mut allocs = 0;
         for block in 0..blocks {
             let mut in_events_buf = EventBuffer::new();
             events(block, &mut in_events_buf);
@@ -195,9 +201,12 @@ fn exercise_synth(entry: &PluginEntry) {
             let input_audio = in_ports.with_input_buffers::<[AudioPortBuffer<std::iter::Empty<InputChannel<f32>>, std::iter::Empty<InputChannel<f64>>>; 0], _, _, _>([]);
             let mut output_audio = ports
                 .with_output_buffers([AudioPortBuffer { latency: 0, channels: AudioPortBufferType::f32_output_only([out_l.as_mut_slice(), out_r.as_mut_slice()].into_iter()) }]);
-            processor.process(&input_audio, &mut output_audio, &in_events, &mut out_events, None, None).expect("process");
+            let (done, a) = rawdawg_rt::alloc_guard::measure_rt(|| processor.process(&input_audio, &mut output_audio, &in_events, &mut out_events, None, None));
+            done.expect("process");
+            allocs += a;
             out.extend_from_slice(&out_l);
         }
+        assert_eq!(allocs, 0, "the plugin's processing allocates nothing");
         out
     };
     let sustained = render(

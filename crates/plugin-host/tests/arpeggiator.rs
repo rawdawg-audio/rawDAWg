@@ -349,6 +349,25 @@ fn clap_a_panic_in_a_full_block_expands_whole_and_allocates_nothing() {
         tail = run(&mut rt, &[]).1;
     }
     assert!(tail < 1e-6, "the panic lifted the pedal and ended the note");
+    // review 6323958831 (1): pedals down and notes on all 16 channels, then a panic at the start
+    // of a block (its 32 lifts and all-notes-offs), a new key, 4606 writes and the key's
+    // release: the panic's events take none of the room of the release that follows
+    let mut setup: Vec<TimedEvent> = (0..16u8).map(|ch| TimedEvent::new(0, a, ch, EventKind::Control { cc: 64, value: 1.0 })).collect();
+    setup.extend((0..16u8).map(|ch| TimedEvent::new(1, a, ch, EventKind::NoteOn { note_id: 10 + u32::from(ch), pitch: 48 + ch, velocity: 0.5 })));
+    run(&mut rt, &setup);
+    let mut after: Vec<TimedEvent> = vec![
+        TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None }),
+        TimedEvent::new(1, a, 0, EventKind::NoteOn { note_id: 99, pitch: 72, velocity: 0.8 }),
+    ];
+    after.extend((0..rawdawg_plugin_host::clap::MAX_EVENTS - 2).map(|_| TimedEvent::new(2, EventSource::Transport, 0, EventKind::Param { id, value })));
+    after.push(TimedEvent::new(3, a, 0, EventKind::NoteOff { note_id: 99, pitch: 72 }));
+    let (allocs, _) = run(&mut rt, &after);
+    assert_eq!(allocs, 0, "the panic's events and the full allowance fit the event list");
+    let mut tail = 0.0f32;
+    for _ in 0..60 {
+        tail = run(&mut rt, &[]).1;
+    }
+    assert!(tail < 1e-6, "the key after the panic got its release");
 }
 
 #[test]
@@ -396,6 +415,25 @@ fn vst3_a_panic_in_a_full_block_ends_every_note_and_allocates_nothing() {
         tail = run(&mut rt, &[]).1;
     }
     assert!(tail < 1e-6, "the panic ended both keys");
+    // review 6323958831 (1): 512 keys held, then a panic at the start of a block (its 512
+    // note-offs), a new key, 4606 pressure events and the key's release: the panic's note-offs
+    // take none of the room of the release that follows
+    let held: Vec<TimedEvent> =
+        (0..512u32).map(|k| TimedEvent::new(0, a, (k / 128) as u8, EventKind::NoteOn { note_id: 100 + k, pitch: (k % 128) as u8, velocity: 0.5 })).collect();
+    run(&mut rt, &held);
+    let mut after: Vec<TimedEvent> = vec![
+        TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None }),
+        TimedEvent::new(1, a, 4, EventKind::NoteOn { note_id: 999, pitch: 72, velocity: 0.8 }),
+    ];
+    after.extend((0..rawdawg_plugin_host::vst3::MAX_EVENTS - 2).map(|_| TimedEvent::new(2, a, 4, EventKind::NotePressure { note_id: 999, value: 0.0 })));
+    after.push(TimedEvent::new(3, a, 4, EventKind::NoteOff { note_id: 999, pitch: 72 }));
+    let (allocs, _) = run(&mut rt, &after);
+    assert_eq!(allocs, 0, "the panic's note-offs and the full allowance fit the event list");
+    let mut tail = 0.0f32;
+    for _ in 0..80 {
+        tail = run(&mut rt, &[]).1;
+    }
+    assert!(tail < 1e-6, "the key after the panic got its release");
 }
 
 #[test]

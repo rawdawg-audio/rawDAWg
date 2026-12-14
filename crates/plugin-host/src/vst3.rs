@@ -42,8 +42,13 @@ use vst3::{Class, ComPtr, ComWrapper, Interface};
 pub const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS;
 /// Notes passed to a plugin and not yet ended that the adapter keeps (channel, pitch, note id):
 /// VST3 has no all-notes-off, so a global panic ends each with its own note-off (review
-/// 6322210675). The event list keeps this much room past [`MAX_EVENTS`] for them.
+/// 6322210675).
 const SOUNDING_NOTES: usize = 512;
+/// The adapter's event list: [`MAX_EVENTS`] events passed on, and the note-offs the block's
+/// panics add, counted apart (review 6323958831: a panic never takes the room of a later
+/// release). Those end the notes kept from earlier blocks ([`SOUNDING_NOTES`] at most) and the
+/// note-ons passed on in this one: so the list never grows on the audio thread.
+const EVENT_LIST: usize = 2 * MAX_EVENTS + SOUNDING_NOTES;
 /// Maximum parameter points queued per block.
 const MAX_POINTS: usize = 4096;
 /// Opaque state larger than this is refused (PROJECT_FORMAT.md: 64 MiB per instance).
@@ -1509,7 +1514,7 @@ impl Vst3Processor {
             out_ptrs,
             in_buses,
             out_buses,
-            events_in: ComWrapper::new(HostEvents { events: UnsafeCell::new(Vec::with_capacity(MAX_EVENTS + SOUNDING_NOTES)) }),
+            events_in: ComWrapper::new(HostEvents { events: UnsafeCell::new(Vec::with_capacity(EVENT_LIST)) }),
             events_out: ComWrapper::new(HostEvents { events: UnsafeCell::new(Vec::with_capacity(MAX_EVENTS)) }),
             changes: ComWrapper::new(HostChanges { queues, wrappers, active: UnsafeCell::new(Vec::with_capacity(inst.descriptors.len().max(1))) }),
             sink: ComWrapper::new(SinkChanges),
@@ -1574,6 +1579,8 @@ impl Vst3Processor {
             push_point(self, active, id, 0, f64::from(v));
         }
         self.pending.clear();
+        // the note-offs the block's panics added: counted apart from the allowance
+        let mut expanded = 0usize;
         for e in events {
             let t = (e.frame as usize).min(frames.saturating_sub(1)) as i32;
             let ch = i16::from(e.channel & 0x0F);
@@ -1581,7 +1588,7 @@ impl Vst3Processor {
                 EventKind::NoteOn { note_id, pitch, velocity } if self.layout.event_input => {
                     // an attack goes on only with its release kept for a panic (review
                     // 6323692355): beyond `SOUNDING_NOTES` notes sounding it is refused (counted)
-                    if list.len() >= MAX_EVENTS || self.sounding.len() >= SOUNDING_NOTES {
+                    if list.len() - expanded >= MAX_EVENTS || self.sounding.len() >= SOUNDING_NOTES {
                         if self.sounding.len() >= SOUNDING_NOTES {
                             self.problems.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -1599,7 +1606,7 @@ impl Vst3Processor {
                     self.sounding.push((ch, i16::from(pitch), id));
                 }
                 EventKind::NoteOff { note_id, pitch } if self.layout.event_input => {
-                    if list.len() >= MAX_EVENTS {
+                    if list.len() - expanded >= MAX_EVENTS {
                         continue;
                     }
                     // SAFETY: `Event` is a plain C struct with a union of plain C structs (integers,
@@ -1616,10 +1623,11 @@ impl Vst3Processor {
                     }
                 }
                 // a panic ends every note passed on with its own note-off (VST3 has no
-                // all-notes-off; a live key held has no note-off coming). Within the room kept
-                // past `MAX_EVENTS`: nothing else goes on at or past it, and only notes passed on
-                // since the last panic are left to end
+                // all-notes-off; a live key held has no note-off coming). Counted apart from the
+                // allowance, within `EVENT_LIST`: only the notes kept from before and those passed
+                // on since the last panic are left to end
                 EventKind::AllNotesOff { source: None } | EventKind::Reset if self.layout.event_input => {
+                    expanded += self.sounding.len();
                     for &(channel, pitch, id) in &self.sounding {
                         // SAFETY: as above, a plain C struct; every field the type uses is written.
                         let mut ev: Event = unsafe { std::mem::zeroed() };
@@ -1631,7 +1639,7 @@ impl Vst3Processor {
                     self.sounding.clear();
                 }
                 EventKind::NotePressure { note_id, value } | EventKind::NoteExpression { note_id, expression: NoteExpression::Pressure, value } if self.layout.event_input => {
-                    if list.len() >= MAX_EVENTS {
+                    if list.len() - expanded >= MAX_EVENTS {
                         continue;
                     }
                     // a note without an id is addressed by its pitch
@@ -1647,7 +1655,7 @@ impl Vst3Processor {
                 }
                 // VST3 addresses note expressions by note id only
                 EventKind::NoteExpression { note_id, expression, value } if self.layout.event_input && note_id & PITCH_NOTE_ID == 0 => {
-                    if list.len() >= MAX_EVENTS {
+                    if list.len() - expanded >= MAX_EVENTS {
                         continue;
                     }
                     let Some((type_id, normalized)) = note_expression_to_vst3(expression, value) else { continue };
