@@ -198,6 +198,17 @@ fn all_notes_off_scenario() -> (Timeline, Timeline) {
     (input, Vec::new())
 }
 
+/// The arpeggiator off, a device holding three keys on MIDI channel 1 is cancelled (its
+/// all-notes-off alone, no note-offs: a device unplugged mid-chord); a hosted plugin takes no
+/// one source's all-notes-off, so the note stage's own releases must end the keys (N2).
+fn cancel_scenario() -> (Timeline, Timeline) {
+    let a = EventSource::MidiDevice(0);
+    let mut input: Vec<(usize, TimedEvent)> =
+        [60u8, 64, 67].iter().enumerate().map(|(i, &p)| (0, TimedEvent::new(0, a, 1, EventKind::NoteOn { note_id: i as u32 + 1, pitch: p, velocity: 0.6 }))).collect();
+    input.push((20, TimedEvent::new(0, a, 0, EventKind::AllNotesOff { source: Some(a) })));
+    (input, Vec::new())
+}
+
 fn scenario() -> (Timeline, Timeline) {
     let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
     let at = |block: usize, frame: u32, source: EventSource, channel: u8, kind: EventKind| (block, TimedEvent::new(frame, source, channel, kind));
@@ -316,6 +327,12 @@ fn check(format: &str, hosted: &mut dyn Processor) {
     let n = got.len() / 2;
     assert!(got[10 * BLOCK..20 * BLOCK].iter().any(|s| s.abs() > 0.01), "{format}: the live key sounds");
     assert!(got[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "{format}: the panic ended the live key on channel 1");
+    // a device cancelled while its keys are held: each ends with the note stage's own release
+    hosted.reset();
+    let (got, _, _) = render_scenario(hosted, false, false, cancel_scenario());
+    let n = got.len() / 2;
+    assert!(got[5 * BLOCK..20 * BLOCK].iter().any(|s| s.abs() > 0.01), "{format}: the keys sound");
+    assert!(got[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "{format}: the cancelled device's keys ended");
     // a 129th key passed on untracked while off sounds on after the switch to On, until its own
     // key-up, which reaches the plugin
     hosted.reset();
@@ -563,12 +580,136 @@ fn vst3_an_attack_beyond_what_a_panic_can_end_is_refused() {
 
 #[test]
 fn a_hosted_plugin_takes_everything_an_arpeggiator_can_deliver_in_a_block() {
-    // review 6315721402 (2): the stage gives an instrument at most the channel's event stage
-    // and the releases it can owe; the adapters' event lists hold that many, and a panic's 16
-    // pedal lifts (review 6318754212), and rawDAWg's own plugins take what they send (the
-    // saturated block above shows it through the hosted synth)
-    let bound = Arp::delivery_bound(rawdawg_types::limits::EngineLimits::DEFAULT.max_scheduled_events_per_block as usize) + 16;
+    // the note stage gives an instrument at most its delivery bound (ADR 0018, "The channel note
+    // stage"); the adapters' event lists hold that many (and keep apart the room a panic's
+    // expansion takes), and rawDAWg's own plugins take what they send
+    let bound = Arp::delivery_bound(rawdawg_types::limits::EngineLimits::DEFAULT.max_scheduled_events_per_block as usize, 8192, 44_100.0);
     assert!(rawdawg_types::limits::MAX_BLOCK_EVENTS >= bound, "rawDAWg's plugins take {} of {bound}", rawdawg_types::limits::MAX_BLOCK_EVENTS);
     assert!(rawdawg_plugin_host::clap::MAX_EVENTS >= bound, "CLAP takes {} of {bound}", rawdawg_plugin_host::clap::MAX_EVENTS);
     assert!(rawdawg_plugin_host::vst3::MAX_EVENTS >= bound, "VST3 takes {} of {bound}", rawdawg_plugin_host::vst3::MAX_EVENTS);
+}
+
+/// A random performance for the channel note stage (owner decision 2026-12-14): keys from three
+/// devices on four MIDI channels over a narrow range of pitches (repeated across devices and
+/// channels), bursts of hundreds of keys at once past the stage's ledger, the sustain pedal,
+/// CC 120/123, cancellations, a panic now and then, and switches of the arpeggiator; then every
+/// key comes up and the pedals lift.
+fn random_performance(seed: u64) -> (Timeline, Timeline) {
+    let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut below = move |n: u64| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng % n
+    };
+    let sources = [EventSource::MidiDevice(0), EventSource::MidiDevice(1), EventSource::MidiDevice(2)];
+    let mut held: std::collections::BTreeMap<(EventSource, u8, u8), u32> = std::collections::BTreeMap::new();
+    let (mut input, mut params) = (Vec::new(), Vec::new());
+    let mut next_id = 1u32;
+    // (a hundred blocks left for the last arpeggio notes and their release tails)
+    let last = BLOCKS - 100;
+    for block in 0..last {
+        for _ in 0..below(3) {
+            let frame = below(BLOCK as u64) as u32;
+            let src = sources[below(3) as usize];
+            let ch = below(4) as u8;
+            match below(100) {
+                0 => {
+                    for _ in 0..300 + below(300) {
+                        let (s, c, p) = (sources[below(3) as usize], below(16) as u8, 30 + below(70) as u8);
+                        if let std::collections::btree_map::Entry::Vacant(v) = held.entry((s, c, p)) {
+                            v.insert(next_id);
+                            input.push((block, TimedEvent::new(frame, s, c, EventKind::NoteOn { note_id: next_id, pitch: p, velocity: 0.05 })));
+                            next_id += 1;
+                        }
+                    }
+                }
+                1..=45 => {
+                    let p = 55 + below(8) as u8;
+                    if let std::collections::btree_map::Entry::Vacant(v) = held.entry((src, ch, p)) {
+                        v.insert(next_id);
+                        input.push((block, TimedEvent::new(frame, src, ch, EventKind::NoteOn { note_id: next_id, pitch: p, velocity: 0.3 })));
+                        next_id += 1;
+                    }
+                }
+                46..=80 => {
+                    let mine: Vec<_> = held.keys().filter(|k| k.0 == src).copied().collect();
+                    if !mine.is_empty() {
+                        let k = mine[below(mine.len() as u64) as usize];
+                        let id = held.remove(&k).unwrap();
+                        input.push((block, TimedEvent::new(frame, k.0, k.1, EventKind::NoteOff { note_id: id, pitch: k.2 })));
+                    }
+                }
+                81..=86 => input.push((block, TimedEvent::new(frame, src, ch, EventKind::Control { cc: 64, value: below(2) as f32 }))),
+                87 => {
+                    input.push((block, TimedEvent::new(frame, src, ch, EventKind::Control { cc: 123, value: 0.0 })));
+                    held.retain(|k, _| !(k.0 == src && k.1 == ch));
+                }
+                88 => {
+                    input.push((block, TimedEvent::new(frame, src, 0, EventKind::AllNotesOff { source: Some(src) })));
+                    held.retain(|k, _| k.0 != src);
+                }
+                89 if below(3) == 0 => {
+                    input.push((block, TimedEvent::new(frame, EventSource::Transport, 0, EventKind::AllNotesOff { source: None })));
+                    held.clear();
+                }
+                90..=95 => params.push((block, TimedEvent::new(frame, EventSource::Transport, 0, EventKind::Param { id: ParamId(P_ON), value: below(2) as f32 }))),
+                _ => {}
+            }
+        }
+    }
+    for ((src, ch, pitch), id) in held {
+        input.push((last, TimedEvent::new(0, src, ch, EventKind::NoteOff { note_id: id, pitch })));
+    }
+    for src in sources {
+        for ch in 0..16 {
+            input.push((last + 1, TimedEvent::new(0, src, ch, EventKind::Control { cc: 64, value: 0.0 })));
+        }
+    }
+    (input, params)
+}
+
+#[test]
+fn random_performances_through_hosted_instruments_leave_nothing_sounding() {
+    // the channel note stage before rawDAWg's exported synth, hosted as CLAP (with CLAP note
+    // events, and with the adapter sending MIDI only, so notes are addressed by key) and as VST3,
+    // and the native synth: whatever the performance, nothing sounds once every key is up (the
+    // adapters render cancellations and pedals as their formats allow, so the sound itself may
+    // differ from the native synth's; the scripted cases above compare it)
+    let module = built_module("rawdawg-plugin-clap", "rawdawg_clap");
+    // SAFETY: our own freshly built module.
+    let library = unsafe { rawdawg_plugin_host::describe::describe_clap_library(&module) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.plugin_id == "rawdawg.synth").expect("synth").clone();
+    let mut cache = ModuleCache::default();
+    let bundle = vst3_bundle();
+    // SAFETY: our own freshly built module.
+    let vlibrary = unsafe { describe_vst3_module(&bundle) }.expect("describe");
+    let vdesc = vlibrary.plugins.iter().find(|p| p.name == "rawDAWg Synth").expect("synth").clone();
+    let mut vcache = Vst3ModuleCache::default();
+    for seed in 1..=6u64 {
+        let silent = |got: &[f32]| {
+            let n = got.len() / 2;
+            got[n - 4096..n].iter().all(|s| s.abs() < 1e-6)
+        };
+        let (reference, _, _) = render_scenario(native().as_mut(), false, false, random_performance(seed));
+        assert!(silent(&reference), "seed {seed}: the native synth falls silent");
+        for midi_only in [false, true] {
+            // SAFETY: the module passed the description above.
+            let loaded = unsafe { cache.load(&library.path) }.expect("load");
+            let mut synth = ClapInstance::new(loaded, &desc).expect("instantiate");
+            if midi_only {
+                assert!(synth.use_midi_dialect(), "the exported synth takes MIDI too");
+            }
+            let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+            let (got, _, _) = render_scenario(&mut rt, false, false, random_performance(seed));
+            assert!(got.iter().any(|s| s.abs() > 0.01), "seed {seed}: it plays");
+            assert!(silent(&got), "seed {seed}, CLAP{}: nothing left sounding", if midi_only { " (MIDI only)" } else { "" });
+        }
+        // SAFETY: the module was described above.
+        let loaded = unsafe { vcache.load(&vlibrary.path) }.expect("load");
+        let mut synth = Vst3Instance::new(loaded, &vdesc).expect("instantiate");
+        let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+        let (got, _, _) = render_scenario(&mut rt, false, false, random_performance(seed));
+        assert!(silent(&got), "seed {seed}, VST3: nothing left sounding");
+    }
 }

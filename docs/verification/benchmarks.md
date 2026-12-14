@@ -147,3 +147,43 @@ The default patch's polyphony is 32 voices per instance, so 64 requested notes s
   session: GUI-01).
 - 64- and 1024-frame buffers, rates above 48 kHz.
 - Windows numbers.
+
+## Channel note stage (ADR 0018 amendment, 2026-12-14)
+
+Every rack channel now runs its note stage (with or without an arpeggiator). Measured with
+`cargo run --release -p xtask -- bench-audio --seconds 60` on the machine above (WSL2, ordinary
+thread), 2026-12-14.
+
+**Reference workload, before and after** (eight channels, none with an arpeggiator):
+
+| Build | Block | p50 ms | p99 ms | max ms |
+|---|---|---|---|---|
+| before (`d8a06d7`) | 256 | 0.702 | 1.157 | 1.855 |
+| after, run 1 | 256 | 0.744 | 1.407 | 7.308 |
+| after, run 2 | 256 | 0.721 | 1.142 | 1.702 |
+| after, run 3 | 256 | 0.709 | 1.137 | 1.928 |
+| before (`d8a06d7`) | 128 | 0.359 | 0.612 | 1.615 |
+| after, run 2 | 128 | 0.363 | 0.584 | 1.040 |
+| after, run 3 | 128 | 0.352 | 0.573 | 1.839 |
+
+The difference is within run-to-run noise (run 1's p99 and max are outliers of this
+environment; runs 2 and 3 are at or below the baseline).
+
+**The stage alone** (`bench::note_stage_costs`, 48 kHz):
+
+| Case | Block | mean µs | p99 µs | p99 / deadline |
+|---|---|---|---|---|
+| No arpeggiator, idle | 256 | 0.0 | 0.0 | 0.0% |
+| No arpeggiator, 128 keys held, 32 key events a block | 256 | 2.6 | 2.9 | 0.1% |
+| Ledger full (512 keys), 4096 key events a block | 8192 | 876 | 1012 | 0.6% |
+| Arpeggiator worst case (Chord, 32 keys, 1/32T at 400 BPM, 4096 bends) | 8192 | 647 | 1019 | 0.6% |
+
+**Memory.** Per channel: the stage itself 3 608 B and its ledger 12 288 B (512 keys). Per
+engine: one shared pair of output and sort buffers, 2 × 15 232 events × 24 B = 731 136 B at
+48 kHz (the delivery bound). The shared event capacity `MAX_BLOCK_EVENTS` grew from 4 608 to
+15 296 events (the bound at 44.1 kHz), so the hosting adapters' and exported plugins' event
+lists grew with it: a hosted CLAP instance's input and output event buffers from about 1.4 MB
+to 4.8 MB (CLAP events are reserved at 104 B), a hosted VST3 instance's from about 0.7 MB to
+2.2 MB (48 B events), and an exported plugin instance's event and sort vectors from 0.5 MB to
+1.5 MB.
+

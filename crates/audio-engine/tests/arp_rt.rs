@@ -39,8 +39,8 @@ fn the_worst_case_block_allocates_nothing_and_fits_its_output() {
     assert!(events > 50 * (3000 + 3 * MAX_KEYS * 2), "{events}");
     assert_eq!(arp.overflows(), 0, "room for every step beside that input");
     assert_eq!(arp.dropped_steps(), 0);
-    // a full stage of input: the bends pass, new notes wait for room (counted), every note
-    // already sounding still ends, and nothing goes past what an instrument takes
+    // a full stage of input: the bends pass and every step still plays (the delivery bound has
+    // room for both: invariant N5, nothing refused for room), within the bound
     let full = bends(DEFAULT_INPUT_CAPACITY as u32);
     let mut counts: Vec<(usize, usize, usize)> = Vec::with_capacity(20);
     let ((), allocations) = measure_rt(|| {
@@ -52,8 +52,7 @@ fn the_worst_case_block_allocates_nothing_and_fits_its_output() {
         }
     });
     assert_eq!(allocations, 0);
-    assert!(counts.iter().all(|(n, _, _)| *n <= Arp::delivery_bound(DEFAULT_INPUT_CAPACITY)), "{counts:?}");
-    assert!(counts[0].2 > 0, "the notes sounding when the flood came end: {counts:?}");
-    assert!(counts.iter().all(|(_, ons, _)| *ons == 0), "no room for new notes: {counts:?}");
-    assert!(arp.overflows() > 0, "refused notes are counted");
+    assert!(counts.iter().all(|(n, _, _)| *n <= Arp::delivery_bound(DEFAULT_INPUT_CAPACITY, FRAMES as usize, rate.as_f64())), "{counts:?}");
+    assert!(counts.iter().all(|(_, ons, offs)| *ons >= 3 * MAX_KEYS && *offs >= 3 * MAX_KEYS), "every step plays beside a full input: {counts:?}");
+    assert_eq!(arp.overflows(), 0, "nothing refused for room");
 }

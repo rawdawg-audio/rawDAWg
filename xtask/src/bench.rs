@@ -394,6 +394,74 @@ pub fn effect_costs(seconds: f64) -> anyhow::Result<Vec<UnitCost>> {
     Ok(out)
 }
 
+/// The channel note stage alone (CORE-09, ADR 0018 "The channel note stage"): every channel
+/// runs one, with or without an arpeggiator. Per block, at 48 kHz: a channel with nothing to do;
+/// one holding 128 keys with key churn; the ledger full (512 keys) with a full block of key events
+/// (the longest ledger scans); and the arpeggiator's worst case (Chord, 32 keys, 1/32T at 400 BPM)
+/// beside a full block of input, in the largest block.
+pub fn note_stage_costs(seconds: f64) -> anyhow::Result<Vec<UnitCost>> {
+    use rawdawg_audio_engine::arp::{Arp, ArpSettings, DEFAULT_INPUT_CAPACITY, LEDGER_KEYS, Mode, Rate, StepClock};
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    let rate = rawdawg_types::units::SampleRate(SR);
+    let tempo = rawdawg_transport::TempoMap::constant(rawdawg_types::units::UsPerQuarter(150_000));
+    let key = move |k: u32, on: bool, frame: u32| {
+        let src = EventSource::MidiDevice(0);
+        let (ch, pitch) = ((k / 128) as u8, (k % 128) as u8);
+        if on { TimedEvent::note_on(frame, src, ch, k + 1, pitch, 0.5) } else { TimedEvent::note_off(frame, src, ch, k + 1, pitch) }
+    };
+    type Feed = Box<dyn Fn(usize) -> Vec<TimedEvent>>;
+    let cases: Vec<(&str, usize, ArpSettings, Vec<TimedEvent>, Feed)> = vec![
+        ("no arpeggiator, idle", 256, ArpSettings::default(), Vec::new(), Box::new(|_| Vec::new())),
+        (
+            "no arpeggiator, 128 keys held, 32 key events a block",
+            256,
+            ArpSettings::default(),
+            (0..128).map(|k| key(k, true, 0)).collect(),
+            Box::new(move |b| (0..16u32).flat_map(|i| [key(128 + (b as u32 * 16 + i) % 300, true, i * 8), key(128 + (b as u32 * 16 + i) % 300, false, i * 8 + 4)]).collect()),
+        ),
+        (
+            "ledger full (512 keys), 4096 key events a block",
+            8192,
+            ArpSettings::default(),
+            (0..LEDGER_KEYS as u32).map(|k| key(k, true, 0)).collect(),
+            Box::new(move |_| (0..2048u32).flat_map(|i| [key(600 + i % 64, true, i * 4), key(600 + i % 64, false, i * 4 + 2)]).collect()),
+        ),
+        (
+            "arpeggiator worst case: Chord, 32 keys, 1/32T at 400 BPM, 4096 bends a block",
+            8192,
+            ArpSettings { on: true, mode: Mode::Chord, rate: Rate::ThirtySecondTriplet, octaves: 4, gate: 1.0, latch: false },
+            (0..32u32).map(|k| key(k + 24, true, 0)).collect(),
+            Box::new(|_| (0..4096u32).map(|i| TimedEvent::new(i * 2, EventSource::MidiDevice(1), 0, EventKind::PitchBend { value: 0.1 })).collect()),
+        ),
+    ];
+    let mut out = Vec::new();
+    for (name, block, settings, start, feed) in cases {
+        let mut arp = Arp::new(settings);
+        arp.prepare_for(DEFAULT_INPUT_CAPACITY, 8192, f64::from(SR));
+        let mut position = 0i64;
+        let clock = |position: i64| StepClock::playing(block as u32, position, &tempo, rate);
+        arp.run(&start, &[], &clock(position));
+        position += block as i64;
+        let n = ((seconds * f64::from(SR)) / block as f64).max(20.0) as usize;
+        let mut times = Vec::with_capacity(n);
+        for b in 0..n + 10 {
+            let input = feed(b);
+            let t = Instant::now();
+            let sent = arp.run(&input, &[], &clock(position)).len();
+            let elapsed = t.elapsed().as_secs_f64() * 1e6;
+            std::hint::black_box(sent);
+            position += block as i64;
+            if b >= 10 {
+                times.push(elapsed);
+            }
+        }
+        let d = distribution(&mut times);
+        let deadline_us = block as f64 * 1e6 / f64::from(SR);
+        out.push(UnitCost { name: format!("{name} ({block} frames)"), mean_us: d.mean_ms, p99_us: d.p99_ms, percent_of_deadline_p99: d.p99_ms / deadline_us * 100.0 });
+    }
+    Ok(out)
+}
+
 /// One default synth holding `voices` notes (256-frame blocks).
 pub fn synth_voice_costs(seconds: f64) -> anyhow::Result<Vec<UnitCost>> {
     use rawdawg_types::events::{EventSource, TimedEvent};
@@ -608,6 +676,7 @@ pub fn run(root: &Path, seconds: f64, units_only: bool) -> anyhow::Result<()> {
     let voices = synth_voice_costs(5.0)?;
     let conv = convolution_costs(5.0)?;
     let morph = morph_costs(5.0)?;
+    let stage = note_stage_costs(5.0)?;
     let print_w = |w: &WorkloadResult| {
         println!(
             "reference workload @48 kHz/{} frames: {:.0} s audio in {:.2} s ({:.1}x realtime); block ms p50 {:.3} p95 {:.3} p99 {:.3} max {:.3} (deadline {:.3}; p99 {:.0}%, max {:.0}%); peak voices {}; rms {:.3}; non-finite {}; compile {:.1} ms",
@@ -657,8 +726,23 @@ pub fn run(root: &Path, seconds: f64, units_only: bool) -> anyhow::Result<()> {
     for c in &morph {
         println!("  {:<52} mean {:>7.1} µs  p99 {:>7.1} µs  ({:.1}% of a 256-frame deadline)", c.name, c.mean_us, c.p99_us, c.percent_of_deadline_p99);
     }
-    let report =
-        serde_json::json!({ "machine": machine(), "workload_256": w256, "workload_128": w128, "effects": fx, "synth_voices": voices, "convolution": conv, "morph": morph });
+    println!("channel note stage (every channel; 48 kHz):");
+    for c in &stage {
+        println!("  {:<80} mean {:>7.1} µs  p99 {:>7.1} µs  ({:.1}% of its block's deadline)", c.name, c.mean_us, c.p99_us, c.percent_of_deadline_p99);
+    }
+    let bound = rawdawg_audio_engine::arp::Arp::delivery_bound(rawdawg_audio_engine::arp::DEFAULT_INPUT_CAPACITY, 8192, f64::from(SR));
+    let event = std::mem::size_of::<rawdawg_types::events::TimedEvent>();
+    let memory = serde_json::json!({
+        "stage_struct_bytes": std::mem::size_of::<rawdawg_audio_engine::arp::Arp>(),
+        "stage_ledger_bytes": rawdawg_audio_engine::arp::Arp::ledger_bytes(),
+        "engine_shared_buffers_bytes": 2 * bound * event,
+        "delivery_bound_events_48k_8192": bound,
+    });
+    println!(
+        "  memory: per channel {} B (stage) + {} B (ledger); per engine {} B (shared output and sort buffers, {} events)",
+        memory["stage_struct_bytes"], memory["stage_ledger_bytes"], memory["engine_shared_buffers_bytes"], bound
+    );
+    let report = serde_json::json!({ "machine": machine(), "workload_256": w256, "workload_128": w128, "effects": fx, "synth_voices": voices, "convolution": conv, "morph": morph, "note_stage": stage, "note_stage_memory": memory });
     std::fs::write(out.join("bench-audio.json"), serde_json::to_vec_pretty(&report)?)?;
     println!("report: {}", out.join("bench-audio.json").display());
     Ok(())

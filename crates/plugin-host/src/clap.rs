@@ -350,6 +350,17 @@ impl ClapInstance {
     pub fn layout(&self) -> &PortLayout {
         &self.layout
     }
+
+    /// Send notes as MIDI messages (channel and key) rather than CLAP note events, as to a
+    /// plugin that takes only the MIDI dialect: notes are then addressed by key, not by id.
+    /// Applies to the audio half activated after it; false (nothing changed) when the plugin
+    /// takes no MIDI. Lets the adapter's MIDI path be tested with a plugin that takes both.
+    pub fn use_midi_dialect(&mut self) -> bool {
+        if self.layout.accepts_midi {
+            self.layout.accepts_clap_notes = false;
+        }
+        self.layout.accepts_midi
+    }
     pub fn is_instrument(&self) -> bool {
         self.info.is_instrument
     }

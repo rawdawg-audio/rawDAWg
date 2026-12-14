@@ -133,6 +133,7 @@ fn render_with(
             }
         };
         let block = arp.run(&inp, &par, &clock);
+        assert!(block.len() <= Arp::delivery_bound(DEFAULT_INPUT_CAPACITY, 8192, rate.as_f64()), "a block within the delivery bound: {} events", block.len());
         for w in block.windows(2) {
             assert_ne!(w[0].schedule_cmp(&w[1]), std::cmp::Ordering::Greater, "a block's output is in schedule order");
         }
@@ -525,6 +526,10 @@ type Sounding = BTreeSet<(EventSource, u8, u32)>;
 struct Instrument {
     sounding: Sounding,
     panicked: Option<(i64, Sounding)>,
+    /// Notes a CC 120/123 ended here (as a native instrument does) whose own release, which a
+    /// hosted VST3 plugin acts on, may still come: a note Arpeggiate wrote out, whose release is
+    /// the schedule's (the stage sends a key's own release before the controller).
+    controller_ended: Sounding,
 }
 
 impl Instrument {
@@ -534,10 +539,27 @@ impl Instrument {
             EventKind::NoteOff { note_id, .. } => {
                 let key = (e.source, e.channel, note_id);
                 let after_panic = self.panicked.as_mut().is_some_and(|(t, ended)| *t == at && ended.remove(&key));
-                assert!(self.sounding.remove(&key) || after_panic, "stray note-off {e:?} at {at}");
+                let after_controller = self.controller_ended.remove(&key);
+                assert!(self.sounding.remove(&key) || after_panic || after_controller, "stray note-off {e:?} at {at}");
             }
-            EventKind::Control { cc: 120 | 123, .. } => self.sounding.retain(|(s, c, _)| !(*s == e.source && *c == e.channel)),
-            EventKind::AllNotesOff { source: Some(src) } => self.sounding.retain(|(s, _, _)| *s != src),
+            EventKind::Control { cc: 120 | 123, .. } => {
+                let ended: Vec<(EventSource, u8, u32)> = self.sounding.iter().copied().filter(|(s, c, _)| *s == e.source && *c == e.channel).collect();
+                for k in ended {
+                    self.sounding.remove(&k);
+                    // only a written note's release can come after the controller
+                    if k.2 & rawdawg_types::events::WRITTEN_NOTE_ID != 0 {
+                        self.controller_ended.insert(k);
+                    }
+                }
+            }
+            EventKind::AllNotesOff { source: Some(src) } => {
+                // the stage's own release of each key it gives up follows at the same frame (it
+                // sorts after the all-notes-off; a hosted plugin takes no one source's
+                // all-notes-off, so that release is the one it acts on)
+                let ended: Sounding = self.sounding.iter().copied().filter(|(s, _, _)| *s == src).collect();
+                self.sounding.retain(|(s, _, _)| *s != src);
+                self.panicked = Some((at, ended));
+            }
             EventKind::AllNotesOff { source: None } | EventKind::Reset => self.panicked = Some((at, std::mem::take(&mut self.sounding))),
             _ => {}
         }
@@ -752,19 +774,20 @@ fn keys_beyond_the_bound_are_counted_and_never_stuck() {
     out.iter().for_each(|(t, e)| inst.apply(*t, e));
     assert!(inst.sounding.is_empty());
 
-    // more presses than the stage tracks while off: the extra one is refused (counted), never
-    // sent: the stage sends only an attack it can release (review 6324898078), so nothing it sent
-    // outlives the switch to On and no key-up of a refused key reaches the instrument
+    // more keys than the ledger holds while off: the extra one is refused (counted), never sent:
+    // the stage sends only an attack it can release (N1), so nothing it sent outlives the switch
+    // to On and no key-up of a refused key reaches the instrument (N3)
     let sources = [KB, DEV, EventSource::MidiDevice(2)];
-    let mut input: Vec<Abs> = (0..=MAX_PRESSES).map(|i| key(i as i64, sources[i % 3], (i / 3) as u8)).collect();
-    input.extend((0..=MAX_PRESSES).map(|i| key_up(4000, sources[i % 3], (i / 3) as u8)));
+    let k = |i: usize| (sources[i % 3], (i / 3 / 128) as u8, i as u32 + 1, ((i / 3) % 128) as u8);
+    let mut input: Vec<Abs> = (0..=LEDGER_KEYS).map(|i| (i as i64, TimedEvent::note_on(0, k(i).0, k(i).1, k(i).2, k(i).3, 0.8))).collect();
+    input.extend((0..=LEDGER_KEYS).map(|i| (4000, TimedEvent::note_off(0, k(i).0, k(i).1, k(i).2, k(i).3))));
     let mut a = arp_with(ArpSettings::default(), SR);
     let out = render(&mut a, &bpm120(), playing(), &input, &[param(2000, P_ON, 1.0)], 2 * STEP, 512);
     assert_eq!(a.dropped_keys(), 1);
-    assert_eq!(ons(&out).iter().filter(|(t, _)| *t < 2000).count(), MAX_PRESSES, "the tracked keys pass while off, the extra one does not");
+    assert_eq!(ons(&out).iter().filter(|(t, _)| *t < 2000).count(), LEDGER_KEYS, "the keys in the ledger pass while off, the extra one does not");
     assert!(!out.iter().any(|(_, e)| matches!(e.kind, EventKind::AllNotesOff { .. })), "no all-notes-off");
-    let extra = (sources[MAX_PRESSES % 3], MAX_PRESSES as u32 / 3 + 1);
-    assert!(!out.iter().any(|(_, e)| e.source == extra.0 && matches!(e.kind, EventKind::NoteOff { note_id, .. } if note_id == extra.1)), "the refused key's key-up is not sent");
+    let extra = k(LEDGER_KEYS);
+    assert!(!out.iter().any(|(_, e)| e.source == extra.0 && matches!(e.kind, EventKind::NoteOff { note_id, .. } if note_id == extra.2)), "the refused key's key-up is not sent");
     let mut inst = Instrument::default();
     out.iter().for_each(|(t, e)| inst.apply(*t, e));
     assert!(inst.sounding.is_empty(), "nothing left sounding: {:?}", inst.sounding);
@@ -772,7 +795,7 @@ fn keys_beyond_the_bound_are_counted_and_never_stuck() {
 
 #[test]
 fn a_direct_note_and_an_arpeggio_note_never_share_a_key_and_an_id() {
-    // review 6324898078 (1): device A fills the 128 presses while off; device B's first C4 (id 1)
+    // review 6324898078 (1): device A fills the ledger while off; device B's first C4 (id 1)
     // comes then (refused: the stage could not release it). A's keys come up, B plays C4 again
     // (id 2, tracked and sent), and the arpeggiator is switched on: the switch ends id 2, and the
     // arpeggio's first C4 (B's source, the stage's id 1) is the only note of that key and id
@@ -780,9 +803,11 @@ fn a_direct_note_and_an_arpeggio_note_never_share_a_key_and_an_id() {
     let (a, b) = (EventSource::MidiDevice(3), EventSource::MidiDevice(4));
     let on = |at: i64, src: EventSource, id: u32, pitch: u8| (at, TimedEvent::note_on(0, src, 0, id, pitch, 0.8));
     let off = |at: i64, src: EventSource, id: u32, pitch: u8| (at, TimedEvent::note_off(0, src, 0, id, pitch));
-    let mut input: Vec<Abs> = (0..MAX_PRESSES as u32).map(|k| on(0, a, k + 1, k as u8)).collect();
+    let on_ch = |at: i64, src: EventSource, id: u32, pitch: u8, ch: u8| (at, TimedEvent::note_on(0, src, ch, id, pitch, 0.8));
+    let off_ch = |at: i64, src: EventSource, id: u32, pitch: u8, ch: u8| (at, TimedEvent::note_off(0, src, ch, id, pitch));
+    let mut input: Vec<Abs> = (0..LEDGER_KEYS as u32).map(|k| on_ch(0, a, k + 1, (k % 128) as u8, (k / 128) as u8 + 1)).collect();
     input.push(on(10, b, 1, 60));
-    input.extend((0..MAX_PRESSES as u32).map(|k| off(100, a, k + 1, k as u8)));
+    input.extend((0..LEDGER_KEYS as u32).map(|k| off_ch(100, a, k + 1, (k % 128) as u8, (k / 128) as u8 + 1)));
     input.push(on(200, b, 2, 60));
     input.push(off(20_000, b, 2, 60));
     input.push(off(30_000, b, 1, 60));
@@ -819,19 +844,18 @@ fn all_notes_off_ends_a_direct_note_with_its_own_release_once() {
 }
 
 #[test]
-fn a_refused_key_keeps_the_stage_in_charge_until_it_comes_up() {
-    // review 6325258161 (3): off, 128 keys fill the presses and one more is refused; the 128 come
-    // up: the refused key still holds the stage (a removed arpeggiator plays on until it is idle,
-    // `ArpNode::plays`), so its key-up never reaches the instrument; once it is up, the stage is idle
-    let mut input: Vec<Abs> = (0..MAX_PRESSES as u32).map(|k| (0, TimedEvent::note_on(0, KB, 0, k + 1, k as u8, 0.5))).collect();
-    input.push((10, TimedEvent::note_on(0, KB, 1, 500, 60, 0.8)));
-    input.extend((0..MAX_PRESSES as u32).map(|k| (100, TimedEvent::note_off(0, KB, 0, k + 1, k as u8))));
+fn a_refused_keys_release_never_reaches_the_instrument_however_late() {
+    // reviews 6325258161 (3), 6325509934 (3): off, the ledger full and one more key refused; the
+    // others come up, and the refused key's key-up comes in a later block, with nothing held:
+    // it is dropped (no table remembers it: the stage drops every key-up of no key)
+    let mut input: Vec<Abs> = (0..LEDGER_KEYS as u32).map(|k| (0, TimedEvent::note_on(0, KB, (k / 128) as u8 + 2, k + 1, (k % 128) as u8, 0.5))).collect();
+    input.push((10, TimedEvent::note_on(0, KB, 1, 5000, 60, 0.8)));
+    input.extend((0..LEDGER_KEYS as u32).map(|k| (100, TimedEvent::note_off(0, KB, (k / 128) as u8 + 2, k + 1, (k % 128) as u8))));
     let mut a = arp_with(ArpSettings::default(), SR);
     render(&mut a, &bpm120(), playing(), &input, &[], 1000, 512);
-    assert!(!a.is_idle(), "the refused key still holds the stage");
-    let out = render(&mut a, &bpm120(), playing(), &[(0, TimedEvent::note_off(0, KB, 1, 500, 60))], &[], 1000, 512);
+    assert_eq!(a.keys_held(), 0, "the refused key is not in the ledger");
+    let out = render(&mut a, &bpm120(), playing(), &[(0, TimedEvent::note_off(0, KB, 1, 5000, 60))], &[], 1000, 512);
     assert!(out.iter().all(|(_, e)| !matches!(e.kind, EventKind::NoteOff { .. })), "its key-up is not sent");
-    assert!(a.is_idle(), "up: the stage is idle");
 }
 
 #[test]
@@ -843,7 +867,7 @@ fn a_key_up_reaches_the_instrument_only_for_an_attack_it_got() {
     let src = EventSource::MidiDevice(5);
     let on = |at: i64, ch: u8, id: u32, pitch: u8| (at, TimedEvent::note_on(0, src, ch, id, pitch, 0.8));
     let off = |at: i64, ch: u8, id: u32, pitch: u8| (at, TimedEvent::note_off(0, src, ch, id, pitch));
-    let n = MAX_PRESSES as u32;
+    let n = LEDGER_KEYS as u32;
     let mut input: Vec<Abs> = (0..=n).map(|k| on(0, (k / 128) as u8, k + 1, (k % 128) as u8)).collect();
     input.extend((0..=n).map(|k| off(100, (k / 128) as u8, k + 1, (k % 128) as u8)));
     // on from 1000; 128 + 65 presses over two MIDI channels
@@ -1048,7 +1072,7 @@ fn switching_on_and_off_hundreds_of_times_a_block_fits_and_ends_every_note() {
         let params: Vec<Abs> = (0..900).map(|k| param(if spread { 100 + k } else { 100 }, P_ON, if k % 2 == 0 { 1.0 } else { 0.0 })).collect();
         let mut a = arp_with(ArpSettings::default(), SR);
         let out = render(&mut a, &bpm120(), playing(), &input, &params, 2048, 2048);
-        assert!(out.len() <= Arp::delivery_bound(DEFAULT_INPUT_CAPACITY), "spread {spread}: {} events", out.len());
+        assert!(out.len() <= Arp::delivery_bound(DEFAULT_INPUT_CAPACITY, 8192, SR.as_f64()), "spread {spread}: {} events", out.len());
         // in one frame only the result counts: nothing refused; at frames of their own the pedal
         // presses and new notes past the room are refused (counted), never a release
         if spread {
@@ -1107,7 +1131,7 @@ fn keys_passed_on_and_switched_over_again_and_again_never_exceed_what_an_instrum
     }
     let mut a = arp_with(ArpSettings::default(), SR);
     let out = render(&mut a, &bpm120(), playing(), &input, &params, 2048, 2048);
-    assert!(out.len() <= Arp::delivery_bound(DEFAULT_INPUT_CAPACITY), "{} events", out.len());
+    assert!(out.len() <= Arp::delivery_bound(DEFAULT_INPUT_CAPACITY, 8192, SR.as_f64()), "{} events", out.len());
     assert!(a.overflows() > 0, "a switch that did not fit waited, counted");
     let mut model = Instrument::default();
     for (t, e) in &out {
@@ -1135,5 +1159,187 @@ fn the_pedal_handed_back_at_off_in_a_full_block_is_down_before_the_next_key_come
     let block = a.run(&full, &off, &StepClock::playing(256, 256, &tempo, SR)).to_vec();
     let pressed = block.iter().any(|e| e.channel == 0 && matches!(e.kind, EventKind::Control { cc: 64, value } if value >= 0.5));
     assert!(pressed, "the pedal goes back down in the block of the Off, room or not");
-    assert!(block.len() <= Arp::delivery_bound(DEFAULT_INPUT_CAPACITY));
+    assert!(block.len() <= Arp::delivery_bound(DEFAULT_INPUT_CAPACITY, 8192, SR.as_f64()));
+}
+
+#[test]
+fn the_delivery_bound_is_what_hosts_and_plugins_take() {
+    // the plan's output budget, for the default event stage and the largest block: at the lowest
+    // supported sample rate (the most grid steps a block) it is the shared constant the hosting
+    // adapters and the exported plugins take, and no supported rate needs more
+    let at = |rate: u32| Arp::delivery_bound(DEFAULT_INPUT_CAPACITY, 8192, f64::from(rate));
+    assert_eq!(at(44_100), rawdawg_types::limits::MAX_BLOCK_EVENTS);
+    for rate in rawdawg_types::units::SampleRate::SUPPORTED {
+        assert!(at(rate) <= rawdawg_types::limits::MAX_BLOCK_EVENTS, "{rate} Hz");
+    }
+}
+
+// ---- the channel note stage: properties (owner decision 2026-12-14, N1–N6) ----
+
+/// A well-formed random performance for the release ledger: keys from five sources on four
+/// MIDI channels over a narrow range of pitches (so pitches repeat across sources and channels),
+/// now and then a burst of hundreds of keys at once (past the ledger's 512), notes Arpeggiate
+/// wrote out, the sustain pedal, CC 120/121/123, pitch bend, cancellations, panics, and
+/// switches of the arpeggiator (at least `switch_gap` frames apart) and its other settings; then
+/// every key comes up, the pedals lift and Latch goes off.
+fn ledger_performance(seed: u64, total: i64, switch_gap: i64) -> (Vec<Abs>, Vec<Abs>) {
+    let mut f = Fuzz { rng: seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1 };
+    let sources = [KB, DEV, EventSource::MidiDevice(2), EventSource::Transport, EventSource::Mouse];
+    let mut held: BTreeMap<(EventSource, u8, u8), u32> = BTreeMap::new();
+    // written notes sounding: MIDI channel, pitch, id, when the schedule releases them (at a panic
+    // or the transport's cancellation at the latest, as the engine does)
+    let mut written: Vec<(u8, u8, u32, i64)> = Vec::new();
+    let mut next_id = 1u32;
+    let (mut input, mut params) = (Vec::new(), Vec::new());
+    let mut t = 0i64;
+    let mut last_switch = i64::MIN / 2;
+    let end = total - 4 * 48_000;
+    let press = |input: &mut Vec<Abs>, held: &mut BTreeMap<(EventSource, u8, u8), u32>, next_id: &mut u32, t: i64, src: EventSource, ch: u8, pitch: u8| {
+        if let std::collections::btree_map::Entry::Vacant(v) = held.entry((src, ch, pitch)) {
+            v.insert(*next_id);
+            input.push((t, TimedEvent::new(0, src, ch, EventKind::NoteOn { note_id: *next_id, pitch, velocity: 0.5 })));
+            *next_id += 1;
+        }
+    };
+    loop {
+        t += f.below(3000) as i64;
+        if t >= end {
+            break;
+        }
+        let src = sources[f.below(5) as usize];
+        let ch = f.below(4) as u8;
+        let at = |kind: EventKind| (t, TimedEvent::new(0, src, ch, kind));
+        match f.below(200) {
+            // a burst: hundreds of keys at once, past the ledger now and then
+            0..=2 => {
+                for _ in 0..200 + f.below(500) {
+                    let (s, c, p) = (sources[f.below(5) as usize], f.below(16) as u8, 20 + f.below(100) as u8);
+                    press(&mut input, &mut held, &mut next_id, t, s, c, p);
+                }
+            }
+            3..=79 => {
+                let pitch = 48 + f.below(12) as u8;
+                press(&mut input, &mut held, &mut next_id, t, src, ch, pitch);
+            }
+            80..=139 => {
+                let mine: Vec<(EventSource, u8, u8)> = held.keys().filter(|k| k.0 == src).copied().collect();
+                if !mine.is_empty() {
+                    let k = mine[f.below(mine.len() as u64) as usize];
+                    let id = held.remove(&k).unwrap();
+                    input.push((t, TimedEvent::new(0, k.0, k.1, EventKind::NoteOff { note_id: id, pitch: k.2 })));
+                }
+            }
+            140..=147 => input.push(at(EventKind::Control { cc: 64, value: if f.below(2) == 0 { 1.0 } else { 0.0 } })),
+            148..=149 => {
+                input.push(at(EventKind::Control { cc: [120, 123][f.below(2) as usize], value: 0.0 }));
+                held.retain(|k, _| !(k.0 == src && k.1 == ch));
+            }
+            150 => input.push(at(EventKind::Control { cc: 121, value: 0.0 })),
+            151 => input.push(at(EventKind::PitchBend { value: 0.25 })),
+            152 => {
+                input.push(at(EventKind::AllNotesOff { source: Some(src) }));
+                held.retain(|k, _| k.0 != src);
+                if src == EventSource::Transport {
+                    written.iter_mut().for_each(|w| w.3 = w.3.min(t));
+                }
+            }
+            153 if f.below(4) == 0 => {
+                input.push(at(EventKind::AllNotesOff { source: None }));
+                held.clear();
+                written.iter_mut().for_each(|w| w.3 = w.3.min(t));
+            }
+            // a note Arpeggiate wrote out: the schedule sends its release, also at a panic
+            154..=159 => {
+                let id = rawdawg_types::events::WRITTEN_NOTE_ID | next_id;
+                next_id += 1;
+                let pitch = 48 + f.below(12) as u8;
+                input.push((t, TimedEvent::new(0, EventSource::Transport, ch, EventKind::NoteOn { note_id: id, pitch, velocity: 0.5 })));
+                written.push((ch, pitch, id, (t + 1 + f.below(20_000) as i64).min(end)));
+            }
+            160..=169 if t - last_switch >= switch_gap => {
+                last_switch = t;
+                params.push(param(t, P_ON, f.below(2) as f32));
+            }
+            _ => {
+                let id = [P_MODE, P_RATE, P_OCTAVES, P_GATE, P_LATCH][f.below(5) as usize];
+                params.push(param(t, id, f.below(1001) as f32 / 1000.0));
+            }
+        }
+    }
+    for ((src, ch, pitch), id) in held {
+        input.push((end, TimedEvent::new(0, src, ch, EventKind::NoteOff { note_id: id, pitch })));
+    }
+    for src in sources {
+        for ch in 0..16 {
+            input.push((end + 1, TimedEvent::new(0, src, ch, EventKind::Control { cc: 64, value: 0.0 })));
+        }
+    }
+    params.push(param(end + 2, P_LATCH, 0.0));
+    for (ch, pitch, id, off) in written {
+        input.push((off, TimedEvent::new(0, EventSource::Transport, ch, EventKind::NoteOff { note_id: id, pitch })));
+    }
+    (input, params)
+}
+
+#[test]
+fn the_ledger_keeps_every_release_under_any_performance_partition_and_migration() {
+    // N1–N4, N6: whatever the performance (overflowing bursts, repeated pitches, controllers,
+    // sustain, cancellations, panics, switches), however the blocks are cut, and with plan swaps
+    // that create, edit and remove the arpeggiator: no note-off the instrument did not get an
+    // attack for, no id reused while sounding, every block within the delivery bound
+    // (`render_with`), and nothing left sounding once every key is up
+    let tempo = tempo_map(&[(0, 500_000), (9600, 300_000)]);
+    let total = 20 * 48_000;
+    let mut refused = 0;
+    for seed in 1..=40u64 {
+        let (input, params) = ledger_performance(seed, total, 1);
+        let transport = match seed % 3 {
+            0 => Transport::Stopped { position: 0 },
+            1 => Transport::Playing { start: 0, looped: None },
+            _ => Transport::Playing { start: 1000, looped: Some((0, 96_000 + 777)) },
+        };
+        let mut f = Fuzz { rng: seed | 1 };
+        let mut sizes = move || 1 + f.below(8192) as u32;
+        let mut g = Fuzz { rng: (seed << 8) | 1 };
+        // plan swaps now and then: the arpeggiator created (on), edited, or removed (default: off)
+        let mut swap = move |_at: i64, a: &Arp| {
+            (g.below(15) == 0).then(|| match g.below(3) {
+                0 => ArpSettings { on: true, mode: Mode::ALL[g.below(7) as usize], ..a.settings() },
+                1 => ArpSettings { rate: Rate::ALL[g.below(14) as usize], ..a.settings() },
+                _ => ArpSettings::default(),
+            })
+        };
+        let mut a = arp_with(ArpSettings { on: seed % 2 == 0, ..ArpSettings::default() }, SR);
+        let out = render_with(&mut a, &tempo, SR, transport, &input, &params, total, &mut sizes, &mut swap);
+        let mut inst = Instrument::default();
+        for (at, e) in &out {
+            inst.apply(*at, e);
+        }
+        assert!(inst.sounding.is_empty(), "seed {seed}: notes left sounding {:?}", inst.sounding);
+        refused += a.dropped_keys();
+    }
+    assert!(refused > 0, "the bursts overflowed the ledger");
+}
+
+#[test]
+fn the_stage_sends_the_same_for_any_block_partition() {
+    // N5: within the envelope (switches at least 700 frames apart: at most 12 in a block of 8192),
+    // two random cuttings of the same performance give the same events at the same frames
+    let tempo = tempo_map(&[(0, 500_000), (9600, 300_000)]);
+    let total = 12 * 48_000;
+    for seed in 1..=30u64 {
+        let (input, params) = ledger_performance(seed + 1000, total, 700);
+        let transport = if seed % 2 == 0 { Transport::Playing { start: 0, looped: Some((0, 96_000 + 777)) } } else { Transport::Stopped { position: 0 } };
+        let cut = |limit: u64, salt: u64| {
+            let mut f = Fuzz { rng: (seed * 7919 + salt) | 1 };
+            let mut sizes = move || 1 + f.below(limit) as u32;
+            let mut a = arp_with(ArpSettings::default(), SR);
+            let out = render_with(&mut a, &tempo, SR, transport, &input, &params, total, &mut sizes, &mut |_, _| None);
+            (out, a.overflows())
+        };
+        let (large, o1) = cut(8192, 1);
+        let (small, o2) = cut(300, 2);
+        assert_eq!((o1, o2), (0, 0), "seed {seed}: nothing put off within the envelope");
+        assert!(large == small, "seed {seed}: the same events whatever the blocks ({} and {} events)", large.len(), small.len());
+    }
 }

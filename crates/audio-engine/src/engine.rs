@@ -792,6 +792,11 @@ pub struct Engine {
     releasing: Vec<ScheduledNote>,
     /// Attacks made so far, modulo 2^22: the next attack's id ([`Self::attack_id`]).
     attack_serial: u32,
+    /// What a channel's note stage gives its instrument, and its sort's scratch: one pair for
+    /// every channel (they render one after another), each with room for the stage's delivery
+    /// bound (`Arp::delivery_bound`). Preallocated.
+    note_out: Vec<TimedEvent>,
+    note_scratch: Vec<TimedEvent>,
     cursor: usize,
     param_cursor: usize,
     /// Next recorded controller of the schedule to play.
@@ -1016,6 +1021,8 @@ impl Engine {
             active: Vec::with_capacity(MAX_ACTIVE_SCHEDULED),
             releasing: Vec::with_capacity(2 * MAX_ACTIVE_SCHEDULED),
             attack_serial: 0,
+            note_out: Vec::with_capacity(crate::arp::Arp::delivery_bound(limits.max_scheduled_events_per_block as usize, max_frames, rate.as_f64())),
+            note_scratch: Vec::with_capacity(crate::arp::Arp::delivery_bound(limits.max_scheduled_events_per_block as usize, max_frames, rate.as_f64())),
             cursor: 0,
             param_cursor: 0,
             ctrl_cursor: 0,
@@ -2860,6 +2867,7 @@ impl Engine {
             sample_rate: plan.sample_rate.as_f64(),
         };
         let mut voices = 0u64;
+        let (note_out, note_scratch) = (&mut self.note_out, &mut self.note_scratch);
         for (ci, ch) in plan.channels.iter_mut().enumerate() {
             let stage = &mut self.stage;
             if let Some(v) = ch.arp.slot.and_then(|s| stage.events.get_mut(s)) {
@@ -2871,14 +2879,11 @@ impl Engine {
             let input: &[TimedEvent] = stage.events.get(ci).map_or(&[], |v| v.as_slice());
             let (sl, sr) = plan.scratch.stereo_mut(frames);
             {
-                // the arpeggiator's notes, or (without one) the channel's events as they are
-                let events: &[TimedEvent] = if ch.arp.plays() {
-                    let params = ch.arp.slot.and_then(|s| stage.events.get(s)).map_or(&[][..], |v| v.as_slice());
-                    ch.arp.stage.run(input, params, &step_clock)
-                } else {
-                    ch.arp.stage.observe(input, &step_clock);
-                    input
-                };
+                // what the channel's note stage gives the instrument: the events as they come
+                // (without an arpeggiator, or with it off), or the arpeggio; every release owned
+                let params = ch.arp.slot.and_then(|s| stage.events.get(s)).map_or(&[][..], |v| v.as_slice());
+                ch.arp.stage.run_into(input, params, &step_clock, note_out, note_scratch);
+                let events: &[TimedEvent] = note_out;
                 let mut outs: [&mut [f32]; 2] = [sl, sr];
                 let mut ctx = ProcessContext { audio: AudioBlock::output_only(frames, &mut outs), events, transport: &transport };
                 ch.processor.process(&mut ctx);
@@ -2886,6 +2891,9 @@ impl Engine {
             let (keys, steps, overflows) = ch.arp.stage.take_unreported();
             if ch.arp.instance_id.is_some() {
                 self.status.arp_dropped_keys.add(keys);
+            } else if keys > 0 {
+                // a channel without an arpeggiator refuses only keys beyond its ledger
+                self.status.dropped_events.add(keys);
             }
             if steps + overflows > 0 {
                 self.status.dropped_events.add(steps + overflows);

@@ -290,6 +290,97 @@ exported CLAP/VST3 plugins; the plugin host adapters; the recorder, the take and
 controller compilation; SMF import/export; the project schema version; the typing keyboard; the
 browser's and Evolve's previews that do not play through a channel.
 
+## The channel note stage (amendment, owner decision 2026-12-14)
+
+Seven review rounds on PR #81 (reviews 6324340546 to 6325509934) found note-pairing gaps where
+keys overflowed the stage's tables, each patch adding a table or a flag the next round broke.
+The owner chose to stop patching and redesign: the channel's note stage is the permanent
+authority over note admission and release ownership for **every** rack channel, with or
+without an arpeggiator. Arpeggiation is an optional transformation inside it, never another
+delivery path.
+
+**Scope.** Changes: the stage (`crates/audio-engine/src/arp.rs`), how the plan and the engine
+build and run it (`plan.rs`, `engine.rs`), the event capacities the hosting adapters and the
+exported plugins share (`rawdawg_types::limits`), and Arpeggiate's checks (the stage no longer
+refuses for room, so the conversion's room bound goes). Unchanged: the scheduler (its pool,
+admission and attack ids), the engine's per-channel event stage, live routing, the recorder's
+echo (taken before the stage), the instruments, and the project format.
+
+**The model: one release ledger.** Each channel's stage keeps one ledger of keys (every source
+and MIDI channel together). A key enters it at its note-on and leaves at the release that ends
+it. A key is either *forwarded* (the instrument got its attack, and the stage owes it exactly
+one release) or *taken* (the arpeggiator holds it; the instrument never got it). Besides keys,
+the stage owes a note-off to each note of its own still sounding (`pending`). That is all the
+state there is: no watching mode, no raw-input path, no table of forgotten or lost keys.
+
+**Invariants** (they replace invariants 1, 2 and 9 below where they differ):
+
+- **N1, admission.** The stage sends an attack only if it owns its release: a key in the ledger
+  (forwarded), a pending note of its own, or a note Arpeggiate wrote out (the scheduler owns
+  its release). An attack it cannot own is refused and counted, never sent.
+- **N2, one release each.** Every forwarded attack gets exactly one release from the stage: at
+  its key-up, or when the stage gives the key up (its sender's CC 120/123 on its MIDI channel,
+  its source's cancellation, a panic, a switch to On). Every note of its own gets exactly one
+  note-off (its gate, a switch to Off, a cancellation, a panic).
+- **N3, no foreign release.** The stage passes a key-up only for a forwarded key in its ledger.
+  A key-up of a refused, taken or already ended key never reaches the instrument (in a plugin
+  that addresses notes by key, it could end another).
+- **N4, no arpeggiator or off.** The instrument gets the channel's events as they come, except
+  that a key beyond the ledger is refused with its key-up, a key-up with no key is dropped, and
+  a key the stage gives up (CC 120/123, cancellation, panic) gets its own note-off there. Every
+  existing project and fixture renders bit-identically (none overflows the ledger).
+- **N5, bounded and partition-free.** In one block the stage sends at most
+  `Arp::delivery_bound` events (below). Within the supported envelope (at most 16 switches of
+  On or Off in one block of the largest size), nothing is refused for room, so what the stage
+  sends depends only on the events, their frames, the spans, the tempo map and the settings,
+  never on how the engine cuts blocks. A switch past the 16th of a block waits for the next
+  block (counted): the only partition-dependent case, and it never delays a release.
+- **N6, one stage per channel, carried.** Every channel has its stage from the moment the plan
+  holds the channel. Creating an arpeggiator changes the stage's settings; removing one
+  switches it off (N2's releases apply). A plan swap carries the whole stage by channel id. A
+  removed channel takes its stage with its instrument.
+
+**The output budget.** With `I` the channel's event stage (4096), `K` the ledger (512), `P` the
+pending notes (128), `S` the most grid steps in one block (shortest rate, fastest tempo,
+largest block, the plan's sample rate: 17 at 44.1 kHz and 8192 frames) and `W` the switches a
+block takes (16): each input event passes at most once (`I`); each note-on causes at most two
+events beyond itself (the release the stage owes when it gives the key up, or, while on, the
+chord-start note it starts and that note's note-off), so `2I`; the keys and pending notes
+carried in from earlier blocks owe at most `K + P` releases; grid steps send at most
+`S × 32` notes and as many note-offs; and each switch adds at most 16 pedal events and a
+32-note chord start with its note-offs. So
+`delivery_bound = 3I + K + P + 64·S + W·(16 + 64)`. The buffers that hold it are shared by every
+channel of an engine (channels render one after another), so a channel costs its ledger, not
+an output buffer. The hosting adapters and the exported plugins take that many events in a
+block (`rawdawg_types::limits::MAX_BLOCK_EVENTS`).
+
+**Limits, kept distinct.** Sequencer (engine): 2048 scheduled notes sounding across channels,
+4096 events per channel and block, 256 recorded controllers a block. Channel admission (the
+stage, every channel): 512 keys at once per channel and the delivery bound. Arpeggiator: 32
+distinct pitches arpeggiated (a 33rd is refused while on), 128 notes of its own sounding (the
+earliest ends first), 4 octaves, 16 switches a block.
+
+**Failure model.** More than 512 keys at once on a channel (any sources, pattern notes too):
+the extra attacks are refused and counted, and their key-ups dropped; nothing sticks. A 33rd
+pitch while on: refused the same way. The 129th note of its own: the earliest ends first. A
+17th switch in a block: waits for the next block. A key-up with no key: dropped. A plan swap,
+creation or removal of an arpeggiator, an instrument rebuilt or replaced (it ignores the
+releases of notes it never started), a channel deleted, a panic, Stop, a cancellation, CC
+120/121/123, the sustain pedal: each keeps N1–N3.
+
+**Accepted limitations.** A plugin that addresses notes only by MIDI channel and key cannot tell
+two sources' notes on one key apart (as before). Keys held across an audio restart are not
+arpeggiated until pressed again (as before).
+
+**Verification.** Property-based tests (seeded generators, many cases) drive the stage with any
+mix of sources, MIDI channels, repeated pitches, overflow sizes past 512, the sustain pedal,
+CC 120/121/123, cancellations, panics, switches, latch, mode changes and plan migrations
+(creation and removal included), cut into random block partitions, and check N1–N5 with an
+instrument model that refuses stray releases and reused ids, plus the same output for every
+partition. The engine runs them with the native synth; the hosted tests run them through the
+real exported synth as CLAP (with CLAP notes, and with the adapter forced to MIDI only) and as
+VST3. Memory and real-time cost are benchmarked (`docs/verification/benchmarks`).
+
 ## Invariants
 
 1. **Absent or off changes nothing.** A channel without an arpeggiator gives its instrument
@@ -342,25 +433,14 @@ browser's and Evolve's previews that do not play through a channel.
   the channel's name, never clamped silently.
 - **Parameter values from automation, MIDI or the UI outside 0…1** are clamped by the
   descriptor mapping, and stepped values snap to a valid step.
-- **Floods:** more than 128 presses or 32 distinct pitches: the extra presses are ignored, their
-  note-offs taken, the count shown. No stuck note.
+- **Floods** (superseded by "The channel note stage"): more than 512 keys at once on a channel
+  (the ledger), or a 33rd distinct pitch while on: the extra attacks are refused and counted,
+  their key-ups dropped. No stuck note.
 - **Extremes:** 400 BPM at 1/32T at 192 kHz with an 8192-frame block, Chord mode, 32 keys, 4
-  octaves. The output fits by construction. A debug assertion guards it; in release, if it were
-  ever exceeded, note-ons are dropped first and counted, never a note-off. A loop shorter than a
-  step can put more grid lines in one block than that bound (each wrap starts at a grid line):
-  grid steps beyond the bound in one block are skipped and counted (`Arp::dropped_steps`).
-- **More presses than the stage tracks while off** (128): the extra note-on is refused
-  (counted), never sent. The stage sends only an attack it can release, and only the release
-  of an attack it sent (a key-up of a refused, taken or ended key never reaches the
-  instrument), so a switch to On ends every direct note with its note-off, and no direct note
-  shares a key and an id with the arpeggio's (review 6324898078). A refused key's key-up is
-  taken, so a removed arpeggiator stays in charge until it comes up; while off, a key is also
-  refused when its block has no room left for the release it may owe there; a CC 120/123 ends
-  the direct notes it addresses with their own note-offs (review 6325258161). Without an
-  arpeggiator the instrument gets the keys as they are and the stage only watches; it keeps 64
-  keys beyond the presses by id, until they come up and their pedal lifts. An arpeggiator
-  created while such keys still sound ends them with their own note-offs, and past those every
-  note of the instrument once (the held keys sound again when pressed again).
+  octaves, beside a full block of input. The output fits the delivery bound by construction and
+  nothing is refused for room. A loop shorter than a step can put more grid lines in one block
+  than the bound counts (each wrap starts at a grid line): grid steps beyond it in one block are
+  skipped and counted (`Arp::dropped_steps`).
 - **Any event order** the engine can stage. A note-on and its note-off sent at one frame reach
   the stage one frame apart (ADR 0011's source ordering), and the press is taken and released
   there. A note-off for a press the stage does not have, a pedal lift with no press, CC 123
@@ -404,9 +484,9 @@ browser's and Evolve's previews that do not play through a channel.
   applies from the next step.
 - Random repeats its sequence for a chord started at the same tick while playing (loops and
   exports repeat). While stopped it varies.
-- More than 32 distinct pitches or 128 presses on one channel: the extra keys are not played
-  (shown), on or off. An arpeggiator created while more than 192 keys sound on its channel
-  ends every note of the instrument once. Chord mode plays at most the 32 lowest keys a step.
+- More than 512 keys at once on one channel (every source together, with or without an
+  arpeggiator), or more than 32 distinct pitches while the arpeggiator is on: the extra keys are
+  not played (counted, shown). Chord mode plays at most the 32 lowest keys a step.
 - A loop shorter than a step, at the highest rates: grid steps beyond the per-block bound are
   skipped (counted).
 - The live engine stages events for the first 128 processor slots only (issue #60, open before

@@ -63,10 +63,10 @@ pub struct ChannelNode {
     pub moved_to: u16,
 }
 
-/// A channel's arpeggiator stage (CORE-09, ADR 0018). Every channel has one. With an
-/// arpeggiator in the project it is prepared and plays its notes; without one it only keeps
-/// track of the keys held (so that an arpeggiator created while keys are down takes them over)
-/// and the instrument gets the channel's events as they are.
+/// A channel's note stage (CORE-09, ADR 0018, "The channel note stage"). Every channel has one,
+/// prepared with the plan, and its events reach the instrument only through it: it owns their
+/// admission and releases. With an arpeggiator in the project its settings are the
+/// arpeggiator's; without one it is switched off and passes the events on as they come.
 pub struct ArpNode {
     /// The project's arpeggiator instance (`None`: the channel has none).
     pub instance_id: Option<InstanceId>,
@@ -80,32 +80,21 @@ pub struct ArpNode {
 }
 
 impl ArpNode {
-    /// No arpeggiator: an unprepared stage that only tracks the keys.
-    pub fn absent() -> Self {
-        Self { instance_id: None, stage: Box::new(Arp::new(ArpSettings::default())), fingerprint: 0, carry_over: false, built_at: 0, slot: None }
+    /// No arpeggiator: the channel's stage, switched off, with its ledger (non-RT: allocates).
+    pub fn without_arpeggiator(max_frames: usize, sample_rate: f64) -> Self {
+        let mut stage = Box::new(Arp::new(ArpSettings::default()));
+        stage.prepare_ledger(max_frames, sample_rate);
+        Self { instance_id: None, stage, fingerprint: 0, carry_over: false, built_at: 0, slot: None }
     }
 
-    /// Whether the stage plays this block (else it only watches the keys and the instrument gets
-    /// the events as they are): it has an arpeggiator, or one removed still has notes to end.
-    pub fn plays(&self) -> bool {
-        self.stage.is_prepared() && (self.instance_id.is_some() || !self.stage.is_idle())
-    }
-
-    /// RT-safe: continue the stage of the plan playing (held and latched keys, pedals, cycle,
-    /// clock, notes to end), whatever changed. Settings this plan was built with apply at the
-    /// next block as parameter changes; a stage whose settings did not change keeps the ones it
+    /// RT-safe: continue the stage of the plan playing (its ledger, pedals, cycle, clock, notes to
+    /// end), whatever changed: an arpeggiator created, edited or removed changes only the
+    /// settings. Settings this plan was built with apply at the next block as parameter changes
+    /// (a removed arpeggiator's are Off); a stage whose settings did not change keeps the ones it
     /// plays (live parameter changes included).
     fn migrate_from(&mut self, prev: &mut ArpNode) {
         let keep = self.carry_over && self.instance_id.is_some() && prev.instance_id == self.instance_id;
-        if !self.stage.is_prepared() && prev.stage.is_prepared() {
-            // this plan has no arpeggiator here and the playing one has notes to end: it moves
-            // over with its buffers and switches off at the next block
-            let fresh = self.stage.settings();
-            std::mem::swap(&mut self.stage, &mut prev.stage);
-            self.stage.queue_settings(fresh);
-        } else {
-            self.stage.take_live_state(&mut prev.stage, !keep);
-        }
+        self.stage.take_live_state(&mut prev.stage, !keep);
         if keep {
             self.built_at = prev.built_at;
         }
@@ -743,13 +732,13 @@ pub fn compile_with(
                     None => ArpSettings::default(),
                 };
                 let mut stage = Box::new(Arp::new(settings));
-                // sized for the most events a channel's stage holds in one block
-                stage.prepare_for(limits.max_scheduled_events_per_block as usize, max_frames, sr);
+                // its output goes into the engine's buffers, shared by every channel
+                stage.prepare_ledger(max_frames, sr);
                 let fingerprint = fingerprint_state(a.type_id.as_str(), &a.state);
                 fingerprints.insert(a.id, fingerprint);
                 ArpNode { instance_id: Some(a.id), stage, fingerprint, carry_over: live.get(&a.id) == Some(&fingerprint), built_at: 0, slot: None }
             }
-            None => ArpNode::absent(),
+            None => ArpNode::without_arpeggiator(max_frames, sr),
         };
         channels.push(ChannelNode {
             id: c.id,

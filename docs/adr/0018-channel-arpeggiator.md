@@ -92,6 +92,39 @@ Where the arpeggiator sits decides most of what it can do:
 The modes, rates, gate, latch and pedal rules are specified in the plan's "Behaviour" section,
 which is the acceptance reference.
 
+## Amendment (owner decision 2026-12-14): the channel note stage
+
+After seven review rounds on note pairing under overflow (reviews 6324340546 to 6325509934),
+each patch adding a table the next round broke, the owner chose a redesign. The channel's note
+stage is the permanent authority over note admission and release ownership for every rack
+channel, with or without an arpeggiator; arpeggiation is an optional transformation inside
+it, never another delivery path. This replaces the stage's watching mode (`Arp::observe`), the
+raw-input path for channels without an arpeggiator or with a removed one, and the tables of
+taken, lost and uncounted keys.
+
+- **One release ledger.** The stage keeps one ledger of keys (512 per channel, every source
+  and MIDI channel together). A forwarded key's attack reached the instrument and the stage
+  owes it exactly one release; a taken key is the arpeggiator's. An attack whose release the
+  stage cannot own is refused and counted, never sent; a key-up with no key is dropped; a key
+  the stage gives up (CC 120/123 of its sender, its source's cancellation, a panic, a switch
+  to On) gets its own note-off there.
+- **Every channel has its stage**, prepared with the plan. Creating an arpeggiator changes the
+  settings, removing it switches it off, and a plan swap carries the stage by channel id.
+- **A formal output budget.** `delivery_bound = 3I + K + P + 64·S + W·80` (input stage `I`, ledger
+  `K`, pending notes `P`, grid steps a block `S`, switches a block `W` = 16), derived in the
+  plan. Within the envelope (16 switches a block) nothing is refused for room, so the output
+  does not depend on the block partition; a 17th switch waits for the next block, never a
+  release. The output buffers are shared by an engine's channels; the hosting adapters and the
+  exported plugins take the bound (`MAX_BLOCK_EVENTS`).
+- **Limits stay distinct:** the sequencer's (2048 notes sounding, 4096 events a channel and
+  block), the channel's (512 keys), the arpeggiator's (32 pitches, 128 notes of its own, 16
+  switches a block).
+
+Invariants N1–N6, the budget's derivation, the failure model and the verification are in the
+plan's section "The channel note stage". Decision 9's bound becomes the ledger and the
+delivery bound above; decision 1 holds as written (every channel has a stage), now for every
+channel's events.
+
 ## Alternatives
 
 - **The arpeggiator inside the synth patch** (a section of `native.synth`). Presets and the
@@ -134,10 +167,8 @@ which is the acceptance reference.
   and exports repeat). While stopped it varies from chord to chord.
 - rawDAWg versions without this change ignore the field. They play the chords unarpeggiated,
   and saving there drops the arpeggiator (the project schema version stays 1, as in ADR 0015).
-- Beyond 32 distinct pitches or 128 tracked presses per channel, keys are ignored (counted), on
-  or off. An arpeggiator created while more than 192 keys sound on its channel (with no
-  arpeggiator the instrument gets them as they are; the stage keeps 128 as presses and 64 more
-  by id) ends every note of the instrument once.
+- Beyond 512 keys at once on a channel (with or without an arpeggiator) or, while on, 32
+  distinct pitches, keys are refused (counted).
 - The live engine stages events for the first 128 processor slots only (issue #60, open before
   this feature). Arpeggiator slots come after the channels and inserts, so in a project with
   more slots an arpeggiator's parameter changes are dropped live (counted) while export plays
@@ -195,6 +226,14 @@ which is the acceptance reference.
   whole quiet blocks, so a short note in the longest pattern takes moments. (Running in the
   largest block did not make it as strict as playback: other alignments, other channels and
   the loop could leave less room; see review 6317460712.)
+- Review 6325509934 and the owner's decision (2026-12-14): implemented as "The channel note
+  stage" above. `Arp` keeps one dense ledger (`LEDGER_KEYS` = 512, preallocated); the
+  watching mode, the raw path, the taken/lost/uncounted tables and the room checks are gone;
+  every channel's `ArpNode` is prepared with the plan (`ArpNode::without_arpeggiator`) and
+  carried by `take_live_state`; the engine runs every channel's stage with `Arp::run_into`
+  into one shared pair of buffers; switches count by frame (16 frames a block). Arpeggiate no
+  longer bounds room (the stage refuses none). Benchmarks: `docs/verification/benchmarks.md`
+  ("Channel note stage").
 - Review 6325258161 (owner, 2026-12-14): a CC 120/123 ends the direct notes it addresses with
   their own note-offs (a hosted VST3 plugin takes no controller) and takes their key-ups; while
   off, a key is passed on only with room in its block for that release. The stage, while it
