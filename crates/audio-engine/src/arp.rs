@@ -37,17 +37,20 @@ pub const DEFAULT_INPUT_CAPACITY: usize = 4096;
 const MIN_STEP_SECONDS: f64 = Rate::MIN_TICKS as f64 / PPQ as f64 * 0.15;
 /// Keys taken while on that the stage no longer tracks but whose key-up is still to come.
 const TAKEN_KEYS: usize = 64;
+/// Keys the instrument got while the stage only watched (no arpeggiator) and could not record
+/// as presses: kept by id, so an arpeggiator taking over ends each with its own note-off.
+const LOST_KEYS: usize = 64;
 /// The stage's own note ids stay below this: in a hosted plugin's 24-bit note-id space
 /// (`host_note_id`) they never meet a written-out note's, which keeps its mark in bit 23, nor a
 /// scheduled key's or written note's, whose ids start here (review 6318754212).
 const GENERATED_ID_LIMIT: u32 = rawdawg_types::events::SCHEDULED_NOTE_ID_BASE;
 /// The most releases the stage can owe at once: a note-off for each note of its own and each key
 /// it passed on, a pedal lift and a pedal press per MIDI channel
-/// (a switch hands the pedal over), and the all-notes-off that ends keys it only watched and
-/// could not record (`Arp::lost_direct`). Its output is the channel's input capacity plus this:
-/// new notes and pedal presses are refused, and a switch to On waits for the next block, before
-/// releases could lack room ([`Arp::delivery_bound`]).
-const OWED_BOUND: usize = MAX_PENDING + MAX_PRESSES + 16 + 16 + 1 + 8;
+/// (a switch hands the pedal over), and the note-offs (or the all-notes-off) that end keys it
+/// only watched and could not record (`Arp::lost`). Its output is the channel's input capacity
+/// plus this: new notes and pedal presses are refused, and a switch to On waits for the next
+/// block, before releases could lack room ([`Arp::delivery_bound`]).
+const OWED_BOUND: usize = MAX_PENDING + MAX_PRESSES + 16 + 16 + LOST_KEYS + 1 + 8;
 
 /// Parse and validate a stored state (`Instance.state`); missing fields take their defaults.
 pub fn parse_settings(bytes: &[u8]) -> Result<ArpSettings, String> {
@@ -143,6 +146,14 @@ struct Taken {
     pitch: u8,
 }
 
+/// A key the instrument got while the stage only watched, beyond the presses it records: still
+/// held, or come up while its MIDI channel's pedal holds its note.
+#[derive(Clone, Copy, Debug)]
+struct Lost {
+    key: Taken,
+    held: bool,
+}
+
 impl Taken {
     /// Whether a note event of `source` on `channel` addresses this key (by id, or by pitch for a
     /// note known only by its pitch).
@@ -201,10 +212,16 @@ pub struct Arp {
     order: u64,
     /// The sustain pedal per MIDI channel: who pressed it, while down.
     pedal: [Option<EventSource>; 16],
-    /// While it only watched (no arpeggiator), the instrument got attacks the stage could not
-    /// record (beyond [`MAX_PRESSES`]): it cannot release them by their ids, so the first block it
-    /// plays ends every note of the instrument once (review 6324898078).
-    lost_direct: bool,
+    /// While it only watched (no arpeggiator), the keys the instrument got that the stage could
+    /// not record as presses, until they come up and their pedal lifts ([`LOST_KEYS`]); the
+    /// first block an arpeggiator plays ends those still sounding with their own note-offs
+    /// (reviews 6324898078, 6325258161).
+    lost: [Option<Lost>; LOST_KEYS],
+    /// Past [`LOST_KEYS`], how many more such keys are held per MIDI channel (a key-up the stage
+    /// cannot place takes one off), and the channels whose pedal holds one come up: while any,
+    /// the first block an arpeggiator plays ends every note of the instrument instead.
+    unrecorded: [u32; 16],
+    unrecorded_sustained: u16,
     taken: [Option<Taken>; TAKEN_KEYS],
     /// Where the next taken key goes when the list is full (the oldest is forgotten, counted).
     taken_next: usize,
@@ -248,6 +265,9 @@ pub struct Arp {
     /// are still to come: new notes are sent only while the output and those fit in it.
     input_capacity: usize,
     rem_in: usize,
+    /// Keys passed on while off in this block: each keeps room for the release it may owe in it
+    /// (a CC 123 ends it with a note-off, review 6325258161).
+    forwarded_in_block: usize,
     /// Where this block tested for room (frame, and whether for a switch to On, which counts the
     /// input of its own frame): kept only for Arpeggiate ([`Self::record_room_checks`]), which
     /// bounds every block playback could cut around them. `None` in playback: never allocates.
@@ -271,7 +291,9 @@ impl Arp {
             n_presses: 0,
             order: 0,
             pedal: [None; 16],
-            lost_direct: false,
+            lost: [None; LOST_KEYS],
+            unrecorded: [0; 16],
+            unrecorded_sustained: 0,
             taken: [None; TAKEN_KEYS],
             taken_next: 0,
             pending: [None; MAX_PENDING],
@@ -305,6 +327,7 @@ impl Arp {
             settle_now: false,
             input_capacity: 0,
             rem_in: 0,
+            forwarded_in_block: 0,
             room_checks: None,
         }
     }
@@ -421,18 +444,8 @@ impl Arp {
         }
         self.begin_block(clock);
         self.rem_in = input.len();
-        if self.lost_direct && !self.silent {
-            // the first block an arpeggiator plays after watching keys it could not record (they
-            // went to the instrument as they were): it cannot end them by their ids, so it ends
-            // every note of the instrument once; the keys it holds sound again when pressed again
-            self.lost_direct = false;
-            self.emit(TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None }));
-            for p in self.presses.iter_mut().flatten() {
-                p.forwarded = false;
-            }
-            // (the all-notes-off lifts the instrument's pedals: settled again at the first frame)
-            self.inst_pedal = [None; 16];
-            self.settle_now = true;
+        if !self.silent {
+            self.end_lost();
         }
         if let Some(s) = self.queued.take() {
             self.apply_settings(s, 0, clock);
@@ -509,6 +522,7 @@ impl Arp {
     }
 
     fn begin_block(&mut self, clock: &StepClock<'_>) {
+        self.forwarded_in_block = 0;
         self.grid = None;
         self.steps_this_block = 0;
         self.chord_start_now = false;
@@ -594,15 +608,29 @@ impl Arp {
                     } else if was_empty {
                         self.chord_start(f, clock);
                     }
+                } else if !self.silent && self.out.len() + self.rem_in + self.forwarded_in_block >= self.input_capacity {
+                    // no room for it and the release it may owe in this block: refused (counted),
+                    // its key-up taken
+                    self.overflows += 1;
+                    self.remember_taken(Taken { source: ev.source, channel, note_id, pitch: pitch & 127 });
                 } else if self.add_press(&ev, note_id, pitch, velocity, true) {
                     self.emit(ev);
+                    self.forwarded_in_block += 1;
                 } else if self.silent {
-                    // watching only: the instrument got it from the channel as it is
-                    self.lost_direct = true;
+                    // watching only: the instrument got it from the channel as it is; kept by id
+                    // for an arpeggiator to end
+                    let key = Taken { source: ev.source, channel, note_id, pitch: pitch & 127 };
+                    match self.lost.iter().position(Option::is_none) {
+                        Some(i) => self.lost[i] = Some(Lost { key, held: true }),
+                        None => self.unrecorded[usize::from(channel)] += 1,
+                    }
+                } else {
+                    // refused (counted): the stage sends only an attack it can release, so a
+                    // key-up never ends another note and no note it sent outlives a switch to On
+                    // (review 6324898078); its key-up is taken, also after the arpeggiator is
+                    // removed (review 6325258161)
+                    self.remember_taken(Taken { source: ev.source, channel, note_id, pitch: pitch & 127 });
                 }
-                // else refused (counted): the stage sends only an attack it can release, so a
-                // key-up never ends another note and no note it sent outlives a switch to On
-                // (review 6324898078)
             }
             EventKind::NoteOff { note_id, pitch } => match self.find_held(ev.source, note_id, pitch) {
                 Some(i) => {
@@ -611,8 +639,17 @@ impl Arp {
                     }
                     self.release_press(i);
                 }
+                // a key watched but not recorded comes up: its note ends there, or when its pedal lifts
+                None if self.lost_up(ev.source, ev.channel & 15, note_id, pitch & 127) => {}
                 // a key taken while on whose press is no longer tracked: its key-up is taken too
                 None if self.forget_taken(ev.source, ev.channel & 15, note_id, pitch & 127) => {}
+                // watching, past the keys it keeps by id: a key-up it cannot place ends one of them
+                None if self.silent && self.unrecorded[ch] > 0 => {
+                    self.unrecorded[ch] -= 1;
+                    if self.pedal[ch].is_some() {
+                        self.unrecorded_sustained |= 1 << ch;
+                    }
+                }
                 // a key-up of no attack the stage sent (refused, taken, or ended by a panic or a
                 // cancellation): the instrument has no note of it to end, and in a plugin that
                 // addresses notes by key it could end another
@@ -644,6 +681,13 @@ impl Arp {
                         && p.source == ev.source
                         && usize::from(p.channel) == ch
                     {
+                        if p.forwarded {
+                            // a note the instrument got directly ends with its own note-off (a
+                            // hosted VST3 plugin takes no controller), and its key-up is taken
+                            // (review 6325258161)
+                            self.emit(TimedEvent::note_off(f, p.source, p.channel, p.note_id, p.pitch));
+                            self.remember_taken(Taken { source: p.source, channel: p.channel, note_id: p.note_id, pitch: p.pitch });
+                        }
                         self.take_away(i);
                         self.release_press(i);
                     }
@@ -692,6 +736,50 @@ impl Arp {
             && !p.forwarded
         {
             self.remember_taken(Taken { source: p.source, channel: p.channel, note_id: p.note_id, pitch: p.pitch });
+        }
+    }
+
+    /// A key-up of a watched key the stage could not record: its note ends now, or (its pedal
+    /// down) when the pedal lifts. Whether it was one.
+    fn lost_up(&mut self, source: EventSource, channel: u8, note_id: u32, pitch: u8) -> bool {
+        let Some(i) = self.lost.iter().position(|l| l.is_some_and(|l| l.held && l.key.is(source, channel, note_id, pitch))) else { return false };
+        if self.pedal[usize::from(channel)].is_some() {
+            if let Some(l) = self.lost[i].as_mut() {
+                l.held = false;
+            }
+        } else {
+            self.lost[i] = None;
+        }
+        true
+    }
+
+    /// An arpeggiator's first block after the stage only watched: the keys it could not record
+    /// that still sound end with their own note-offs (their key-ups taken), those come up under a
+    /// pedal end with it; past [`LOST_KEYS`], every note of the instrument ends once and the keys
+    /// it holds sound again when pressed again.
+    fn end_lost(&mut self) {
+        let unrecorded = self.unrecorded.iter().any(|n| *n > 0) || self.unrecorded_sustained != 0;
+        self.unrecorded = [0; 16];
+        self.unrecorded_sustained = 0;
+        for i in 0..LOST_KEYS {
+            if let Some(l) = self.lost[i].take()
+                && l.held
+            {
+                // (ended by the all-notes-off below when there is one)
+                if !unrecorded {
+                    self.emit(TimedEvent::note_off(0, l.key.source, l.key.channel, l.key.note_id, l.key.pitch));
+                }
+                self.remember_taken(l.key);
+            }
+        }
+        if unrecorded {
+            self.emit(TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None }));
+            for p in self.presses.iter_mut().flatten() {
+                p.forwarded = false;
+            }
+            // (the all-notes-off lifts the instrument's pedals: settled again at the first frame)
+            self.inst_pedal = [None; 16];
+            self.settle_now = true;
         }
     }
 
@@ -782,6 +870,13 @@ impl Arp {
     }
 
     fn lift_pedal(&mut self, ch: usize) {
+        // the watched keys that came up under it end now
+        for l in self.lost.iter_mut() {
+            if l.is_some_and(|l| !l.held && usize::from(l.key.channel) == ch) {
+                *l = None;
+            }
+        }
+        self.unrecorded_sustained &= !(1 << ch);
         let latched = self.settings.on && self.settings.latch;
         for i in 0..MAX_PRESSES {
             if self.presses[i].is_some_and(|p| !p.held && usize::from(p.channel) == ch) && !latched {
@@ -826,6 +921,11 @@ impl Arp {
     }
 
     fn cancel_source(&mut self, s: EventSource) {
+        for l in self.lost.iter_mut() {
+            if l.is_some_and(|l| l.key.source == s) {
+                *l = None;
+            }
+        }
         for i in 0..MAX_PRESSES {
             if self.presses[i].is_some_and(|p| p.source == s) {
                 self.take_away(i);
@@ -849,7 +949,9 @@ impl Arp {
         self.pedal = [None; 16];
         self.pending = [None; MAX_PENDING];
         self.n_pending = 0;
-        self.lost_direct = false;
+        self.lost = [None; LOST_KEYS];
+        self.unrecorded = [0; 16];
+        self.unrecorded_sustained = 0;
         self.pos = Position::default();
         self.free = None;
         self.skip = None;
@@ -1278,7 +1380,9 @@ impl Arp {
         self.n_presses = std::mem::take(&mut old.n_presses);
         self.order = old.order;
         std::mem::swap(&mut self.pedal, &mut old.pedal);
-        self.lost_direct = std::mem::take(&mut old.lost_direct);
+        std::mem::swap(&mut self.lost, &mut old.lost);
+        self.unrecorded = std::mem::take(&mut old.unrecorded);
+        self.unrecorded_sustained = std::mem::take(&mut old.unrecorded_sustained);
         std::mem::swap(&mut self.taken, &mut old.taken);
         self.taken_next = old.taken_next;
         self.inst_pedal = old.inst_pedal;

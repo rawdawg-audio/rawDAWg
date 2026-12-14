@@ -186,6 +186,18 @@ fn same_key_scenario() -> (Timeline, Timeline) {
     (input, params)
 }
 
+/// Review 6325258161 (1): the arpeggiator off, C4 held, then its sender's CC 123 on its MIDI
+/// channel (pedal up), then the key comes up much later: C4 ends at the CC 123.
+fn all_notes_off_scenario() -> (Timeline, Timeline) {
+    let a = EventSource::MidiDevice(0);
+    let input = vec![
+        (0, TimedEvent::new(0, a, 0, EventKind::NoteOn { note_id: 1, pitch: 60, velocity: 0.8 })),
+        (10, TimedEvent::new(0, a, 0, EventKind::Control { cc: 123, value: 0.0 })),
+        (150, TimedEvent::new(0, a, 0, EventKind::NoteOff { note_id: 1, pitch: 60 })),
+    ];
+    (input, Vec::new())
+}
+
 fn scenario() -> (Timeline, Timeline) {
     let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
     let at = |block: usize, frame: u32, source: EventSource, channel: u8, kind: EventKind| (block, TimedEvent::new(frame, source, channel, kind));
@@ -313,6 +325,11 @@ fn check(format: &str, hosted: &mut dyn Processor) {
     assert!(got[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "{format}: the untracked key ended at its key-up");
     let (reference, _, _) = render_scenario(native().as_mut(), false, false, untracked_scenario());
     assert!(reference[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "the native synth falls silent too");
+    // CC 123 ends a direct note in a plugin that takes no controller too, at the CC 123
+    hosted.reset();
+    let (got, _, _) = render_scenario(hosted, false, false, all_notes_off_scenario());
+    assert!(got[2 * BLOCK..10 * BLOCK].iter().any(|s| s.abs() > 0.01), "{format}: C4 sounds");
+    assert!(got[100 * BLOCK..150 * BLOCK].iter().all(|s| s.abs() < 1e-6), "{format}: C4 ended at the CC 123, before its key-up");
     // a key refused while the presses were full, played again and switched over: the arpeggio's
     // note of that key plays through its gate as in the native synth, and nothing hangs
     hosted.reset();

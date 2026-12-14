@@ -1291,34 +1291,120 @@ fn an_edit_while_playing_never_gives_a_sounding_notes_id_to_another() {
 
 #[test]
 fn an_arpeggiator_created_over_more_keys_than_it_tracks_ends_them_once() {
-    // review 6324898078: with no arpeggiator, the instrument gets the channel's keys as they are
-    // and the stage only watches; 129 held keys over two MIDI channels are more than it records.
-    // Created then (switched on or off), the arpeggiator cannot end the extra key by its id: its
-    // first block ends every note of the instrument once, and no key-up after it reaches the
-    // instrument for a note it no longer has
-    for on in [true, false] {
-        let without = project(None, &[]);
-        let ch = without.channels[0].id;
-        let mut rig = Rig::new(&without, 256);
-        for k in 0..129u32 {
-            rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, EventSource::MidiDevice(1), (k / 100) as u8, k + 1, 20 + (k % 100) as u8, 0.3) });
+    // reviews 6324898078, 6325258161: with no arpeggiator, the instrument gets the channel's keys
+    // as they are and the stage only watches; it records 128 presses and 64 more keys by id.
+    // Created then (switched on or off), the arpeggiator ends the keys it kept by id with their
+    // own note-offs; past those, it ends every note of the instrument once. Every later key-up
+    // reaches the instrument only for a note it still has
+    let key = |k: u32| (EventSource::MidiDevice(1), (k / 100) as u8, k + 1, 20 + (k % 100) as u8);
+    for (held, global) in [(129u32, false), (128 + 64 + 1, true)] {
+        for on in [true, false] {
+            let what = format!("{held} keys, on {on}");
+            let without = project(None, &[]);
+            let ch = without.channels[0].id;
+            let mut rig = Rig::new(&without, 256);
+            for k in 0..held {
+                let (src, mch, id, pitch) = key(k);
+                rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, src, mch, id, pitch, 0.2) });
+            }
+            rig.run_to(10_000, &mut || 256);
+            assert_eq!(rig.ons(0).len(), held as usize, "{what}: every key plays directly");
+            let mut with = without.clone();
+            with.channels[0].arpeggiator = Some(Box::new(arp_instance(ArpSettings { on, ..on_with(Mode::Up) })));
+            rig.install(&with);
+            let created = rig.left.len() as u64;
+            rig.run_to(created + 3 * STEP, &mut || 256);
+            let at_creation: Vec<EventKind> = rig.events(0).iter().filter(|(t, _)| *t == created).map(|(_, e)| e.kind).collect();
+            assert_eq!(at_creation.contains(&EventKind::AllNotesOff { source: None }), global, "{what}: every note ended only past the keys kept by id: {at_creation:?}");
+            if !global {
+                assert!(at_creation.iter().any(|k| matches!(k, EventKind::NoteOff { note_id: 129, .. })), "{what}: the 129th key ends with its own note-off");
+            }
+            for k in 0..held {
+                let (src, mch, id, pitch) = key(k);
+                rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_off(0, src, mch, id, pitch) });
+            }
+            let up = rig.left.len() as u64;
+            rig.run_to(up + BAR, &mut || 256);
+            let model = Instrument::play(&rig.events(0));
+            model.assert_clean(&what);
+            assert!(model.sounding.is_empty(), "{what}: {:?}", model.sounding);
+            assert_eq!(rawdawg_dsp::math::peak(&rig.left[(up + BAR / 2) as usize..]), 0.0, "{what}: the synth falls silent");
         }
-        rig.run_to(10_000, &mut || 256);
-        assert_eq!(rig.ons(0).len(), 129, "every key plays directly");
-        let mut with = without.clone();
-        with.channels[0].arpeggiator = Some(Box::new(arp_instance(ArpSettings { on, ..on_with(Mode::Up) })));
-        rig.install(&with);
-        let created = rig.left.len() as u64;
-        rig.run_to(created + 3 * STEP, &mut || 256);
-        assert!(rig.events(0).iter().any(|(t, e)| *t == created && e.kind == EventKind::AllNotesOff { source: None }), "on {on}: the first block ends every note once");
-        for k in 0..129u32 {
-            rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_off(0, EventSource::MidiDevice(1), (k / 100) as u8, k + 1, 20 + (k % 100) as u8) });
-        }
-        let up = rig.left.len() as u64;
-        rig.run_to(up + BAR, &mut || 256);
-        let model = Instrument::play(&rig.events(0));
-        model.assert_clean(&format!("on {on}"));
-        assert!(model.sounding.is_empty(), "on {on}: {:?}", model.sounding);
-        assert_eq!(rawdawg_dsp::math::peak(&rig.left[(up + BAR / 2) as usize..]), 0.0, "on {on}: the synth falls silent");
     }
+}
+
+#[test]
+fn keys_lost_while_watching_that_came_up_leave_a_later_arpeggiator_nothing_to_end() {
+    // review 6325258161 (2): with no arpeggiator, 193 keys (more than the stage records, by press
+    // and by id) come up with the pedal up; then a C4 is held and an arpeggiator is created, off.
+    // Nothing is left to end: C4 plays on to its own key-up, which reaches the instrument
+    let without = project(None, &[]);
+    let ch = without.channels[0].id;
+    let mut rig = Rig::new(&without, 256);
+    let src = EventSource::MidiDevice(1);
+    for k in 0..193u32 {
+        rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, src, (k / 100) as u8, k + 1, 20 + (k % 100) as u8, 0.2) });
+    }
+    rig.run_to(5_000, &mut || 256);
+    for k in 0..193u32 {
+        rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_off(0, src, (k / 100) as u8, k + 1, 20 + (k % 100) as u8) });
+    }
+    rig.run_to(40_000, &mut || 256);
+    rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, src, 3, 1000, 60, 0.8) });
+    rig.run_to(45_000, &mut || 256);
+    let mut with = without.clone();
+    with.channels[0].arpeggiator = Some(Box::new(arp_instance(ArpSettings { on: false, rate: Rate::Eighth, ..ArpSettings::default() })));
+    rig.install(&with);
+    let created = rig.left.len() as u64;
+    rig.run_to(created + BAR, &mut || 256);
+    assert!(!rig.events(0).iter().any(|(t, e)| *t >= created && matches!(e.kind, EventKind::AllNotesOff { .. } | EventKind::NoteOff { .. })), "nothing ends at the creation");
+    assert!(rawdawg_dsp::math::peak(&rig.left[(created + BAR / 2) as usize..]) > 0.01, "C4 plays on");
+    rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_off(0, src, 3, 1000, 60) });
+    let up = rig.left.len() as u64;
+    rig.run_to(up + BAR, &mut || 256);
+    assert!(rig.events(0).iter().any(|(t, e)| *t >= up && matches!(e.kind, EventKind::NoteOff { note_id: 1000, .. })), "C4's own key-up ends it");
+    let model = Instrument::play(&rig.events(0));
+    model.assert_clean("drained");
+    assert!(model.sounding.is_empty(), "{:?}", model.sounding);
+}
+
+#[test]
+fn removing_the_arpeggiator_keeps_a_refused_keys_release_from_the_instrument() {
+    // review 6325258161 (3): off, 128 keys fill the presses and a C4 on MIDI channel 1 is refused;
+    // the 128 come up and the arpeggiator is removed while C4 is held. The removed stage stays in
+    // charge until that key comes up (nothing else held): its key-up never reaches the instrument,
+    // which never got its attack (a MIDI-only plugin would end any C4 sounding on that channel,
+    // a written one say). A new C4 then plays to its own key-up
+    let mut p = project(Some(ArpSettings::default()), &[]);
+    let ch = p.channels[0].id;
+    let mut rig = Rig::new(&p, 256);
+    let src = EventSource::MidiDevice(1);
+    let send = |rig: &mut Rig, e: TimedEvent| rig.send(EngineCommand::Live { channel: ch, event: e });
+    for k in 0..128u32 {
+        send(&mut rig, TimedEvent::note_on(0, src, 0, k + 1, k as u8, 0.2));
+    }
+    send(&mut rig, TimedEvent::note_on(0, src, 1, 500, 60, 0.8));
+    rig.run_to(5_000, &mut || 256);
+    for k in 0..128u32 {
+        send(&mut rig, TimedEvent::note_off(0, src, 0, k + 1, k as u8));
+    }
+    rig.run_to(20_000, &mut || 256);
+    p.channels[0].arpeggiator = None;
+    rig.install(&p);
+    rig.run_to(30_000, &mut || 256);
+    send(&mut rig, TimedEvent::note_off(0, src, 1, 500, 60));
+    rig.run_to(35_000, &mut || 256);
+    send(&mut rig, TimedEvent::note_on(0, src, 1, 501, 60, 0.8));
+    rig.run_to(60_000, &mut || 256);
+    let events = rig.events(0);
+    assert!(
+        !events.iter().any(|(_, e)| matches!(e.kind, EventKind::NoteOn { note_id: 500, .. } | EventKind::NoteOff { note_id: 500, .. })),
+        "the refused C4 never reaches the instrument"
+    );
+    assert!(rawdawg_dsp::math::peak(&rig.left[50_000..]) > 0.01, "the new C4 plays on");
+    send(&mut rig, TimedEvent::note_off(0, src, 1, 501, 60));
+    rig.run_to(60_000 + BAR, &mut || 256);
+    let model = Instrument::play(&rig.events(0));
+    model.assert_clean("removed");
+    assert!(model.sounding.is_empty(), "{:?}", model.sounding);
 }

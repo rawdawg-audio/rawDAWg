@@ -804,6 +804,37 @@ fn a_direct_note_and_an_arpeggio_note_never_share_a_key_and_an_id() {
 }
 
 #[test]
+fn all_notes_off_ends_a_direct_note_with_its_own_release_once() {
+    // review 6325258161 (1): off, C4 held, then its sender's CC 123 on its MIDI channel (pedal up),
+    // then the key comes up: the note ends at the CC 123 with its own note-off (a hosted VST3
+    // plugin takes no controller), and the key-up sends nothing more
+    let input = vec![key(0, KB, 60), cc(1000, KB, 123, 0.0), key_up(5000, KB, 60)];
+    let mut a = arp_with(ArpSettings::default(), SR);
+    let out = render(&mut a, &bpm120(), playing(), &input, &[], STEP, 512);
+    let offs: Vec<i64> = out.iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { pitch: 60, .. })).map(|(t, _)| *t).collect();
+    assert_eq!(offs, [1000], "one release, at the CC 123");
+    let mut inst = Instrument::default();
+    out.iter().for_each(|(t, e)| inst.apply(*t, e));
+    assert!(inst.sounding.is_empty());
+}
+
+#[test]
+fn a_refused_key_keeps_the_stage_in_charge_until_it_comes_up() {
+    // review 6325258161 (3): off, 128 keys fill the presses and one more is refused; the 128 come
+    // up: the refused key still holds the stage (a removed arpeggiator plays on until it is idle,
+    // `ArpNode::plays`), so its key-up never reaches the instrument; once it is up, the stage is idle
+    let mut input: Vec<Abs> = (0..MAX_PRESSES as u32).map(|k| (0, TimedEvent::note_on(0, KB, 0, k + 1, k as u8, 0.5))).collect();
+    input.push((10, TimedEvent::note_on(0, KB, 1, 500, 60, 0.8)));
+    input.extend((0..MAX_PRESSES as u32).map(|k| (100, TimedEvent::note_off(0, KB, 0, k + 1, k as u8))));
+    let mut a = arp_with(ArpSettings::default(), SR);
+    render(&mut a, &bpm120(), playing(), &input, &[], 1000, 512);
+    assert!(!a.is_idle(), "the refused key still holds the stage");
+    let out = render(&mut a, &bpm120(), playing(), &[(0, TimedEvent::note_off(0, KB, 1, 500, 60))], &[], 1000, 512);
+    assert!(out.iter().all(|(_, e)| !matches!(e.kind, EventKind::NoteOff { .. })), "its key-up is not sent");
+    assert!(a.is_idle(), "up: the stage is idle");
+}
+
+#[test]
 fn a_key_up_reaches_the_instrument_only_for_an_attack_it_got() {
     // review 6324898078 (2): an overflow while off (the extra key refused), every key up, the
     // switch to On, then 128 presses and 65 more from that source (taken; the table of taken

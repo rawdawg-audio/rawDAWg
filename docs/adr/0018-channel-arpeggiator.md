@@ -135,8 +135,9 @@ which is the acceptance reference.
 - rawDAWg versions without this change ignore the field. They play the chords unarpeggiated,
   and saving there drops the arpeggiator (the project schema version stays 1, as in ADR 0015).
 - Beyond 32 distinct pitches or 128 tracked presses per channel, keys are ignored (counted), on
-  or off. An arpeggiator created while more keys are held than its stage watched (with no
-  arpeggiator the instrument gets them as they are) ends every note of the instrument once.
+  or off. An arpeggiator created while more than 192 keys sound on its channel (with no
+  arpeggiator the instrument gets them as they are; the stage keeps 128 as presses and 64 more
+  by id) ends every note of the instrument once.
 - The live engine stages events for the first 128 processor slots only (issue #60, open before
   this feature). Arpeggiator slots come after the channels and inserts, so in a project with
   more slots an arpeggiator's parameter changes are dropped live (counted) while export plays
@@ -194,6 +195,13 @@ which is the acceptance reference.
   whole quiet blocks, so a short note in the longest pattern takes moments. (Running in the
   largest block did not make it as strict as playback: other alignments, other channels and
   the loop could leave less room; see review 6317460712.)
+- Review 6325258161 (owner, 2026-12-14): a CC 120/123 ends the direct notes it addresses with
+  their own note-offs (a hosted VST3 plugin takes no controller) and takes their key-ups; while
+  off, a key is passed on only with room in its block for that release. The stage, while it
+  only watches, keeps the keys it cannot record as presses by id (64) and counts the rest per
+  MIDI channel, retiring them at their key-ups and their pedal's lift: an arpeggiator created
+  later ends only those still sounding (by id; past the 64, every note once). A refused key's
+  key-up is taken, so a removed arpeggiator stays in charge until it comes up.
 - Review 6324898078 (owner, 2026-12-14): the stage sends only an attack it can release and only
   the release of an attack it sent. While off, a press beyond the 128 it records is refused
   (counted) instead of passed untracked; a key-up of no attack it sent is never passed (on or

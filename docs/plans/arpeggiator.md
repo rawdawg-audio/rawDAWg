@@ -353,10 +353,14 @@ browser's and Evolve's previews that do not play through a channel.
   (counted), never sent. The stage sends only an attack it can release, and only the release
   of an attack it sent (a key-up of a refused, taken or ended key never reaches the
   instrument), so a switch to On ends every direct note with its note-off, and no direct note
-  shares a key and an id with the arpeggio's (review 6324898078). Without an arpeggiator the
-  instrument gets the keys as they are and the stage only watches; an arpeggiator created over
-  more held keys than it could record ends every note of the instrument once in its first
-  block (the held keys sound again when pressed again).
+  shares a key and an id with the arpeggio's (review 6324898078). A refused key's key-up is
+  taken, so a removed arpeggiator stays in charge until it comes up; while off, a key is also
+  refused when its block has no room left for the release it may owe there; a CC 120/123 ends
+  the direct notes it addresses with their own note-offs (review 6325258161). Without an
+  arpeggiator the instrument gets the keys as they are and the stage only watches; it keeps 64
+  keys beyond the presses by id, until they come up and their pedal lifts. An arpeggiator
+  created while such keys still sound ends them with their own note-offs, and past those every
+  note of the instrument once (the held keys sound again when pressed again).
 - **Any event order** the engine can stage. A note-on and its note-off sent at one frame reach
   the stage one frame apart (ADR 0011's source ordering), and the press is taken and released
   there. A note-off for a press the stage does not have, a pedal lift with no press, CC 123
@@ -401,7 +405,7 @@ browser's and Evolve's previews that do not play through a channel.
 - Random repeats its sequence for a chord started at the same tick while playing (loops and
   exports repeat). While stopped it varies.
 - More than 32 distinct pitches or 128 presses on one channel: the extra keys are not played
-  (shown), on or off. An arpeggiator created while more keys are held than its stage watched
+  (shown), on or off. An arpeggiator created while more than 192 keys sound on its channel
   ends every note of the instrument once. Chord mode plays at most the 32 lowest keys a step.
 - A loop shorter than a step, at the highest rates: grid steps beyond the per-block bound are
   skipped (counted).
