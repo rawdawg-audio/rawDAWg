@@ -134,9 +134,9 @@ which is the acceptance reference.
   and exports repeat). While stopped it varies from chord to chord.
 - rawDAWg versions without this change ignore the field. They play the chords unarpeggiated,
   and saving there drops the arpeggiator (the project schema version stays 1, as in ADR 0015).
-- Beyond 32 distinct pitches or 128 tracked presses per channel, keys are ignored (counted).
-  While off, the extra keys play directly; switched on, they sound on directly until their
-  key-ups, which the stage passes.
+- Beyond 32 distinct pitches or 128 tracked presses per channel, keys are ignored (counted), on
+  or off. An arpeggiator created while more keys are held than its stage watched (with no
+  arpeggiator the instrument gets them as they are) ends every note of the instrument once.
 - The live engine stages events for the first 128 processor slots only (issue #60, open before
   this feature). Arpeggiator slots come after the channels and inserts, so in a project with
   more slots an arpeggiator's parameter changes are dropped live (counted) while export plays
@@ -194,6 +194,14 @@ which is the acceptance reference.
   whole quiet blocks, so a short note in the longest pattern takes moments. (Running in the
   largest block did not make it as strict as playback: other alignments, other channels and
   the loop could leave less room; see review 6317460712.)
+- Review 6324898078 (owner, 2026-12-14): the stage sends only an attack it can release and only
+  the release of an attack it sent. While off, a press beyond the 128 it records is refused
+  (counted) instead of passed untracked; a key-up of no attack it sent is never passed (on or
+  off). So a switch to On ends every direct note by its id, no direct note and arpeggio note
+  share a key and an id, and no release reaches the instrument for an attack it never got.
+  Where the stage only watched (no arpeggiator) and lost track of keys, the arpeggiator's first
+  block ends every note of the instrument once. (This replaces review 6324340546's passing of
+  untracked keys' key-ups.)
 - Review 6324340546 (owner, 2026-12-14): the exported plugins take releases and other events
   in allowances of their own (4608 others, 5120 releases), so the note-offs a host adds at a
   panic never take the room of an attack after them; and a switch to On no longer ends untracked

@@ -190,9 +190,8 @@ pressed at frame 0 with the transport playing from tick 0. Note-ons C4 at 0, E4 
 
 The arpeggio's notes carry the source and MIDI channel of the key they play, and ids from the
 stage's own counter. Direct notes and arpeggio notes never sound at the same time on one stage
-(the switch ends one before the other starts; past 128 presses an untracked direct note sounds
-on until its key-up, its id from its source, the arpeggio's below 2^22), so their ids cannot be
-confused, also through `host_note_id` in a hosted plugin.
+(the switch ends one before the other starts, and the stage sends no direct note it could not
+end), so their ids cannot be confused, also through `host_note_id` in a hosted plugin.
 
 ### What you see
 
@@ -350,11 +349,14 @@ browser's and Evolve's previews that do not play through a channel.
   ever exceeded, note-ons are dropped first and counted, never a note-off. A loop shorter than a
   step can put more grid lines in one block than that bound (each wrap starts at a grid line):
   grid steps beyond the bound in one block are skipped and counted (`Arp::dropped_steps`).
-- **More presses than the stage tracks while off** (128): the extra note-on still goes to the
-  instrument. When the arpeggiator is switched on, the stage ends the tracked direct notes with
-  note-offs; the untracked ones sound on directly until their own key-ups, which the stage
-  passes while on (it keeps no id to end them by, and a hosted plugin takes no one source's
-  all-notes-off: review 6324340546).
+- **More presses than the stage tracks while off** (128): the extra note-on is refused
+  (counted), never sent. The stage sends only an attack it can release, and only the release
+  of an attack it sent (a key-up of a refused, taken or ended key never reaches the
+  instrument), so a switch to On ends every direct note with its note-off, and no direct note
+  shares a key and an id with the arpeggio's (review 6324898078). Without an arpeggiator the
+  instrument gets the keys as they are and the stage only watches; an arpeggiator created over
+  more held keys than it could record ends every note of the instrument once in its first
+  block (the held keys sound again when pressed again).
 - **Any event order** the engine can stage. A note-on and its note-off sent at one frame reach
   the stage one frame apart (ADR 0011's source ordering), and the press is taken and released
   there. A note-off for a press the stage does not have, a pedal lift with no press, CC 123
@@ -399,8 +401,8 @@ browser's and Evolve's previews that do not play through a channel.
 - Random repeats its sequence for a chord started at the same tick while playing (loops and
   exports repeat). While stopped it varies.
 - More than 32 distinct pitches or 128 presses on one channel: the extra keys are not played
-  (shown); while off they play directly, and after a switch to On they sound on directly
-  until they come up. Chord mode plays at most the 32 lowest keys a step.
+  (shown), on or off. An arpeggiator created while more keys are held than its stage watched
+  ends every note of the instrument once. Chord mode plays at most the 32 lowest keys a step.
 - A loop shorter than a step, at the highest rates: grid steps beyond the per-block bound are
   skipped (counted).
 - The live engine stages events for the first 128 processor slots only (issue #60, open before

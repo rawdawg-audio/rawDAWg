@@ -752,25 +752,81 @@ fn keys_beyond_the_bound_are_counted_and_never_stuck() {
     out.iter().for_each(|(t, e)| inst.apply(*t, e));
     assert!(inst.sounding.is_empty());
 
-    // more presses than the stage tracks while off: the extra one plays directly, and after On
-    // it sounds on until its own key-up, which passes (review 6324340546: a hosted plugin takes
-    // no one source's all-notes-off, so only its release can end it)
+    // more presses than the stage tracks while off: the extra one is refused (counted), never
+    // sent: the stage sends only an attack it can release (review 6324898078), so nothing it sent
+    // outlives the switch to On and no key-up of a refused key reaches the instrument
     let sources = [KB, DEV, EventSource::MidiDevice(2)];
     let mut input: Vec<Abs> = (0..=MAX_PRESSES).map(|i| key(i as i64, sources[i % 3], (i / 3) as u8)).collect();
     input.extend((0..=MAX_PRESSES).map(|i| key_up(4000, sources[i % 3], (i / 3) as u8)));
     let mut a = arp_with(ArpSettings::default(), SR);
     let out = render(&mut a, &bpm120(), playing(), &input, &[param(2000, P_ON, 1.0)], 2 * STEP, 512);
     assert_eq!(a.dropped_keys(), 1);
-    assert_eq!(ons(&out).iter().filter(|(t, _)| *t < 2000).count(), MAX_PRESSES + 1, "all passed while off");
-    assert!(!out.iter().any(|(_, e)| matches!(e.kind, EventKind::AllNotesOff { .. })), "no one source's all-notes-off");
-    let extra = (sources[MAX_PRESSES % 3], (MAX_PRESSES / 3) as u8);
-    assert!(
-        out.iter().any(|(t, e)| *t == 4000 && e.source == extra.0 && matches!(e.kind, EventKind::NoteOff { pitch, .. } if pitch == extra.1)),
-        "the untracked key's key-up passes while on"
-    );
+    assert_eq!(ons(&out).iter().filter(|(t, _)| *t < 2000).count(), MAX_PRESSES, "the tracked keys pass while off, the extra one does not");
+    assert!(!out.iter().any(|(_, e)| matches!(e.kind, EventKind::AllNotesOff { .. })), "no all-notes-off");
+    let extra = (sources[MAX_PRESSES % 3], MAX_PRESSES as u32 / 3 + 1);
+    assert!(!out.iter().any(|(_, e)| e.source == extra.0 && matches!(e.kind, EventKind::NoteOff { note_id, .. } if note_id == extra.1)), "the refused key's key-up is not sent");
     let mut inst = Instrument::default();
     out.iter().for_each(|(t, e)| inst.apply(*t, e));
     assert!(inst.sounding.is_empty(), "nothing left sounding: {:?}", inst.sounding);
+}
+
+#[test]
+fn a_direct_note_and_an_arpeggio_note_never_share_a_key_and_an_id() {
+    // review 6324898078 (1): device A fills the 128 presses while off; device B's first C4 (id 1)
+    // comes then (refused: the stage could not release it). A's keys come up, B plays C4 again
+    // (id 2, tracked and sent), and the arpeggiator is switched on: the switch ends id 2, and the
+    // arpeggio's first C4 (B's source, the stage's id 1) is the only note of that key and id
+    // sounding; it ends at its gate, and B's first key-up is not sent
+    let (a, b) = (EventSource::MidiDevice(3), EventSource::MidiDevice(4));
+    let on = |at: i64, src: EventSource, id: u32, pitch: u8| (at, TimedEvent::note_on(0, src, 0, id, pitch, 0.8));
+    let off = |at: i64, src: EventSource, id: u32, pitch: u8| (at, TimedEvent::note_off(0, src, 0, id, pitch));
+    let mut input: Vec<Abs> = (0..MAX_PRESSES as u32).map(|k| on(0, a, k + 1, k as u8)).collect();
+    input.push(on(10, b, 1, 60));
+    input.extend((0..MAX_PRESSES as u32).map(|k| off(100, a, k + 1, k as u8)));
+    input.push(on(200, b, 2, 60));
+    input.push(off(20_000, b, 2, 60));
+    input.push(off(30_000, b, 1, 60));
+    let mut arp = arp_with(ArpSettings { mode: Mode::Up, ..ArpSettings::default() }, SR);
+    let out = render(&mut arp, &bpm120(), playing(), &input, &[param(1000, P_ON, 1.0)], 6 * STEP, 512);
+    let mut inst = Instrument::default();
+    out.iter().for_each(|(t, e)| inst.apply(*t, e));
+    assert!(inst.sounding.is_empty(), "nothing left sounding: {:?}", inst.sounding);
+    let b_ons: Vec<(i64, u32)> = out
+        .iter()
+        .filter_map(|(t, e)| match e.kind {
+            EventKind::NoteOn { note_id, .. } if e.source == b => Some((*t, note_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(b_ons.first(), Some(&(200, 2)), "B's first C4 was never sent; its second was, while off");
+    assert!(out.iter().any(|(t, e)| *t == 1000 && e.source == b && matches!(e.kind, EventKind::NoteOff { note_id: 2, .. })), "the switch ends it");
+    assert!(!out.iter().any(|(t, e)| *t == 30_000 && e.source == b && matches!(e.kind, EventKind::NoteOff { note_id: 1, .. })), "B's first key-up is not sent");
+}
+
+#[test]
+fn a_key_up_reaches_the_instrument_only_for_an_attack_it_got() {
+    // review 6324898078 (2): an overflow while off (the extra key refused), every key up, the
+    // switch to On, then 128 presses and 65 more from that source (taken; the table of taken
+    // keys keeps 64, so the first extra one is forgotten), then that key comes up: its key-up is
+    // not sent (the instrument never got its attack), nor any other
+    let src = EventSource::MidiDevice(5);
+    let on = |at: i64, ch: u8, id: u32, pitch: u8| (at, TimedEvent::note_on(0, src, ch, id, pitch, 0.8));
+    let off = |at: i64, ch: u8, id: u32, pitch: u8| (at, TimedEvent::note_off(0, src, ch, id, pitch));
+    let n = MAX_PRESSES as u32;
+    let mut input: Vec<Abs> = (0..=n).map(|k| on(0, (k / 128) as u8, k + 1, (k % 128) as u8)).collect();
+    input.extend((0..=n).map(|k| off(100, (k / 128) as u8, k + 1, (k % 128) as u8)));
+    // on from 1000; 128 + 65 presses over two MIDI channels
+    input.extend((0..n + 65).map(|k| on(2000, (k / 128) as u8 + 2, 1000 + k, (k % 128) as u8)));
+    let first_extra = n;
+    input.push(off(3000, (first_extra / 128) as u8 + 2, 1000 + first_extra, (first_extra % 128) as u8));
+    let mut arp = arp_with(on_with(Mode::Up), SR);
+    let out = render(&mut arp, &bpm120(), playing(), &input, &[param(50, P_ON, 0.0), param(1000, P_ON, 1.0)], 2 * STEP, 512);
+    assert!(
+        !out.iter().any(|(t, e)| *t == 3000 && e.source == src && matches!(e.kind, EventKind::NoteOff { note_id, .. } if note_id == 1000 + first_extra)),
+        "the forgotten taken key's key-up is not sent"
+    );
+    let mut inst = Instrument::default();
+    out.iter().for_each(|(t, e)| inst.apply(*t, e));
 }
 
 // ---- A14 (unit): plan swaps ----

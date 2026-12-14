@@ -155,9 +155,9 @@ fn live_panic_scenario() -> (Timeline, Timeline) {
     (input, Vec::new())
 }
 
-/// Review 6324340546 (2): the arpeggiator off, 129 keys held over three devices (the stage tracks
-/// 128 presses: the 129th passes untracked), then switched on, then every key up: the 129th's
-/// key-up must reach the instrument, which takes no one source's all-notes-off when hosted.
+/// Reviews 6324340546 (2), 6324898078: the arpeggiator off, 129 keys held over three devices (the
+/// stage records 128 presses: the 129th is refused, never sent), then switched on, then every key
+/// up: nothing the instrument got outlives the switch or misses its release.
 fn untracked_scenario() -> (Timeline, Timeline) {
     let sources = [EventSource::MidiDevice(0), EventSource::MidiDevice(1), EventSource::MidiDevice(2)];
     let n = 129usize;
@@ -167,6 +167,22 @@ fn untracked_scenario() -> (Timeline, Timeline) {
         (0..n).map(|i| (0, TimedEvent::new(i as u32, sources[i % 3], 0, EventKind::NoteOn { note_id: i as u32 + 1, pitch: pitch(i), velocity: 0.3 }))).collect();
     input.extend((0..n).map(|i| (40, TimedEvent::new(i as u32, sources[i % 3], 0, EventKind::NoteOff { note_id: i as u32 + 1, pitch: pitch(i) }))));
     let params = vec![(10, TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id: ParamId(P_ON), value: 1.0 }))];
+    (input, params)
+}
+
+/// Review 6324898078 (1): device A fills the 128 presses while off; device B's first C4 (id 1) is
+/// refused; A's keys come up; B plays C4 again (id 2) and the arpeggiator is switched on. The
+/// arpeggio's C4 (B's source, the stage's id 1) is the only C4 of that id, through its gate; B's
+/// keys come up later.
+fn same_key_scenario() -> (Timeline, Timeline) {
+    let (a, b) = (EventSource::MidiDevice(3), EventSource::MidiDevice(4));
+    let mut input: Vec<(usize, TimedEvent)> = (0..128u32).map(|k| (0, TimedEvent::new(0, a, 0, EventKind::NoteOn { note_id: k + 1, pitch: k as u8, velocity: 0.2 }))).collect();
+    input.push((0, TimedEvent::new(10, b, 0, EventKind::NoteOn { note_id: 1, pitch: 60, velocity: 0.8 })));
+    input.extend((0..128u32).map(|k| (1, TimedEvent::new(0, a, 0, EventKind::NoteOff { note_id: k + 1, pitch: k as u8 }))));
+    input.push((2, TimedEvent::new(0, b, 0, EventKind::NoteOn { note_id: 2, pitch: 60, velocity: 0.8 })));
+    input.push((80, TimedEvent::new(0, b, 0, EventKind::NoteOff { note_id: 2, pitch: 60 })));
+    input.push((120, TimedEvent::new(0, b, 0, EventKind::NoteOff { note_id: 1, pitch: 60 })));
+    let params = vec![(4, TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id: ParamId(P_ON), value: 1.0 }))];
     (input, params)
 }
 
@@ -297,6 +313,16 @@ fn check(format: &str, hosted: &mut dyn Processor) {
     assert!(got[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "{format}: the untracked key ended at its key-up");
     let (reference, _, _) = render_scenario(native().as_mut(), false, false, untracked_scenario());
     assert!(reference[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "the native synth falls silent too");
+    // a key refused while the presses were full, played again and switched over: the arpeggio's
+    // note of that key plays through its gate as in the native synth, and nothing hangs
+    hosted.reset();
+    let (got, _, _) = render_scenario(hosted, false, false, same_key_scenario());
+    let (reference, _, _) = render_scenario(native().as_mut(), false, false, same_key_scenario());
+    let d = max_diff(&got, &reference);
+    assert!(d < 1e-5, "{format}: the switch over a refused key plays as in the native synth (max diff {d})");
+    assert!(got[10 * BLOCK..70 * BLOCK].iter().any(|s| s.abs() > 0.01), "{format}: the arpeggio sounds");
+    let n = got.len() / 2;
+    assert!(got[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "{format}: nothing hangs");
 }
 
 #[test]

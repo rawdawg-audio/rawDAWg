@@ -1288,3 +1288,37 @@ fn an_edit_while_playing_never_gives_a_sounding_notes_id_to_another() {
         }
     }
 }
+
+#[test]
+fn an_arpeggiator_created_over_more_keys_than_it_tracks_ends_them_once() {
+    // review 6324898078: with no arpeggiator, the instrument gets the channel's keys as they are
+    // and the stage only watches; 129 held keys over two MIDI channels are more than it records.
+    // Created then (switched on or off), the arpeggiator cannot end the extra key by its id: its
+    // first block ends every note of the instrument once, and no key-up after it reaches the
+    // instrument for a note it no longer has
+    for on in [true, false] {
+        let without = project(None, &[]);
+        let ch = without.channels[0].id;
+        let mut rig = Rig::new(&without, 256);
+        for k in 0..129u32 {
+            rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, EventSource::MidiDevice(1), (k / 100) as u8, k + 1, 20 + (k % 100) as u8, 0.3) });
+        }
+        rig.run_to(10_000, &mut || 256);
+        assert_eq!(rig.ons(0).len(), 129, "every key plays directly");
+        let mut with = without.clone();
+        with.channels[0].arpeggiator = Some(Box::new(arp_instance(ArpSettings { on, ..on_with(Mode::Up) })));
+        rig.install(&with);
+        let created = rig.left.len() as u64;
+        rig.run_to(created + 3 * STEP, &mut || 256);
+        assert!(rig.events(0).iter().any(|(t, e)| *t == created && e.kind == EventKind::AllNotesOff { source: None }), "on {on}: the first block ends every note once");
+        for k in 0..129u32 {
+            rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_off(0, EventSource::MidiDevice(1), (k / 100) as u8, k + 1, 20 + (k % 100) as u8) });
+        }
+        let up = rig.left.len() as u64;
+        rig.run_to(up + BAR, &mut || 256);
+        let model = Instrument::play(&rig.events(0));
+        model.assert_clean(&format!("on {on}"));
+        assert!(model.sounding.is_empty(), "on {on}: {:?}", model.sounding);
+        assert_eq!(rawdawg_dsp::math::peak(&rig.left[(up + BAR / 2) as usize..]), 0.0, "on {on}: the synth falls silent");
+    }
+}
