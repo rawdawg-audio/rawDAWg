@@ -472,6 +472,35 @@ fn exercise(factory: ComPtr<IPluginFactory>) {
         let mut r = Vec::new();
         let out = run(&processor, &[], None, vec![], flood, 60, false, &mut r);
         assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "a list longer than the synth reads ends every note");
+        let pressure = |offset: i32| {
+            let mut e: Event = std::mem::zeroed();
+            e.sampleOffset = offset;
+            e.r#type = Event_::EventTypes_::kPolyPressureEvent as uint16;
+            e.__field0.polyPressure = PolyPressureEvent { channel: 0, pitch: 69, pressure: 0.0, noteId: 7 };
+            e
+        };
+        // review 6323692355 (2): a key held, then a full block, 512 note-offs of keys not
+        // sounding (they fill the reserve) and the key's own: the block could not take that
+        // release, so it ends every note
+        let mut r = Vec::new();
+        run(&processor, &[], None, vec![], vec![note_event(0, 69, true)], 20, false, &mut r);
+        let mut full: Vec<Event> = (0..rawdawg_types::limits::MAX_BLOCK_EVENTS).map(|_| pressure(0)).collect();
+        full.extend((0..rawdawg_types::limits::RELEASE_RESERVE).map(|k| {
+            let mut e = note_event(0, (k % 60) as i16, false);
+            e.__field0.noteOff.noteId = 1000 + k as i32;
+            e
+        }));
+        full.push(note_event(0, 69, false));
+        let mut r = Vec::new();
+        let out = run(&processor, &[], None, vec![], full, 60, false, &mut r);
+        assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "a release the reserve had no room for ends every note");
+        // review 6323692355 (3): a key on the last sample of an oversized block: the block's
+        // ending of every note comes after it
+        let mut last: Vec<Event> = vec![note_event(BLOCK as i32 - 1, 69, true)];
+        last.extend((0..rawdawg_types::limits::MAX_INSPECTED_EVENTS + 10).map(|_| pressure(BLOCK as i32 - 1)));
+        let mut r = Vec::new();
+        let out = run(&processor, &[], None, vec![], last, 60, false, &mut r);
+        assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "the key on the last sample ends with the block's recovery");
         let stream = MemStream::new(vec![]);
         let stream_ptr: ComPtr<IBStream> = stream.to_com_ptr().unwrap();
         assert_eq!(component.getState(stream_ptr.as_ptr()), kResultOk);

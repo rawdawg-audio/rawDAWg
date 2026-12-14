@@ -1579,7 +1579,12 @@ impl Vst3Processor {
             let ch = i16::from(e.channel & 0x0F);
             match e.kind {
                 EventKind::NoteOn { note_id, pitch, velocity } if self.layout.event_input => {
-                    if list.len() >= MAX_EVENTS {
+                    // an attack goes on only with its release kept for a panic (review
+                    // 6323692355): beyond `SOUNDING_NOTES` notes sounding it is refused (counted)
+                    if list.len() >= MAX_EVENTS || self.sounding.len() >= SOUNDING_NOTES {
+                        if self.sounding.len() >= SOUNDING_NOTES {
+                            self.problems.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         continue;
                     }
                     // SAFETY: `Event` is a plain C struct with a union of plain C structs (integers,
@@ -1591,12 +1596,7 @@ impl Vst3Processor {
                     let id = vst3_note_id(e.source, note_id);
                     ev.__field0.noteOn = NoteOnEvent { channel: ch, pitch: i16::from(pitch), tuning: 0.0, velocity, length: 0, noteId: id };
                     list.push(ev);
-                    if self.sounding.len() < SOUNDING_NOTES {
-                        self.sounding.push((ch, i16::from(pitch), id));
-                    } else {
-                        // a panic cannot end it (counted)
-                        self.problems.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
+                    self.sounding.push((ch, i16::from(pitch), id));
                 }
                 EventKind::NoteOff { note_id, pitch } if self.layout.event_input => {
                     if list.len() >= MAX_EVENTS {

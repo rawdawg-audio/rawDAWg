@@ -233,6 +233,45 @@ fn exercise_synth(entry: &PluginEntry) {
     );
     assert!(rms(&flooded[4096..20 * 512]) > 0.02, "the key sounds");
     assert_eq!(peak(&flooded[20 * 512 + 10_000..]), 0.0, "a list longer than the synth reads ends every note");
+    // review 6323692355 (2): a voice held under the pedal on MIDI channel 1, then a full block,
+    // 512 pedal lifts on channel 0 (they fill the reserve) and the lift on channel 1: the block
+    // could not take that release, so it ends every note
+    let reserve_full = render(
+        &|block, buf| match block {
+            0 => {
+                buf.push(&MidiEvent::new(0, 0, [0xB1, 64, 127]));
+                buf.push(&NoteOnEvent::new(1, Pckn::new(0u16, 1u16, 69u16, 10u32), 0.9));
+                buf.push(&NoteOffEvent::new(2, Pckn::new(0u16, 1u16, 69u16, 10u32), 0.0));
+            }
+            20 => {
+                for _ in 0..rawdawg_types::limits::MAX_BLOCK_EVENTS {
+                    buf.push(&ParamValueEvent::new(0, cutoff, Pckn::match_all(), v));
+                }
+                for _ in 0..rawdawg_types::limits::RELEASE_RESERVE {
+                    buf.push(&MidiEvent::new(0, 0, [0xB0, 64, 0]));
+                }
+                buf.push(&MidiEvent::new(0, 0, [0xB1, 64, 0]));
+            }
+            _ => {}
+        },
+        80,
+    );
+    assert!(rms(&reserve_full[4096..20 * 512]) > 0.02, "the pedal holds the voice");
+    assert_eq!(peak(&reserve_full[20 * 512 + 10_000..]), 0.0, "a release the reserve had no room for ends every note");
+    // review 6323692355 (3): a key on the last sample of an oversized block: the block's ending
+    // of every note comes after it
+    let last_sample = render(
+        &|block, buf| {
+            if block == 0 {
+                buf.push(&NoteOnEvent::new(511, Pckn::new(0u16, 0u16, 69u16, 11u32), 0.9));
+                for _ in 0..rawdawg_types::limits::MAX_INSPECTED_EVENTS + 10 {
+                    buf.push(&ParamValueEvent::new(511, cutoff, Pckn::match_all(), v));
+                }
+            }
+        },
+        60,
+    );
+    assert_eq!(peak(&last_sample[512 + 10_000..]), 0.0, "the key on the last sample ends with the block's recovery");
     let processor = processor.stop_processing();
     instance.deactivate(processor);
     let sounding = &rendered[4096..30_000];

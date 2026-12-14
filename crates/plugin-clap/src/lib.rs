@@ -460,12 +460,17 @@ fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, frames: 
     use clack_plugin::events::event_types::{MidiEvent, NoteChokeEvent, NoteExpressionEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent};
     out.clear();
     // a bounded look at the host's list: past `MAX_INSPECTED_EVENTS` the rest is not read, and
-    // the block ends every note and lifts every pedal instead (a release there would be missed)
-    let over = input.len() as usize > rawdawg_types::limits::MAX_INSPECTED_EVENTS;
+    // the block ends every note and lifts every pedal instead (a release there would be missed);
+    // so does a block whose release found the reserve full (review 6323692355)
+    let mut over = input.len() as usize > rawdawg_types::limits::MAX_INSPECTED_EVENTS;
     for ev in input.iter().take(rawdawg_types::limits::MAX_INSPECTED_EVENTS) {
         // past what rawDAWg's host sends, only what ends a voice (the reserve): a note that
         // sounds is never left without its release
-        if out.len() >= MAX_EVENTS || (out.len() >= rawdawg_types::limits::MAX_BLOCK_EVENTS && !is_release(ev)) {
+        if out.len() >= rawdawg_types::limits::MAX_BLOCK_EVENTS && !is_release(ev) {
+            continue;
+        }
+        if out.len() >= MAX_EVENTS {
+            over = true;
             continue;
         }
         let time = ev.header().time().min(frames.saturating_sub(1));
@@ -520,11 +525,12 @@ fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, frames: 
             }
         }
     }
+    sort_events(out);
     if over {
-        // its own room past `MAX_EVENTS`: always taken
+        // its own room past `MAX_EVENTS`: always taken, and last, after every event of the final
+        // frame (an attack or a pedal press there would otherwise outlive it)
         out.push(TimedEvent::new(frames.saturating_sub(1), EventSource::Host, 0, EventKind::AllNotesOff { source: None }));
     }
-    sort_events(out);
 }
 
 fn transport_view(process: &Process, sample_rate: f64) -> TransportView {

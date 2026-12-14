@@ -192,6 +192,10 @@ which is the acceptance reference.
   whole quiet blocks, so a short note in the longest pattern takes moments. (Running in the
   largest block did not make it as strict as playback: other alignments, other channels and
   the loop could leave less room; see review 6317460712.)
+- Review 6323692355 (owner, 2026-12-14): the VST3 adapter refuses (and counts) a note-on it
+  could not keep a panic release for, rather than send it; the exported plugins also end every
+  note in a block with a release their reserve had no room for, and put that ending after every
+  event of the block's last frame, so an attack there cannot outlive it.
 - Review 6322210675 (owner, 2026-12-14):
   - A global panic reached a hosted CLAP plugin as All Notes Off on channel 0 only, and a VST3
     plugin not at all: a live key held on another channel, which has no note-off of its own at

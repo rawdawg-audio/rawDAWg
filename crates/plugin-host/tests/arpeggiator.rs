@@ -399,6 +399,48 @@ fn vst3_a_panic_in_a_full_block_ends_every_note_and_allocates_nothing() {
 }
 
 #[test]
+fn vst3_an_attack_beyond_what_a_panic_can_end_is_refused() {
+    // review 6323692355 (1): 512 live keys held (the adapter keeps a release for each), then a
+    // 513th in a later block, then a panic: the 513th is refused rather than sent without a
+    // release, and the panic leaves nothing sounding
+    let bundle = vst3_bundle();
+    // SAFETY: our own freshly built module.
+    let library = unsafe { describe_vst3_module(&bundle) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.name == "rawDAWg Synth").expect("synth").clone();
+    let mut cache = Vst3ModuleCache::default();
+    // SAFETY: the module was described above.
+    let loaded = unsafe { cache.load(&library.path) }.expect("load");
+    let mut synth = Vst3Instance::new(loaded, &desc).expect("instantiate");
+    let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+    let a = EventSource::MidiDevice(0);
+    let transport = TransportView::stopped(SR);
+    let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+    let mut run = |rt: &mut dyn Processor, events: &[TimedEvent]| {
+        l.fill(0.0);
+        r.fill(0.0);
+        let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+        let mut ctx = ProcessContext { audio: AudioBlock::output_only(BLOCK, &mut outs), events, transport: &transport };
+        rt.process(&mut ctx);
+        l.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+    };
+    let held: Vec<TimedEvent> = (0..512u32).map(|k| TimedEvent::new(0, a, (k / 128) as u8, EventKind::NoteOn { note_id: k + 1, pitch: (k % 128) as u8, velocity: 0.8 })).collect();
+    run(&mut rt, &held);
+    run(&mut rt, &[TimedEvent::new(0, a, 4, EventKind::NoteOn { note_id: 600, pitch: 60, velocity: 0.8 })]);
+    let mut sounding = 0.0f32;
+    for _ in 0..10 {
+        sounding = sounding.max(run(&mut rt, &[]));
+    }
+    assert!(sounding > 0.01, "the keys sound");
+    run(&mut rt, &[TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None })]);
+    let mut tail = 0.0f32;
+    for _ in 0..80 {
+        tail = run(&mut rt, &[]);
+    }
+    assert!(tail < 1e-6, "nothing sounds after the panic: the 513th key was never sent");
+    assert!(synth.problem_count() >= 1, "the refused attack is counted");
+}
+
+#[test]
 fn a_hosted_plugin_takes_everything_an_arpeggiator_can_deliver_in_a_block() {
     // review 6315721402 (2): the stage gives an instrument at most the channel's event stage
     // and the releases it can owe; the adapters' event lists hold that many, and a panic's 16

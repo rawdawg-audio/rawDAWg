@@ -254,9 +254,6 @@ impl Component {
                     break;
                 }
                 budget -= 1;
-                if st.events.len() >= MAX_EVENTS {
-                    continue;
-                }
                 let mut e: Event = unsafe { std::mem::zeroed() };
                 if unsafe { list.getEvent(i, &mut e) } != kResultOk {
                     continue;
@@ -267,6 +264,12 @@ impl Component {
                 let release = e.r#type as Event_::EventTypes == Event_::EventTypes_::kNoteOffEvent
                     || (e.r#type as Event_::EventTypes == Event_::EventTypes_::kNoteOnEvent && unsafe { e.__field0.noteOn }.velocity <= 0.0);
                 if st.events.len() >= rawdawg_types::limits::MAX_BLOCK_EVENTS && !release {
+                    continue;
+                }
+                if st.events.len() >= MAX_EVENTS {
+                    // a release the reserve has no room for: the block ends every note instead
+                    // (review 6323692355)
+                    over = true;
                     continue;
                 }
                 let t = clamp_t(e.sampleOffset);
@@ -337,11 +340,12 @@ impl Component {
                 }
             }
         }
+        sort_events(&mut st.events);
         if over {
-            // its own room past `MAX_EVENTS`: always taken
+            // its own room past `MAX_EVENTS`: always taken, and last, after every event of the
+            // final frame (an attack there would otherwise outlive it)
             st.events.push(TimedEvent::new(frames.saturating_sub(1), EventSource::Host, 0, EventKind::AllNotesOff { source: None }));
         }
-        sort_events(&mut st.events);
     }
 
     fn transport(&self, pd: &ProcessData, st: &AudioState) -> TransportView {
