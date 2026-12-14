@@ -155,6 +155,21 @@ fn live_panic_scenario() -> (Timeline, Timeline) {
     (input, Vec::new())
 }
 
+/// Review 6324340546 (2): the arpeggiator off, 129 keys held over three devices (the stage tracks
+/// 128 presses: the 129th passes untracked), then switched on, then every key up: the 129th's
+/// key-up must reach the instrument, which takes no one source's all-notes-off when hosted.
+fn untracked_scenario() -> (Timeline, Timeline) {
+    let sources = [EventSource::MidiDevice(0), EventSource::MidiDevice(1), EventSource::MidiDevice(2)];
+    let n = 129usize;
+    // the 129th on a key of its own (C7), which the arpeggio of the others never plays
+    let pitch = |i: usize| if i == n - 1 { 96 } else { 30 + (i / 3) as u8 };
+    let mut input: Vec<(usize, TimedEvent)> =
+        (0..n).map(|i| (0, TimedEvent::new(i as u32, sources[i % 3], 0, EventKind::NoteOn { note_id: i as u32 + 1, pitch: pitch(i), velocity: 0.3 }))).collect();
+    input.extend((0..n).map(|i| (40, TimedEvent::new(i as u32, sources[i % 3], 0, EventKind::NoteOff { note_id: i as u32 + 1, pitch: pitch(i) }))));
+    let params = vec![(10, TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id: ParamId(P_ON), value: 1.0 }))];
+    (input, params)
+}
+
 fn scenario() -> (Timeline, Timeline) {
     let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
     let at = |block: usize, frame: u32, source: EventSource, channel: u8, kind: EventKind| (block, TimedEvent::new(frame, source, channel, kind));
@@ -273,6 +288,15 @@ fn check(format: &str, hosted: &mut dyn Processor) {
     let n = got.len() / 2;
     assert!(got[10 * BLOCK..20 * BLOCK].iter().any(|s| s.abs() > 0.01), "{format}: the live key sounds");
     assert!(got[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "{format}: the panic ended the live key on channel 1");
+    // a 129th key passed on untracked while off sounds on after the switch to On, until its own
+    // key-up, which reaches the plugin
+    hosted.reset();
+    let (got, _, _) = render_scenario(hosted, false, false, untracked_scenario());
+    let n = got.len() / 2;
+    assert!(got[20 * BLOCK..40 * BLOCK].iter().any(|s| s.abs() > 0.01), "{format}: sounding after the switch");
+    assert!(got[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "{format}: the untracked key ended at its key-up");
+    let (reference, _, _) = render_scenario(native().as_mut(), false, false, untracked_scenario());
+    assert!(reference[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "the native synth falls silent too");
 }
 
 #[test]
@@ -349,20 +373,28 @@ fn clap_a_panic_in_a_full_block_expands_whole_and_allocates_nothing() {
         tail = run(&mut rt, &[]).1;
     }
     assert!(tail < 1e-6, "the panic lifted the pedal and ended the note");
-    // review 6323958831 (1): pedals down and notes on all 16 channels, then a panic at the start
-    // of a block (its 32 lifts and all-notes-offs), a new key, 4606 writes and the key's
-    // release: the panic's events take none of the room of the release that follows
+    // reviews 6323958831 (1), 6324340546 (1): pedals down and notes on all 16 channels, then a
+    // panic at the start of a block (its 32 lifts and all-notes-offs), 4607 writes and a new key:
+    // the panic's events take none of the room of the key after them, in the adapter or in the
+    // plugin, and the key sounds; its release in a later block ends it
     let mut setup: Vec<TimedEvent> = (0..16u8).map(|ch| TimedEvent::new(0, a, ch, EventKind::Control { cc: 64, value: 1.0 })).collect();
     setup.extend((0..16u8).map(|ch| TimedEvent::new(1, a, ch, EventKind::NoteOn { note_id: 10 + u32::from(ch), pitch: 48 + ch, velocity: 0.5 })));
     run(&mut rt, &setup);
-    let mut after: Vec<TimedEvent> = vec![
-        TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None }),
-        TimedEvent::new(1, a, 0, EventKind::NoteOn { note_id: 99, pitch: 72, velocity: 0.8 }),
-    ];
-    after.extend((0..rawdawg_plugin_host::clap::MAX_EVENTS - 2).map(|_| TimedEvent::new(2, EventSource::Transport, 0, EventKind::Param { id, value })));
-    after.push(TimedEvent::new(3, a, 0, EventKind::NoteOff { note_id: 99, pitch: 72 }));
+    let mut after: Vec<TimedEvent> = vec![TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None })];
+    after.extend((0..rawdawg_plugin_host::clap::MAX_EVENTS - 1).map(|_| TimedEvent::new(1, EventSource::Transport, 0, EventKind::Param { id, value })));
+    after.push(TimedEvent::new(2, a, 0, EventKind::NoteOn { note_id: 99, pitch: 72, velocity: 0.8 }));
     let (allocs, _) = run(&mut rt, &after);
     assert_eq!(allocs, 0, "the panic's events and the full allowance fit the event list");
+    // (past the release of the notes the panic ended)
+    for _ in 0..60 {
+        run(&mut rt, &[]);
+    }
+    let mut sounding = 0.0f32;
+    for _ in 0..10 {
+        sounding = sounding.max(run(&mut rt, &[]).1);
+    }
+    assert!(sounding > 0.01, "the key after the panic and the writes sounds");
+    run(&mut rt, &[TimedEvent::new(0, a, 0, EventKind::NoteOff { note_id: 99, pitch: 72 })]);
     let mut tail = 0.0f32;
     for _ in 0..60 {
         tail = run(&mut rt, &[]).1;
@@ -415,20 +447,28 @@ fn vst3_a_panic_in_a_full_block_ends_every_note_and_allocates_nothing() {
         tail = run(&mut rt, &[]).1;
     }
     assert!(tail < 1e-6, "the panic ended both keys");
-    // review 6323958831 (1): 512 keys held, then a panic at the start of a block (its 512
-    // note-offs), a new key, 4606 pressure events and the key's release: the panic's note-offs
-    // take none of the room of the release that follows
+    // reviews 6323958831 (1), 6324340546 (1): 512 keys held, then a panic at the start of a
+    // block (its 512 note-offs), 4607 pressure events and a new key: the panic's note-offs take
+    // none of the room of the key after them, in the adapter or in the plugin, and the key
+    // sounds; its release in a later block ends it
     let held: Vec<TimedEvent> =
         (0..512u32).map(|k| TimedEvent::new(0, a, (k / 128) as u8, EventKind::NoteOn { note_id: 100 + k, pitch: (k % 128) as u8, velocity: 0.5 })).collect();
     run(&mut rt, &held);
-    let mut after: Vec<TimedEvent> = vec![
-        TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None }),
-        TimedEvent::new(1, a, 4, EventKind::NoteOn { note_id: 999, pitch: 72, velocity: 0.8 }),
-    ];
-    after.extend((0..rawdawg_plugin_host::vst3::MAX_EVENTS - 2).map(|_| TimedEvent::new(2, a, 4, EventKind::NotePressure { note_id: 999, value: 0.0 })));
-    after.push(TimedEvent::new(3, a, 4, EventKind::NoteOff { note_id: 999, pitch: 72 }));
+    let mut after: Vec<TimedEvent> = vec![TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None })];
+    after.extend((0..rawdawg_plugin_host::vst3::MAX_EVENTS - 1).map(|_| TimedEvent::new(1, a, 5, EventKind::NotePressure { note_id: 7777, value: 0.0 })));
+    after.push(TimedEvent::new(2, a, 4, EventKind::NoteOn { note_id: 999, pitch: 72, velocity: 0.8 }));
     let (allocs, _) = run(&mut rt, &after);
     assert_eq!(allocs, 0, "the panic's note-offs and the full allowance fit the event list");
+    // (past the release of the notes the panic ended)
+    for _ in 0..60 {
+        run(&mut rt, &[]);
+    }
+    let mut sounding = 0.0f32;
+    for _ in 0..10 {
+        sounding = sounding.max(run(&mut rt, &[]).1);
+    }
+    assert!(sounding > 0.01, "the key after the panic and the pressure sounds");
+    run(&mut rt, &[TimedEvent::new(0, a, 4, EventKind::NoteOff { note_id: 999, pitch: 72 })]);
     let mut tail = 0.0f32;
     for _ in 0..80 {
         tail = run(&mut rt, &[]).1;

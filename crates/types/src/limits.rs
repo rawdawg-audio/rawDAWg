@@ -83,10 +83,17 @@ impl Default for EngineLimits {
 /// (`rawdawg_audio_engine::arp::Arp::delivery_bound`) and the pedal lifts a panic adds.
 pub const MAX_BLOCK_EVENTS: usize = 4096 + 512;
 
-/// Room the exported plugins keep past [`MAX_BLOCK_EVENTS`] for releases alone (note-offs,
-/// chokes, MIDI note-offs): a host that sends more in a block loses events, never the end of a
-/// note that already sounds (review 6318754212).
+/// The exported plugins take releases (what ends a voice: note-offs, chokes, a pedal lifted, All
+/// Notes Off) apart from other events: [`MAX_BLOCK_EVENTS`] other events and
+/// [`RELEASE_ALLOWANCE`] releases in one process call (reviews 6318754212, 6324340546). A host
+/// that sends more in a block loses events, never the end of a note that already sounds: past the
+/// releases' allowance the block ends every note instead.
 pub const RELEASE_RESERVE: usize = 512;
+
+/// The releases the exported plugins take in one process call: what rawDAWg's host can send
+/// (its allowance, all releases, and the note-offs of a panic it adds apart: 512 at most beyond
+/// the notes passed on in the block), so they never refuse one of its events.
+pub const RELEASE_ALLOWANCE: usize = MAX_BLOCK_EVENTS + RELEASE_RESERVE;
 
 /// The most host events (and parameter points) the exported plugins look at in one process
 /// call (review 6322210675): a host list longer than this is not read to its end. Since a

@@ -752,14 +752,25 @@ fn keys_beyond_the_bound_are_counted_and_never_stuck() {
     out.iter().for_each(|(t, e)| inst.apply(*t, e));
     assert!(inst.sounding.is_empty());
 
-    // more presses than the stage tracks while off: the extra one plays directly and On ends its source's notes
+    // more presses than the stage tracks while off: the extra one plays directly, and after On
+    // it sounds on until its own key-up, which passes (review 6324340546: a hosted plugin takes
+    // no one source's all-notes-off, so only its release can end it)
     let sources = [KB, DEV, EventSource::MidiDevice(2)];
-    let input: Vec<Abs> = (0..=MAX_PRESSES).map(|i| key(i as i64, sources[i % 3], (i / 3) as u8)).collect();
+    let mut input: Vec<Abs> = (0..=MAX_PRESSES).map(|i| key(i as i64, sources[i % 3], (i / 3) as u8)).collect();
+    input.extend((0..=MAX_PRESSES).map(|i| key_up(4000, sources[i % 3], (i / 3) as u8)));
     let mut a = arp_with(ArpSettings::default(), SR);
-    let out = render(&mut a, &bpm120(), playing(), &input, &[param(2000, P_ON, 1.0)], STEP, 512);
+    let out = render(&mut a, &bpm120(), playing(), &input, &[param(2000, P_ON, 1.0)], 2 * STEP, 512);
     assert_eq!(a.dropped_keys(), 1);
     assert_eq!(ons(&out).iter().filter(|(t, _)| *t < 2000).count(), MAX_PRESSES + 1, "all passed while off");
-    assert!(out.iter().any(|(t, e)| *t == 2000 && e.kind == EventKind::AllNotesOff { source: Some(sources[MAX_PRESSES % 3]) }));
+    assert!(!out.iter().any(|(_, e)| matches!(e.kind, EventKind::AllNotesOff { .. })), "no one source's all-notes-off");
+    let extra = (sources[MAX_PRESSES % 3], (MAX_PRESSES / 3) as u8);
+    assert!(
+        out.iter().any(|(t, e)| *t == 4000 && e.source == extra.0 && matches!(e.kind, EventKind::NoteOff { pitch, .. } if pitch == extra.1)),
+        "the untracked key's key-up passes while on"
+    );
+    let mut inst = Instrument::default();
+    out.iter().for_each(|(t, e)| inst.apply(*t, e));
+    assert!(inst.sounding.is_empty(), "nothing left sounding: {:?}", inst.sounding);
 }
 
 // ---- A14 (unit): plan swaps ----

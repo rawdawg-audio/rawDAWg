@@ -243,8 +243,8 @@ fn exercise_synth(entry: &PluginEntry) {
     assert!(rms(&flooded[4096..20 * 512]) > 0.02, "the key sounds");
     assert_eq!(peak(&flooded[20 * 512 + 10_000..]), 0.0, "a list longer than the synth reads ends every note");
     // review 6323692355 (2): a voice held under the pedal on MIDI channel 1, then a full block,
-    // 512 pedal lifts on channel 0 (they fill the reserve) and the lift on channel 1: the block
-    // could not take that release, so it ends every note
+    // pedal lifts on channel 0 that fill the releases' allowance, and the lift on channel 1: the
+    // block could not take that release, so it ends every note
     let reserve_full = render(
         &|block, buf| match block {
             0 => {
@@ -256,7 +256,7 @@ fn exercise_synth(entry: &PluginEntry) {
                 for _ in 0..rawdawg_types::limits::MAX_BLOCK_EVENTS {
                     buf.push(&ParamValueEvent::new(0, cutoff, Pckn::match_all(), v));
                 }
-                for _ in 0..rawdawg_types::limits::RELEASE_RESERVE {
+                for _ in 0..rawdawg_types::limits::RELEASE_ALLOWANCE {
                     buf.push(&MidiEvent::new(0, 0, [0xB0, 64, 0]));
                 }
                 buf.push(&MidiEvent::new(0, 0, [0xB1, 64, 0]));

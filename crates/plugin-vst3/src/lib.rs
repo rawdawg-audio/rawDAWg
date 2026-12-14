@@ -39,9 +39,9 @@ pub use rawdawg_plugin_api::wrap::{WRAP_BYPASS as WRAP_BYPASS_ID, WRAP_MIX as WR
 pub const SDK_VERSION: &str = "VST 3.7.9";
 /// Maximum frames per process call we prepare for; larger host blocks are split.
 const MAX_FRAMES: usize = 8192;
-/// Maximum events accepted per process call (bounded, preallocated): what rawDAWg's host sends
-/// at most, then room for releases alone.
-const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS + rawdawg_types::limits::RELEASE_RESERVE;
+/// Maximum events accepted per process call (bounded, preallocated): other events and
+/// releases, each within its own allowance.
+const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS + rawdawg_types::limits::RELEASE_ALLOWANCE;
 /// Hard cap for host-provided state blobs.
 const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -250,6 +250,7 @@ impl Component {
         // release there would be missed), review 6322210675
         let mut budget = rawdawg_types::limits::MAX_INSPECTED_EVENTS;
         let mut over = false;
+        let (mut others, mut releases) = (0usize, 0usize);
         if let Some(list) = unsafe { ComRef::from_raw(pd.inputEvents) } {
             let n = unsafe { list.getEventCount() };
             for i in 0..n.max(0) {
@@ -267,14 +268,21 @@ impl Component {
                 // SAFETY: `noteOn` is read only for a note-on event (its type says which field holds it)
                 let release = e.r#type as Event_::EventTypes == Event_::EventTypes_::kNoteOffEvent
                     || (e.r#type as Event_::EventTypes == Event_::EventTypes_::kNoteOnEvent && unsafe { e.__field0.noteOn }.velocity <= 0.0);
-                if st.events.len() >= rawdawg_types::limits::MAX_BLOCK_EVENTS && !release {
-                    continue;
-                }
-                if st.events.len() >= MAX_EVENTS {
-                    // a release the reserve has no room for: the block ends every note instead
-                    // (review 6323692355)
-                    over = true;
-                    continue;
+                // releases and other events each have an allowance of their own (review
+                // 6324340546: the note-offs a host adds at a panic never take the room of an
+                // attack after them)
+                if release {
+                    if releases >= rawdawg_types::limits::RELEASE_ALLOWANCE {
+                        // a release with no room: the block ends every note instead
+                        over = true;
+                        continue;
+                    }
+                    releases += 1;
+                } else {
+                    if others >= rawdawg_types::limits::MAX_BLOCK_EVENTS {
+                        continue;
+                    }
+                    others += 1;
                 }
                 let t = clamp_t(e.sampleOffset);
                 match e.r#type as Event_::EventTypes {
@@ -327,7 +335,7 @@ impl Component {
                 let id = unsafe { q.getParameterId() };
                 let points = unsafe { q.getPointCount() };
                 for p in 0..points.max(0) {
-                    if st.events.len() >= rawdawg_types::limits::MAX_BLOCK_EVENTS {
+                    if others >= rawdawg_types::limits::MAX_BLOCK_EVENTS {
                         // parameter points past the allowance are dropped unread
                         continue 'queues;
                     }
@@ -339,6 +347,7 @@ impl Component {
                     let mut off = 0;
                     let mut v = 0.0;
                     if unsafe { q.getPoint(p, &mut off, &mut v) } == kResultTrue && v.is_finite() {
+                        others += 1;
                         st.events.push(TimedEvent::new(clamp_t(off), EventSource::Host, 0, EventKind::Param { id: ParamId(id), value: (v as f32).clamp(0.0, 1.0) }));
                     }
                 }

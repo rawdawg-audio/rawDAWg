@@ -37,9 +37,9 @@ use std::sync::{Arc, Mutex};
 pub use rawdawg_plugin_api::exported::{FX_CLAP_ID_PREFIX, SYNTH_CLAP_ID, URL, VENDOR, clap_id_for_native, native_type_id_for_clap};
 pub use rawdawg_plugin_api::wrap::{WRAP_BYPASS, WRAP_MIX};
 
-/// Maximum events translated per process call (bounded, preallocated): what rawDAWg's host
-/// sends at most, then room for releases alone.
-const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS + rawdawg_types::limits::RELEASE_RESERVE;
+/// Maximum events translated per process call (bounded, preallocated): other events and
+/// releases, each within its own allowance.
+const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS + rawdawg_types::limits::RELEASE_ALLOWANCE;
 /// Maximum frames per process call we prepare for; larger host blocks are split.
 const MAX_FRAMES: usize = 8192;
 /// Hard cap for host-provided state blobs.
@@ -466,15 +466,22 @@ fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, scratch:
     // the block ends every note and lifts every pedal instead (a release there would be missed);
     // so does a block whose release found the reserve full (review 6323692355)
     let mut over = input.len() as usize > rawdawg_types::limits::MAX_INSPECTED_EVENTS;
+    // releases and other events each have an allowance of their own (review 6324340546: the
+    // note-offs a host adds at a panic never take the room of an attack after them)
+    let (mut others, mut releases) = (0usize, 0usize);
     for ev in input.iter().take(rawdawg_types::limits::MAX_INSPECTED_EVENTS) {
-        // past what rawDAWg's host sends, only what ends a voice (the reserve): a note that
-        // sounds is never left without its release
-        if out.len() >= rawdawg_types::limits::MAX_BLOCK_EVENTS && !is_release(ev) {
-            continue;
-        }
-        if out.len() >= MAX_EVENTS {
-            over = true;
-            continue;
+        if is_release(ev) {
+            if releases >= rawdawg_types::limits::RELEASE_ALLOWANCE {
+                // a release with no room: the block ends every note instead
+                over = true;
+                continue;
+            }
+            releases += 1;
+        } else {
+            if others >= rawdawg_types::limits::MAX_BLOCK_EVENTS {
+                continue;
+            }
+            others += 1;
         }
         let time = ev.header().time().min(frames.saturating_sub(1));
         if let Some(n) = ev.as_event::<NoteOnEvent>() {

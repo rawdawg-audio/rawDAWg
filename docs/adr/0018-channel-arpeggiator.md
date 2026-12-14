@@ -135,6 +135,8 @@ which is the acceptance reference.
 - rawDAWg versions without this change ignore the field. They play the chords unarpeggiated,
   and saving there drops the arpeggiator (the project schema version stays 1, as in ADR 0015).
 - Beyond 32 distinct pitches or 128 tracked presses per channel, keys are ignored (counted).
+  While off, the extra keys play directly; switched on, they sound on directly until their
+  key-ups, which the stage passes.
 - The live engine stages events for the first 128 processor slots only (issue #60, open before
   this feature). Arpeggiator slots come after the channels and inserts, so in a project with
   more slots an arpeggiator's parameter changes are dropped live (counted) while export plays
@@ -192,6 +194,11 @@ which is the acceptance reference.
   whole quiet blocks, so a short note in the longest pattern takes moments. (Running in the
   largest block did not make it as strict as playback: other alignments, other channels and
   the loop could leave less room; see review 6317460712.)
+- Review 6324340546 (owner, 2026-12-14): the exported plugins take releases and other events
+  in allowances of their own (4608 others, 5120 releases), so the note-offs a host adds at a
+  panic never take the room of an attack after them; and a switch to On no longer ends untracked
+  direct notes (beyond 128 presses) with one source's all-notes-off, which hosted plugins do not
+  take: they sound on until their key-ups, which the stage now passes while on.
 - Review 6323958831 (owner, 2026-12-14): the adapters count what a block's panics add apart
   from their 4608-event allowance, so a panic early in a block never takes the room of a release
   later in it (the CLAP adapter sends all-notes-off only on channels played since the last

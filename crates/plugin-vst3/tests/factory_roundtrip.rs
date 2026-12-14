@@ -486,13 +486,13 @@ fn exercise(factory: ComPtr<IPluginFactory>) {
             e.__field0.polyPressure = PolyPressureEvent { channel: 0, pitch: 69, pressure: 0.0, noteId: 7 };
             e
         };
-        // review 6323692355 (2): a key held, then a full block, 512 note-offs of keys not
-        // sounding (they fill the reserve) and the key's own: the block could not take that
+        // review 6323692355 (2): a key held, then a full block, note-offs of keys not sounding
+        // that fill the releases' allowance, and the key's own: the block could not take that
         // release, so it ends every note
         let mut r = Vec::new();
         run(&processor, &[], None, vec![], vec![note_event(0, 69, true)], 20, false, &mut r);
         let mut full: Vec<Event> = (0..rawdawg_types::limits::MAX_BLOCK_EVENTS).map(|_| pressure(0)).collect();
-        full.extend((0..rawdawg_types::limits::RELEASE_RESERVE).map(|k| {
+        full.extend((0..rawdawg_types::limits::RELEASE_ALLOWANCE).map(|k| {
             let mut e = note_event(0, (k % 60) as i16, false);
             e.__field0.noteOff.noteId = 1000 + k as i32;
             e

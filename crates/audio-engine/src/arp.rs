@@ -599,6 +599,9 @@ impl Arp {
                 // a key taken while on whose press is no longer tracked: its key-up is taken too
                 None if self.forget_taken(ev.source, ev.channel & 15, note_id, pitch & 127) => {}
                 None if !on => self.emit(ev),
+                // a source with keys passed on untracked (off, beyond the presses the stage
+                // keeps): they sound directly, so a key-up it cannot place passes to end them
+                None if self.untracked_all || self.untracked.contains(&Some(ev.source)) => self.emit(ev),
                 None => {}
             },
             EventKind::Control { cc: 64, value } => {
@@ -937,14 +940,9 @@ impl Arp {
         }
         // (the instrument's pedal is lifted once the frame's inputs are in: `settle_pedals`)
         self.settle_now = true;
-        for i in 0..UNTRACKED_SOURCES {
-            if let Some(s) = self.untracked[i].take() {
-                self.emit(TimedEvent::new(f, s, 0, EventKind::AllNotesOff { source: Some(s) }));
-            }
-        }
-        if std::mem::take(&mut self.untracked_all) {
-            self.emit(TimedEvent::new(f, EventSource::Transport, 0, EventKind::AllNotesOff { source: None }));
-        }
+        // keys passed on that the stage could not track sound on directly until they come up:
+        // their key-ups still pass (`take`), as only they can end them in a hosted plugin, which
+        // takes no one source's all-notes-off (review 6324340546)
         if self.n_presses > 0 {
             self.chord_start(f, clock);
         }
