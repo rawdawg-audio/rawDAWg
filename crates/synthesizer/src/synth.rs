@@ -1074,6 +1074,10 @@ impl Processor for Synth {
         Tail::Frames((self.patch.amp_env.release_s * self.sample_rate as f32).ceil() as u32 + 64)
     }
 
+    /// CC 123 releases the sender's notes on its MIDI channel together (`all_notes_off_channel`).
+    fn takes_sender_all_notes_off(&self) -> bool {
+        true
+    }
     fn active_voices(&self) -> u32 {
         self.voices.iter().filter(|v| v.is_active()).count() as u32
     }

@@ -104,9 +104,12 @@ Stored state (`state_version` 1), with enums as stable strings (PROJECT_FORMAT.m
 - **Note ends from a sender:** CC 123 (All Notes Off) and CC 120 (All Sound Off) release the
   sender's presses on that MIDI channel, as note-offs do (the pedal and Latch still hold them),
   and end the sender's sounding notes there with note-offs. CC 120 then passes on (it silences
-  the channel, every source's voices, in a native instrument as in a plugin); CC 123 does not:
-  those note-offs are all of it, and a hosted plugin would take the controller for every
-  source's notes on the channel (review 6355865288).
+  the channel, every source's voices, in a native instrument as in a plugin). CC 123 is the
+  release of those notes together: an instrument that takes it so (the native instruments,
+  `Processor::takes_sender_all_notes_off`) is passed it instead of the note-offs (a mono patch
+  then keeps the pitch it would, review 6359260330); another gets only the note-offs, oldest
+  press first, never the controller, which a hosted plugin would take for every source's notes
+  on the channel (review 6355865288).
 - **Cancellation:** `AllNotesOff { source: Some(_) }` (a device ended, the transport's Stop)
   drops that source's presses and lifts the pedals it pressed. `AllNotesOff { source: None }`
   (the engine's panic of every source, Escape) and `Reset` drop every key, latched ones
@@ -325,7 +328,9 @@ state there is: no watching mode, no raw-input path, no table of forgotten or lo
   had no release to send for it). An attack it cannot own is refused and counted, never sent.
 - **N2, one release each.** Every forwarded attack gets exactly one release from the stage: at
   its key-up, or when the stage gives the key up (its sender's CC 120/123 on its MIDI channel,
-  its source's cancellation, a panic, a switch to On). Every note of its own gets exactly one
+  its source's cancellation, a panic, a switch to On). A group given up at once gets its
+  releases oldest press first; at its sender's CC 123, an instrument that takes it as their
+  release together gets that controller as their one release (review 6359260330). Every note of its own gets exactly one
   note-off (its gate, a switch to Off, a cancellation, a panic). Every pedal it passed down it
   lifts itself at a cancellation of its source and at a panic, and the hosting adapters add no
   release of their own (the VST3 adapter's end of what is still sounding at a panic consumes
@@ -337,7 +342,8 @@ state there is: no watching mode, no raw-input path, no table of forgotten or lo
 - **N4, no arpeggiator or off.** The instrument gets the channel's events as they come, except
   that a key beyond the ledger is refused with its key-up, a key-up with no key is dropped, a
   key the stage gives up (CC 120/123, cancellation, panic) gets its own note-off there, and
-  CC 123 is not passed (its note-offs are what it does). Every
+  CC 123 reaches only an instrument that takes it as its sender's release (the native ones,
+  which then get it as before and none of those note-offs). Every
   existing project and fixture renders bit-identically (none overflows the ledger).
 - **N5, bounded and partition-free.** In one block the stage sends at most
   `Arp::delivery_bound` events (below). Within the supported envelope (the arpeggiator's timing,
@@ -483,7 +489,9 @@ VST3. Memory and real-time cost are benchmarked (`docs/verification/benchmarks`)
   after an edit while playing or a seek) or in the arpeggiator's automation, before or after the
   edit; more notes sounding across the pattern's channels than the scheduler keeps (2048);
   steps whose block, wherever playback cuts it, would leave them no room (playback then puts
-  some off or drops them, so what it plays depends on the audio buffer). It also refuses a lane
+  some off or drops them, so what it plays depends on the audio buffer); keys to arpeggiate, or
+  steps it would write, that could find the channel's ledger (512) full among every note the
+  channel plays, steps written before included (review 6359260330). It also refuses a lane
   that would hold more than 200 000 notes. Its bounds keep a margin (a block either side of a
   step, two blocks before a note for the release a full stage puts off), so in a pattern dense
   enough to come near them it may refuse what playback with some buffers would play.

@@ -621,6 +621,9 @@ pub(crate) const CHASED_PARAMS: usize = 64;
 /// The scheduler's pool of sounding notes, every channel's: an attack that would need a place
 /// there with none left is refused (counted).
 pub(crate) const MAX_ACTIVE_SCHEDULED: usize = 2048;
+/// Panics of one channel a block remembers for the notes the schedule attacks after them
+/// ([`Engine::retire_scheduled`]).
+const BLOCK_PANICS: usize = 64;
 
 /// The real-time engine. Lives on the audio thread (or the offline render loop).
 /// Timed live events an engine holds for later blocks (MIDI arrives a little ahead of when it
@@ -856,6 +859,11 @@ pub struct Engine {
     /// arrival number (cleared with the stage). Bounded ([`ECHO_CAPACITY`], the live events a
     /// block can place).
     staged_releases: Vec<(rawdawg_types::ChannelId, Sent, u64)>,
+    /// Panics of one channel staged in this block, (channel index, offset): its note stage ends
+    /// every scheduled note attacked there before it, so the schedule keeps none of their
+    /// places ([`Self::retire_scheduled`]). Preallocated; one more than it holds keeps its
+    /// notes' places until their ends (counted nowhere: a place held longer, never a note lost).
+    block_panics: Vec<(u16, u32)>,
     /// Arrival number of the next live event.
     live_seq: u64,
     sample_rate: SampleRate,
@@ -1046,6 +1054,7 @@ impl Engine {
             pending_live: Vec::with_capacity(MAX_PENDING_LIVE),
             release_fences: Vec::with_capacity(MAX_RELEASE_FENCES),
             staged_releases: Vec::with_capacity(ECHO_CAPACITY),
+            block_panics: Vec::with_capacity(BLOCK_PANICS),
             live_seq: 0,
             live_order: [(EventSource::Transport, 0); LIVE_ORDER_SOURCES],
             live_order_len: 0,
@@ -1591,7 +1600,12 @@ impl Engine {
             ev.frame = 0;
             match self.plan.channel_index(channel) {
                 Some(ci) if seq < self.plan.built_at(ci) => {}
-                Some(ci) if self.stage.push(ci, ev) => self.echo_event(ci, ev),
+                Some(ci) if self.stage.push(ci, ev) => {
+                    self.echo_event(ci, ev);
+                    if let EventKind::AllNotesOff { source } = ev.kind {
+                        self.retire_scheduled(ci, source, 0);
+                    }
+                }
                 Some(_) => {
                     self.owed_pedal_lifts[keep] = (channel, ev, seq);
                     keep += 1;
@@ -1827,6 +1841,9 @@ impl Engine {
         self.report(sent.report_for(&event), staged);
         if staged {
             self.echo_event(ci, ev);
+            if let EventKind::AllNotesOff { source } = ev.kind {
+                self.retire_scheduled(ci, source, offset);
+            }
             // (kept for this block: a cancellation in it, and the fences, look it up)
             if matches!(ev.kind, EventKind::AllNotesOff { source: None }) {
                 if self.staged_releases.len() < self.staged_releases.capacity() {
@@ -2030,6 +2047,24 @@ impl Engine {
         let id = SCHEDULED_NOTE_ID_BASE + self.attack_serial;
         self.attack_serial = (self.attack_serial + 1) % SCHEDULED_NOTE_ID_BASE;
         id | if written { rawdawg_types::events::WRITTEN_NOTE_ID } else { 0 }
+    }
+
+    /// An all-notes-off of `source` (every source when `None`) staged on channel `ci` at offset
+    /// `at` of this block: when it ends the transport's notes, that channel's note stage gives
+    /// each scheduled note it holds its release there (written steps included, N2), so the
+    /// schedule lets go of the channel's notes now, not at their ends: their places in the pool
+    /// (and in `releasing`) are free for other notes from this block on (review 6359260330), and
+    /// their own note-offs, which would find no key, are never sent. A note the schedule attacks
+    /// later in this block, before `at`, is let go of when it is attacked (`block_panics`).
+    fn retire_scheduled(&mut self, ci: usize, source: Option<EventSource>, at: u32) {
+        if !source.is_none_or(|s| s == EventSource::Transport) {
+            return;
+        }
+        self.active.retain(|n| usize::from(n.channel_index) != ci);
+        self.releasing.retain(|n| usize::from(n.channel_index) != ci);
+        if self.block_panics.len() < self.block_panics.capacity() {
+            self.block_panics.push((ci as u16, at));
+        }
     }
 
     fn release_all_scheduled(&mut self) {
@@ -2295,6 +2330,11 @@ impl Engine {
                 let ev = TimedEvent::note_on(on_at, EventSource::Transport, n.midi_channel, n.id, n.pitch, n.velocity);
                 if !owned || !self.stage.push(n.channel_index as usize, ev) {
                     self.status.dropped_events.incr();
+                    continue;
+                }
+                if self.block_panics.iter().any(|&(c, at)| c == n.channel_index && on_at < at) {
+                    // a panic of its channel later in this block ends it: its release is the
+                    // note stage's (`retire_scheduled`)
                     continue;
                 }
                 if ends_here {
@@ -2697,6 +2737,7 @@ impl Engine {
         // 2. commands (timed live events due in this block first)
         self.stage.clear();
         self.staged_releases.clear();
+        self.block_panics.clear();
         self.block_frames = frames;
         // the stamp timed input is placed with: odd sequence while its three fields change
         self.status.stamp_seq.fetch_add(1, Ordering::AcqRel);
@@ -2882,6 +2923,9 @@ impl Engine {
                 // what the channel's note stage gives the instrument: the events as they come
                 // (without an arpeggiator, or with it off), or the arpeggio; every release owned
                 let params = ch.arp.slot.and_then(|s| stage.events.get(s)).map_or(&[][..], |v| v.as_slice());
+                // (an instrument that takes a sender's All Notes Off is passed it: it releases
+                // those notes together; another gets their note-offs, review 6359260330)
+                ch.arp.stage.set_sender_all_notes_off(ch.processor.takes_sender_all_notes_off());
                 ch.arp.stage.run_into(input, params, &step_clock, note_out, note_scratch);
                 let events: &[TimedEvent] = note_out;
                 let mut outs: [&mut [f32]; 2] = [sl, sr];

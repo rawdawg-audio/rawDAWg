@@ -27,7 +27,7 @@ use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, TransportVi
 use rawdawg_dsp::{AudioBlock, BusLayout};
 use rawdawg_plugin_api::ExportedPlugin;
 use rawdawg_plugin_api::wrap::{EffectWrapper, parse_state, save_envelope, wrapper_descriptors};
-use rawdawg_types::events::{EventKind, EventSource, TimedEvent, sort_events_with};
+use rawdawg_types::events::{EventKind, EventSource, TimedEvent, sort_delivery_with};
 use rawdawg_types::{ParamDescriptor, ParamId, ParamMapping};
 use std::ffi::{CStr, CString};
 use std::io::{Read, Write};
@@ -535,7 +535,9 @@ fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, scratch:
             }
         }
     }
-    sort_events_with(out, scratch);
+    // in time, keeping the host's order within a frame (by kind: note-offs before note-ons): a
+    // mono patch lets the notes of a frame go in the order they come, not by key
+    sort_delivery_with(out, scratch);
     if over {
         // its own room past `MAX_EVENTS`: always taken, and last, after every event of the final
         // frame (an attack or a pedal press there would otherwise outlive it)

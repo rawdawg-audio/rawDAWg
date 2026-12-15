@@ -63,8 +63,10 @@ Where the arpeggiator sits decides most of what it can do:
 6. **Held keys are the stage's.** While on, the stage takes note-ons, note-offs and the
    sustain pedal (CC 64, one per MIDI channel, last presser decides, as in ADR 0012) of its
    channel. All Notes Off (CC 123) and All Sound Off (CC 120) release the sender's keys there;
-   All Sound Off passes on, All Notes Off is replaced by those releases (amendment, review
-   6355865288). It sends the instrument notes of its own
+   All Sound Off passes on. All Notes Off passes to an instrument that takes it as its
+   sender's release, all together (the native instruments); another (a hosted plugin) gets
+   those releases instead, one note-off each, oldest press first (amendments, reviews
+   6355865288, 6359260330). It sends the instrument notes of its own
    (each with the source and MIDI channel of the key it plays, and an id from the stage's own
    counter). Everything else passes through unchanged and in order: pitch bend, other CCs,
    channel pressure, CC 121, parameter events, `Reset`, `AllNotesOff`. A cancellation or panic also
@@ -110,8 +112,22 @@ taken, lost and uncounted keys.
   the stage gives up (CC 120/123 of its sender, its source's cancellation, a panic, a switch
   to On) gets its own note-off there. A step Arpeggiate wrote out is a forwarded key too, which
   the arpeggiator never takes (review 6355865288: kept outside the ledger, a panic of its
-  channel alone left it sounding in a plugin), and CC 123 reaches the instrument only as those
-  note-offs (a plugin takes the controller for every source on the channel).
+  channel alone left it sounding in a plugin). A group of keys given up at once gets its
+  releases oldest press first, where a mono instrument ends as their release together leaves
+  it. CC 123 is that release together: an instrument that takes it so
+  (`Processor::takes_sender_all_notes_off`: the native synth, morph rack, sampler and
+  SoundFont player) is passed it, and owed none of those note-offs; another gets only the
+  note-offs (a plugin takes the controller for every source on the channel). Review
+  6359260330: one note-off after another, newest first, made a mono native patch under the
+  pedal hold a key on its way up instead of the one sounding.
+- **The schedule lets go at a panic of one channel.** An all-notes-off of every source (or of
+  the transport) staged on one channel takes the channel's scheduled notes off the scheduler's
+  list then, not at their ends, so their places in its pool of 2048 serve other notes at once
+  (review 6359260330); the note stage sends their releases.
+- **Arpeggiate counts every note of the channel.** Before it writes, it checks that each key it
+  arpeggiates finds a place in the channel's ledger among every note the channel plays there
+  (steps written before and notes not chosen included), as it checks the steps it writes:
+  otherwise playback could leave a key out of the arpeggio it plays (review 6359260330).
 - **Every channel has its stage**, prepared with the plan. Creating an arpeggiator changes the
   settings, removing it switches it off, and a plan swap carries the stage by channel id.
 - **A formal output budget.** `delivery_bound = 3I + K + P + 16 + 64·S + W·80` (input stage `I`,

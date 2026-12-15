@@ -35,6 +35,10 @@ struct Probe {
     channel: usize,
     log: Log,
     at: Arc<AtomicU64>,
+    /// Whether it says it takes a sender's All Notes Off (CC 123) as their release: `false`
+    /// unless a test sets it, so the probe is fed as a hosted plugin is (each note its own
+    /// note-off), what the VST3 model below checks.
+    takes_cc_123: bool,
 }
 
 impl Processor for Probe {
@@ -65,6 +69,9 @@ impl Processor for Probe {
     }
     fn reset(&mut self) {
         self.inner.reset();
+    }
+    fn takes_sender_all_notes_off(&self) -> bool {
+        self.takes_cc_123
     }
     fn active_voices(&self) -> u32 {
         self.inner.active_voices()
@@ -144,7 +151,7 @@ impl Rig {
         for (ci, ch) in self.engine.plan_mut().channels.iter_mut().enumerate() {
             if !ch.processor.as_any_mut().is::<Probe>() {
                 let inner = std::mem::replace(&mut ch.processor, Box::new(Placeholder));
-                ch.processor = Box::new(Probe { inner, channel: ci, log: self.log.clone(), at: self.at.clone() });
+                ch.processor = Box::new(Probe { inner, channel: ci, log: self.log.clone(), at: self.at.clone(), takes_cc_123: false });
             }
         }
     }
@@ -1487,4 +1494,174 @@ fn removing_the_arpeggiator_keeps_a_refused_keys_release_from_the_instrument() {
     let model = Instrument::play(&rig.events(0));
     model.assert_clean("removed");
     assert!(model.sounding.is_empty(), "{:?}", model.sounding);
+}
+
+#[test]
+fn a_senders_all_notes_off_reaches_an_instrument_that_takes_it_and_becomes_note_offs_for_another() {
+    // review 6359260330 (1): the engine tells each channel's note stage what its instrument
+    // takes, every block. A native synth takes a sender's CC 123 as one release of its notes on
+    // that MIDI channel: it gets the CC 123 and no note-off of the stage's for those keys; an
+    // instrument that does not (a hosted plugin) gets a note-off for each, oldest press first,
+    // and no CC 123
+    let p = project(None, &[]);
+    let mut probe = Rig::new(&p, 256);
+    assert!(probe.engine.plan_mut().channels[0].processor.as_any_mut().downcast_mut::<Probe>().unwrap().inner.takes_sender_all_notes_off(), "the native synth takes it");
+    for takes in [true, false] {
+        let mut rig = Rig::new(&p, 256);
+        rig.engine.plan_mut().channels[0].processor.as_any_mut().downcast_mut::<Probe>().unwrap().takes_cc_123 = takes;
+        let ch = p.channels[0].id;
+        let dev = EventSource::MidiDevice(0);
+        rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, dev, 0, 1, 60, 0.8) });
+        rig.run_to(1024, &mut || 256);
+        rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, dev, 0, 2, 64, 0.8) });
+        rig.run_to(2048, &mut || 256);
+        rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::new(0, dev, 0, EventKind::Control { cc: 123, value: 0.0 }) });
+        rig.run_to(3072, &mut || 256);
+        rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_off(0, dev, 0, 1, 60) });
+        rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_off(0, dev, 0, 2, 64) });
+        rig.run_to(8192, &mut || 256);
+        let ends: Vec<EventKind> =
+            rig.events(0).into_iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. } | EventKind::Control { cc: 123, .. })).map(|(_, e)| e.kind).collect();
+        if takes {
+            assert!(matches!(ends.as_slice(), [EventKind::Control { cc: 123, .. }]), "the CC 123 alone: {ends:?}");
+        } else {
+            assert!(matches!(ends.as_slice(), [EventKind::NoteOff { pitch: 60, .. }, EventKind::NoteOff { pitch: 64, .. }]), "C4's note-off, then E4's: {ends:?}");
+        }
+    }
+}
+
+#[test]
+fn arpeggiate_writes_only_keys_the_channels_note_stage_admits_among_every_note_it_plays() {
+    // review 6359260330 (2): written steps from tick 0 hold `earlier` of the rack's 512 keys; a
+    // two-key chord from tick 12 over two grid lines (Up, half notes, 50 % gate: a step's
+    // release is far behind the next, even counted two blocks late), the notes Arpeggiate takes.
+    // With 511 playback admits only C4 and repeats it, so nothing is written (the conversion
+    // counts the written steps too); with 510 both keys find a key in playback, and so do the
+    // steps written for them, and the arpeggio written is what plays
+    let pattern = |earlier: usize| {
+        let mut p = project(Some(ArpSettings { rate: Rate::Half, ..on_with(Mode::Up) }), &[]);
+        let note = |tick: i64, dur: i64, pitch: u8, channel: u8, arpeggiated: bool| Note {
+            id: NoteId::new(),
+            tick: Tick(tick),
+            duration_ticks: Tick(dur),
+            pitch,
+            velocity: 0.8,
+            channel,
+            arpeggiated,
+        };
+        p.patterns[0].lanes[0].notes = vec![note(12, 3000, 60, 0, false), note(12, 3000, 64, 0, false)];
+        p.patterns[0].lanes[0].notes.extend((0..earlier).map(|k| note(0, 3000, (k % 128) as u8, 4 + (k / 128) as u8, true)));
+        rawdawg_project::validate(&p).unwrap();
+        p
+    };
+    // (one pass: the pattern loops at 96 000 frames)
+    let played = |p: &Project| {
+        let mut rig = Rig::new(p, 256);
+        rig.send(EngineCommand::Play);
+        rig.run_to(90_000, &mut || 256);
+        rig.events(0)
+            .into_iter()
+            .filter_map(|(t, e)| match e.kind {
+                EventKind::NoteOn { note_id, pitch, .. } if note_id & rawdawg_types::events::WRITTEN_NOTE_ID == 0 => Some(((t / 25) as i64, pitch)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let full = pattern(511);
+    let pitches: Vec<u8> = played(&full).into_iter().map(|(_, p)| p).collect();
+    assert_eq!(pitches, [60, 60], "playback admits C4 alone and repeats it");
+    let (pid, ch) = (full.patterns[0].id, full.channels[0].id);
+    let err = rawdawg_audio_engine::arp::arpeggiate_pattern(&full, pid, ch, &|_| true, usize::MAX).expect_err("a key playback leaves out");
+    assert!(err.contains("playback could leave out some of these keys"), "{err}");
+    let mut fits = pattern(510);
+    let before = played(&fits);
+    assert_eq!(before.iter().map(|(_, p)| *p).collect::<Vec<_>>(), [60, 64], "both keys play");
+    let written = rawdawg_audio_engine::arp::arpeggiate_pattern(&fits, pid_of(&fits), fits.channels[0].id, &|_| true, usize::MAX).expect("every key admitted");
+    assert_eq!(written.iter().map(|w| (w.tick, w.pitch)).collect::<Vec<_>>(), before, "what playback plays");
+    let lane = &mut fits.patterns[0].lanes[0].notes;
+    lane.retain(|n| n.arpeggiated);
+    lane.extend(written.iter().map(|w| Note {
+        id: NoteId::new(),
+        tick: Tick(w.tick),
+        duration_ticks: Tick(w.duration),
+        pitch: w.pitch,
+        velocity: w.velocity,
+        channel: w.channel,
+        arpeggiated: true,
+    }));
+    let mut rig = Rig::new(&fits, 256);
+    rig.send(EngineCommand::Play);
+    rig.run_to(90_000, &mut || 256);
+    let after: Vec<(i64, u8)> = rig.ons(0).into_iter().filter(|(t, _)| *t > 0).map(|(t, p)| ((t / 25) as i64, p)).collect();
+    assert_eq!(after, before, "written in, the steps play the same");
+}
+
+fn pid_of(p: &Project) -> rawdawg_types::PatternId {
+    p.patterns[0].id
+}
+
+#[test]
+fn a_panic_of_one_rack_frees_its_notes_places_for_the_schedule_at_once() {
+    // review 6359260330 (3): 2048 long notes over four racks (512 each, from tick 12, frame 300)
+    // fill the scheduler's places; rack A's panic (an all-notes-off sent to it alone) ends its
+    // 512 at once, so a long note on a fifth rack, after the panic but before their scheduled
+    // ends, finds a place and plays (each of A's notes released once, at the panic). The panic
+    // comes later, or timed in the very block that attacks A's notes, after them
+    let mut p = project(None, &[]);
+    for _ in 0..4 {
+        let c = rawdawg_project::Channel {
+            id: rawdawg_types::ChannelId::new(),
+            name: "more".into(),
+            instrument: Instance::native(rawdawg_types::ids::native_types::SYNTH, serde_json::json!({})),
+            ..p.channels[0].clone()
+        };
+        p.patterns[0].lanes.push(rawdawg_project::Lane { channel_id: c.id, notes: vec![], controllers: vec![] });
+        p.channels.push(c);
+    }
+    for k in 0..2048usize {
+        let note =
+            Note { id: NoteId::new(), tick: Tick(12), duration_ticks: Tick(3000), pitch: (k % 128) as u8, velocity: 0.8, channel: ((k / 128) % 16) as u8, arpeggiated: false };
+        p.patterns[0].lanes[k % 4].notes.push(note);
+    }
+    // the fifth rack's note: tick 1000 (frame 25 000) for 500 ticks, over several blocks
+    p.patterns[0].lanes[4].notes.push(Note { id: NoteId::new(), tick: Tick(1000), duration_ticks: Tick(500), pitch: 72, velocity: 0.8, channel: 0, arpeggiated: false });
+    rawdawg_project::validate(&p).unwrap();
+    let a = p.channels[0].id;
+    let all_notes_off = TimedEvent::new(0, EventSource::Mouse, 0, EventKind::AllNotesOff { source: None });
+    for panic in [None, Some(false), Some(true)] {
+        let what = format!("panic {panic:?} (timed in the attacks' block: Some(true))");
+        let mut rig = Rig::new(&p, 256);
+        rig.send(EngineCommand::Play);
+        if panic == Some(true) {
+            // in the block of frames 256 to 512, after the attacks at frame 300
+            rig.send(EngineCommand::LiveAt { channel: a, event: all_notes_off, stream_frame: 400 });
+        }
+        rig.run_to(10_000, &mut || 256);
+        assert_eq!((0..4).map(|c| rig.ons(c).len()).sum::<usize>(), 2048, "{what}: every place taken");
+        let at = if panic == Some(true) { 400 } else { rig.left.len() as u64 };
+        if panic == Some(false) {
+            rig.send(EngineCommand::Live { channel: a, event: all_notes_off });
+        }
+        // (before every scheduled end, tick 3012 = frame 75 300)
+        rig.run_to(60_000, &mut || 256);
+        let fifth = rig.ons(4);
+        if panic.is_none() {
+            assert!(fifth.is_empty(), "without the panic every place is still taken: {fifth:?}");
+            continue;
+        }
+        assert_eq!(fifth.len(), 1, "{what}: the fifth rack's note finds a place A's notes left: {fifth:?}");
+        assert!((25_000..25_256).contains(&fifth[0].0), "{what}: at its time: {fifth:?}");
+        let offs: Vec<u64> = rig.events(0).iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. })).map(|(t, _)| *t).collect();
+        assert_eq!(offs.len(), 512, "{what}: each of A's notes released once");
+        assert!(offs.iter().all(|t| (at..at + 256).contains(t)), "{what}: at the panic ({at}): {:?}", &offs[..4]);
+        rig.run_to(100_000, &mut || 256);
+        assert_eq!(rig.events(0).iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. })).count(), 512, "{what}: and never again");
+        assert!(
+            rig.events(4).iter().any(|(t, e)| matches!(e.kind, EventKind::NoteOff { .. }) && (37_000..37_756).contains(t)),
+            "{what}: the fifth rack's note ends at its own end"
+        );
+        for c in 0..5 {
+            as_vst3(&rig, c).assert_clean(&format!("{what}, rack {c}"));
+        }
+    }
 }

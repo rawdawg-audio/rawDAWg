@@ -596,6 +596,10 @@ impl Processor for Sf2Player {
     fn tail(&self) -> Tail {
         Tail::Unknown
     }
+    /// CC 123 releases the sender's notes on its MIDI channel together (`notes_off_channel`).
+    fn takes_sender_all_notes_off(&self) -> bool {
+        true
+    }
     fn active_voices(&self) -> u32 {
         self.active_voice_count() as u32
     }

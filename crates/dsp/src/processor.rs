@@ -109,6 +109,15 @@ pub trait Processor: Send + std::any::Any {
     fn tail(&self) -> Tail {
         Tail::None
     }
+    /// `true` when the instrument takes All Notes Off (CC 123) as the release of the notes its
+    /// sender plays on that MIDI channel, all at once (the native instruments). The channel's
+    /// note stage then passes it, so the instrument lets the notes go together, as one release
+    /// (a mono patch keeps the pitch it would). `false` (hosted plugins: CLAP and VST3 take it
+    /// for every source's notes on the channel, or not at all): the stage sends each of those
+    /// notes its own note-off instead. Default: `false`.
+    fn takes_sender_all_notes_off(&self) -> bool {
+        false
+    }
     /// Number of currently sounding voices (instruments), for status display.
     fn active_voices(&self) -> u32 {
         0

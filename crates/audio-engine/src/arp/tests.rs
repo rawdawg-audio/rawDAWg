@@ -530,6 +530,9 @@ struct Instrument {
     /// does) whose own release may still come: another source's key-up (the sender's keys got
     /// theirs from the stage before the controller).
     controller_ended: Sounding,
+    /// It takes a sender's All Notes Off (CC 123) as their release, together (the native
+    /// instruments): else one reaching it is a fault (a hosted plugin takes it for every source).
+    takes_cc_123: bool,
 }
 
 impl Instrument {
@@ -545,6 +548,9 @@ impl Instrument {
             // All Notes Off stays in the stage, which sends its sender's releases on that MIDI
             // channel instead: a hosted plugin would end every source's notes there (review
             // 6355865288)
+            // (review 6355865288); an instrument that takes it as the sender's release is passed
+            // it, and the stage sends none of those notes another (review 6359260330)
+            EventKind::Control { cc: 123, .. } if self.takes_cc_123 => self.sounding.retain(|(s, c, _)| !(*s == e.source && *c == e.channel)),
             EventKind::Control { cc: 123, .. } => panic!("CC 123 reached the instrument at {at}: {e:?}"),
             EventKind::Control { cc: 120, .. } => {
                 let ended: Vec<(EventSource, u8, u32)> = self.sounding.iter().copied().filter(|(_, c, _)| *c == e.channel).collect();
@@ -679,9 +685,12 @@ fn every_note_the_instrument_gets_ends_once_and_no_note_off_is_stray() {
                 s
             })
         };
+        // half of them feed an instrument that takes a sender's All Notes Off (a native one)
+        let takes_cc_123 = (seed / 2) % 2 == 0;
         let mut a = arp_with(start, SR);
+        a.set_sender_all_notes_off(takes_cc_123);
         let out = render_with(&mut a, &tempo, SR, transport, &input, &params, total, &mut sizes, &mut swap);
-        let mut inst = Instrument::default();
+        let mut inst = Instrument { takes_cc_123, ..Instrument::default() };
         for (at, e) in &out {
             inst.apply(*at, e);
         }
@@ -1441,4 +1450,72 @@ fn a_cancellation_lifts_the_pedal_before_a_press_at_the_same_frame() {
         })
         .collect();
     assert_eq!(at_1000, [(d2, 0.0), (d1, 1.0)], "the lift, then the press");
+}
+
+// ---- a sender's All Notes Off: one release, at the instrument that takes it ----
+
+/// The native synth, a mono patch, fed `events` (absolute frames) in blocks of 256.
+fn mono_synth(events: &[Abs], total: i64) -> Vec<f32> {
+    use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, TransportView};
+    use rawdawg_dsp::{AudioBlock, BusLayout};
+    use rawdawg_synthesizer::{Layer, Patch, Synth, VoiceMode};
+    const B: i64 = 256;
+    let patch = Patch { voice_mode: VoiceMode::MonoRetrigger, layers: vec![Layer::basic(rawdawg_dsp::oscillator::BasicWave::Sine)], ..Patch::default() };
+    let mut synth = Synth::new(patch);
+    synth.prepare(&PrepareSpec::new(SR.as_f64(), B as usize, BusLayout::Stereo)).unwrap();
+    let transport = TransportView::stopped(SR.as_f64());
+    let (mut l, mut r) = (vec![0.0f32; B as usize], vec![0.0f32; B as usize]);
+    let mut out = Vec::new();
+    let mut sorted = events.to_vec();
+    sorted.sort_by_key(|(t, _)| *t);
+    for start in (0..total).step_by(B as usize) {
+        let block: Vec<TimedEvent> = sorted.iter().filter(|(t, _)| (start..start + B).contains(t)).map(|(t, e)| TimedEvent { frame: (t - start) as u32, ..*e }).collect();
+        l.fill(0.0);
+        r.fill(0.0);
+        let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+        synth.process(&mut ProcessContext { audio: AudioBlock::output_only(B as usize, &mut outs), events: &block, transport: &transport });
+        out.extend_from_slice(&l);
+    }
+    out
+}
+
+#[test]
+fn a_senders_all_notes_off_is_one_release_where_the_instrument_takes_it_and_each_key_oldest_first_elsewhere() {
+    // review 6359260330 (1): the arpeggiator off, a mono patch, C4 then E4 held by one sender
+    // (with the pedal down, and without), then its CC 123 while both are down. The native synth
+    // takes CC 123 as their release together: with the pedal it holds E4, the note sounding (one
+    // note-off after another, E4's first, would hand the voice to C4 and hold that); without it
+    // E4 ends. The stage passes CC 123 to such an instrument and sends no note-off of its own for
+    // those keys; to another (a hosted plugin) it sends each its note-off, oldest press first,
+    // which leaves a mono instrument where the group's release does
+    const T: i64 = 48_000;
+    for pedal in [true, false] {
+        let mut input = vec![key(1000, KB, 60), key(4000, KB, 64), cc(12_000, KB, 123, 0.0), key_up(20_000, KB, 60), key_up(20_000, KB, 64)];
+        if pedal {
+            input.extend([cc(0, KB, 64, 1.0), cc(36_000, KB, 64, 0.0)]);
+        }
+        let direct = mono_synth(&input, T);
+        if pedal {
+            assert!(direct[24_000..30_000].iter().any(|s| s.abs() > 0.05), "the pedal holds the note after the CC 123");
+        }
+        for takes in [true, false] {
+            let what = format!("pedal {pedal}, instrument takes CC 123 {takes}");
+            let mut a = arp_with(ArpSettings::default(), SR);
+            a.set_sender_all_notes_off(takes);
+            let out = render(&mut a, &bpm120(), playing(), &input, &[], T, 512);
+            let at_cc: Vec<EventKind> = out.iter().filter(|(t, _)| *t == 12_000).map(|(_, e)| e.kind).collect();
+            if takes {
+                assert!(matches!(at_cc.as_slice(), [EventKind::Control { cc: 123, .. }]), "{what}: the CC 123 alone: {at_cc:?}");
+            } else {
+                assert!(
+                    matches!(at_cc.as_slice(), [EventKind::NoteOff { pitch: 60, .. }, EventKind::NoteOff { pitch: 64, .. }]),
+                    "{what}: C4's note-off, then E4's, no CC 123: {at_cc:?}"
+                );
+            }
+            assert!(!out.iter().any(|(t, e)| *t > 12_000 && matches!(e.kind, EventKind::NoteOff { .. })), "{what}: the key-ups after it reach nothing");
+            let got = mono_synth(&out, T);
+            let d = got.iter().zip(&direct).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            assert!(d < 1e-6, "{what}: the synth sounds as when it gets the CC 123 itself (max diff {d})");
+        }
+    }
 }

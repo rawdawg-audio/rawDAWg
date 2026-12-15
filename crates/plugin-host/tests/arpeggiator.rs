@@ -158,6 +158,30 @@ fn device_all_notes_off_scenario() -> (Timeline, Timeline) {
     (input, Vec::new())
 }
 
+/// Review 6359260330 (1): the arpeggiator off, a mono patch (Voice Mode "Mono"); device A presses
+/// `first`, then `second`, on MIDI channel 0 (with its pedal down, or not), then sends CC 123
+/// while both are down; its key-ups come later. The native synth takes the CC 123 as their
+/// release together: with the pedal, the second (sounding) is held; without, it ends. A plugin
+/// gets a note-off for each, oldest press first, which leaves it where the release of both does.
+fn mono_all_notes_off_scenario(pedal: bool, first: u8, second: u8) -> (Timeline, Timeline) {
+    let a = EventSource::MidiDevice(0);
+    let mut input = vec![
+        (0, TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id: ParamId(rawdawg_synthesizer::params::VOICE_MODE), value: 0.5 })),
+        (1, TimedEvent::new(0, a, 0, EventKind::NoteOn { note_id: 1, pitch: first, velocity: 0.8 })),
+        (3, TimedEvent::new(0, a, 0, EventKind::NoteOn { note_id: 2, pitch: second, velocity: 0.8 })),
+        (10, TimedEvent::new(0, a, 0, EventKind::Control { cc: 123, value: 0.0 })),
+        (40, TimedEvent::new(0, a, 0, EventKind::NoteOff { note_id: 1, pitch: first })),
+        (40, TimedEvent::new(0, a, 0, EventKind::NoteOff { note_id: 2, pitch: second })),
+        // back to Poly for the scenarios after it (a reset keeps a plugin's parameters)
+        (200, TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id: ParamId(rawdawg_synthesizer::params::VOICE_MODE), value: 0.0 })),
+    ];
+    if pedal {
+        input.insert(1, (0, TimedEvent::new(5, a, 0, EventKind::Control { cc: 64, value: 1.0 })));
+        input.push((100, TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: 0.0 })));
+    }
+    (input, Vec::new())
+}
+
 /// Review 6322210675 (1): the arpeggiator off, a live key held on MIDI channel 1, then a panic
 /// (on channel 0, as the engine's) with no note-off of its own for that key: the panic must
 /// end it on every channel.
@@ -286,6 +310,9 @@ fn render_scenario(p: &mut dyn Processor, arpeggiated: bool, latch: bool, (input
     let settings = ArpSettings { on: arpeggiated, mode: Mode::UpDown, rate: Rate::Sixteenth, octaves: 2, gate: 0.6, latch };
     let mut arp = Arp::new(settings);
     arp.prepare_for(4096, BLOCK, SR);
+    // what the instrument takes, as the engine tells the stage: the native synth a sender's All
+    // Notes Off, a hosted plugin a note-off for each of its notes (review 6359260330)
+    arp.set_sender_all_notes_off(p.takes_sender_all_notes_off());
     let tempo = TempoMap::constant(UsPerQuarter(500_000));
     let transport = TransportView::stopped(SR);
     let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
@@ -424,6 +451,28 @@ fn check(format: &str, hosted: &mut dyn Processor) {
     let (only_b, _, _) = render_scenario(native().as_mut(), false, false, (only_b, Vec::new()));
     let d = max_diff(&got[100 * BLOCK..150 * BLOCK], &only_b[100 * BLOCK..150 * BLOCK]);
     assert!(d < 1e-5, "{format}: after C4's release, E4 alone, as if A had not played (max diff {d})");
+    // a sender's CC 123 over two keys of a mono patch: the native synth releases them together,
+    // the plugin gets them one by one, oldest first, and plays as the native synth (a VST3 plugin
+    // takes no pedal: the pedal's case is for the others)
+    assert!(native().takes_sender_all_notes_off() && !hosted.takes_sender_all_notes_off(), "{format}: the native synth takes CC 123, the plugin does not");
+    for (pedal, first, second) in [(false, 60, 64), (false, 64, 60), (true, 60, 64), (true, 64, 60)] {
+        if pedal && format == "VST3" {
+            continue;
+        }
+        let what = format!("{format}, pedal {pedal}, {first} then {second}");
+        let scenario = || mono_all_notes_off_scenario(pedal, first, second);
+        hosted.reset();
+        let (got, _, _) = render_scenario(hosted, false, false, scenario());
+        let (reference, _, _) = render_scenario(native().as_mut(), false, false, scenario());
+        assert!(reference[5 * BLOCK..10 * BLOCK].iter().any(|s| s.abs() > 0.01), "{what}: the second key sounds before the CC 123");
+        if pedal {
+            assert!(reference[20 * BLOCK..90 * BLOCK].iter().any(|s| s.abs() > 0.01), "{what}: the pedal holds it after the CC 123");
+        }
+        let d = max_diff(&got, &reference);
+        assert!(d < 1e-5, "{what}: a sender's CC 123 on a mono patch as in the native synth (max diff {d})");
+        let n = got.len() / 2;
+        assert!(got[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "{what}: nothing hangs");
+    }
     // a key refused while the presses were full, played again and switched over: the arpeggio's
     // note of that key plays through its gate as in the native synth, and nothing hangs
     hosted.reset();
