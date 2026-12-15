@@ -189,8 +189,6 @@ pub mod native_types {
     pub const SF2: &str = "native.sf2";
     /// Four corner sounds crossfaded by an automatable XY position.
     pub const MORPH: &str = "native.morph";
-    /// A channel's arpeggiator (`Channel.arpeggiator`, CORE-09).
-    pub const ARP: &str = "native.arp";
     pub const FX_PREFIX: &str = "native.fx.";
 }
 

@@ -9,7 +9,6 @@
 //! * parameter descriptors with normalized/physical mapping ([`params`]),
 //! * engine budgets ([`limits`]).
 
-pub mod arp;
 pub mod b64;
 pub mod events;
 pub mod ids;

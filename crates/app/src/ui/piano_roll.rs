@@ -357,58 +357,6 @@ fn target(app: &App) -> Option<(PatternId, ChannelId, Vec<Note>, Tick)> {
     Some((pid, cid, notes, pat.length_ticks))
 }
 
-/// The piano roll's Arpeggiate (CORE-09): one command that replaces the selected notes (or all)
-/// of the channel's lane with the steps its arpeggiator plays them as in Pattern mode, with the
-/// lane's controllers (the sustain pedal holds keys in the arpeggiator) and the pattern's
-/// automation of the arpeggiator, through the stage itself. The steps are written as notes the
-/// arpeggiator passes as they are (`Note::arpeggiated`): the pattern sounds as it did, the
-/// arpeggiator stays as it is for the channel's other notes and patterns, and automating it does
-/// not arpeggiate them again. `Err` says why nothing is written.
-pub(crate) fn arpeggiate_command(app: &App, pid: PatternId, cid: ChannelId) -> Result<(Command, Vec<NoteId>), String> {
-    let pattern = app.project.pattern(pid).ok_or("no pattern")?;
-    let lane = pattern.lanes.iter().find(|l| l.channel_id == cid).ok_or("no notes on this channel")?;
-    if app.project.channel(cid).is_some_and(|c| c.arpeggiator.is_none()) {
-        return Err("this channel has no arpeggiator: switch it on (the Arp row, F8) first".into());
-    }
-    // the lane's selected notes, or all when none of the lane's notes is selected (a selection
-    // left by notes an undo took away selects nothing); of those, the ones not written out before
-    // (and none past the pattern's end: a valid pattern holds none). A selection of written-out
-    // notes alone arpeggiates nothing: it never reaches past itself to the lane's other notes
-    let length = pattern.length_ticks;
-    let selected: Vec<&Note> = lane.notes.iter().filter(|n| app.piano_roll.selection.contains(&n.id)).collect();
-    let pool: Vec<&Note> = if selected.is_empty() { lane.notes.iter().collect() } else { selected };
-    let chosen: Vec<&Note> = pool.into_iter().filter(|n| !n.arpeggiated && n.tick < length).collect();
-    if chosen.is_empty() {
-        return Err("no note to arpeggiate: the notes are written out already, or there are none (draw or select notes first)".into());
-    }
-    let ids: std::collections::HashSet<NoteId> = chosen.iter().map(|n| n.id).collect();
-    // what the lane has room for once the chosen notes are gone (a lane holds at most so many)
-    let room = rawdawg_project::validate::Limits::default().max_notes_per_lane.saturating_sub(lane.notes.len() - chosen.len());
-    let steps = rawdawg_audio_engine::arp::arpeggiate_pattern(&app.project, pid, cid, &|n: &Note| ids.contains(&n.id), room)?;
-    let notes: Vec<Note> = steps
-        .iter()
-        .map(|w| Note { id: NoteId::new(), tick: Tick(w.tick), duration_ticks: Tick(w.duration), pitch: w.pitch, velocity: w.velocity, channel: w.channel, arpeggiated: true })
-        .collect();
-    let new_ids = notes.iter().map(|n| n.id).collect();
-    let commands =
-        vec![Command::RemoveNotes { pattern_id: pid, channel_id: cid, note_ids: ids.into_iter().collect() }, Command::AddNotes { pattern_id: pid, channel_id: cid, notes }];
-    Ok((Command::Batch { commands }, new_ids))
-}
-
-fn arpeggiate_notes(app: &mut App, pid: PatternId, cid: ChannelId) {
-    match arpeggiate_command(app, pid, cid) {
-        Err(why) => app.status_line = format!("Nothing arpeggiated: {why}"),
-        Ok((cmd, ids)) => {
-            let count = ids.len();
-            if app.try_apply(cmd) {
-                app.piano_roll.selection = ids.into_iter().collect();
-                let notes = if count == 1 { "1 note".to_owned() } else { format!("{count} notes") };
-                app.status_line = format!("Arpeggiated into {notes}; they play as written, past the arpeggiator");
-            }
-        }
-    }
-}
-
 fn audition_on(app: &mut App, pitch: u8, velocity: f32) {
     let id = app.piano_roll.next_live_id;
     app.piano_roll.next_live_id = app.piano_roll.next_live_id.wrapping_add(1);
@@ -553,7 +501,6 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
 
     // header
     let mut cmds: Vec<Command> = Vec::new();
-    let mut arpeggiate = false;
     ui.horizontal_wrapped(|ui| {
         ui.heading("Piano roll");
         super::sequencer::pattern_selector(app, ui, &mut cmds);
@@ -604,15 +551,6 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         if ui.button("Quantize…").on_hover_text("Move the selected notes (or all) toward the snap grid with a strength").clicked() && app.piano_roll.quantize.is_none() {
             app.piano_roll.quantize = Some(QuantizeDialog { strength: 1.0, preview: false, previewing: false, previewed: None });
         }
-        if ui
-            .button("Arpeggiate")
-            .on_hover_text(
-                "Write the selected notes (or all) as the steps the channel's arpeggiator plays them; the written notes play as they are, past the arpeggiator (one undo step)",
-            )
-            .clicked()
-        {
-            arpeggiate = true;
-        }
         let sel = app.piano_roll.selection.len();
         ui.label(egui::RichText::new(if sel == 0 { format!("{} notes", notes.len()) } else { format!("{sel} of {} selected", notes.len()) }).color(theme::TEXT_SECONDARY));
         let ctrl_count = app.project.pattern(pid).and_then(|p| p.lanes.iter().find(|l| l.channel_id == cid)).map(|l| l.controllers.len()).unwrap_or(0);
@@ -626,9 +564,6 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     });
     for c in cmds {
         app.apply(c);
-    }
-    if arpeggiate {
-        arpeggiate_notes(app, pid, cid);
     }
     // the pattern may have changed through the selector
     let Some((pid2, cid2, notes, length)) = target(app).filter(|t| t.0 == pid && t.1 == cid).or_else(|| target(app)) else { return };
@@ -944,15 +879,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                     for iv in st.chord.intervals() {
                         let pitch = root + iv;
                         if (0..=127).contains(&pitch) {
-                            new_notes.push(Note {
-                                id: NoteId::new(),
-                                tick: Tick(tick),
-                                duration_ticks: Tick(len),
-                                pitch: pitch as u8,
-                                velocity: 0.8,
-                                channel: 0,
-                                arpeggiated: false,
-                            });
+                            new_notes.push(Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(len), pitch: pitch as u8, velocity: 0.8, channel: 0 });
                         }
                     }
                     st.selection = new_notes.iter().map(|n| n.id).collect();
@@ -1340,7 +1267,7 @@ mod tests {
 
     #[test]
     fn quantize_strength_moves_proportionally_and_keeps_order() {
-        let n = |tick: i64| Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(100), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false };
+        let n = |tick: i64| Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(100), pitch: 60, velocity: 0.8, channel: 0 };
         let notes = vec![n(250), n(470), n(1000)];
         let full = quantize_notes(&notes, 240, 1.0);
         assert_eq!(full.iter().map(|x| x.tick.0).collect::<Vec<_>>(), vec![240, 480, 960]);

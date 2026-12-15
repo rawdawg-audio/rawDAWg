@@ -16,7 +16,7 @@ pub(crate) fn duplicate_name(project: &Project, name: &str) -> String {
 }
 
 /// One command that inserts a copy of channel `id` right after it: the same instrument and
-/// state, arpeggiator, gain, pan, mute and mixer channel, with new ids. With `with_notes`, the copy also
+/// state, gain, pan, mute and mixer channel, with new ids. With `with_notes`, the copy also
 /// gets the original's notes and controller events in every pattern. Returns the command and
 /// the new channel's id.
 pub(crate) fn duplicate_channel(project: &Project, id: ChannelId, with_notes: bool) -> Option<(Command, ChannelId)> {
@@ -24,9 +24,6 @@ pub(crate) fn duplicate_channel(project: &Project, id: ChannelId, with_notes: bo
     let mut copy = project.channels[index].clone();
     copy.id = ChannelId::new();
     copy.instrument.id = InstanceId::new();
-    if let Some(a) = copy.arpeggiator.as_mut() {
-        a.id = InstanceId::new();
-    }
     copy.name = duplicate_name(project, &copy.name);
     // a soloed original stays the only soloed one
     copy.solo = false;
@@ -82,7 +79,6 @@ pub(crate) fn new_synth_channel(project: &Project, after: Option<ChannelId>) -> 
         mute: false,
         solo: false,
         mixer_id: mixer.id,
-        arpeggiator: None,
     };
     let id = channel.id;
     let index = after.and_then(|a| project.channels.iter().position(|c| c.id == a)).map(|i| i + 1);
@@ -103,7 +99,7 @@ mod tests {
         let ch = p.channels[0].id;
         let lane = p.patterns[0].lanes.iter_mut().find(|l| l.channel_id == ch).unwrap();
         for (t, k) in [(0, 60), (960, 64)] {
-            lane.notes.push(Note { id: NoteId::new(), tick: Tick(t), duration_ticks: Tick(480), pitch: k, velocity: 0.8, channel: 0, arpeggiated: false });
+            lane.notes.push(Note { id: NoteId::new(), tick: Tick(t), duration_ticks: Tick(480), pitch: k, velocity: 0.8, channel: 0 });
         }
         p
     }
@@ -125,7 +121,6 @@ mod tests {
     #[test]
     fn duplicate_copies_sound_and_settings_after_the_original_in_one_undo_step() {
         let mut p = project_with_lead();
-        p.channels[0].arpeggiator = Some(Box::new(rawdawg_project::Instance::native(rawdawg_types::arp::TYPE_ID, serde_json::json!({ "on": true, "mode": "down" }))));
         let original = p.channels[0].clone();
         let mut h = History::new();
         let (cmd, new_id) = duplicate_channel(&p, original.id, false).unwrap();
@@ -135,9 +130,6 @@ mod tests {
         assert_eq!(copy.id, new_id);
         assert_ne!(copy.instrument.id, original.instrument.id, "its own instrument instance");
         assert_eq!(copy.instrument.state, original.instrument.state, "the same sound");
-        let (arp, original_arp) = (copy.arpeggiator.as_ref().expect("the arpeggiator is copied"), original.arpeggiator.as_ref().unwrap());
-        assert_ne!(arp.id, original_arp.id, "its own arpeggiator instance");
-        assert_eq!(arp.state, original_arp.state, "with the same settings");
         assert_eq!((copy.gain_db, copy.pan, copy.mute, copy.mixer_id), (original.gain_db, original.pan, original.mute, original.mixer_id));
         assert_eq!(copy.name, "Lead 2");
         assert!(!copy.solo && p.channels[0].solo, "solo stays on the original");

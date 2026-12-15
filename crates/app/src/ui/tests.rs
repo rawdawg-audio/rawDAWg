@@ -1239,7 +1239,7 @@ fn projects_save_as_autosave_recover_lock_and_relink() {
     h.app.apply(Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(480), pitch: 64, velocity: 0.7, channel: 0, arpeggiated: false }],
+        notes: vec![Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(480), pitch: 64, velocity: 0.7, channel: 0 }],
     });
     assert!(h.app.history.is_dirty());
     h.app.autosave_now(&dir);
@@ -3524,7 +3524,7 @@ fn a_live_morph_plays_every_wavetable_frame_freeze_keeps() {
     let instance = h.app.project.channels[0].instrument.id;
     let pid = h.app.project.selected_pattern.unwrap();
     let ch = h.app.project.channels[0].id;
-    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0, arpeggiated: false };
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0 };
     h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: ch, notes: vec![note] });
     h.app.editor_view = EditorView::Synth;
     // corners of two wavetable frames, played at Motion 100% (the second frame): silent in A, B and
@@ -3572,9 +3572,6 @@ fn a_live_morph_plays_every_wavetable_frame_freeze_keeps() {
         p
     };
     h.app.synth_panel.evolve.morph_corners = [Some(corner(0.0)), Some(corner(0.0)), Some(corner(0.0)), Some(corner(1.0))];
-    // (Freeze may have scrolled the panel: the pad is found again)
-    let freeze = h.scroll_into_view("Freeze as current sound", |h| h.node("Freeze as current sound"));
-    let (top_left, bottom_right) = (egui::pos2(freeze.left() + 8.0, freeze.top() - 215.0), egui::pos2(freeze.left() + 212.0, freeze.top() - 14.0));
     pause(&mut h);
     h.click_at(top_left, egui::PointerButton::Primary);
     let near_a = rms(&h.listen_loop());
@@ -3664,7 +3661,7 @@ fn a_live_morph_reaches_the_running_synth_and_cancel_rebuilds_it() {
 fn play_a_held_note(h: &mut Harness) {
     let pid = h.app.project.selected_pattern.unwrap();
     let ch = h.app.project.channels[0].id;
-    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0, arpeggiated: false };
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0 };
     h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: ch, notes: vec![note] });
     h.key(egui::Key::Space, egui::Modifiers::NONE);
 }
@@ -4777,7 +4774,6 @@ fn evolve_previews_are_level_matched_for_listening_only() {
         pitch: 60,
         velocity: 0.8,
         channel: 0,
-        arpeggiated: false,
     };
     h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: ch.id, notes: vec![note] });
     let loudness = |p: &rawdawg_project::Project| {
@@ -4842,7 +4838,6 @@ fn incompatible_corners_become_a_morph_rack_whose_pad_and_xy_automation_work() {
         pitch: 57,
         velocity: 0.8,
         channel: 0,
-        arpeggiated: false,
     };
     h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: ch.id, notes: vec![note] });
     let a = h.app.synth_mirrors[&instance].patch().clone();
@@ -5108,7 +5103,7 @@ fn the_recovery_offer_compares_the_autosave_and_plays_either_version_before_choo
     h.app.apply(Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(960), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false }],
+        notes: vec![Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(960), pitch: 60, velocity: 0.8, channel: 0 }],
     });
     h.app.apply(Command::RenameChannel { id: cid, name: "Lead".into() });
     // a sample imported after the save (only the autosave knows it)
@@ -5585,15 +5580,7 @@ fn midi_export_follows_the_scope_and_refuses_an_empty_file() {
     let notes = [60u8, 64, 67]
         .iter()
         .enumerate()
-        .map(|(i, p)| rawdawg_project::Note {
-            id: rawdawg_types::NoteId::new(),
-            tick: Tick(i as i64 * 480),
-            duration_ticks: Tick(240),
-            pitch: *p,
-            velocity: 0.8,
-            channel: 0,
-            arpeggiated: false,
-        })
+        .map(|(i, p)| rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(i as i64 * 480), duration_ticks: Tick(240), pitch: *p, velocity: 0.8, channel: 0 })
         .collect();
     h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: cid, notes });
     assert!(h.app.project.clips.is_empty());
@@ -5636,7 +5623,7 @@ fn export_asks_before_replacing_and_its_path_belongs_to_the_project() {
     h.app.apply(rawdawg_project::Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false }],
+        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0 }],
     });
     h.app.export.open = true;
     h.app.export.song = false;
@@ -5661,15 +5648,7 @@ fn export_asks_before_replacing_and_its_path_belongs_to_the_project() {
     h.app.apply(rawdawg_project::Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![rawdawg_project::Note {
-            id: rawdawg_types::NoteId::new(),
-            tick: Tick(480),
-            duration_ticks: Tick(960),
-            pitch: 72,
-            velocity: 0.5,
-            channel: 0,
-            arpeggiated: false,
-        }],
+        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(480), duration_ticks: Tick(960), pitch: 72, velocity: 0.5, channel: 0 }],
     });
     h.app.export.path = shared.display().to_string();
     h.frame(vec![]);
@@ -5827,7 +5806,7 @@ fn save_and_close_on_a_new_project_closes_after_the_save_as() {
     h.app.apply(rawdawg_project::Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false }],
+        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0 }],
     });
     let click = |h: &mut Harness, text: &str| {
         h.frame(vec![]);
@@ -6314,10 +6293,7 @@ fn drafts_in_the_main_window_wait_while_a_file_window_holds_it() {
         h.frame(vec![]);
     }
     let original = "tanh(x * (1 + ctrl1 * 6)) * 0.7";
-    // (the field itself: the expression is also drawn as the node's label)
-    let field = h
-        .main_node_where(|n| n.value() == Some(original) && matches!(n.role(), egui::accesskit::Role::TextInput | egui::accesskit::Role::MultilineTextInput))
-        .expect("the Math node's expression field");
+    let field = h.main_node_with_value(original).expect("the Math node's expression field");
     let focus = |node| {
         egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
             action: egui::accesskit::Action::Focus,
@@ -6343,9 +6319,7 @@ fn drafts_in_the_main_window_wait_while_a_file_window_holds_it() {
     assert_eq!(h.app.synth_panel.graph.expr_draft(), Some("x * 0.5"), "the draft kept");
     assert!(!h.app.suspended_fields.is_empty(), "the field waits for the user");
     // editing resumes: back in the field, Enter commits it
-    let field = h
-        .main_node_where(|n| n.value() == Some("x * 0.5") && matches!(n.role(), egui::accesskit::Role::TextInput | egui::accesskit::Role::MultilineTextInput))
-        .expect("the field shows the draft");
+    let field = h.main_node_with_value("x * 0.5").expect("the field shows the draft");
     h.frame(vec![focus(field)]);
     h.key(egui::Key::Enter, egui::Modifiers::NONE);
     assert!(serde_json::to_string(&h.app.project).unwrap().contains("x * 0.5"), "committed once the main window takes its keys again");
@@ -6591,7 +6565,7 @@ fn a_quantize_preview_is_applied_or_cancelled_before_saving_or_switching_project
     let root = std::env::temp_dir().join(format!("rawdawg-ui-quantize-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let off_grid = |tick| Note { id: rawdawg_types::NoteId::new(), tick: Tick(tick), duration_ticks: Tick(200), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false };
+    let off_grid = |tick| Note { id: rawdawg_types::NoteId::new(), tick: Tick(tick), duration_ticks: Tick(200), pitch: 60, velocity: 0.8, channel: 0 };
     let ticks = |h: &Harness| h.lane_notes().iter().map(|n| n.tick.0).collect::<Vec<_>>();
     let set_notes = |h: &mut Harness, notes: Vec<Note>| {
         let (pattern_id, channel_id) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
@@ -6694,7 +6668,7 @@ fn automatic_writes_record_the_committed_project_not_a_quantize_preview() {
     let root = std::env::temp_dir().join(format!("rawdawg-ui-committed-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let off_grid = |tick| Note { id: rawdawg_types::NoteId::new(), tick: Tick(tick), duration_ticks: Tick(200), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false };
+    let off_grid = |tick| Note { id: rawdawg_types::NoteId::new(), tick: Tick(tick), duration_ticks: Tick(200), pitch: 60, velocity: 0.8, channel: 0 };
     let ticks_of = |p: &rawdawg_project::Project, cid| {
         p.pattern(p.selected_pattern.unwrap()).unwrap().lanes.iter().filter(|l| l.channel_id == cid).flat_map(|l| l.notes.iter().map(|n| n.tick.0)).collect::<Vec<_>>()
     };
@@ -6794,7 +6768,7 @@ fn a_save_in_the_middle_of_a_drag_writes_the_committed_project() {
     let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     let mut h = Harness::new(None);
     let (pattern_id, channel_id) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
-    let note = Note { id: rawdawg_types::NoteId::new(), tick: Tick(960), duration_ticks: Tick(480), pitch: 64, velocity: 0.8, channel: 0, arpeggiated: false };
+    let note = Note { id: rawdawg_types::NoteId::new(), tick: Tick(960), duration_ticks: Tick(480), pitch: 64, velocity: 0.8, channel: 0 };
     h.app.apply(Command::AddNotes { pattern_id, channel_id, notes: vec![note] });
     let dir = root.join("A.rawdawg");
     h.app.save_project_as(dir.clone());
@@ -6857,7 +6831,7 @@ fn a_control_dragged_during_a_quantize_preview_never_resolves_it() {
     let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     let mut h = Harness::new(None);
     let (pattern_id, channel_id) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
-    let note = Note { id: rawdawg_types::NoteId::new(), tick: Tick(130), duration_ticks: Tick(200), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false };
+    let note = Note { id: rawdawg_types::NoteId::new(), tick: Tick(130), duration_ticks: Tick(200), pitch: 60, velocity: 0.8, channel: 0 };
     h.app.apply(Command::AddNotes { pattern_id, channel_id, notes: vec![note] });
     let dir = root.join("A.rawdawg");
     h.app.save_project_as(dir.clone());
@@ -7652,12 +7626,10 @@ fn the_amplitude_envelope_is_edited_by_dragging_its_points_and_the_values_follow
         sustain: phys(h, params::AMP_SUSTAIN),
         release_s: phys(h, params::AMP_RELEASE),
     };
-    // the envelope and the Release row below it, in view together
-    h.scroll_into_view("the envelope and its Release row", |h| {
+    let rect = h.scroll_into_view("the envelope", |h| {
         h.frame(vec![]);
-        Some(h.ctx.read_response(id)?.rect.union(h.node("Release")?))
+        h.ctx.read_response(id).map(|r| r.rect)
     });
-    let rect = h.ctx.read_response(id).map(|r| r.rect).expect("the envelope");
     for name in ["Attack", "Decay", "Sustain", "Release"] {
         assert!(h.node(name).is_some(), "{name} slider");
     }
@@ -7937,7 +7909,7 @@ fn with_audio_off_the_toolbar_shows_the_playhead_and_paste_goes_into_view() {
     h.app.key_target = super::KeyTarget::PianoRoll;
     let (pid, cid) = (h.app.project.patterns[0].id, h.app.project.channels[0].id);
     h.app.apply(Command::SetPatternLength { id: pid, length_ticks: Tick(8 * 3840), steps: 16 * 8, step_ticks: Tick(240) });
-    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false };
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0 };
     h.app.apply(Command::AddNotes { pattern_id: pid, channel_id: cid, notes: vec![note] });
     h.app.seek(0);
     h.app.piano_roll.clipboard = vec![rawdawg_project::Note { tick: Tick(0), ..note }];
@@ -7994,7 +7966,7 @@ fn export_replaces_only_what_it_named_and_its_path_follows_the_project() {
     h.app.apply(Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false }],
+        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0 }],
     });
     h.app.export.song = false;
     std::fs::write(root.join("a.mid"), b"old a").unwrap();
@@ -8103,7 +8075,7 @@ fn transpose_moves_one_oscillator_by_whole_semitones_apart_from_its_octave_and_i
     assert_eq!(saved(&h).layers.len(), 2);
     let pattern = h.app.project.selected_pattern.unwrap();
     let channel = h.app.project.channels[0].id;
-    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(960), pitch: 57, velocity: 0.8, channel: 0, arpeggiated: false };
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(960), pitch: 57, velocity: 0.8, channel: 0 };
     h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pattern, channel_id: channel, notes: vec![note] });
     let render = |p: &rawdawg_project::Project| render_project(p, &OfflineOptions { tail_seconds: 0.0, ..OfflineOptions::default() }).expect("render").0;
     let untransposed = render(&h.app.project);
@@ -8363,15 +8335,7 @@ fn saved_song(root: &std::path::Path, name: &str, notes: usize, revision: u64) -
     let mut p = rawdawg_project::Project::new_default(name, serde_json::to_value(rawdawg_synthesizer::Patch::default()).unwrap());
     p.revision = revision;
     p.patterns[0].lanes[0].notes = (0..notes)
-        .map(|i| rawdawg_project::Note {
-            id: rawdawg_types::NoteId::new(),
-            tick: Tick(i as i64 * 240),
-            duration_ticks: Tick(120),
-            pitch: 60,
-            velocity: 0.8,
-            channel: 0,
-            arpeggiated: false,
-        })
+        .map(|i| rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(i as i64 * 240), duration_ticks: Tick(120), pitch: 60, velocity: 0.8, channel: 0 })
         .collect();
     rawdawg_project::save_project_dir(&dir, &p).unwrap();
     dir
@@ -8382,15 +8346,7 @@ fn add_note(h: &mut Harness, tick: i64) {
     h.app.apply(Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![rawdawg_project::Note {
-            id: rawdawg_types::NoteId::new(),
-            tick: Tick(tick),
-            duration_ticks: Tick(120),
-            pitch: 64,
-            velocity: 0.8,
-            channel: 0,
-            arpeggiated: false,
-        }],
+        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(tick), duration_ticks: Tick(120), pitch: 64, velocity: 0.8, channel: 0 }],
     });
 }
 
@@ -9262,7 +9218,7 @@ fn export_creates_a_folder_typed_with_the_name() {
     h.app.apply(Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(480), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false }],
+        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(480), pitch: 60, velocity: 0.8, channel: 0 }],
     });
     h.app.project_path = Some(root.clone());
     h.app.export.song = false;
@@ -14137,7 +14093,7 @@ fn volume_changes_made_while_playing_are_heard_at_once_and_exported_as_heard() {
     let pid = h.app.project.selected_pattern.unwrap();
     let ch = h.app.project.channels[0].clone();
     // a note held for most of the bar: every loop starts and ends in silence
-    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0, arpeggiated: false };
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0 };
     h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: ch.id, notes: vec![note] });
     h.key(egui::Key::Space, egui::Modifiers::NONE);
     let exported = |h: &Harness| {
@@ -14210,7 +14166,7 @@ fn playing_note() -> Harness {
 fn playing_note_in(mut h: Harness) -> Harness {
     let pid = h.app.project.selected_pattern.unwrap();
     let cid = h.app.project.channels[0].id;
-    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0, arpeggiated: false };
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0 };
     h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: cid, notes: vec![note] });
     h.key(egui::Key::Space, egui::Modifiers::NONE);
     h.listen_loop();
@@ -14309,7 +14265,7 @@ fn a_master_change_for_a_synth_whose_plan_is_still_queued_is_heard_once_it_plays
     let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::MASTER_GAIN).unwrap();
     super::synth_panel::apply_edits(&mut h.app, instance, vec![(d.id, d.to_normalized(-30.0), true, true)]);
     let pid = h.app.project.selected_pattern.unwrap();
-    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 60, velocity: 0.9, channel: 0, arpeggiated: false };
+    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 60, velocity: 0.9, channel: 0 };
     h.app.apply(Command::AddNotes { pattern_id: pid, channel_id: ch, notes: vec![note] });
     assert!(h.app.plan_error.is_none(), "{:?}", h.app.plan_error);
     h.audio_held = false;
@@ -16575,7 +16531,7 @@ fn deleting_a_channel_and_undoing_it_brings_back_its_recorded_expression() {
     let channel = h.app.selected_channel.expect("a channel");
     let pid = h.app.project.patterns[0].id;
     let lane = h.app.project.patterns[0].lanes.iter_mut().find(|l| l.channel_id == channel).expect("its lane");
-    lane.notes = vec![Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(960), pitch: 60, velocity: 0.9, channel: 0, arpeggiated: false }];
+    lane.notes = vec![Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(960), pitch: 60, velocity: 0.9, channel: 0 }];
     let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
     lane.controllers = vec![ctl(100, ControllerKind::PitchBend { value: 0.5 }), ctl(200, ControllerKind::Cc { cc: 64, value: 1.0 })];
     let before = lane.clone();
@@ -17211,556 +17167,4 @@ fn a_stroke_under_way_keeps_sounding_on_the_engine_that_replaced_the_one_that_pl
     play_a_held_note(&mut h);
     let heard = rms(&h.listen_loop());
     assert!(heard > 0.01, "the new engine plays the stroke's sine: {heard}");
-}
-
-// ---- CORE-09: the Arp strip (docs/plans/arpeggiator.md, U1–U6 and A15) ----
-
-type ArpLog = std::sync::Arc<std::sync::Mutex<Vec<(u64, rawdawg_types::events::TimedEvent)>>>;
-
-/// Logs the events the harness engine's first instrument gets (at the frames the probe has
-/// processed), then lets it play. It reports its instrument's type, so an unchanged instrument
-/// carries over with it when the app swaps plans.
-struct ArpProbe {
-    inner: Box<dyn rawdawg_dsp::processor::Processor>,
-    log: ArpLog,
-    at: u64,
-}
-
-impl rawdawg_dsp::processor::Processor for ArpProbe {
-    fn type_id(&self) -> &'static str {
-        rawdawg_dsp::processor::Processor::type_id(self.inner.as_ref())
-    }
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-        self
-    }
-    fn migrate_from(&mut self, old: &mut dyn rawdawg_dsp::processor::Processor) {
-        self.inner.migrate_from(old);
-    }
-    fn descriptors(&self) -> &'static [rawdawg_types::ParamDescriptor] {
-        self.inner.descriptors()
-    }
-    fn prepare(&mut self, spec: &rawdawg_dsp::processor::PrepareSpec) -> Result<(), rawdawg_dsp::processor::PrepareError> {
-        self.inner.prepare(spec)
-    }
-    fn process(&mut self, ctx: &mut rawdawg_dsp::processor::ProcessContext<'_>) {
-        let mut log = self.log.lock().unwrap();
-        for e in ctx.events {
-            log.push((self.at + u64::from(e.frame), *e));
-        }
-        drop(log);
-        self.at += ctx.audio.frames as u64;
-        self.inner.process(ctx);
-    }
-    fn reset(&mut self) {
-        self.inner.reset();
-    }
-    fn active_voices(&self) -> u32 {
-        self.inner.active_voices()
-    }
-    fn param(&self, id: rawdawg_types::ParamId) -> Option<f32> {
-        self.inner.param(id)
-    }
-    fn set_param(&mut self, id: rawdawg_types::ParamId, v: f32) -> bool {
-        self.inner.set_param(id, v)
-    }
-    fn save_state(&self) -> Vec<u8> {
-        self.inner.save_state()
-    }
-    fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
-        self.inner.load_state(bytes)
-    }
-}
-
-/// Put a probe on the first channel's instrument of the harness's engine.
-fn probe_instrument(h: &mut Harness) -> ArpLog {
-    h.play_blocks(1);
-    let log = ArpLog::default();
-    let ch = &mut h.engine.as_mut().expect("an engine").plan_mut().channels[0];
-    let inner = std::mem::replace(&mut ch.processor, Box::new(rawdawg_audio_engine::arp::Arp::new(Default::default())));
-    ch.processor = Box::new(ArpProbe { inner, log: log.clone(), at: 0 });
-    log
-}
-
-fn note_ons(log: &ArpLog, from: usize) -> Vec<(u64, u8)> {
-    log.lock().unwrap()[from..]
-        .iter()
-        .filter_map(|(t, e)| match e.kind {
-            rawdawg_types::events::EventKind::NoteOn { pitch, .. } => Some((*t, pitch)),
-            _ => None,
-        })
-        .collect()
-}
-
-const ARP_CONTROLS: [&str; 6] = ["Arp On", "Arp Mode", "Arp Rate", "Arp Octaves", "Arp Gate", "Arp Latch"];
-
-fn arp_settings(h: &Harness) -> Option<rawdawg_types::arp::ArpSettings> {
-    let a = h.app.project.channels[0].arpeggiator.as_ref()?;
-    Some(serde_json::from_value(a.state.clone()).unwrap())
-}
-
-#[test]
-fn the_arp_strip_is_on_every_instrument_view_off_with_its_six_controls() {
-    use rawdawg_project::{Command, Instance, PluginFormat};
-    let shows_the_strip = |h: &mut Harness, what: &str| {
-        h.app.editor_view = EditorView::Synth;
-        h.frame(vec![]);
-        h.frame(vec![]);
-        let texts = h.drawn_texts();
-        for name in ARP_CONTROLS {
-            assert!(texts.iter().any(|t| t == name), "{what}: {name} is drawn: {texts:?}");
-        }
-    };
-    let mut h = Harness::new(None);
-    shows_the_strip(&mut h, "the synth");
-    assert!(h.app.project.channels.iter().all(|c| c.arpeggiator.is_none()), "looking creates nothing");
-    // the sampler and the SoundFont player
-    let mut h = Harness::sampler_demo();
-    for ci in 0..h.app.project.channels.len() {
-        h.app.selected_channel = Some(h.app.project.channels[ci].id);
-        let what = h.app.project.channels[ci].instrument.type_id.as_str().to_owned();
-        shows_the_strip(&mut h, &what);
-    }
-    // the morph rack, and a hosted plugin (here one that is not installed: its stand-in)
-    let mut h = Harness::new(None);
-    let ch = h.app.project.channels[0].id;
-    h.app.apply(Command::SetInstrument { channel_id: ch, instance: Instance::native(rawdawg_types::ids::native_types::MORPH, serde_json::Value::Null) });
-    shows_the_strip(&mut h, "the morph rack");
-    let mut hosted = Instance::native("clap:com.example.missing", serde_json::Value::Null);
-    hosted.format = PluginFormat::Clap;
-    hosted.display_name = "Missing".into();
-    h.app.apply(Command::SetInstrument { channel_id: ch, instance: hosted });
-    shows_the_strip(&mut h, "a hosted plugin");
-}
-
-#[test]
-fn switching_on_with_keys_held_arpeggiates_them_in_one_undo_step_and_undo_removes_it() {
-    let mut h = Harness::with_engine();
-    h.app.editor_view = EditorView::Synth;
-    let log = probe_instrument(&mut h);
-    let steps = h.app.history.undo_len();
-    // C E G held on the typing keyboard
-    for k in [egui::Key::Z, egui::Key::C, egui::Key::B] {
-        h.frame(vec![key_down(k, egui::Modifiers::NONE)]);
-    }
-    h.frame(vec![]);
-    assert_eq!(note_ons(&log, 0).iter().map(|(_, p)| *p).collect::<Vec<_>>(), [60, 64, 67], "three notes, directly");
-    let before = log.lock().unwrap().len();
-    click(&mut h, "Arp On");
-    assert!(arp_settings(&h).expect("created").on);
-    assert_eq!(h.app.history.undo_len(), steps + 1, "one undo step");
-    for _ in 0..40 {
-        h.frame(vec![]);
-    }
-    let heard = log.lock().unwrap()[before..].to_vec();
-    let offs = heard.iter().filter(|(_, e)| matches!(e.kind, rawdawg_types::events::EventKind::NoteOff { .. })).count();
-    assert!(offs >= 3, "the direct notes end: {heard:?}");
-    let ons = note_ons(&log, before);
-    assert!(ons.len() >= 4, "arpeggiated: {ons:?}");
-    assert_eq!(ons.iter().take(4).map(|(_, p)| *p).collect::<Vec<_>>(), [60, 64, 67, 60], "Up, the default");
-    assert!(ons.windows(2).all(|w| w[1].0 - w[0].0 == 6000), "a sixteenth at 120 BPM each: {ons:?}");
-    // Undo removes the arpeggiator: the arpeggio stops, the held keys stay silent
-    h.key(egui::Key::Z, egui::Modifiers::CTRL);
-    assert!(h.app.project.channels[0].arpeggiator.is_none(), "{}", h.app.status_line);
-    h.frame(vec![]);
-    let undone = log.lock().unwrap().len();
-    for _ in 0..20 {
-        h.frame(vec![]);
-    }
-    assert!(note_ons(&log, undone).is_empty(), "no step after the undo");
-}
-
-#[test]
-fn a_gate_drag_is_live_and_one_undo_step_and_the_lists_change_one_value_each() {
-    let mut h = Harness::with_engine();
-    h.app.editor_view = EditorView::Synth;
-    click(&mut h, "Arp On");
-    let steps = h.app.history.undo_len();
-    let gate = |h: &Harness| h.engine.as_ref().unwrap().plan().channels[0].arp.stage.settings().gate;
-    let stored_gate = |h: &Harness| arp_settings(h).unwrap().gate;
-    // drag Gate to the right, holding the button
-    let r = h.node("Arp Gate").expect("the gate slider");
-    let from = r.center();
-    let to = egui::pos2(r.right() - 2.0, r.center().y);
-    h.move_to(from);
-    h.frame(vec![egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
-    for i in 1..=4 {
-        h.frame(vec![egui::Event::PointerMoved(from + (to - from) * (i as f32 / 4.0))]);
-    }
-    h.frame(vec![]);
-    assert!(gate(&h) > 0.9, "the engine plays the dragged gate while dragging: {}", gate(&h));
-    assert_eq!(stored_gate(&h), 0.5, "the project has not got it yet");
-    h.frame(vec![egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
-    h.frame(vec![]);
-    assert!(stored_gate(&h) > 0.9, "kept when let go");
-    assert_eq!(h.app.history.undo_len(), steps + 1, "one undo step for the drag");
-    // Mode and Rate: one value each, one undo step each
-    click(&mut h, "Arp Mode");
-    click(&mut h, "Down");
-    assert_eq!(arp_settings(&h).unwrap().mode, rawdawg_types::arp::Mode::Down);
-    click(&mut h, "Arp Rate");
-    click(&mut h, "1/4T");
-    assert_eq!(arp_settings(&h).unwrap().rate, rawdawg_types::arp::Rate::QuarterTriplet);
-    assert_eq!(h.app.history.undo_len(), steps + 3);
-    h.frame(vec![]);
-    let s = h.engine.as_ref().unwrap().plan().channels[0].arp.stage.settings();
-    assert_eq!((s.mode, s.rate), (rawdawg_types::arp::Mode::Down, rawdawg_types::arp::Rate::QuarterTriplet), "the engine plays them");
-    h.key(egui::Key::Z, egui::Modifiers::CTRL);
-    assert_eq!(arp_settings(&h).unwrap().rate, rawdawg_types::arp::Rate::Sixteenth, "undo takes one value back");
-}
-
-#[test]
-fn a_right_click_on_rate_offers_reset_midi_learn_and_automation_of_the_arpeggiator() {
-    let mut h = Harness::new(None);
-    h.app.editor_view = EditorView::Synth;
-    click(&mut h, "Arp On");
-    let arp = h.app.project.channels[0].arpeggiator.as_ref().unwrap().id;
-    let at = h.node("Arp Rate").unwrap().center();
-    h.click_at(at, egui::PointerButton::Secondary);
-    let texts = h.drawn_texts();
-    for item in ["Reset to default", "MIDI learn (then move a controller)", "Create automation clip", "Automate in this pattern"] {
-        assert!(texts.iter().any(|t| t == item), "{item}: {texts:?}");
-    }
-    click(&mut h, "Create automation clip");
-    let curve = h.app.project.automation.last().expect("a curve");
-    assert_eq!((curve.target.instance_id, curve.target.param_id), (arp, rawdawg_types::arp::P_RATE));
-    assert_eq!(super::automation::target_label(&h.app, &curve.target), format!("{} · Arp Rate", h.app.project.channels[0].name));
-    // MIDI learn: a controller moved after it switches the arpeggiator
-    h.app.editor_view = EditorView::Synth;
-    h.frame(vec![]);
-    let at = h.node("Arp On").unwrap().center();
-    h.click_at(at, egui::PointerButton::Secondary);
-    click(&mut h, "MIDI learn (then move a controller)");
-    let cc =
-        |value: f32| rawdawg_types::events::TimedEvent::new(0, rawdawg_types::events::EventSource::MidiDevice(0), 0, rawdawg_types::events::EventKind::Control { cc: 20, value });
-    assert!(h.app.handle_midi_control(&cc(1.0)), "learned");
-    assert!(h.app.project.midi_mappings.iter().any(|m| m.target.instance_id == arp && m.target.param_id == rawdawg_types::arp::P_ON));
-    // as after reopening the project: the strip's controls are not made yet, and the view shows
-    // the rack; the controller still reaches the arpeggiator
-    h.app.other_mirrors.remove(&arp);
-    h.app.editor_view = EditorView::Rack;
-    h.frame(vec![]);
-    assert!(!h.app.other_mirrors.contains_key(&arp));
-    assert!(h.app.handle_midi_control(&cc(0.0)), "moved");
-    h.app.commit_midi_changes(true);
-    assert!(!arp_settings(&h).unwrap().on, "the controller switched it off");
-}
-
-#[test]
-fn the_rack_shows_arp_while_the_arpeggiator_is_on_and_its_click_opens_the_strip() {
-    let mut h = Harness::new(None);
-    h.app.editor_view = EditorView::Rack;
-    h.frame(vec![]);
-    assert!(!h.drawn_texts().iter().any(|t| t == "ARP"), "no badge without an arpeggiator");
-    h.app.editor_view = EditorView::Synth;
-    h.frame(vec![]);
-    click(&mut h, "Arp On");
-    h.app.editor_view = EditorView::Rack;
-    click(&mut h, "ARP");
-    assert_eq!(h.app.editor_view, EditorView::Synth, "the click opens the instrument view");
-    click(&mut h, "Arp On");
-    assert!(!arp_settings(&h).unwrap().on);
-    h.app.editor_view = EditorView::Rack;
-    h.frame(vec![]);
-    assert!(!h.drawn_texts().iter().any(|t| t == "ARP"), "no badge while off");
-}
-
-#[test]
-fn escape_stops_a_latched_arpeggio_for_good() {
-    let mut h = Harness::with_engine();
-    h.app.editor_view = EditorView::Synth;
-    click(&mut h, "Arp On");
-    click(&mut h, "Arp Latch");
-    assert!(arp_settings(&h).unwrap().latch);
-    let log = probe_instrument(&mut h);
-    // a key pressed and let go: Latch keeps it playing
-    h.key(egui::Key::Z, egui::Modifiers::NONE);
-    for _ in 0..30 {
-        h.frame(vec![]);
-    }
-    assert!(note_ons(&log, 0).len() >= 4, "latched: it plays on after the key came up");
-    h.key(egui::Key::Escape, egui::Modifiers::NONE);
-    let panic = log.lock().unwrap().len();
-    for _ in 0..30 {
-        h.frame(vec![]);
-    }
-    assert!(note_ons(&log, panic).is_empty(), "no step after Escape");
-    let quiet = h.play_blocks(200);
-    assert!(quiet.iter().all(|s| *s == 0.0), "and the channel is silent");
-}
-
-#[test]
-fn a_take_holds_the_chord_and_replays_to_what_the_arpeggiator_played_live() {
-    use rawdawg_types::events::{EventSource, TimedEvent};
-    // A15: the take gets the keys played, not the steps; replayed through the same
-    // arpeggiator it sounds as it did live. The chord is pressed and let go on ticks (2 500 and
-    // 59 000 frames are ticks 100 and 2 360) and between steps: one source's events of one frame
-    // reach the stage a frame apart live (ADR 0011), so a step within a tick of a key can differ
-    // (an accepted limitation: replay matches within the take's tick resolution)
-    let mut h = Harness::new(None);
-    let on = rawdawg_types::arp::ArpSettings { on: true, mode: rawdawg_types::arp::Mode::UpDown, octaves: 2, ..Default::default() };
-    h.app.project.channels[0].arpeggiator = Some(Box::new(rawdawg_project::Instance::native(rawdawg_types::arp::TYPE_ID, serde_json::to_value(on).unwrap())));
-    let src = EventSource::MidiDevice(0);
-    let key = |id: u32, pitch: u8| Some(TimedEvent::note_on(0, src, 0, id, pitch, 0.9));
-    let up = |id: u32, pitch: u8| Some(TimedEvent::note_off(0, src, 0, id, pitch));
-    let (live, replay) = record_and_replay(
-        &mut h,
-        &[(key(1, 60), src, 2_500), (key(2, 64), src, 2_500), (key(3, 67), src, 2_500), (up(1, 60), src, 59_000), (up(2, 64), src, 59_000), (up(3, 67), src, 59_000)],
-        300,
-    );
-    let channel = h.app.project.channels[0].id;
-    let mut notes: Vec<(u8, i64)> = h.app.project.patterns[0].lanes.iter().find(|l| l.channel_id == channel).unwrap().notes.iter().map(|n| (n.pitch, n.tick.0)).collect();
-    notes.sort();
-    assert_eq!(notes, [(60, 100), (64, 100), (67, 100)], "the take holds the chord as played, not its steps");
-    assert!(live.iter().any(|p| *p > 0.01));
-    assert_eq!(sounding(&live), sounding(&replay), "the replay sounds as it did live");
-    assert!(live.iter().zip(&replay).all(|(a, b)| (a - b).abs() < 1e-6), "block for block");
-}
-
-#[test]
-fn the_status_line_says_when_an_arpeggiator_ignores_keys() {
-    use rawdawg_types::events::{EventSource, TimedEvent};
-    let mut h = Harness::with_engine();
-    h.app.editor_view = EditorView::Synth;
-    click(&mut h, "Arp On");
-    let channel = h.app.project.channels[0].id;
-    // 33 distinct keys from a MIDI device: the arpeggiator plays 32
-    for k in 0..33u8 {
-        h.app.send(rawdawg_audio_engine::EngineCommand::Live { channel, event: TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, u32::from(k) + 1, 40 + k, 0.8) });
-    }
-    for _ in 0..3 {
-        h.frame(vec![]);
-    }
-    assert_eq!(h.app.status_line, "Arpeggiator: keys beyond 32 are not played");
-    h.app.send(rawdawg_audio_engine::EngineCommand::Panic { source: None });
-    h.frame(vec![]);
-}
-
-#[test]
-fn arpeggiate_writes_what_the_arpeggiator_plays_and_the_pattern_sounds_as_before() {
-    use rawdawg_audio_engine::offline::{OfflineOptions, render_project};
-    use rawdawg_project::{AutomationCurve, AutomationMode, AutomationPoint, AutomationTarget, ControllerEvent, ControllerKind, Interpolation};
-    use rawdawg_types::arp::{ArpSettings, Mode};
-    // A21 against playback (review 6315721402, 5): the pattern's notes, its sustain lane and its
-    // automation of the arpeggiator all shape what plays; written out, it sounds the same
-    let mut h = Harness::new(None);
-    let channel = h.app.project.channels[0].id;
-    // two octaves: arpeggiating the written steps again would add octave jumps to each
-    let arp = rawdawg_project::Instance::native(
-        rawdawg_types::arp::TYPE_ID,
-        serde_json::to_value(ArpSettings { on: true, mode: Mode::Up, octaves: 2, ..ArpSettings::default() }).unwrap(),
-    );
-    let arp_id = arp.id;
-    h.app.project.channels[0].arpeggiator = Some(Box::new(arp));
-    let pid = h.app.project.patterns[0].id;
-    let note = |tick: i64, len: i64, pitch: u8| rawdawg_project::Note {
-        id: rawdawg_types::NoteId::new(),
-        tick: Tick(tick),
-        duration_ticks: Tick(len),
-        pitch,
-        velocity: 0.8,
-        channel: 0,
-        arpeggiated: false,
-    };
-    let pedal = |tick: i64, value: f32| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind: ControllerKind::Cc { cc: 64, value } };
-    let lane = h.app.project.patterns[0].lanes.iter_mut().find(|l| l.channel_id == channel).unwrap();
-    // the review's case: C let go at tick 120, the pedal down until 960, so it plays four sixteenths
-    lane.notes.push(note(0, 120, 60));
-    lane.controllers = vec![pedal(0, 1.0), pedal(960, 0.0)];
-    // then a chord, and a note after the automation switches the arpeggiator off at tick 2880
-    lane.notes.extend([note(1920, 960, 64), note(1920, 960, 67), note(3000, 480, 62)]);
-    let point = |t: i64, v: f32| AutomationPoint { id: rawdawg_types::PointId::new(), tick: Tick(t), value: v, interpolation: Interpolation::Step };
-    h.app.project.automation.push(AutomationCurve {
-        id: rawdawg_types::CurveId::new(),
-        name: "Arp On".into(),
-        target: AutomationTarget { instance_id: arp_id, param_id: rawdawg_types::arp::P_ON },
-        points: vec![point(0, 1.0), point(2880, 0.0)],
-        mode: AutomationMode::Read,
-        disabled: false,
-        pattern_id: Some(pid),
-    });
-    rawdawg_project::validate(&h.app.project).unwrap();
-    let before = h.app.project.clone();
-    h.app.editor_view = EditorView::PianoRoll;
-    h.frame(vec![]);
-    let steps = h.app.history.undo_len();
-    click(&mut h, "Arpeggiate");
-    assert_eq!(h.app.history.undo_len(), steps + 1, "one undo step: {}", h.app.status_line);
-    let mut notes: Vec<(i64, i64, u8, bool)> =
-        h.app.project.patterns[0].lanes.iter().find(|l| l.channel_id == channel).unwrap().notes.iter().map(|n| (n.tick.0, n.duration_ticks.0, n.pitch, n.arpeggiated)).collect();
-    notes.sort_by_key(|n| (n.0, n.2));
-    let c4: Vec<(i64, i64, u8, bool)> = (0..4).map(|k| (k * 240, 120, [60, 72][k as usize % 2], true)).collect();
-    assert_eq!(notes[..4], c4[..], "the pedal held C: four sixteenths, over two octaves");
-    assert!(notes.contains(&(3000, 480, 62, true)), "past the switch-off the note plays as it is: {notes:?}");
-    assert!(arp_settings(&h).unwrap().on, "the arpeggiator stays as it is");
-    assert_eq!(h.app.project.patterns[0].lanes[0].controllers.len(), 2, "the pedal lane stays");
-    // it sounds as it did, bit for bit (the arpeggiator passes the written notes)
-    let opts = OfflineOptions { tail_seconds: 0.5, ..Default::default() };
-    let (a, _, _) = render_project(&before, &opts).unwrap();
-    let (b, _, _) = render_project(&h.app.project, &opts).unwrap();
-    assert!(a.iter().any(|s| s.abs() > 0.01));
-    assert!(a == b, "the same sound before and after Arpeggiate");
-    // again: the written notes are not arpeggiated twice
-    click(&mut h, "Arpeggiate");
-    assert!(h.app.status_line.starts_with("Nothing arpeggiated"), "{}", h.app.status_line);
-    // undo brings the notes back as they were
-    h.key(egui::Key::Z, egui::Modifiers::CTRL);
-    assert_eq!(h.app.project.patterns, before.patterns);
-    // nothing to write without an arpeggiator, or with it off for the pattern
-    h.app.project.automation.clear();
-    h.app.apply(rawdawg_project::Command::SetInstanceState { instance_id: arp_id, state_version: 1, state: serde_json::to_value(ArpSettings::default()).unwrap() });
-    click(&mut h, "Arpeggiate");
-    assert!(h.app.status_line.contains("plays nothing of these notes"), "{}", h.app.status_line);
-    h.app.apply(rawdawg_project::Command::SetChannelArpeggiator { channel_id: channel, arpeggiator: None });
-    click(&mut h, "Arpeggiate");
-    assert!(h.app.status_line.contains("no arpeggiator"), "{}", h.app.status_line);
-    assert_eq!(h.app.project.patterns, before.patterns, "nothing changed");
-}
-
-#[test]
-fn a_strip_drag_released_unseen_is_kept_and_the_next_click_on_another_arpeggiator_too() {
-    let mut h = Harness::new(None);
-    let first = h.app.project.channels[0].id;
-    let (cmd, second) = super::channels::new_synth_channel(&h.app.project, Some(first));
-    h.app.apply(cmd);
-    let arp_of = |h: &Harness, ch: rawdawg_types::ChannelId| -> Option<rawdawg_types::arp::ArpSettings> {
-        let a = h.app.project.channel(ch)?.arpeggiator.as_ref()?;
-        Some(serde_json::from_value(a.state.clone()).unwrap())
-    };
-    h.app.editor_view = EditorView::Synth;
-    for ch in [first, second] {
-        h.app.selected_channel = Some(ch);
-        h.frame(vec![]);
-        click(&mut h, "Arp On");
-        assert!(arp_of(&h, ch).unwrap().on);
-    }
-    // a Gate drag on the first channel's arpeggiator, hidden mid-drag (F6) and let go in the rack
-    h.app.selected_channel = Some(first);
-    h.frame(vec![]);
-    let r = h.node("Arp Gate").unwrap();
-    let (from, to) = (r.center(), egui::pos2(r.right() - 2.0, r.center().y));
-    h.move_to(from);
-    h.frame(vec![egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
-    for i in 1..=4 {
-        h.frame(vec![egui::Event::PointerMoved(from + (to - from) * (i as f32 / 4.0))]);
-    }
-    h.frame(vec![key_down(egui::Key::F6, egui::Modifiers::NONE)]);
-    assert_eq!(h.app.editor_view, EditorView::Rack);
-    h.frame(vec![egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
-    h.frame(vec![]);
-    assert!(arp_of(&h, first).unwrap().gate > 0.9, "the drag is kept once let go, unseen");
-    // then Latch on the second channel's: kept as well, its own undo step
-    let steps = h.app.history.undo_len();
-    h.app.editor_view = EditorView::Synth;
-    h.app.selected_channel = Some(second);
-    h.frame(vec![]);
-    click(&mut h, "Arp Latch");
-    assert!(arp_of(&h, second).unwrap().latch, "the click is kept");
-    assert_eq!(h.app.history.undo_len(), steps + 1);
-}
-
-#[test]
-fn arpeggiate_twice_on_a_selection_never_reaches_the_notes_outside_it() {
-    // review 6316106932 (5): one of two chords selected, Arpeggiate clicked twice without changing
-    // the selection: the second click finds only written notes selected and leaves the other chord
-    use rawdawg_types::arp::{ArpSettings, Mode};
-    let mut h = Harness::new(None);
-    let channel = h.app.project.channels[0].id;
-    let settings = ArpSettings { on: true, mode: Mode::Up, ..ArpSettings::default() };
-    h.app.project.channels[0].arpeggiator = Some(Box::new(rawdawg_project::Instance::native(rawdawg_types::arp::TYPE_ID, serde_json::to_value(settings).unwrap())));
-    let lane = h.app.project.patterns[0].lanes.iter_mut().find(|l| l.channel_id == channel).unwrap();
-    for (tick, pitches) in [(0, [60u8, 64, 67]), (1920, [57, 60, 64])] {
-        for p in pitches {
-            lane.notes.push(rawdawg_project::Note {
-                id: rawdawg_types::NoteId::new(),
-                tick: Tick(tick),
-                duration_ticks: Tick(1920),
-                pitch: p,
-                velocity: 0.8,
-                channel: 0,
-                arpeggiated: false,
-            });
-        }
-    }
-    rawdawg_project::validate(&h.app.project).unwrap();
-    let second: Vec<rawdawg_project::Note> = h.app.project.patterns[0].lanes[0].notes.iter().filter(|n| n.tick.0 == 1920).copied().collect();
-    h.app.piano_roll.selection = h.app.project.patterns[0].lanes[0].notes.iter().filter(|n| n.tick.0 == 0).map(|n| n.id).collect();
-    h.app.editor_view = EditorView::PianoRoll;
-    h.frame(vec![]);
-    click(&mut h, "Arpeggiate");
-    assert!(h.app.status_line.starts_with("Arpeggiated into 8 notes"), "{}", h.app.status_line);
-    let steps = h.app.history.undo_len();
-    click(&mut h, "Arpeggiate");
-    assert!(h.app.status_line.starts_with("Nothing arpeggiated"), "{}", h.app.status_line);
-    assert_eq!(h.app.history.undo_len(), steps, "no second edit");
-    let still: Vec<rawdawg_project::Note> = h.app.project.patterns[0].lanes[0].notes.iter().filter(|n| n.tick.0 == 1920 && !n.arpeggiated).copied().collect();
-    assert_eq!(still, second, "the unselected chord is left as it was");
-}
-
-/// A project whose channel has an arpeggiator (Up, sixteenths, half-step gate) and, in its pattern,
-/// C4 at tick 0 lasting `len` ticks, after `filler` other notes spread two ticks apart.
-fn arpeggiate_project(h: &mut Harness, len: i64, filler: usize) -> (rawdawg_types::PatternId, rawdawg_types::ChannelId, rawdawg_types::NoteId) {
-    use rawdawg_types::arp::{ArpSettings, Mode};
-    let channel = h.app.project.channels[0].id;
-    let settings = ArpSettings { on: true, mode: Mode::Up, ..ArpSettings::default() };
-    h.app.project.channels[0].arpeggiator = Some(Box::new(rawdawg_project::Instance::native(rawdawg_types::arp::TYPE_ID, serde_json::to_value(settings).unwrap())));
-    let note = |tick: i64, len: i64, pitch: u8| rawdawg_project::Note {
-        id: rawdawg_types::NoteId::new(),
-        tick: Tick(tick),
-        duration_ticks: Tick(len),
-        pitch,
-        velocity: 0.8,
-        channel: 0,
-        arpeggiated: false,
-    };
-    let c = note(0, len, 60);
-    let pattern = &mut h.app.project.patterns[0];
-    pattern.length_ticks = Tick((4000 + 2 * filler as i64).max(3840));
-    let pid = pattern.id;
-    let lane = pattern.lanes.iter_mut().find(|l| l.channel_id == channel).unwrap();
-    lane.notes = std::iter::once(c).chain((0..filler).map(|k| note(4000 + 2 * k as i64, 1, 30 + (k % 40) as u8))).collect();
-    rawdawg_project::validate(&h.app.project).unwrap();
-    (pid, channel, c.id)
-}
-
-#[test]
-fn arpeggiate_never_fills_a_lane_past_what_a_project_holds() {
-    // review 6316874561 (2): C held for four sixteenths becomes four notes; with the lane's other
-    // notes that is the limit exactly (written), or one past it (refused before any change)
-    let limit = rawdawg_project::validate::Limits::default().max_notes_per_lane;
-    for (filler, fits) in [(limit - 4, true), (limit - 3, false)] {
-        let mut h = Harness::new(None);
-        let (pid, cid, c) = arpeggiate_project(&mut h, 960, filler);
-        h.app.piano_roll.selection = [c].into_iter().collect();
-        let (before, steps) = (h.app.project.clone(), h.app.history.undo_len());
-        match super::piano_roll::arpeggiate_command(&h.app, pid, cid) {
-            Ok((cmd, ids)) => {
-                assert!(fits, "{filler} other notes: refused");
-                assert_eq!(ids.len(), 4);
-                h.app.apply(cmd);
-                assert_eq!(h.app.project.patterns[0].lanes[0].notes.len(), limit, "exactly the limit");
-                rawdawg_project::validate(&h.app.project).expect("the project still saves");
-            }
-            Err(why) => {
-                assert!(!fits, "{filler} other notes: {why}");
-                assert!(why.contains("room"), "{why}");
-                assert!(h.app.project == before && h.app.history.undo_len() == steps, "nothing changed");
-            }
-        }
-    }
-}
-
-#[test]
-fn arpeggiate_writes_a_step_that_keeps_its_timing_as_a_written_note() {
-    // review 6316874561 (4): a 120-tick note on the grid at sixteenths and a half-step gate plays
-    // as one step of the same time and length; written out, it no longer follows later rate,
-    // gate or octave changes, so it is written, not refused as if the arpeggiator were off
-    let mut h = Harness::new(None);
-    let (_, channel, _) = arpeggiate_project(&mut h, 120, 0);
-    h.app.editor_view = EditorView::PianoRoll;
-    h.frame(vec![]);
-    click(&mut h, "Arpeggiate");
-    assert!(h.app.status_line.starts_with("Arpeggiated into 1 note;"), "{}", h.app.status_line);
-    let notes: Vec<(i64, i64, u8, bool)> =
-        h.app.project.patterns[0].lanes.iter().find(|l| l.channel_id == channel).unwrap().notes.iter().map(|n| (n.tick.0, n.duration_ticks.0, n.pitch, n.arpeggiated)).collect();
-    assert_eq!(notes, [(0, 120, 60, true)]);
 }

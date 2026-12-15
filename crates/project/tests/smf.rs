@@ -9,9 +9,9 @@ use rawdawg_types::{ClipId, ControllerEventId, NoteId, TrackId};
 fn song() -> Project {
     let mut p = Project::new_default("smf-song", serde_json::json!({}));
     let lane = &mut p.patterns[0].lanes[0];
-    lane.notes.push(Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(480), pitch: 60, velocity: 0.8, channel: 0, arpeggiated: false });
-    lane.notes.push(Note { id: NoteId::new(), tick: Tick(960), duration_ticks: Tick(1920), pitch: 64, velocity: 0.5, channel: 0, arpeggiated: false });
-    lane.notes.push(Note { id: NoteId::new(), tick: Tick(960), duration_ticks: Tick(240), pitch: 64, velocity: 1.0, channel: 0, arpeggiated: false });
+    lane.notes.push(Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(480), pitch: 60, velocity: 0.8, channel: 0 });
+    lane.notes.push(Note { id: NoteId::new(), tick: Tick(960), duration_ticks: Tick(1920), pitch: 64, velocity: 0.5, channel: 0 });
+    lane.notes.push(Note { id: NoteId::new(), tick: Tick(960), duration_ticks: Tick(240), pitch: 64, velocity: 1.0, channel: 0 });
     lane.controllers.push(ControllerEvent { id: ControllerEventId::new(), tick: Tick(100), channel: 0, kind: ControllerKind::Cc { cc: 1, value: 64.0 / 127.0 } });
     lane.controllers.push(ControllerEvent { id: ControllerEventId::new(), tick: Tick(200), channel: 0, kind: ControllerKind::PitchBend { value: 0.5 } });
     p.tempo = vec![TempoPoint { tick: Tick::ZERO, us_per_quarter: UsPerQuarter(500_000) }, TempoPoint { tick: Tick(3840), us_per_quarter: UsPerQuarter(400_000) }];

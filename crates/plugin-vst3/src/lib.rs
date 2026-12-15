@@ -185,6 +185,9 @@ pub struct Component {
     latency: AtomicU32,
     active: AtomicBool,
     processing: AtomicBool,
+    /// Processing was switched off while a state operation held the audio state: the next block
+    /// resets the processor first.
+    reset_due: AtomicBool,
     /// Mix target as f32 bits (shared with state save while active).
     mix_bits: AtomicU32,
     bypass: AtomicBool,
@@ -223,6 +226,7 @@ impl Component {
             latency: AtomicU32::new(latency),
             active: AtomicBool::new(false),
             processing: AtomicBool::new(false),
+            reset_due: AtomicBool::new(false),
             mix_bits: AtomicU32::new(1.0f32.to_bits()),
             bypass: AtomicBool::new(false),
             skipped_blocks: AtomicU64::new(0),
@@ -235,6 +239,12 @@ impl Component {
 
     fn mix(&self) -> f32 {
         f32::from_bits(self.mix_bits.load(Ordering::Relaxed))
+    }
+
+    /// Silence every voice and tail; the parameters keep their values. Allocates nothing.
+    fn reset_processor(&self, st: &mut AudioState) {
+        st.processor.reset();
+        st.wrapper.reset(self.mix());
     }
 
     fn audio_bus_count(&self, dir: BusDirection) -> i32 {
@@ -565,12 +575,13 @@ impl IAudioProcessorTrait for Component {
     }
     unsafe fn setProcessing(&self, state: TBool) -> tresult {
         self.processing.store(state != 0, Ordering::Relaxed);
-        if state == 0
-            && let Ok(mut st) = self.audio.lock()
-        {
-            st.processor.reset();
-            let mix = self.mix();
-            st.wrapper.reset(mix);
+        if state == 0 {
+            // a host may call this on its processing thread (rawDAWg does at a panic): never wait
+            // for a state operation there
+            match self.audio.try_lock() {
+                Ok(mut st) => self.reset_processor(&mut st),
+                Err(_) => self.reset_due.store(true, Ordering::Release),
+            }
         }
         kResultOk
     }
@@ -616,6 +627,9 @@ impl IAudioProcessorTrait for Component {
             return kResultOk;
         };
         let st = &mut *st;
+        if self.reset_due.swap(false, Ordering::AcqRel) {
+            self.reset_processor(st);
+        }
         if !st.prepared {
             // the host skipped setActive(true): prepare lazily (allocates once, off the hot path)
             let spec = PrepareSpec::new(st.sample_rate, st.max_frames, BusLayout::Stereo);

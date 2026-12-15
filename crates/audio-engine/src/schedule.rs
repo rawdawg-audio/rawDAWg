@@ -13,11 +13,8 @@ pub struct ScheduledNote {
     pub pitch: u8,
     pub velocity: f32,
     pub midi_channel: u8,
-    /// Deterministic unique id within the schedule (index), with
-    /// [`rawdawg_types::events::WRITTEN_NOTE_ID`] for a note Arpeggiate wrote out.
+    /// Deterministic unique id within the schedule (index); the engine gives each attack its own.
     pub id: u32,
-    /// `Note::arpeggiated`: the channel's arpeggiator passes it as it is.
-    pub written: bool,
     /// The engine's: the stream frame its attack was staged at, once attacked (0 in a
     /// schedule). A panic of its channel staged after it ends it (`Engine::retire_panicked`).
     pub attacked: u64,
@@ -223,7 +220,6 @@ impl Schedule {
                     velocity: n.velocity,
                     midi_channel: n.channel,
                     id: 0,
-                    written: n.arpeggiated,
                     attacked: 0,
                 });
             }
@@ -374,7 +370,6 @@ impl Schedule {
                             velocity: n.velocity,
                             midi_channel: n.channel,
                             id: 0,
-                            written: n.arpeggiated,
                             attacked: 0,
                         });
                     }
@@ -660,7 +655,7 @@ fn emit_curve(curve: &rawdawg_project::AutomationCurve, slot: u16, at: &Placemen
 fn finish(notes: &mut [ScheduledNote]) {
     notes.sort_by_key(|n| (n.on_frame, n.channel_index, n.pitch, n.midi_channel));
     for (i, n) in notes.iter_mut().enumerate() {
-        n.id = i as u32 | if n.written { rawdawg_types::events::WRITTEN_NOTE_ID } else { 0 };
+        n.id = i as u32;
     }
 }
 
@@ -675,8 +670,8 @@ mod tests {
         let mut p = Project::new_default("t", serde_json::json!({}));
         let pid = p.patterns[0].id;
         let lane = &mut p.patterns[0].lanes[0];
-        lane.notes.push(Note { id: NoteId::new(), tick: Tick(960), duration_ticks: Tick(480), pitch: 60, velocity: 0.5, channel: 0, arpeggiated: false });
-        lane.notes.push(Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 64, velocity: 0.5, channel: 0, arpeggiated: false });
+        lane.notes.push(Note { id: NoteId::new(), tick: Tick(960), duration_ticks: Tick(480), pitch: 60, velocity: 0.5, channel: 0 });
+        lane.notes.push(Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 64, velocity: 0.5, channel: 0 });
         let s = Schedule::for_pattern(&p, pid, &p.tempo_map().unwrap(), SampleRate(48_000));
         assert_eq!(s.notes.len(), 2);
         assert_eq!(s.notes[0].on_frame, 0);

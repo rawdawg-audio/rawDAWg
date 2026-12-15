@@ -79,12 +79,9 @@ impl Default for EngineLimits {
 
 /// The events rawDAWg gives a hosted plugin in one block at most, and the events its exported
 /// plugins take in one process call whatever they are: a channel's note stage's delivery bound
-/// (`rawdawg_audio_engine::arp::Arp::delivery_bound`, ADR 0018 "The channel note stage") for the
-/// default event stage (4096), the largest block (8192 frames) and the lowest supported sample
-/// rate (44.1 kHz, the most grid steps a block): 3 × 4096 + 512 keys + 128 notes of its own + 16
-/// pedals carried down + 64 × 17 steps + 16 changes of timing × 80. A test in the engine checks
-/// it against the formula.
-pub const MAX_BLOCK_EVENTS: usize = 3 * 4096 + 512 + 128 + 16 + 64 * 17 + 16 * 80;
+/// (`rawdawg_audio_engine::note_stage::NoteStage::delivery_bound`, ADR 0019) for the default
+/// event stage: 2 x 4096 + 512 keys + 16 pedals. A test in the engine checks it.
+pub const MAX_BLOCK_EVENTS: usize = 2 * 4096 + 512 + 16;
 
 /// The exported plugins take releases (what ends a voice: note-offs, chokes, a pedal lifted, All
 /// Notes Off) apart from other events: [`MAX_BLOCK_EVENTS`] other events and

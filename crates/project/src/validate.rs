@@ -206,11 +206,6 @@ pub fn validate_with(p: &Project, lim: &Limits) -> Result<(), ValidationError> {
         dup(&mut channel_ids, c.id)?;
         dup(&mut instance_ids, c.instrument.id)?;
         validate_instance(&c.instrument)?;
-        if let Some(a) = &c.arpeggiator {
-            dup(&mut instance_ids, a.id)?;
-            validate_instance(a)?;
-            arpeggiator_ok(a).map_err(|e| ValidationError::InvalidValue(format!("arpeggiator of channel {}: {e}", c.name)))?;
-        }
         if !c.gain_db.is_valid() || !c.pan.is_valid() {
             return Err(ValidationError::InvalidValue(format!("channel {}", c.name)));
         }
@@ -381,23 +376,6 @@ fn validate_instance(i: &Instance) -> Result<(), ValidationError> {
     Ok(())
 }
 
-/// A channel's arpeggiator: the native `native.arp` instance with a state this build reads
-/// (known mode and rate, octaves 1–4, gate 0.05–1), refused otherwise, never clamped.
-pub fn arpeggiator_ok(a: &Instance) -> Result<(), String> {
-    use rawdawg_types::arp;
-    if a.format != PluginFormat::Native || a.type_id.as_str() != arp::TYPE_ID {
-        return Err(format!("{} is not an arpeggiator", a.type_id.as_str()));
-    }
-    if a.state_version == 0 || a.state_version > arp::STATE_VERSION {
-        return Err(format!("state version {} is not one this build reads", a.state_version));
-    }
-    if !(a.state.is_null() || a.state.is_object()) {
-        return Err("its state is not an object".into());
-    }
-    let settings: arp::ArpSettings = if a.state.is_null() { arp::ArpSettings::default() } else { serde_json::from_value(a.state.clone()).map_err(|e| e.to_string())? };
-    settings.validate()
-}
-
 /// Reject cycles in main output routing (sends are also instantaneous edges).
 fn check_mixer_cycles(p: &Project) -> Result<(), ValidationError> {
     use std::collections::HashMap;
@@ -480,13 +458,13 @@ mod tests {
     fn rejects_bad_notes() {
         let mut p = base();
         let pat = &mut p.patterns[0];
-        pat.lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(0), pitch: 60, velocity: 0.5, channel: 0, arpeggiated: false });
+        pat.lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(0), pitch: 60, velocity: 0.5, channel: 0 });
         assert!(matches!(validate(&p), Err(ValidationError::InvalidValue(_))));
         let mut p = base();
-        p.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(3800), duration_ticks: Tick(100), pitch: 60, velocity: 0.5, channel: 0, arpeggiated: false });
+        p.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(3800), duration_ticks: Tick(100), pitch: 60, velocity: 0.5, channel: 0 });
         assert!(matches!(validate(&p), Err(ValidationError::InvalidValue(_))));
         let mut p = base();
-        p.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(100), pitch: 60, velocity: 0.0, channel: 0, arpeggiated: false });
+        p.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(100), pitch: 60, velocity: 0.0, channel: 0 });
         assert!(validate(&p).is_err());
         let mut p = base();
         let ch = p.channels[0].id;

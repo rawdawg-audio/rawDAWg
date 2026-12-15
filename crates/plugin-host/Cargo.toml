@@ -29,7 +29,6 @@ rawdawg-project = { path = "../project" }
 rawdawg-effects = { path = "../effects" }
 rawdawg-synthesizer = { path = "../synthesizer" }
 rawdawg-plugin-api = { path = "../plugin-api" }
-rawdawg-transport = { path = "../transport" }
 rawdawg-rt = { path = "../rt", features = ["alloc-guard"] }
 egui = { workspace = true }
 

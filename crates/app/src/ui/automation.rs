@@ -64,15 +64,8 @@ impl AutomationState {
 
 /// Descriptor of a curve's target parameter (for labels/formatting), if the instance is known.
 pub(crate) fn descriptor(app: &App, target: &AutomationTarget) -> Option<ParamDescriptor> {
-    let descs: &[ParamDescriptor] = if let Some(s) = app.synth_mirrors.get(&target.instance_id) {
-        s.descriptors()
-    } else if let Some(o) = app.other_mirrors.get(&target.instance_id) {
-        o.descriptors()
-    } else if app.project.arpeggiator_channel(target.instance_id).is_some() {
-        &rawdawg_types::arp::DESCRIPTORS
-    } else {
-        return None;
-    };
+    let descs: &[ParamDescriptor] =
+        if let Some(s) = app.synth_mirrors.get(&target.instance_id) { s.descriptors() } else { app.other_mirrors.get(&target.instance_id)?.descriptors() };
     descs.iter().find(|d| d.id.0 == target.param_id).copied()
 }
 
@@ -87,11 +80,6 @@ pub(crate) fn value_text(app: &App, target: &AutomationTarget, desc: Option<&Par
 }
 
 pub(crate) fn target_label(app: &App, target: &AutomationTarget) -> String {
-    // a channel's arpeggiator is named after its channel too ("Lead · Arp Rate")
-    if let Some(c) = app.project.arpeggiator_channel(target.instance_id) {
-        let param = rawdawg_types::arp::DESCRIPTORS.get(target.param_id as usize).map(|d| d.name).unwrap_or("?");
-        return format!("{} · Arp {param}", c.name);
-    }
     let chan = app.project.channels.iter().find(|c| c.instrument.id == target.instance_id).map(|c| c.name.clone()).unwrap_or_else(|| "?".into());
     let param = descriptor(app, target).map(|d| d.name.to_owned()).unwrap_or_else(|| format!("param {}", target.param_id));
     format!("{chan} · {param}")

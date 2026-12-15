@@ -8,7 +8,16 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - **Environment used:** Ubuntu 22.04 (WSL2, WSLg), Rust 1.99.0, 16 cores. Audio output available through WSLg's PulseAudio bridge via ALSA (`Default Audio Device`), which is *not* a real Ubuntu desktop/hardware device. No Windows machine, no display screenshots captured, no MIDI hardware, no independent plugin hosts or validators installed.
 - **Build label:** pre-release (version 0.1.0 in `Cargo.toml`; releases are versioned by tag through `.github/workflows/release.yml`).
 
-### Channel arpeggiator (2026-12-12, CORE-09, branch `feat/arpeggiator` from `main` at `ef18f64`, ADR 0018)
+### Note release ownership (2026-12-15, CORE-09, branch `fix/note-release-ownership` from `main` at `eb4f6d1`, ADR 0019)
+
+- Split out of PR #81 by owner decision (2026-12-15): the general note lifecycle and engine fixes, independent of arpeggiation. PR #81 is reworked on top of it (the arpeggiator moves into the native synth).
+- Done: the channel note stage (`note_stage.rs`, one release ledger per rack channel); the scheduler owns its releases (attack ids, full pool, rack moves, global and rack panics); hosting adapters and exported plugins take the stage's delivery bound and sort without allocating; Panic resets hosted plugins at its frame (CLAP `reset`, VST3 `setProcessing` off and on).
+- Issues touched: #48 and #57 (fixed here), #56 (the exported plugins now keep the host's order within one kind of event; note-offs still go before note-ons of the same sample). Filed: #83 (offline note transformations), #84 (exported CLAP state).
+- Commands, all exit 0: `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`, also with `DOCS_RS=1 … --target x86_64-pc-windows-msvc`; `cargo test --workspace --locked`; `cargo xtask verify --suite headless`; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` (PL-03, PL-04, PL-05 BLOCKED as before). Fourteen mutations, each caught. `bench-audio --seconds 60`: `docs/verification/benchmarks.md`.
+- Open: an independent third-party instrument through the reset and the releases (PL-05); a MIDI keyboard (MIDI-01, HW-02).
+- Next action: the owner's review; then PR #81.
+
+### Channel arpeggiator, superseded by the synth's arpeggiator (ADR 0020) (2026-12-12, CORE-09, branch `feat/arpeggiator` from `main` at `ef18f64`, ADR 0018)
 
 - Owner accepted the plan `docs/plans/arpeggiator.md` with its seven default decisions and the CORE-09 / T-ARP amendments ("Accept defaults"). Slices 1–5 implemented: the stage (`crates/audio-engine/src/arp.rs`, settings in `crates/types/src/arp.rs`), the engine hook and plan migration (`plan.rs` `ArpNode`, `Slot::Arp`; `engine.rs` `render_block`), the project field and command (`Channel.arpeggiator`, `SetChannelArpeggiator`, validation), the Arp strip (`crates/app/src/ui/arp_strip.rs`) on every instrument view, the rack's ARP badge, the status line, MIDI learn and automation, the piano roll's Arpeggiate, and the `fixtures/demo-arp.rawdawg` demo with the headless check HL-ARP.
 - Tests (requirements.md CORE-09 lists them): stage unit tests (A1–A14, A19, A21, keys taken while on), engine tests with a probe on the real synth (A3 across Song-mode tempo changes, A4, A9, A13, A14, A16, A19, A20, invariant 1, a switch-on by a plan swap between grid lines), the worst-case block under the allocation guard, project tests (A17), CLAP and VST3 hosting of the exported synth behind the stage (A18), UI tests (U1–U6, A15 take replay, A21, the status line, a strip drag released unseen).
@@ -2694,8 +2703,6 @@ The workflow had never run a step: `actions/checkout` and `Swatinem/rust-cache` 
 - WSLg's Wayland socket stopped answering during the 2026-11-25 session (the app blocks inside winit's registry roundtrip before any rawDAWg code runs); screenshots since then are captured with `WAYLAND_DISPLAY` unset (XWayland). Not a rawDAWg defect; a real desktop session is required for GUI-01 anyway.
 
 ## Next action
-
-Channel arpeggiator (CORE-09, branch `feat/arpeggiator`, ADR 0018): slices 1–5 implemented, adversarial review's findings fixed or recorded (see Current state). PR rawdawg-audio/rawDAWg#81 is open; reviews 6315721402, 6316106932, 6316874561, 6317198777, 6317460712, 6318754212, 6322210675, 6323692355, 6323958831, 6324340546, 6324898078, 6325258161, 6325509934 (by the owner-chosen redesign of the channel note stage), 6337249090, 6346498604, 6355865288 and 6359260330 fixed. Next: the owner's re-review; manual gates MIDI-01/HW-02, GUI-01 and PL-05 stay open.
 
 Per-oscillator Transpose (issue #40, branch `feat/oscillator-transpose`, ADR 0015): PR #66, `main` merged in on 2026-12-07 (twice) and 2026-12-10; next: owner review and merge.
 

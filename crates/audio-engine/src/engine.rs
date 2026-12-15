@@ -2,6 +2,7 @@
 //! at block boundaries; publishes status through atomics.
 
 use crate::commands::{EngineCommand, LiveInput, PanicEpoch, ParamReport, Recorded, RecordedEvent, TransportMode};
+use crate::note_stage::NoteStage;
 use crate::plan::Plan;
 use crate::schedule::{Schedule, ScheduledNote};
 use rawdawg_dsp::AudioBlock;
@@ -12,7 +13,6 @@ use rawdawg_rt::handoff::{Handoff, HandoffConsumer, HandoffProducer};
 use rawdawg_rt::queue::{ControlQueue, QueueConsumer, QueueProducer};
 use rawdawg_rt::shared::{AtomicF32, AtomicF64, Counter};
 use rawdawg_types::ChannelId;
-use rawdawg_types::events::SCHEDULED_NOTE_ID_BASE;
 use rawdawg_types::events::{EventKind, EventSource, TimedEvent, sort_events_with};
 use rawdawg_types::limits::EngineLimits;
 use rawdawg_types::units::SampleRate;
@@ -70,9 +70,6 @@ pub struct EngineStatus {
     pub preview_active: AtomicBool,
     /// Frames of streamed audio clips that were not ready (output as silence).
     pub stream_dropouts: Counter,
-    /// Key presses an arpeggiator ignored because it held as many as it plays (CORE-09: 32
-    /// pitches, 128 presses); the status line says so.
-    pub arp_dropped_keys: Counter,
     /// Stream frame (frames rendered so far) and process-clock time (µs, `rawdawg_rt::clock`)
     /// at the start of the last block: timed live input (MIDI) is placed on this clock.
     pub block_start_frame: AtomicU64,
@@ -125,7 +122,6 @@ impl Default for EngineStatus {
             count_in_frames: AtomicI64::new(0),
             preview_active: AtomicBool::new(false),
             stream_dropouts: Counter::new(),
-            arp_dropped_keys: Counter::new(),
             block_start_frame: AtomicU64::new(0),
             block_wall_us: AtomicU64::new(0),
             block_frames: std::sync::atomic::AtomicU32::new(0),
@@ -615,14 +611,10 @@ impl EventStage {
     }
 }
 
-/// The most automated parameter values a restore (Play, a seek, a loop) writes, every slot's.
-pub(crate) const CHASED_PARAMS: usize = 64;
-
 /// The scheduler's pool of sounding notes, every channel's: an attack that would need a place
 /// there with none left is refused (counted).
-pub(crate) const MAX_ACTIVE_SCHEDULED: usize = 2048;
-/// Panics of one channel a block remembers for the notes the schedule attacks after them
-/// ([`Engine::retire_scheduled`]).
+const MAX_ACTIVE_SCHEDULED: usize = 2048;
+/// Channels with a panic of their own that a block remembers ([`Engine::retire_panicked`]).
 const BLOCK_PANICS: usize = 64;
 
 /// The real-time engine. Lives on the audio thread (or the offline render loop).
@@ -793,11 +785,11 @@ pub struct Engine {
     /// Scheduled notes whose release did not fit in its block's stage: staged first in the
     /// next block, before anything else can take the room. Preallocated, bounded.
     releasing: Vec<ScheduledNote>,
-    /// Attacks made so far, modulo 2^22: the next attack's id ([`Self::attack_id`]).
+    /// Attacks made so far, modulo 2^24: the next attack's id ([`Self::attack_id`]).
     attack_serial: u32,
     /// What a channel's note stage gives its instrument, and its sort's scratch: one pair for
     /// every channel (they render one after another), each with room for the stage's delivery
-    /// bound (`Arp::delivery_bound`). Preallocated.
+    /// bound ([`crate::note_stage::NoteStage::delivery_bound`]). Preallocated.
     note_out: Vec<TimedEvent>,
     note_scratch: Vec<TimedEvent>,
     cursor: usize,
@@ -1029,8 +1021,8 @@ impl Engine {
             active: Vec::with_capacity(MAX_ACTIVE_SCHEDULED),
             releasing: Vec::with_capacity(2 * MAX_ACTIVE_SCHEDULED),
             attack_serial: 0,
-            note_out: Vec::with_capacity(crate::arp::Arp::delivery_bound(limits.max_scheduled_events_per_block as usize, max_frames, rate.as_f64())),
-            note_scratch: Vec::with_capacity(crate::arp::Arp::delivery_bound(limits.max_scheduled_events_per_block as usize, max_frames, rate.as_f64())),
+            note_out: Vec::with_capacity(NoteStage::delivery_bound(limits.max_scheduled_events_per_block as usize)),
+            note_scratch: Vec::with_capacity(NoteStage::delivery_bound(limits.max_scheduled_events_per_block as usize)),
             cursor: 0,
             param_cursor: 0,
             ctrl_cursor: 0,
@@ -1497,9 +1489,9 @@ impl Engine {
         self.echo.retain(|(_, e)| survives_cancel(e, source));
         if source.is_none() {
             // the schedule lets go of every note it plays: each channel's note stage sends each
-            // attack it passed its own release at the panic (written steps included, review
-            // 6355865288), and these note-offs, after it, find no key there (N3). Releases with
-            // no room now stay owed (`releasing`), first in the next block
+            // attack it passed its own release at the panic (review 6355865288), and these
+            // note-offs, after it, find no key there (N3). Releases with no room now stay owed
+            // (`releasing`), first in the next block
             self.release_all_scheduled();
         }
         self.release(source);
@@ -2039,14 +2031,12 @@ impl Engine {
         }
     }
 
-    /// The id of the next scheduled attack: the next of [`SCHEDULED_NOTE_ID_BASE`]'s 2^22 ids,
-    /// with [`rawdawg_types::events::WRITTEN_NOTE_ID`] for a note Arpeggiate wrote out. An id
-    /// comes back only after 4 194 304 later attacks, and never meets the ids a channel's
-    /// arpeggiator gives its own notes (below the base) in a hosted plugin's note-id space.
-    fn attack_id(&mut self, written: bool) -> u32 {
-        let id = SCHEDULED_NOTE_ID_BASE + self.attack_serial;
-        self.attack_serial = (self.attack_serial + 1) % SCHEDULED_NOTE_ID_BASE;
-        id | if written { rawdawg_types::events::WRITTEN_NOTE_ID } else { 0 }
+    /// The id of the next scheduled attack. It comes back only after 2^24 later attacks, the room
+    /// a source's notes have in a hosted plugin's note ids (`host_note_id`).
+    fn attack_id(&mut self) -> u32 {
+        let id = self.attack_serial;
+        self.attack_serial = (self.attack_serial + 1) & 0x00FF_FFFF;
+        id
     }
 
     /// An all-notes-off of `source` (every source when `None`) was staged on channel `ci`: when
@@ -2061,13 +2051,13 @@ impl Engine {
 
     /// Once the block's events are final (after the schedule): on each channel that a panic of
     /// the transport's notes was staged on and still is, the channel's note stage gives every
-    /// scheduled note attacked before the latest such panic its release there (written steps
-    /// included, N2), so the schedule lets go of those notes now, not at their ends: their places
-    /// in the pool (and in `releasing`) are free for other notes from the next block on (review
-    /// 6359260330). A note released before the panic got its own release where it was due (it
-    /// is no longer kept), a note-off staged after it finds no key (N3), and a note attacked at
-    /// or after it plays on, its release kept (review 6360404367). Bounded: the channels noted,
-    /// each stage's events once.
+    /// scheduled note attacked before the latest such panic its release there (N2), so the
+    /// schedule lets go of those notes now, not at their ends: their places in the pool (and in
+    /// `releasing`) are free for other notes from the next block on (review 6359260330). A note
+    /// released before the panic got its own release where it was due (it is no longer kept), a
+    /// note-off staged after it finds no key (N3), and a note attacked at or after it plays on,
+    /// its release kept (review 6360404367). Bounded: the channels noted, each stage's events
+    /// once.
     fn retire_panicked(&mut self) {
         for i in 0..self.block_panics.len() {
             let ci = usize::from(self.block_panics[i]);
@@ -2155,7 +2145,7 @@ impl Engine {
             // automation chase: the latest value per target before the playhead (bounded scan)
             if self.chase_params {
                 self.chase_params = false;
-                let mut seen: [(u16, u32); CHASED_PARAMS] = [(u16::MAX, u32::MAX); CHASED_PARAMS];
+                let mut seen: [(u16, u32); 64] = [(u16::MAX, u32::MAX); 64];
                 let mut n_seen = 0usize;
                 let mut i = self.param_cursor;
                 while i > 0 && n_seen < seen.len() {
@@ -2341,7 +2331,7 @@ impl Engine {
                 // the attack's own id, kept with its release whatever the schedule becomes: a
                 // schedule's ids are its notes' places, which an edit gives to other notes
                 // (review 6318754212)
-                let n = ScheduledNote { id: self.attack_id(n.written), attacked: self.rendered + u64::from(on_at), ..n };
+                let n = ScheduledNote { id: self.attack_id(), attacked: self.rendered + u64::from(on_at), ..n };
                 let ev = TimedEvent::note_on(on_at, EventSource::Transport, n.midi_channel, n.id, n.pitch, n.velocity);
                 if !owned || !self.stage.push(n.channel_index as usize, ev) {
                     self.status.dropped_events.incr();
@@ -2895,22 +2885,6 @@ impl Engine {
         let bpm = tempo.tempo_at(rawdawg_types::units::Tick(start_ticks.floor() as i64)).bpm().0;
         self.status.tempo_bpm.store(bpm);
         let plan = &mut self.plan;
-        // where the transport went, for the channels' arpeggiators (CORE-09): the spans of the
-        // block on the tempo map this mode plays
-        let map = self.block_map;
-        let step_clock = crate::arp::StepClock {
-            frames: frames as u32,
-            playing: map.first_len > 0 || map.loop_len > 0,
-            first_start: map.first_start,
-            first_len: map.first_len as u32,
-            loop_start: map.loop_start,
-            loop_len: map.loop_len as u32,
-            tempo: match self.mode {
-                TransportMode::Pattern => &plan.pattern_tempo,
-                TransportMode::Song => &plan.tempo,
-            },
-            rate: self.sample_rate,
-        };
         let transport = TransportView {
             playing: self.playing,
             block_start_frame: block_start,
@@ -2924,36 +2898,24 @@ impl Engine {
         let (note_out, note_scratch) = (&mut self.note_out, &mut self.note_scratch);
         for (ci, ch) in plan.channels.iter_mut().enumerate() {
             let stage = &mut self.stage;
-            if let Some(v) = ch.arp.slot.and_then(|s| stage.events.get_mut(s)) {
-                sort_events_with(v, &mut stage.scratch);
-            }
             if let Some(v) = stage.events.get_mut(ci) {
                 sort_events_with(v, &mut stage.scratch);
             }
             let input: &[TimedEvent] = stage.events.get(ci).map_or(&[], |v| v.as_slice());
             let (sl, sr) = plan.scratch.stereo_mut(frames);
             {
-                // what the channel's note stage gives the instrument: the events as they come
-                // (without an arpeggiator, or with it off), or the arpeggio; every release owned
-                let params = ch.arp.slot.and_then(|s| stage.events.get(s)).map_or(&[][..], |v| v.as_slice());
-                // (an instrument that takes a sender's All Notes Off is passed it: it releases
-                // those notes together; another gets their note-offs, review 6359260330)
-                ch.arp.stage.set_sender_all_notes_off(ch.processor.takes_sender_all_notes_off());
-                ch.arp.stage.run_into(input, params, &step_clock, note_out, note_scratch);
+                // the instrument gets its events from the channel's note stage, which owns every
+                // release (an instrument that takes a sender's All Notes Off is passed it: it
+                // releases those notes together; another gets their note-offs, review 6359260330)
+                ch.notes.run_into(input, ch.processor.takes_sender_all_notes_off(), note_out, note_scratch);
                 let events: &[TimedEvent] = note_out;
                 let mut outs: [&mut [f32]; 2] = [sl, sr];
                 let mut ctx = ProcessContext { audio: AudioBlock::output_only(frames, &mut outs), events, transport: &transport };
                 ch.processor.process(&mut ctx);
             }
-            let (keys, steps, overflows) = ch.arp.stage.take_unreported();
-            if ch.arp.instance_id.is_some() {
-                self.status.arp_dropped_keys.add(keys);
-            } else if keys > 0 {
-                // a channel without an arpeggiator refuses only keys beyond its ledger
-                self.status.dropped_events.add(keys);
-            }
-            if steps + overflows > 0 {
-                self.status.dropped_events.add(steps + overflows);
+            let refused = ch.notes.take_refused();
+            if refused > 0 {
+                self.status.dropped_events.add(refused);
             }
             let (sl, sr) = plan.scratch.stereo_mut(frames);
             let bad = sanitize(sl) + sanitize(sr);

@@ -694,10 +694,6 @@ impl App {
         if self.synth_mirrors.contains_key(&instance) || self.other_mirrors.contains_key(&instance) {
             return;
         }
-        // a channel's arpeggiator
-        if super::arp_strip::ensure_mirror(self, instance) {
-            return;
-        }
         let Some(channel) = self.project.channels.iter().find(|c| c.instrument.id == instance).cloned() else {
             // an insert
             if let Err(e) = super::effect_panel::ensure_mirror(self, instance) {

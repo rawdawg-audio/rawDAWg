@@ -249,15 +249,7 @@ pub fn run(root: &Path, minutes: f64, seed: u64) -> anyhow::Result<()> {
                         .map(|_| {
                             let dur = PPQ / 4 * (1 + rng.below(8) as i64);
                             let tick = (rng.below(((len - dur) / (PPQ / 4)).max(1) as usize) as i64) * (PPQ / 4);
-                            Note {
-                                id: NoteId::new(),
-                                tick: Tick(tick),
-                                duration_ticks: Tick(dur),
-                                pitch: 36 + rng.below(48) as u8,
-                                velocity: 0.2 + 0.7 * rng.unit(),
-                                channel: 0,
-                                arpeggiated: false,
-                            }
+                            Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(dur), pitch: 36 + rng.below(48) as u8, velocity: 0.2 + 0.7 * rng.unit(), channel: 0 }
                         })
                         .collect();
                     cmd = Some(Command::AddNotes { pattern_id: pattern, channel_id: ch, notes });
@@ -341,15 +333,12 @@ pub fn run(root: &Path, minutes: f64, seed: u64) -> anyhow::Result<()> {
                         mute: false,
                         solo: false,
                         mixer_id: track_mixers[0],
-                        arpeggiator: None,
                     };
                     cmds.push(Command::AddChannel { channel: ch, index: None });
                     cmds.push(Command::AddNotes {
                         pattern_id: pattern,
                         channel_id: id,
-                        notes: (0..4)
-                            .map(|b| Note { id: NoteId::new(), tick: Tick(b * PPQ * 2), duration_ticks: Tick(PPQ / 2), pitch: 60, velocity: 0.7, channel: 0, arpeggiated: false })
-                            .collect(),
+                        notes: (0..4).map(|b| Note { id: NoteId::new(), tick: Tick(b * PPQ * 2), duration_ticks: Tick(PPQ / 2), pitch: 60, velocity: 0.7, channel: 0 }).collect(),
                     });
                     cmd = Some(Command::Batch { commands: cmds });
                 } else if !added_channels.is_empty() {

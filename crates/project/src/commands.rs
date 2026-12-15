@@ -86,12 +86,6 @@ pub enum Command {
         id: ChannelId,
         mixer_id: MixerChannelId,
     },
-    /// Give a channel an arpeggiator, replace it, or (`None`) remove it (CORE-09). Its settings
-    /// change through `SetInstanceState` like any instance's.
-    SetChannelArpeggiator {
-        channel_id: ChannelId,
-        arpeggiator: Option<Instance>,
-    },
     /// Replace an instance's native/opaque state (synth edits, preset load, parameter commits).
     SetInstanceState {
         instance_id: InstanceId,
@@ -378,12 +372,6 @@ impl Command {
                 if p.channel(channel.id).is_some() {
                     return Err(CommandError::Invalid("channel id already exists".into()));
                 }
-                if let Some(a) = &channel.arpeggiator {
-                    crate::validate::arpeggiator_ok(a).map_err(CommandError::Invalid)?;
-                    if p.instance(a.id).is_some() {
-                        return Err(CommandError::Invalid("instance id already exists".into()));
-                    }
-                }
                 if p.mixer_channel(channel.mixer_id).is_none() {
                     return Err(unknown("mixer channel", channel.mixer_id));
                 }
@@ -403,14 +391,6 @@ impl Command {
                 let channel = p.channels.remove(idx);
                 let instance_id = channel.instrument.id;
                 let mut orphan_restores = orphan_references(p, instance_id);
-                if let Some(a) = &channel.arpeggiator {
-                    // taken after the instrument's, so restored before them: each restore puts back
-                    // the mapping list as it was when its references were taken, and the
-                    // instrument's (the whole list) has to come last
-                    let mut arp_restores = orphan_references(p, a.id);
-                    arp_restores.append(&mut orphan_restores);
-                    orphan_restores = arp_restores;
-                }
                 // Lanes with data are preserved in the inverse through a batch.
                 let mut restores = Vec::new();
                 for pat in &mut p.patterns {
@@ -476,33 +456,9 @@ impl Command {
                 let old = std::mem::replace(&mut c.mixer_id, mixer_id);
                 Ok(Command::SetChannelMixer { id, mixer_id: old })
             }
-            Command::SetChannelArpeggiator { channel_id, arpeggiator } => {
-                let current = p.channel(channel_id).ok_or_else(|| unknown("channel", channel_id))?.arpeggiator.as_ref().map(|a| a.id);
-                if let Some(a) = &arpeggiator {
-                    crate::validate::arpeggiator_ok(a).map_err(CommandError::Invalid)?;
-                    if Some(a.id) != current && p.instance(a.id).is_some() {
-                        return Err(CommandError::Invalid("instance id already exists".into()));
-                    }
-                }
-                let new_id = arpeggiator.as_ref().map(|a| a.id);
-                let c = p.channel_mut(channel_id).ok_or_else(|| unknown("channel", channel_id))?;
-                let old = std::mem::replace(&mut c.arpeggiator, arpeggiator.map(Box::new));
-                let mut cmds = vec![Command::SetChannelArpeggiator { channel_id, arpeggiator: old.map(|a| *a) }];
-                // a removed (or replaced) arpeggiator's automation and MIDI mappings go with it
-                if let Some(old_id) = current
-                    && Some(old_id) != new_id
-                {
-                    cmds.append(&mut orphan_references(p, old_id));
-                }
-                if cmds.len() == 1 { Ok(cmds.pop().unwrap()) } else { Ok(Command::Batch { commands: cmds }) }
-            }
             Command::SetInstanceState { instance_id, state_version, state } => {
                 if state_version == 0 {
                     return Err(CommandError::Invalid("state_version".into()));
-                }
-                // an arpeggiator takes only settings it can play (refused, never clamped)
-                if let Some(a) = p.arpeggiator_channel(instance_id).and_then(|c| c.arpeggiator.as_deref()) {
-                    crate::validate::arpeggiator_ok(&Instance { state_version, state: state.clone(), ..a.clone() }).map_err(CommandError::Invalid)?;
                 }
                 let i = p.instance_mut(instance_id).ok_or_else(|| unknown("instance", instance_id))?;
                 let old_v = std::mem::replace(&mut i.state_version, state_version);
@@ -1057,7 +1013,6 @@ impl Command {
             Command::SetChannelSolo { .. } => "Solo channel",
             Command::MoveChannel { .. } => "Move channel",
             Command::SetChannelMixer { .. } => "Route channel",
-            Command::SetChannelArpeggiator { .. } => "Arpeggiator",
             Command::SetInstanceState { .. } => "Edit sound",
             Command::SetInstancePreset { .. } => "Current preset",
             Command::SetInstanceBypass { .. } => "Bypass",
@@ -1490,7 +1445,7 @@ mod tests {
     }
 
     fn note(tick: i64, pitch: u8) -> Note {
-        Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(240), pitch, velocity: 0.8, channel: 0, arpeggiated: false }
+        Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(240), pitch, velocity: 0.8, channel: 0 }
     }
 
     #[test]

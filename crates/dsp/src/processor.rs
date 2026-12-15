@@ -53,6 +53,17 @@ pub struct TransportView {
 }
 
 impl TransportView {
+    /// The view `frames` later in the block (the tempo going on as it is): what a block split
+    /// into several `process` calls gives each of them.
+    pub fn advanced(&self, frames: usize) -> Self {
+        let mut t = *self;
+        if self.playing && self.sample_rate > 0.0 {
+            t.block_start_frame += frames as i64;
+            t.position_quarters += frames as f64 * self.tempo_bpm / (60.0 * self.sample_rate);
+        }
+        t
+    }
+
     pub fn stopped(sample_rate: f64) -> Self {
         Self { playing: false, block_start_frame: 0, tempo_bpm: 120.0, position_quarters: 0.0, meter_numerator: 4, meter_denominator: 4, sample_rate }
     }

@@ -1,0 +1,700 @@
+//! Note release ownership through the engine (CORE-09, T-NOTE, ADR 0019): the scheduler attacks
+//! only notes it can release, and every channel's note stage gives each attack its instrument got
+//! exactly one release, through panics, edits while playing, moved racks and overflow. A probe
+//! wraps each channel's instrument and logs every event it receives, so a test sees both what
+//! the instrument was told and what it sounded like.
+
+use rawdawg_audio_engine::commands::EngineCommand;
+use rawdawg_audio_engine::engine::{Engine, EngineHandle};
+use rawdawg_audio_engine::plan::compile;
+use rawdawg_dsp::processor::{PrepareError, PrepareSpec, ProcessContext, Processor};
+use rawdawg_project::{Command, History, Instance, Note, Project};
+use rawdawg_rt::alloc_guard::{GuardAllocator, measure_rt};
+use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+use rawdawg_types::limits::EngineLimits;
+use rawdawg_types::units::{SampleRate, Tick};
+use rawdawg_types::{InstanceId, NoteId, ParamDescriptor, ParamId};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+#[global_allocator]
+static GLOBAL: GuardAllocator = GuardAllocator;
+
+const SR: SampleRate = SampleRate(48_000);
+/// A bar of 4/4 at 120 BPM and 48 kHz.
+const BAR: u64 = 96_000;
+
+type Log = Arc<Mutex<Vec<(usize, u64, TimedEvent)>>>;
+
+/// Logs the events its instrument gets (channel index, absolute frame, event), then lets it play.
+struct Probe {
+    inner: Box<dyn Processor>,
+    channel: usize,
+    log: Log,
+    at: Arc<AtomicU64>,
+    /// Whether it says it takes a sender's All Notes Off (CC 123) as their release: `false`
+    /// unless a test sets it, so the probe is fed as a hosted plugin is (each note its own
+    /// note-off), what the VST3 model below checks.
+    takes_cc_123: bool,
+}
+
+impl Processor for Probe {
+    fn type_id(&self) -> &'static str {
+        // the instrument's own: an unchanged instrument carries over with its probe on a swap
+        Processor::type_id(self.inner.as_ref())
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+    fn migrate_from(&mut self, old: &mut dyn Processor) {
+        self.inner.migrate_from(old);
+    }
+    fn descriptors(&self) -> &'static [ParamDescriptor] {
+        self.inner.descriptors()
+    }
+    fn prepare(&mut self, spec: &PrepareSpec) -> Result<(), PrepareError> {
+        self.inner.prepare(spec)
+    }
+    fn process(&mut self, ctx: &mut ProcessContext<'_>) {
+        let at = self.at.load(Ordering::Relaxed);
+        let mut log = self.log.lock().unwrap();
+        for e in ctx.events {
+            log.push((self.channel, at + u64::from(e.frame), TimedEvent { frame: 0, ..*e }));
+        }
+        drop(log);
+        self.inner.process(ctx);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    fn takes_sender_all_notes_off(&self) -> bool {
+        self.takes_cc_123
+    }
+    fn active_voices(&self) -> u32 {
+        self.inner.active_voices()
+    }
+    fn param(&self, id: ParamId) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn set_param(&mut self, id: ParamId, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn save_state(&self) -> Vec<u8> {
+        self.inner.save_state()
+    }
+    fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.inner.load_state(bytes)
+    }
+}
+
+/// Holds an instrument's place for the moment it is wrapped.
+struct Placeholder;
+
+impl Processor for Placeholder {
+    fn type_id(&self) -> &'static str {
+        "test.placeholder"
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+    fn descriptors(&self) -> &'static [ParamDescriptor] {
+        &[]
+    }
+    fn prepare(&mut self, _spec: &PrepareSpec) -> Result<(), PrepareError> {
+        Ok(())
+    }
+    fn process(&mut self, _ctx: &mut ProcessContext<'_>) {}
+    fn reset(&mut self) {}
+    fn param(&self, _id: ParamId) -> Option<f32> {
+        None
+    }
+    fn set_param(&mut self, _id: ParamId, _v: f32) -> bool {
+        false
+    }
+    fn save_state(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    fn load_state(&mut self, _bytes: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// An engine playing a project, with every instrument probed.
+struct Rig {
+    engine: Engine,
+    handle: EngineHandle,
+    log: Log,
+    at: Arc<AtomicU64>,
+    live: HashMap<InstanceId, u64>,
+    revision: u64,
+    max_frames: usize,
+    left: Vec<f32>,
+}
+
+impl Rig {
+    fn new(p: &Project, max_frames: usize) -> Self {
+        let (engine, handle) = Engine::new(SR, max_frames, &EngineLimits::DEFAULT);
+        let mut rig = Rig { engine, handle, log: Arc::default(), at: Arc::default(), live: HashMap::new(), revision: 0, max_frames, left: Vec::new() };
+        rig.install(p);
+        rig
+    }
+
+    /// Compile `p` against what plays and swap it in at the next block, as the app does.
+    fn install(&mut self, p: &Project) {
+        self.revision += 1;
+        let out = compile(p, self.revision, self.max_frames, &EngineLimits::DEFAULT, &self.live, &rawdawg_audio_engine::NoAssets).unwrap();
+        self.live = out.fingerprints.clone();
+        drop(self.engine.install_plan(out.plan));
+        for (ci, ch) in self.engine.plan_mut().channels.iter_mut().enumerate() {
+            if !ch.processor.as_any_mut().is::<Probe>() {
+                let inner = std::mem::replace(&mut ch.processor, Box::new(Placeholder));
+                ch.processor = Box::new(Probe { inner, channel: ci, log: self.log.clone(), at: self.at.clone(), takes_cc_123: false });
+            }
+        }
+    }
+
+    fn send(&mut self, c: EngineCommand) {
+        self.handle.send(c).unwrap();
+    }
+
+    fn block(&mut self, n: usize) {
+        let mut l = vec![0.0f32; n];
+        let mut r = vec![0.0f32; n];
+        self.at.store(self.left.len() as u64, Ordering::Relaxed);
+        self.engine.render_block(&mut l, &mut r);
+        self.left.extend_from_slice(&l);
+    }
+
+    /// Render up to `total` frames in blocks of the sizes `sizes` gives.
+    fn run_to(&mut self, total: u64, sizes: &mut dyn FnMut() -> usize) {
+        while (self.left.len() as u64) < total {
+            let n = sizes().clamp(1, self.max_frames).min((total - self.left.len() as u64) as usize);
+            self.block(n);
+        }
+    }
+
+    fn events(&self, channel: usize) -> Vec<(u64, TimedEvent)> {
+        self.log.lock().unwrap().iter().filter(|(c, _, _)| *c == channel).map(|(_, t, e)| (*t, *e)).collect()
+    }
+
+    fn ons(&self, channel: usize) -> Vec<(u64, u8)> {
+        self.events(channel)
+            .into_iter()
+            .filter_map(|(t, e)| match e.kind {
+                EventKind::NoteOn { pitch, .. } => Some((t, pitch)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// The default project (one synth, one bar of 4/4 at 120 BPM, looping) with `notes` (tick,
+/// length, pitch) on its channel.
+fn project(notes: &[(i64, i64, u8)]) -> Project {
+    let mut p = Project::new_default("t", serde_json::json!({}));
+    for &(tick, dur, pitch) in notes {
+        p.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(dur), pitch, velocity: 0.8, channel: 0 });
+    }
+    rawdawg_project::validate(&p).unwrap();
+    p
+}
+
+/// Notes sounding, by (source, id), with their pitch.
+type Sounding = BTreeMap<(EventSource, u32), u8>;
+
+/// What an instrument does with the events it gets: notes sounding by (source, id), and the
+/// faults: a note-off of no note sounding, a note-on of an id already sounding.
+#[derive(Default)]
+struct Instrument {
+    sounding: BTreeMap<(EventSource, u32), u8>,
+    stray_offs: Vec<(u64, TimedEvent)>,
+    reused: Vec<(u64, TimedEvent)>,
+}
+
+impl Instrument {
+    fn play(events: &[(u64, TimedEvent)]) -> Self {
+        let mut m = Instrument::default();
+        // the notes an all-notes-off ended, and when: the note stage's own release of each (a
+        // hosted plugin acts on that one) follows at the same frame, after it in schedule order
+        let mut ended: Option<(u64, Sounding)> = None;
+        for &(t, e) in events {
+            match e.kind {
+                EventKind::NoteOn { note_id, pitch, .. } => {
+                    if m.sounding.insert((e.source, note_id), pitch).is_some() {
+                        m.reused.push((t, e));
+                    }
+                }
+                EventKind::NoteOff { note_id, .. } => {
+                    let after_all_off = ended.as_mut().is_some_and(|(at, gone)| *at == t && gone.remove(&(e.source, note_id)).is_some());
+                    if m.sounding.remove(&(e.source, note_id)).is_none() && !after_all_off {
+                        m.stray_offs.push((t, e));
+                    }
+                }
+                EventKind::AllNotesOff { source } => {
+                    let gone: Sounding = m.sounding.iter().filter(|((src, _), _)| source.is_none_or(|s| *src == s)).map(|(k, v)| (*k, *v)).collect();
+                    m.sounding.retain(|(src, _), _| source.is_some_and(|s| *src != s));
+                    ended = Some((t, gone));
+                }
+                EventKind::Reset => m.sounding.clear(),
+                _ => {}
+            }
+        }
+        m
+    }
+
+    fn assert_clean(&self, what: &str) {
+        assert!(self.stray_offs.is_empty(), "{what}: note-offs of no sounding note: {:?}", self.stray_offs);
+        assert!(self.reused.is_empty(), "{what}: ids reused while sounding: {:?}", self.reused);
+    }
+}
+
+/// Pattern notes and live input from two sources, with the pedal.
+fn busy(rig: &mut Rig, size: usize) {
+    let ch = rig.engine.plan().channels[0].id;
+    rig.send(EngineCommand::Play);
+    let live = |rig: &mut Rig, at: u64, e: TimedEvent| rig.send(EngineCommand::LiveAt { channel: ch, event: e, stream_frame: at });
+    live(rig, 1000, TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 72, 0.7));
+    live(rig, 1500, TimedEvent::new(0, EventSource::MidiDevice(1), 0, EventKind::Control { cc: 64, value: 1.0 }));
+    live(rig, 2000, TimedEvent::note_on(0, EventSource::MidiDevice(1), 0, 7, 48, 0.9));
+    live(rig, 30_000, TimedEvent::note_off(0, EventSource::MidiDevice(1), 0, 7, 48));
+    live(rig, 40_000, TimedEvent::note_off(0, EventSource::TypingKeyboard, 0, 1, 72));
+    live(rig, 50_000, TimedEvent::new(0, EventSource::MidiDevice(1), 0, EventKind::PitchBend { value: 0.25 }));
+    live(rig, 60_000, TimedEvent::new(0, EventSource::MidiDevice(1), 0, EventKind::Control { cc: 64, value: 0.0 }));
+    rig.run_to(2 * BAR + 777, &mut || size);
+}
+
+#[test]
+fn the_scheduler_attacks_a_note_only_with_its_release_owned() {
+    // review 6317198777: 2049 notes start in one block and end in a later one, on five racks (each
+    // rack's note stage keeps 512 keys): the scheduler keeps 2048 releases for later, so the
+    // 2049th attack is refused (counted), and a panic releases every note it did attack (a VST3
+    // plugin takes no all-notes-off)
+    let mut p = project(&[]);
+    for _ in 0..4 {
+        let c = rawdawg_project::Channel {
+            id: rawdawg_types::ChannelId::new(),
+            name: "more".into(),
+            instrument: Instance::native(rawdawg_types::ids::native_types::SYNTH, serde_json::json!({})),
+            ..p.channels[0].clone()
+        };
+        p.patterns[0].lanes.push(rawdawg_project::Lane { channel_id: c.id, notes: vec![], controllers: vec![] });
+        p.channels.push(c);
+    }
+    for k in 0..2049usize {
+        let note = Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(3000), pitch: (k % 128) as u8, velocity: 0.8, channel: ((k / 128) % 16) as u8 };
+        p.patterns[0].lanes[k % 5].notes.push(note);
+    }
+    rawdawg_project::validate(&p).unwrap();
+    let mut rig = Rig::new(&p, 256);
+    rig.send(EngineCommand::Play);
+    rig.run_to(10_000, &mut || 256);
+    let attacked: usize = (0..5).map(|c| rig.ons(c).len()).sum();
+    assert_eq!(attacked, 2048, "an attack with no release owned is refused");
+    assert!(rig.engine.status().dropped_events.get() >= 1, "and counted");
+    let panic = rig.left.len() as u64;
+    rig.send(EngineCommand::Panic { source: None });
+    rig.run_to(panic + 4096, &mut || 256);
+    let released: usize = (0..5).map(|c| rig.events(c).iter().filter(|(t, e)| *t >= panic && matches!(e.kind, EventKind::NoteOff { .. })).count()).sum();
+    assert_eq!(released, attacked, "every attack gets its own release at the panic");
+    for c in 0..5 {
+        as_vst3(&rig, c).assert_clean(&format!("rack {c}"));
+    }
+}
+
+#[test]
+fn a_rack_plays_at_most_its_ledgers_notes_at_once_and_a_panic_releases_each_once() {
+    // 513 scheduled notes
+    // sounding at once on one rack, the 513th is refused (counted), never sent; a panic gives
+    // each of the 512 its own release, and the schedule's own note-offs, later, reach nothing
+    let mut p = project(&[]);
+    p.patterns[0].lanes[0].notes =
+        (0..513usize).map(|k| Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(3000), pitch: (k % 128) as u8, velocity: 0.8, channel: (k / 128) as u8 }).collect();
+    rawdawg_project::validate(&p).unwrap();
+    let mut rig = Rig::new(&p, 256);
+    rig.send(EngineCommand::Play);
+    rig.run_to(10_000, &mut || 256);
+    assert_eq!(rig.ons(0).len(), 512, "the ledger's 512 keys");
+    assert!(rig.engine.status().dropped_events.get() >= 1, "the refused one counted");
+    let panic = rig.left.len() as u64;
+    rig.send(EngineCommand::Panic { source: None });
+    rig.run_to(panic + 96_000, &mut || 256);
+    let offs: Vec<u64> = rig.events(0).iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. })).map(|(t, _)| *t).collect();
+    assert_eq!(offs.len(), 512, "one release each, none for the refused attack");
+    assert!(offs.iter().all(|t| (panic..panic + 256).contains(t)), "all at the panic");
+    as_vst3(&rig, 0).assert_clean("the rack");
+}
+
+#[test]
+fn a_panic_of_one_rack_releases_its_notes_once_and_leaves_other_racks_playing() {
+    // review 6355865288 (1): rack A plays three notes, rack B a long one; a panic of rack A alone
+    // (an all-notes-off sent to it live) gives each of A's notes still sounding its own release
+    // there (a hosted plugin acts on that one), and none again at its scheduled end; B's note
+    // plays to its own end
+    {
+        let what = "a panic of rack A";
+        let p = two_racks();
+        let a = p.channels[0].id;
+        let mut rig = Rig::new(&p, 256);
+        rig.send(EngineCommand::Play);
+        rig.run_to(20_000, &mut || 256);
+        let panic = rig.left.len() as u64;
+        rig.send(EngineCommand::Live { channel: a, event: TimedEvent::new(0, EventSource::Mouse, 0, EventKind::AllNotesOff { source: None }) });
+        // (past every scheduled end, tick 3000, before the pattern's next pass at tick 3840)
+        rig.run_to(90_000, &mut || 256);
+        let at_panic = rig.events(0).iter().filter(|(t, e)| (panic..panic + 256).contains(t) && matches!(e.kind, EventKind::NoteOff { .. })).count();
+        assert_eq!(at_panic, 3, "{what}: each of its three notes released there");
+        let vst3 = as_vst3(&rig, 0);
+        vst3.assert_clean(&format!("{what}, rack A"));
+        assert!(vst3.sounding.is_empty(), "{what}: nothing of rack A sounds on in a plugin that takes no all-notes-off: {:?}", vst3.sounding);
+        assert!(rig.events(0).iter().all(|(t, e)| *t < panic + 256 || !matches!(e.kind, EventKind::NoteOff { .. })), "{what}: no release of rack A after the panic's block");
+        let b_offs: Vec<u64> = rig.events(1).iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. })).map(|(t, _)| *t).collect();
+        assert_eq!(b_offs.len(), 1, "{what}: rack B's note released once");
+        assert!(b_offs[0] > panic + 40_000, "{what}: at its own end ({}), not at rack A's panic ({panic})", b_offs[0]);
+        as_vst3(&rig, 1).assert_clean(&format!("{what}, rack B"));
+    }
+}
+
+/// Rack A (the default synth, row 0) with a note that ends at tick 960 and two that sound past
+/// tick 1600; rack B (a synth, row 1) with a note that sounds past it too.
+fn two_racks() -> Project {
+    let note = |tick: i64, dur: i64, pitch: u8| Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(dur), pitch, velocity: 0.8, channel: 0 };
+    let mut p = project(&[]);
+    p.patterns[0].lanes[0].notes = vec![note(0, 960, 60), note(0, 3000, 64), note(0, 3000, 67)];
+    let b = rawdawg_project::Channel {
+        id: rawdawg_types::ChannelId::new(),
+        name: "B".into(),
+        color: None,
+        instrument: Instance::native(rawdawg_types::ids::native_types::SYNTH, serde_json::json!({})),
+        gain_db: rawdawg_types::units::Db::UNITY,
+        pan: rawdawg_types::units::Pan::CENTER,
+        mute: false,
+        solo: false,
+        mixer_id: p.channels[0].mixer_id,
+    };
+    p.patterns[0].lanes.push(rawdawg_project::Lane { channel_id: b.id, notes: vec![note(0, 3000, 48)], controllers: vec![] });
+    p.channels.push(b);
+    rawdawg_project::validate(&p).unwrap();
+    p
+}
+
+/// What instrument `probe` (by the row it was built at) did with its events as a VST3 plugin
+/// does: it takes no all-notes-off, so only each note's own note-off ends it.
+fn as_vst3(rig: &Rig, probe: usize) -> Instrument {
+    let events: Vec<(u64, TimedEvent)> = rig.events(probe).into_iter().filter(|(_, e)| !matches!(e.kind, EventKind::AllNotesOff { .. } | EventKind::Reset)).collect();
+    Instrument::play(&events)
+}
+
+#[test]
+fn a_moved_rack_gets_its_own_note_offs_and_a_removed_ones_go_to_no_other() {
+    // review 6317460712 (1): rack A moves below rack B (or is removed) while its notes sound; a
+    // key ends at its time after that, and a panic ends the rest. Each note-off reaches the
+    // instrument (and note stage) that started the note, which as a VST3 plugin takes no
+    // all-notes-off: nothing is left sounding and no instrument gets another one's note-off
+    {
+        for remove in [false, true] {
+            let what = if remove { "removed" } else { "moved" };
+            let mut p = two_racks();
+            let a = p.channels[0].id;
+            let mut rig = Rig::new(&p, 256);
+            rig.send(EngineCommand::Play);
+            rig.run_to(10_000, &mut || 256);
+            let edit = if remove { Command::RemoveChannel { id: a } } else { Command::MoveChannel { id: a, to_index: 1 } };
+            History::new().apply(&mut p, edit).unwrap();
+            rig.install(&p);
+            rig.run_to(40_000, &mut || 256);
+            rig.send(EngineCommand::Panic { source: None });
+            rig.run_to(44_096, &mut || 256);
+            let b = as_vst3(&rig, 1);
+            b.assert_clean(&format!("{what}: rack B"));
+            assert!(b.sounding.is_empty(), "{what}: rack B's key ended: {:?}", b.sounding);
+            if !remove {
+                let a = as_vst3(&rig, 0);
+                a.assert_clean(&format!("{what}: rack A"));
+                assert!(a.sounding.is_empty(), "{what}: every note of rack A ended by its own note-off: {:?}", a.sounding);
+                let ends: Vec<u64> = rig.events(0).iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { pitch: 60, .. })).map(|(t, _)| *t).collect();
+                assert_eq!(ends, [24_000], "{what}: the note that ends at tick 960 ends there, in its new row");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_edit_while_playing_never_gives_a_sounding_notes_id_to_another() {
+    // review 6318754212 (1): two C4s on one MIDI channel, ticks 0–2000 and 300–2600. The first
+    // is deleted while it sounds, before the second starts: the edited schedule's first note is
+    // the second one. Each attack keeps its own id, so the first's release at tick 2000 ends
+    // the first and the second plays to tick 2600
+    {
+        {
+            let what = "an edit while playing";
+            let c4 = |tick: i64, end: i64| Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(end - tick), pitch: 60, velocity: 0.8, channel: 0 };
+            let mut p = project(&[]);
+            p.patterns[0].lanes[0].notes = vec![c4(0, 2000), c4(300, 2600)];
+            rawdawg_project::validate(&p).unwrap();
+            let mut rig = Rig::new(&p, 256);
+            rig.send(EngineCommand::Play);
+            rig.run_to(5_000, &mut || 256);
+            p.patterns[0].lanes[0].notes.remove(0);
+            rig.install(&p);
+            rig.run_to(70_000, &mut || 256);
+            let events = rig.events(0);
+            let model = Instrument::play(&events);
+            model.assert_clean(what);
+            assert!(model.sounding.is_empty(), "{what}: both ended: {:?}", model.sounding);
+            let id_at = |frame: u64, on: bool| {
+                events.iter().find_map(|(t, e)| match e.kind {
+                    EventKind::NoteOn { note_id, .. } if on && *t == frame => Some(note_id),
+                    EventKind::NoteOff { note_id, .. } if !on && *t == frame => Some(note_id),
+                    _ => None,
+                })
+            };
+            let (first, second) = (id_at(0, true).expect("first attack"), id_at(7_500, true).expect("second attack"));
+            assert_ne!(first, second, "{what}: the second attack has an id of its own");
+            assert_eq!(id_at(50_000, false), Some(first), "{what}: the first's release at tick 2000 ends the first");
+            assert_eq!(id_at(65_000, false), Some(second), "{what}: the second plays to tick 2600");
+        }
+    }
+}
+
+/// Send `events` live to channel `ch`, 128 a block (the engine holds 256 live events at most; a
+/// source flooding it past that is cancelled).
+fn send_live(rig: &mut Rig, ch: rawdawg_types::ChannelId, events: impl IntoIterator<Item = TimedEvent>) {
+    for (k, event) in events.into_iter().enumerate() {
+        rig.send(EngineCommand::Live { channel: ch, event });
+        if k % 128 == 127 {
+            let at = rig.left.len() as u64;
+            rig.run_to(at + 256, &mut || 256);
+        }
+    }
+}
+
+#[test]
+fn a_rack_refuses_live_keys_beyond_its_ledger_and_releases_the_rest_once() {
+    // reviews 6324898078, 6325258161, 6325509934: 513 live keys over five MIDI channels. The 513th
+    // is refused (counted) and neither it nor its key-up reaches the instrument; a plan swap
+    // while they sound ends nothing; every other key-up ends its note
+    let n = rawdawg_audio_engine::note_stage::LEDGER_KEYS as u32 + 1;
+    let key = |k: u32| ((k / 128) as u8, k + 1, (k % 128) as u8);
+    let mut p = project(&[]);
+    let ch = p.channels[0].id;
+    let src = EventSource::MidiDevice(1);
+    let mut rig = Rig::new(&p, 256);
+    send_live(&mut rig, ch, (0..n).map(|k| TimedEvent::note_on(0, src, key(k).0, key(k).1, key(k).2, 0.05)));
+    rig.run_to(10_000, &mut || 256);
+    assert_eq!(rig.ons(0).len(), n as usize - 1, "every key but the 513th plays");
+    assert!(rig.engine.status().dropped_events.get() >= 1, "the refused key is counted");
+    p.channels[0].gain_db = rawdawg_types::units::Db(-3.0);
+    rig.install(&p);
+    rig.run_to(20_000, &mut || 256);
+    assert!(!rig.events(0).iter().any(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. } | EventKind::AllNotesOff { .. })), "the swap ends nothing");
+    let up = rig.left.len() as u64;
+    send_live(&mut rig, ch, (0..n).map(|k| TimedEvent::note_off(0, src, key(k).0, key(k).1, key(k).2)));
+    rig.run_to(up + BAR, &mut || 256);
+    let model = Instrument::play(&rig.events(0));
+    model.assert_clean("overflow");
+    assert!(model.sounding.is_empty(), "{:?}", model.sounding);
+    assert!(
+        !rig.events(0).iter().any(|(_, e)| matches!(e.kind, EventKind::NoteOn { note_id, .. } | EventKind::NoteOff { note_id, .. } if note_id == n)),
+        "the 513th never reaches the instrument"
+    );
+    assert_eq!(rawdawg_dsp::math::peak(&rig.left[(up + BAR / 2) as usize..]), 0.0, "the synth falls silent");
+}
+
+#[test]
+fn the_instrument_gets_the_same_events_and_sound_at_any_block_size() {
+    let p = project(&[(0, 960, 60), (480, 960, 64), (1920, 480, 67)]);
+    let play = |size: usize| {
+        let mut rig = Rig::new(&p, 1024);
+        busy(&mut rig, size);
+        (rig.events(0), rig.left)
+    };
+    let reference = play(256);
+    assert!(reference.0.len() >= 20);
+    for size in [64, 1000] {
+        let got = play(size);
+        assert_eq!(got.0, reference.0, "blocks of {size}: the same events");
+        assert!(got.1 == reference.1, "blocks of {size}: the same sound, bit for bit");
+    }
+}
+
+#[test]
+fn a_full_ledger_and_its_panic_allocate_nothing_in_the_audio_path() {
+    let p = project(&[]);
+    let ch = p.channels[0].id;
+    let mut rig = Rig::new(&p, 256);
+    let src = EventSource::MidiDevice(1);
+    send_live(&mut rig, ch, (0..512u32).map(|k| TimedEvent::note_on(0, src, (k / 128) as u8, k + 1, (k % 128) as u8, 0.05)));
+    rig.run_to(5_000, &mut || 256);
+    // (the probe logs, which allocates: measured without it)
+    let node = &mut rig.engine.plan_mut().channels[0].processor;
+    let probe = std::mem::replace(node, Box::new(Placeholder));
+    rig.send(EngineCommand::Panic { source: None });
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let ((), allocs) = measure_rt(|| {
+        for _ in 0..4 {
+            rig.engine.render_block(&mut l, &mut r);
+        }
+    });
+    assert_eq!(allocs, 0);
+    assert_eq!(rig.engine.plan().channels[0].notes.keys_held(), 0, "the panic gave every key up");
+    rig.engine.plan_mut().channels[0].processor = probe;
+}
+
+#[test]
+fn a_senders_all_notes_off_reaches_an_instrument_that_takes_it_and_becomes_note_offs_for_another() {
+    // review 6359260330 (1): the engine tells each channel's note stage what its instrument
+    // takes, every block. A native synth takes a sender's CC 123 as one release of its notes on
+    // that MIDI channel: it gets the CC 123 and no note-off of the stage's for those keys; an
+    // instrument that does not (a hosted plugin) gets a note-off for each, oldest press first,
+    // and no CC 123
+    let p = project(&[]);
+    let mut probe = Rig::new(&p, 256);
+    assert!(probe.engine.plan_mut().channels[0].processor.as_any_mut().downcast_mut::<Probe>().unwrap().inner.takes_sender_all_notes_off(), "the native synth takes it");
+    for takes in [true, false] {
+        let mut rig = Rig::new(&p, 256);
+        rig.engine.plan_mut().channels[0].processor.as_any_mut().downcast_mut::<Probe>().unwrap().takes_cc_123 = takes;
+        let ch = p.channels[0].id;
+        let dev = EventSource::MidiDevice(0);
+        rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, dev, 0, 1, 60, 0.8) });
+        rig.run_to(1024, &mut || 256);
+        rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, dev, 0, 2, 64, 0.8) });
+        rig.run_to(2048, &mut || 256);
+        rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::new(0, dev, 0, EventKind::Control { cc: 123, value: 0.0 }) });
+        rig.run_to(3072, &mut || 256);
+        rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_off(0, dev, 0, 1, 60) });
+        rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_off(0, dev, 0, 2, 64) });
+        rig.run_to(8192, &mut || 256);
+        let ends: Vec<EventKind> =
+            rig.events(0).into_iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. } | EventKind::Control { cc: 123, .. })).map(|(_, e)| e.kind).collect();
+        if takes {
+            assert!(matches!(ends.as_slice(), [EventKind::Control { cc: 123, .. }]), "the CC 123 alone: {ends:?}");
+        } else {
+            assert!(matches!(ends.as_slice(), [EventKind::NoteOff { pitch: 60, .. }, EventKind::NoteOff { pitch: 64, .. }]), "C4's note-off, then E4's: {ends:?}");
+        }
+    }
+}
+
+#[test]
+fn a_panic_of_one_rack_frees_its_notes_places_for_the_schedule_at_once() {
+    // review 6359260330 (3): 2048 long notes over four racks (512 each, from tick 12, frame 300)
+    // fill the scheduler's places; rack A's panic (an all-notes-off sent to it alone) ends its
+    // 512 at once, so a long note on a fifth rack, after the panic but before their scheduled
+    // ends, finds a place and plays (each of A's notes released once, at the panic). The panic
+    // comes later, or timed in the very block that attacks A's notes, after them
+    let mut p = project(&[]);
+    for _ in 0..4 {
+        let c = rawdawg_project::Channel {
+            id: rawdawg_types::ChannelId::new(),
+            name: "more".into(),
+            instrument: Instance::native(rawdawg_types::ids::native_types::SYNTH, serde_json::json!({})),
+            ..p.channels[0].clone()
+        };
+        p.patterns[0].lanes.push(rawdawg_project::Lane { channel_id: c.id, notes: vec![], controllers: vec![] });
+        p.channels.push(c);
+    }
+    for k in 0..2048usize {
+        let note = Note { id: NoteId::new(), tick: Tick(12), duration_ticks: Tick(3000), pitch: (k % 128) as u8, velocity: 0.8, channel: ((k / 128) % 16) as u8 };
+        p.patterns[0].lanes[k % 4].notes.push(note);
+    }
+    // the fifth rack's note: tick 1000 (frame 25 000) for 500 ticks, over several blocks
+    p.patterns[0].lanes[4].notes.push(Note { id: NoteId::new(), tick: Tick(1000), duration_ticks: Tick(500), pitch: 72, velocity: 0.8, channel: 0 });
+    rawdawg_project::validate(&p).unwrap();
+    let a = p.channels[0].id;
+    let all_notes_off = TimedEvent::new(0, EventSource::Mouse, 0, EventKind::AllNotesOff { source: None });
+    for panic in [None, Some(false), Some(true)] {
+        let what = format!("panic {panic:?} (timed in the attacks' block: Some(true))");
+        let mut rig = Rig::new(&p, 256);
+        rig.send(EngineCommand::Play);
+        if panic == Some(true) {
+            // in the block of frames 256 to 512, after the attacks at frame 300
+            rig.send(EngineCommand::LiveAt { channel: a, event: all_notes_off, stream_frame: 400 });
+        }
+        rig.run_to(10_000, &mut || 256);
+        assert_eq!((0..4).map(|c| rig.ons(c).len()).sum::<usize>(), 2048, "{what}: every place taken");
+        let at = if panic == Some(true) { 400 } else { rig.left.len() as u64 };
+        if panic == Some(false) {
+            rig.send(EngineCommand::Live { channel: a, event: all_notes_off });
+        }
+        // (before every scheduled end, tick 3012 = frame 75 300)
+        rig.run_to(60_000, &mut || 256);
+        let fifth = rig.ons(4);
+        if panic.is_none() {
+            assert!(fifth.is_empty(), "without the panic every place is still taken: {fifth:?}");
+            continue;
+        }
+        assert_eq!(fifth.len(), 1, "{what}: the fifth rack's note finds a place A's notes left: {fifth:?}");
+        assert!((25_000..25_256).contains(&fifth[0].0), "{what}: at its time: {fifth:?}");
+        let offs: Vec<u64> = rig.events(0).iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. })).map(|(t, _)| *t).collect();
+        assert_eq!(offs.len(), 512, "{what}: each of A's notes released once");
+        assert!(offs.iter().all(|t| (at..at + 256).contains(t)), "{what}: at the panic ({at}): {:?}", &offs[..4]);
+        rig.run_to(100_000, &mut || 256);
+        assert_eq!(rig.events(0).iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. })).count(), 512, "{what}: and never again");
+        assert!(
+            rig.events(4).iter().any(|(t, e)| matches!(e.kind, EventKind::NoteOff { .. }) && (37_000..37_756).contains(t)),
+            "{what}: the fifth rack's note ends at its own end"
+        );
+        for c in 0..5 {
+            as_vst3(&rig, c).assert_clean(&format!("{what}, rack {c}"));
+        }
+    }
+}
+
+#[test]
+fn a_timed_panic_of_one_rack_ends_only_what_sounds_at_its_frame_and_only_while_it_stands() {
+    // review 6360404367: notes around a rack-local all-notes-off timed for frame 25 800 (offset
+    // 200 of the block from 25 600): a note carried in that ends at 25 650, one attacked and
+    // released before the panic (25 625 to 25 675), one attacked before it at 25 700 and due to
+    // end at 30 700, and one from 22 500 to 32 500. (1) The panic stands: the first two end at
+    // their own frames, the last two at the panic, once. (2) A panic of the whole graph, or a
+    // rack panic at the block's first frame, takes the timed one away: what sounds at 25 600
+    // ends there, and the notes attacked after it end at their own frames (25 675 and 30 700).
+    // The same at any block size.
+    let p = project(&[(1000, 26, 60), (1025, 2, 62), (1028, 200, 64), (900, 400, 67)]);
+    let rack = p.channels[0].id;
+    let timed = TimedEvent::new(0, EventSource::Mouse, 0, EventKind::AllNotesOff { source: None });
+    let run = |size: usize, purge: Option<bool>| {
+        let mut rig = Rig::new(&p, 256);
+        rig.send(EngineCommand::Play);
+        rig.run_to(25_600, &mut || size);
+        rig.send(EngineCommand::LiveAt { channel: rack, event: timed, stream_frame: 25_800 });
+        match purge {
+            Some(false) => rig.send(EngineCommand::Panic { source: None }),
+            Some(true) => rig.send(EngineCommand::Live { channel: rack, event: TimedEvent::new(0, EventSource::Preview, 0, EventKind::AllNotesOff { source: None }) }),
+            None => {}
+        }
+        rig.run_to(40_000, &mut || size);
+        rig.events(0)
+            .into_iter()
+            .filter_map(|(t, e)| match e.kind {
+                EventKind::NoteOn { pitch, .. } if t >= 25_600 => Some((t, true, pitch)),
+                EventKind::NoteOff { pitch, .. } => Some((t, false, pitch)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let sorted = |mut v: Vec<(u64, bool, u8)>| {
+        v.sort();
+        v
+    };
+    let stands = sorted(run(256, None));
+    assert_eq!(
+        stands,
+        sorted(vec![(25_625, true, 62), (25_650, false, 60), (25_675, false, 62), (25_700, true, 64), (25_800, false, 64), (25_800, false, 67)]),
+        "the panic stands"
+    );
+    for purge in [Some(false), Some(true)] {
+        let got = sorted(run(256, purge));
+        assert_eq!(
+            got,
+            sorted(vec![(25_600, false, 60), (25_600, false, 67), (25_625, true, 62), (25_675, false, 62), (25_700, true, 64), (30_700, false, 64)]),
+            "the timed panic taken away ({purge:?}: by a second rack panic: true)"
+        );
+    }
+    for purge in [None, Some(false), Some(true)] {
+        let at_256 = sorted(run(256, purge));
+        for size in [128, 64] {
+            assert_eq!(sorted(run(size, purge)), at_256, "{purge:?}: blocks of {size} as of 256");
+        }
+    }
+}

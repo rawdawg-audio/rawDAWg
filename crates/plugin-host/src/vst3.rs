@@ -36,9 +36,8 @@ use vst3::Steinberg::*;
 use vst3::{Class, ComPtr, ComWrapper, Interface};
 
 /// Maximum events forwarded to a plugin per block (bounded, preallocated): what rawDAWg's own
-/// plugins take ([`rawdawg_types::limits::MAX_BLOCK_EVENTS`]): a channel's event stage, the
-/// releases its arpeggiator can owe on top and a panic's pedal lifts (checked in
-/// `tests/arpeggiator.rs`).
+/// plugins take ([`rawdawg_types::limits::MAX_BLOCK_EVENTS`]): a channel note stage's delivery
+/// bound (checked in `tests/note_release.rs`).
 pub const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS;
 /// Notes passed to a plugin and not yet ended that the adapter keeps (channel, pitch, note id):
 /// VST3 has no all-notes-off, so a global panic ends each with its own note-off (review
@@ -1579,7 +1578,7 @@ impl Vst3Processor {
             .collect()
     }
 
-    fn push_events(&mut self, events: &[TimedEvent], frames: usize) {
+    fn push_events(&mut self, events: &[TimedEvent], start: usize, frames: usize) {
         // SAFETY: only the audio thread touches these cells, and only inside `process`.
         let list = unsafe { &mut *self.events_in.events.get() };
         list.clear();
@@ -1606,7 +1605,7 @@ impl Vst3Processor {
         // the note-offs the block's panics added: counted apart from the allowance
         let mut expanded = 0usize;
         for e in events {
-            let t = (e.frame as usize).min(frames.saturating_sub(1)) as i32;
+            let t = (e.frame as usize - start).min(frames.saturating_sub(1)) as i32;
             let ch = i16::from(e.channel & 0x0F);
             match e.kind {
                 EventKind::NoteOn { note_id, pitch, velocity } if self.layout.event_input => {
@@ -1706,6 +1705,92 @@ impl Vst3Processor {
             }
         }
     }
+
+    /// Play frames `start..end` of the block: one `process` call of the plugin.
+    fn process_span(&mut self, ctx: &mut ProcessContext<'_>, start: usize, end: usize) {
+        let frames = end - start;
+        self.push_events(crate::hosted::span_events(ctx.events, start, end), start, frames);
+        // inputs: main bus ← chain, bus 1 ← sidechain when fed, others silence
+        let mut k = 0usize;
+        for (bi, &chans) in self.layout.inputs.iter().enumerate() {
+            let src: Option<(&[f32], &[f32])> = match bi {
+                0 if ctx.audio.inputs.len() >= 2 => Some((&ctx.audio.inputs[0][start..end], &ctx.audio.inputs[1][start..end])),
+                0 if ctx.audio.inputs.len() == 1 => Some((&ctx.audio.inputs[0][start..end], &ctx.audio.inputs[0][start..end])),
+                1 if ctx.audio.sidechain.len() >= 2 => Some((&ctx.audio.sidechain[0][start..end], &ctx.audio.sidechain[1][start..end])),
+                _ => None,
+            };
+            for c in 0..chans as usize {
+                let buf = &mut self.in_bufs[k + c][..frames];
+                match (src, chans, c) {
+                    (Some((l, r)), 1, _) => {
+                        for i in 0..frames {
+                            buf[i] = 0.5 * (l[i] + r[i]);
+                        }
+                    }
+                    (Some((l, _)), _, 0) => buf.copy_from_slice(l),
+                    (Some((_, r)), _, 1) => buf.copy_from_slice(r),
+                    _ => buf.fill(0.0),
+                }
+            }
+            k += chans as usize;
+        }
+        for b in &mut self.out_bufs {
+            b[..frames].fill(0.0);
+        }
+        let t = ctx.transport.advanced(start);
+        let mut pc: vst3::Steinberg::Vst::ProcessContext = unsafe { std::mem::zeroed() };
+        // the binding's enum constants are `i32` on MSVC and `u32` elsewhere: cast to the field type
+        use vst3::Steinberg::Vst::ProcessContext_::StatesAndFlags_ as F;
+        pc.state = (F::kTempoValid | F::kTimeSigValid | F::kProjectTimeMusicValid | F::kContTimeValid) as u32;
+        if t.playing {
+            pc.state |= F::kPlaying as u32;
+        }
+        pc.sampleRate = self.sample_rate;
+        pc.projectTimeSamples = t.block_start_frame.max(0);
+        pc.continousTimeSamples = self.steady_frame;
+        pc.projectTimeMusic = t.position_quarters;
+        pc.tempo = t.tempo_bpm;
+        pc.timeSigNumerator = i32::from(t.meter_numerator.max(1));
+        pc.timeSigDenominator = i32::from(t.meter_denominator.max(1));
+        let Some(events_in) = self.events_in.to_com_ptr::<IEventList>() else { return };
+        let Some(events_out) = self.events_out.to_com_ptr::<IEventList>() else { return };
+        let Some(changes) = self.changes.to_com_ptr::<IParameterChanges>() else { return };
+        let Some(sink) = self.sink.to_com_ptr::<IParameterChanges>() else { return };
+        unsafe { (*self.events_out.events.get()).clear() };
+        let mut data: ProcessData = unsafe { std::mem::zeroed() };
+        data.processMode = ProcessModes_::kRealtime as i32;
+        data.symbolicSampleSize = SymbolicSampleSizes_::kSample32 as i32;
+        data.numSamples = frames as i32;
+        data.numInputs = self.in_buses.len() as i32;
+        data.numOutputs = self.out_buses.len() as i32;
+        data.inputs = self.in_buses.as_mut_ptr();
+        data.outputs = self.out_buses.as_mut_ptr();
+        data.inputParameterChanges = changes.as_ptr();
+        data.outputParameterChanges = sink.as_ptr();
+        data.inputEvents = events_in.as_ptr();
+        data.outputEvents = events_out.as_ptr();
+        data.processContext = &mut pc;
+        let r = unsafe { self.processor.as_ref().expect("checked above").process(&mut data) };
+        self.steady_frame = self.steady_frame.wrapping_add(frames as i64);
+        let mut bad = r != kResultOk;
+        let main_out = self.layout.outputs.first().copied().unwrap_or(0) as usize;
+        for (oi, out) in ctx.audio.outputs.iter_mut().enumerate() {
+            let src = if main_out == 0 { None } else { Some(&self.out_bufs[oi.min(main_out - 1)][..frames]) };
+            match src {
+                Some(s) if !bad => out[start..end].copy_from_slice(s),
+                _ => out[start..end].fill(0.0),
+            }
+        }
+        if !bad && ctx.audio.outputs.iter().any(|o| o[start..end].iter().any(|v| !v.is_finite())) {
+            bad = true;
+            for o in ctx.audio.outputs.iter_mut() {
+                o[start..end].fill(0.0);
+            }
+        }
+        if bad {
+            self.problems.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 impl Processor for Vst3Processor {
@@ -1749,87 +1834,26 @@ impl Processor for Vst3Processor {
             ctx.audio.copy_input_to_output();
             return;
         }
-        self.push_events(ctx.events, frames);
-        // inputs: main bus ← chain, bus 1 ← sidechain when fed, others silence
-        let mut k = 0usize;
-        for (bi, &chans) in self.layout.inputs.iter().enumerate() {
-            let src: Option<(&[f32], &[f32])> = match bi {
-                0 if ctx.audio.inputs.len() >= 2 => Some((&ctx.audio.inputs[0][..frames], &ctx.audio.inputs[1][..frames])),
-                0 if ctx.audio.inputs.len() == 1 => Some((&ctx.audio.inputs[0][..frames], &ctx.audio.inputs[0][..frames])),
-                1 if ctx.audio.sidechain.len() >= 2 => Some((&ctx.audio.sidechain[0][..frames], &ctx.audio.sidechain[1][..frames])),
-                _ => None,
-            };
-            for c in 0..chans as usize {
-                let buf = &mut self.in_bufs[k + c][..frames];
-                match (src, chans, c) {
-                    (Some((l, r)), 1, _) => {
-                        for i in 0..frames {
-                            buf[i] = 0.5 * (l[i] + r[i]);
-                        }
-                    }
-                    (Some((l, _)), _, 0) => buf.copy_from_slice(l),
-                    (Some((_, r)), _, 1) => buf.copy_from_slice(r),
-                    _ => buf.fill(0.0),
+        let mut start = 0;
+        if let Some(at) = crate::hosted::panic_frame(ctx.events, frames).filter(|_| self.layout.event_input) {
+            // a panic stops everything the plugin plays, what its own latch or sequencer holds
+            // included, which note-offs do not end. VST3's reset is processing switched off and
+            // on: allowed on the processing thread, where a plugin clears its buffers and voices
+            // and may not allocate. At the panic's frame, so what comes after it plays
+            if at > 0 {
+                self.process_span(ctx, 0, at);
+            }
+            if let Some(p) = self.processor.as_ref() {
+                // SAFETY: the component is active and this thread is the one processing it; the
+                // answer is ignored (many plugins return `kNotImplemented`)
+                unsafe {
+                    p.setProcessing(0);
+                    p.setProcessing(1);
                 }
             }
-            k += chans as usize;
+            start = at;
         }
-        for b in &mut self.out_bufs {
-            b[..frames].fill(0.0);
-        }
-        let t = ctx.transport;
-        let mut pc: vst3::Steinberg::Vst::ProcessContext = unsafe { std::mem::zeroed() };
-        // the binding's enum constants are `i32` on MSVC and `u32` elsewhere: cast to the field type
-        use vst3::Steinberg::Vst::ProcessContext_::StatesAndFlags_ as F;
-        pc.state = (F::kTempoValid | F::kTimeSigValid | F::kProjectTimeMusicValid | F::kContTimeValid) as u32;
-        if t.playing {
-            pc.state |= F::kPlaying as u32;
-        }
-        pc.sampleRate = self.sample_rate;
-        pc.projectTimeSamples = t.block_start_frame.max(0);
-        pc.continousTimeSamples = self.steady_frame;
-        pc.projectTimeMusic = t.position_quarters;
-        pc.tempo = t.tempo_bpm;
-        pc.timeSigNumerator = i32::from(t.meter_numerator.max(1));
-        pc.timeSigDenominator = i32::from(t.meter_denominator.max(1));
-        let Some(events_in) = self.events_in.to_com_ptr::<IEventList>() else { return };
-        let Some(events_out) = self.events_out.to_com_ptr::<IEventList>() else { return };
-        let Some(changes) = self.changes.to_com_ptr::<IParameterChanges>() else { return };
-        let Some(sink) = self.sink.to_com_ptr::<IParameterChanges>() else { return };
-        unsafe { (*self.events_out.events.get()).clear() };
-        let mut data: ProcessData = unsafe { std::mem::zeroed() };
-        data.processMode = ProcessModes_::kRealtime as i32;
-        data.symbolicSampleSize = SymbolicSampleSizes_::kSample32 as i32;
-        data.numSamples = frames as i32;
-        data.numInputs = self.in_buses.len() as i32;
-        data.numOutputs = self.out_buses.len() as i32;
-        data.inputs = self.in_buses.as_mut_ptr();
-        data.outputs = self.out_buses.as_mut_ptr();
-        data.inputParameterChanges = changes.as_ptr();
-        data.outputParameterChanges = sink.as_ptr();
-        data.inputEvents = events_in.as_ptr();
-        data.outputEvents = events_out.as_ptr();
-        data.processContext = &mut pc;
-        let r = unsafe { self.processor.as_ref().expect("checked above").process(&mut data) };
-        self.steady_frame = self.steady_frame.wrapping_add(frames as i64);
-        let mut bad = r != kResultOk;
-        let main_out = self.layout.outputs.first().copied().unwrap_or(0) as usize;
-        for (oi, out) in ctx.audio.outputs.iter_mut().enumerate() {
-            let src = if main_out == 0 { None } else { Some(&self.out_bufs[oi.min(main_out - 1)][..frames]) };
-            match src {
-                Some(s) if !bad => out[..frames].copy_from_slice(s),
-                _ => out[..frames].fill(0.0),
-            }
-        }
-        if !bad && ctx.audio.outputs.iter().any(|o| o[..frames].iter().any(|v| !v.is_finite())) {
-            bad = true;
-            for o in ctx.audio.outputs.iter_mut() {
-                o[..frames].fill(0.0);
-            }
-        }
-        if bad {
-            self.problems.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.process_span(ctx, start, frames);
     }
     fn reset(&mut self) {
         self.pending.clear();

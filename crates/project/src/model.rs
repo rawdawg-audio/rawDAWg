@@ -207,10 +207,6 @@ pub struct Channel {
     #[serde(default)]
     pub solo: bool,
     pub mixer_id: MixerChannelId,
-    /// The channel's arpeggiator (instance type `native.arp`, CORE-09, ADR 0018): absent until
-    /// its first change, and then kept, on or off. Older files have none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub arpeggiator: Option<Box<Instance>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -257,14 +253,6 @@ pub struct Note {
     pub velocity: f32,
     #[serde(default)]
     pub channel: u8,
-    /// Written out by the piano roll's Arpeggiate (CORE-09): one of the steps the channel's
-    /// arpeggiator played. It plays as it is, past the arpeggiator. Stored only when set.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub arpeggiated: bool,
-}
-
-fn is_false(v: &bool) -> bool {
-    !*v
 }
 
 impl Note {
@@ -532,7 +520,6 @@ impl Project {
                 mute: false,
                 solo: false,
                 mixer_id: channel_mixer_id,
-                arpeggiator: None,
             }],
             patterns: vec![Pattern {
                 id: pattern_id,
@@ -603,23 +590,14 @@ impl Project {
         self.mixer.channels.iter_mut().find(|c| c.id == id)
     }
     /// Find any instance (instrument or insert) by id.
-    /// Every instance of the project: instruments, arpeggiators and inserts.
     pub fn instance(&self, id: InstanceId) -> Option<&Instance> {
-        self.channels
-            .iter()
-            .flat_map(|c| std::iter::once(&c.instrument).chain(c.arpeggiator.as_deref()))
-            .chain(self.mixer.channels.iter().flat_map(|m| m.inserts.iter()))
-            .find(|i| i.id == id)
+        self.channels.iter().map(|c| &c.instrument).chain(self.mixer.channels.iter().flat_map(|m| m.inserts.iter())).find(|i| i.id == id)
     }
     pub fn instance_mut(&mut self, id: InstanceId) -> Option<&mut Instance> {
-        if let Some(i) = self.channels.iter_mut().flat_map(|c| std::iter::once(&mut c.instrument).chain(c.arpeggiator.as_deref_mut())).find(|i| i.id == id) {
-            return Some(i);
+        if let Some(c) = self.channels.iter_mut().find(|c| c.instrument.id == id) {
+            return Some(&mut c.instrument);
         }
         self.mixer.channels.iter_mut().flat_map(|m| m.inserts.iter_mut()).find(|i| i.id == id)
-    }
-    /// The channel whose arpeggiator is instance `id`.
-    pub fn arpeggiator_channel(&self, id: InstanceId) -> Option<&Channel> {
-        self.channels.iter().find(|c| c.arpeggiator.as_ref().is_some_and(|a| a.id == id))
     }
     pub fn tempo_map(&self) -> Result<rawdawg_transport::TempoMap, rawdawg_transport::MapError> {
         rawdawg_transport::TempoMap::new(self.tempo.iter().map(|t| rawdawg_transport::TempoEntry { tick: t.tick, us_per_quarter: t.us_per_quarter }).collect())

@@ -96,7 +96,6 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
             pitch: 69,
             velocity: 1.0,
             channel: 0,
-            arpeggiated: false,
         });
         let _ = ch;
         let mut details = Vec::new();
@@ -125,41 +124,6 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
             }
         }
         Ok((format!("max abs error {worst:.2e} ≤ 1e-5"), None))
-    }));
-    checks.push(check("HL-ARP arpeggiator demo renders its steps on the grid, as the notes written out would", &["CORE-09", "T-ARP", "QUAL-01"], || {
-        use rawdawg_project::Note;
-        use rawdawg_types::NoteId;
-        use rawdawg_types::units::Tick;
-        let dir = root.join("fixtures/demo-arp.rawdawg");
-        let p = rawdawg_project::load_project_dir(&dir)?;
-        let path = out.join("demo-arp.wav");
-        let stats = render_project_to_wav(&p, &OfflineOptions { tail_seconds: 0.5, ..Default::default() }, WavFormat::Float32, &path)?;
-        if stats.nonfinite_blocks > 0 || stats.dropped_events > 0 || stats.peak <= 0.01 {
-            bail!("render: nonfinite {} dropped {} peak {}", stats.nonfinite_blocks, stats.dropped_events, stats.peak);
-        }
-        let arpeggiated = render_project(&p, &OfflineOptions { tail_seconds: 0.5, ..Default::default() })?;
-        // the oracle: no arpeggiator, the steps it should play written out as notes on the grid
-        // lines of the tempo map (eighths, half an eighth long). Up-down over two octaves: C E G C'
-        // for the C major half bar, then the A minor chord starts over: A C E A'
-        let mut oracle = p.clone();
-        oracle.channels[0].arpeggiator = None;
-        let steps = [60u8, 64, 67, 72, 57, 60, 64, 69];
-        oracle.patterns[0].lanes[0].notes = steps
-            .iter()
-            .enumerate()
-            .map(|(k, &pitch)| Note { id: NoteId::new(), tick: Tick(k as i64 * 480), duration_ticks: Tick(240), pitch, velocity: 0.8, channel: 0, arpeggiated: false })
-            .collect();
-        let written = render_project(&oracle, &OfflineOptions { tail_seconds: 0.5, ..Default::default() })?;
-        if arpeggiated.0 != written.0 || arpeggiated.1 != written.1 {
-            bail!("the arpeggiated render differs from the render of its steps written out");
-        }
-        for block in [37usize, 1000, 4096] {
-            let other = render_project(&p, &OfflineOptions { block_frames: block, tail_seconds: 0.5, ..Default::default() })?;
-            if other.0 != arpeggiated.0 {
-                bail!("block {block}: the render differs");
-            }
-        }
-        Ok((format!("{} steps, bit-identical to the notes written out and at blocks 37/256/1000/4096; peak {:.3}", steps.len(), stats.peak), Some(path.display().to_string())))
     }));
     checks.push(check("HL-05 repeated render identical (determinism)", &["DATA-02", "QUAL-01"], || {
         let p = rawdawg_project::load_project_dir(&demo)?;
@@ -338,7 +302,7 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
                     Command::AddNotes {
                         pattern_id: drums,
                         channel_id: ch,
-                        notes: vec![Note { id: NoteId::new(), tick: Tick(step * 240), duration_ticks: Tick(240), pitch: 36, velocity: 0.9, channel: 0, arpeggiated: false }],
+                        notes: vec![Note { id: NoteId::new(), tick: Tick(step * 240), duration_ticks: Tick(240), pitch: 36, velocity: 0.9, channel: 0 }],
                     },
                 )?;
             }
@@ -350,11 +314,9 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
                     pattern: Pattern { id: melody, name: "Melody".into(), color: None, length_ticks: Tick(PPQ * 4), steps: 16, step_ticks: Tick(240), lanes: vec![] },
                 },
             )?;
-            let chord: Vec<Note> = [60u8, 64, 67]
-                .iter()
-                .map(|p| Note { id: NoteId::new(), tick: Tick(PPQ * 2), duration_ticks: Tick(PPQ), pitch: *p, velocity: 0.6, channel: 0, arpeggiated: false })
-                .collect();
-            let lead = Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(PPQ), pitch: 72, velocity: 0.5, channel: 0, arpeggiated: false };
+            let chord: Vec<Note> =
+                [60u8, 64, 67].iter().map(|p| Note { id: NoteId::new(), tick: Tick(PPQ * 2), duration_ticks: Tick(PPQ), pitch: *p, velocity: 0.6, channel: 0 }).collect();
+            let lead = Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(PPQ), pitch: 72, velocity: 0.5, channel: 0 };
             history.apply(&mut project, Command::AddNotes { pattern_id: melody, channel_id: ch, notes: vec![lead] })?;
             history.apply(&mut project, Command::AddNotes { pattern_id: melody, channel_id: ch, notes: chord.clone() })?;
             history.apply(&mut project, Command::UpdateNotes { pattern_id: melody, channel_id: ch, notes: vec![Note { velocity: 1.0, ..lead }] })?;
@@ -593,7 +555,7 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
                 let mix = MixerChannelId::new();
                 history.apply(&mut project, Command::AddMixerChannel { channel: MixerChannel { id: mix, name: t.name.clone(), color: None, gain_db: Db(0.0), pan: Pan(0.0), mute: false, solo: false, inserts: vec![], sends: vec![], output_id: Some(master) }, index: None })?;
                 let ch = ChannelId::new();
-                history.apply(&mut project, Command::AddChannel { channel: Channel { id: ch, name: t.name.clone(), color: None, instrument: Instance::native(rawdawg_types::ids::native_types::SYNTH, serde_json::to_value(rawdawg_synthesizer::Patch::default())?), gain_db: Db(0.0), pan: Pan(0.0), mute: false, solo: false, mixer_id: mix, arpeggiator: None }, index: None })?;
+                history.apply(&mut project, Command::AddChannel { channel: Channel { id: ch, name: t.name.clone(), color: None, instrument: Instance::native(rawdawg_types::ids::native_types::SYNTH, serde_json::to_value(rawdawg_synthesizer::Patch::default())?), gain_db: Db(0.0), pan: Pan(0.0), mute: false, solo: false, mixer_id: mix }, index: None })?;
                 lanes.push(Lane { channel_id: ch, notes: t.notes.clone(), controllers: t.controllers.clone() });
             }
             let pid = PatternId::new();
@@ -694,13 +656,13 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
             inst_b.display_name = "B".into();
             history.apply(
                 &mut project,
-                Command::AddChannel { channel: Channel { id: ch_b, name: "B".into(), color: None, instrument: inst_b, gain_db: Db(0.0), pan: Pan(0.0), mute: false, solo: false, mixer_id: mix_b, arpeggiator: None }, index: None },
+                Command::AddChannel { channel: Channel { id: ch_b, name: "B".into(), color: None, instrument: inst_b, gain_db: Db(0.0), pan: Pan(0.0), mute: false, solo: false, mixer_id: mix_b }, index: None },
             )?;
-            let eighths: Vec<Note> = (0..8).map(|k| Note { id: NoteId::new(), tick: Tick(k * PPQ / 2), duration_ticks: Tick(PPQ / 4), pitch: 72, velocity: 0.9, channel: 0, arpeggiated: false }).collect();
+            let eighths: Vec<Note> = (0..8).map(|k| Note { id: NoteId::new(), tick: Tick(k * PPQ / 2), duration_ticks: Tick(PPQ / 4), pitch: 72, velocity: 0.9, channel: 0 }).collect();
             history.apply(&mut project, Command::AddNotes { pattern_id: pattern, channel_id: ch_a, notes: eighths })?;
             history.apply(
                 &mut project,
-                Command::AddNotes { pattern_id: pattern, channel_id: ch_b, notes: vec![Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(PPQ * 4), pitch: 36, velocity: 0.8, channel: 0, arpeggiated: false }] },
+                Command::AddNotes { pattern_id: pattern, channel_id: ch_b, notes: vec![Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(PPQ * 4), pitch: 36, velocity: 0.8, channel: 0 }] },
             )?;
             // 1. insert chain on A: EQ (band 0 "dragged" to 300 Hz / +6 dB) then a latency-bearing effect (1 000 frames)
             let mut eq_inst = Instance::native(eq::TYPE_ID, fx_state(eq::TYPE_ID, &[("band0.on", 1.0), ("band0.freq", 300.0), ("band0.gain", 6.0)])?);
