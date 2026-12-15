@@ -132,7 +132,15 @@ struct Press {
     /// Its attack went to the instrument (pressed while off) and the stage owes its one release:
     /// at its key-up, or when the stage gives the key up. False once that release is sent.
     forwarded: bool,
+    /// A step Arpeggiate wrote out: always forwarded, never one of the arpeggiator's keys (it
+    /// plays as it is, on or off), and its release owed here as any other's (review 6355865288).
+    written: bool,
     order: u64,
+}
+
+/// Whether an event of `source` with `note_id` is a step Arpeggiate wrote out (the schedule's).
+fn is_written(source: EventSource, note_id: u32) -> bool {
+    source == EventSource::Transport && note_id & WRITTEN_NOTE_ID != 0 && note_id & PITCH_NOTE_ID == 0
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -182,6 +190,8 @@ pub struct Arp {
     queued: Option<ArpSettings>,
     /// The release ledger: every key held or kept, dense, at most [`LEDGER_KEYS`] (preallocated).
     keys: Vec<Press>,
+    /// Of the keys, how many are written-out steps (the rest are the arpeggiator's pool).
+    n_written: usize,
     order: u64,
     /// The sustain pedal per MIDI channel: who pressed it, while down.
     pedal: [Option<EventSource>; 16],
@@ -250,6 +260,7 @@ impl Arp {
             settings,
             queued: None,
             keys: Vec::new(),
+            n_written: 0,
             order: 0,
             pedal: [None; 16],
             pending: [None; MAX_PENDING],
@@ -425,7 +436,7 @@ impl Arp {
             self.settle_pedals(f);
             self.settle_now = false;
             self.emit_due_offs(f);
-            if self.settings.on && !self.keys.is_empty() && (self.chord_start_now || self.next_step(f, clock) == Some(f)) {
+            if self.settings.on && !self.pool_empty() && (self.chord_start_now || self.next_step(f, clock) == Some(f)) {
                 self.step(f, clock);
             }
             self.chord_start_now = false;
@@ -474,7 +485,7 @@ impl Arp {
         } else {
             self.frames_per_tick = clock.frames_per_tick();
             let step_frames = self.step_frames();
-            let active = self.settings.on && !self.keys.is_empty();
+            let active = self.settings.on && !self.pool_empty();
             if self.was_playing || (active && self.free.is_none()) {
                 // stopped with keys held: go on from the last step on the free clock
                 self.free = active.then(|| Free { anchor: self.last_step.unwrap_or(self.now), n: u64::from(self.last_step.is_some()), step_frames });
@@ -519,21 +530,32 @@ impl Arp {
         ev.frame = f;
         let on = self.settings.on;
         let ch = usize::from(ev.channel & 15);
-        // a step Arpeggiate wrote out plays as it is, whether the arpeggiator is on or off
-        // (their releases are the schedule's, at a panic too: `Engine::cancel`)
-        if let EventKind::NoteOn { note_id, .. } | EventKind::NoteOff { note_id, .. } = ev.kind
-            && ev.source == EventSource::Transport
-            && note_id & WRITTEN_NOTE_ID != 0
-            && note_id & PITCH_NOTE_ID == 0
-        {
-            self.emit(ev);
-            return;
+        // a step Arpeggiate wrote out plays as it is, whether the arpeggiator is on or off: a
+        // forwarded key the arpeggiator never steps, whose one release the stage owes as any
+        // other's: at the schedule's note-off, or when the stage gives it up (a panic of the
+        // channel, a cancellation, CC 123; review 6355865288). The schedule's note-off of a key
+        // given up finds none (N3)
+        match ev.kind {
+            EventKind::NoteOn { note_id, pitch, velocity } if is_written(ev.source, note_id) => {
+                if self.add_key(&ev, note_id, pitch, velocity, true) {
+                    self.emit(ev);
+                }
+                return;
+            }
+            EventKind::NoteOff { note_id, pitch } if is_written(ev.source, note_id) => {
+                if let Some(i) = self.find_held(ev.source, note_id, pitch) {
+                    self.give_up(i, f);
+                    self.remove_key(i);
+                }
+                return;
+            }
+            _ => {}
         }
         match ev.kind {
             EventKind::NoteOn { note_id, pitch, velocity } => {
                 if on {
                     self.latch_new_chord();
-                    let was_empty = self.keys.is_empty();
+                    let was_empty = self.pool_empty();
                     if self.add_key(&ev, note_id, pitch, velocity, false) && was_empty {
                         self.chord_start(f, clock);
                     }
@@ -573,7 +595,7 @@ impl Arp {
                 self.emit(ev);
                 self.inst_pedal[ch] = None;
             }
-            EventKind::Control { cc: 120 | 123, .. } => {
+            EventKind::Control { cc: cc @ (120 | 123), .. } => {
                 // the sender's keys on that MIDI channel come up: a key the instrument got ends
                 // with its own note-off (a hosted VST3 plugin takes no controller, N2), and the
                 // stage's notes of the sender there end too (they sort before the controller: a
@@ -587,7 +609,14 @@ impl Arp {
                     }
                 }
                 self.end_pending(f, |p| p.source == source && usize::from(p.channel) == ch);
-                self.emit(ev);
+                // All Notes Off is the sender's on that MIDI channel, and those releases are all
+                // of it: the controller itself stays here, as a hosted plugin would take it for
+                // every source's notes on the channel (review 6355865288). All Sound Off
+                // silences the channel, every source's voices, in the native instruments as in
+                // a plugin: it passes
+                if cc == 120 {
+                    self.emit(ev);
+                }
             }
             EventKind::AllNotesOff { source: Some(s) } => {
                 // the source's keys go, each key the instrument got with its own note-off (CLAP
@@ -641,12 +670,17 @@ impl Arp {
         }
     }
 
+    /// Whether the arpeggiator has no key (the ledger may still hold written-out steps).
+    fn pool_empty(&self) -> bool {
+        self.keys.len() == self.n_written
+    }
+
     fn has_pitch(&self, pitch: u8) -> bool {
-        self.keys.iter().any(|p| p.pitch == pitch)
+        self.keys.iter().any(|p| !p.written && p.pitch == pitch)
     }
 
     fn pitches(&self) -> u128 {
-        self.keys.iter().fold(0u128, |acc, p| acc | (1u128 << (p.pitch & 127)))
+        self.keys.iter().filter(|p| !p.written).fold(0u128, |acc, p| acc | (1u128 << (p.pitch & 127)))
     }
 
     /// Enter a key in the ledger: refused (counted) when it is full, or while on, for a pitch
@@ -661,7 +695,9 @@ impl Arp {
             return false;
         }
         self.order += 1;
-        self.keys.push(Press { source: ev.source, note_id, pitch: pitch & 127, channel: ev.channel & 15, velocity, held: true, forwarded, order: self.order });
+        let written = is_written(ev.source, note_id);
+        self.n_written += usize::from(written);
+        self.keys.push(Press { source: ev.source, note_id, pitch: pitch & 127, channel: ev.channel & 15, velocity, held: true, forwarded, written, order: self.order });
         true
     }
 
@@ -680,13 +716,15 @@ impl Arp {
 
     /// Remove key `i` (the last key takes its place).
     fn remove_key(&mut self, i: usize) {
+        self.n_written -= usize::from(self.keys[i].written);
         self.keys.swap_remove(i);
     }
 
-    /// A key came up: the pedal of its MIDI channel or Latch (while on) may keep it.
+    /// A key came up: the pedal of its MIDI channel or Latch (while on) may keep it (a written
+    /// step is no key of the arpeggiator's: it goes).
     fn release_key(&mut self, i: usize) {
         let p = self.keys[i];
-        let keep = self.pedal[usize::from(p.channel)].is_some() || (self.settings.on && self.settings.latch);
+        let keep = !p.written && (self.pedal[usize::from(p.channel)].is_some() || (self.settings.on && self.settings.latch));
         if keep {
             self.keys[i].held = false;
         } else {
@@ -718,7 +756,7 @@ impl Arp {
 
     /// With Latch on, a key pressed once every key is up starts a new chord.
     fn latch_new_chord(&mut self) {
-        if self.settings.latch && !self.keys.iter().any(|p| p.held) {
+        if self.settings.latch && !self.keys.iter().any(|p| p.held && !p.written) {
             self.drop_latched();
         }
     }
@@ -757,6 +795,7 @@ impl Arp {
 
     fn clear_all(&mut self) {
         self.keys.clear();
+        self.n_written = 0;
         self.pedal = [None; 16];
         self.pending = [None; MAX_PENDING];
         self.n_pending = 0;
@@ -829,14 +868,16 @@ impl Arp {
 
     fn switch_on(&mut self, f: u32, clock: &StepClock<'_>) {
         self.settings.on = true;
-        // the notes sounding directly end, each with its own release; the stage keeps the pedal
-        // from now on
+        // the notes sounding directly end, each with its own release (the written steps play on:
+        // the arpeggiator takes none of them); the stage keeps the pedal from now on
         for i in 0..self.keys.len() {
-            self.give_up(i, f);
+            if !self.keys[i].written {
+                self.give_up(i, f);
+            }
         }
         // (the instrument's pedal is lifted once the frame's inputs are in: `settle_pedals`)
         self.settle_now = true;
-        if !self.keys.is_empty() {
+        if !self.pool_empty() {
             self.chord_start(f, clock);
         }
     }
@@ -922,7 +963,7 @@ impl Arp {
 
     /// The block offset of the next step at or after `from`, if one falls in this block.
     fn next_step(&mut self, mut from: u32, clock: &StepClock<'_>) -> Option<u32> {
-        if !self.settings.on || self.keys.is_empty() {
+        if !self.settings.on || self.pool_empty() {
             return None;
         }
         if clock.playing {
@@ -1109,7 +1150,7 @@ impl Arp {
     /// As played: keys in the order first pressed, octave by octave; the next after the last.
     fn next_as_played(&self, octaves: u8) -> Option<(u8, u64, u8)> {
         let mut first = [u64::MAX; 128];
-        for p in &self.keys {
+        for p in self.keys.iter().filter(|p| !p.written) {
             let slot = &mut first[usize::from(p.pitch)];
             *slot = (*slot).min(p.order);
         }
@@ -1135,7 +1176,7 @@ impl Arp {
     /// Start a note of `value` for the key `pitch` (its latest press gives source, MIDI channel
     /// and velocity) and schedule its note-off.
     fn play(&mut self, f: u32, c: i64, value: u8, pitch: u8, gate_frames: i64) {
-        let Some(p) = self.keys.iter().filter(|p| p.pitch == pitch).max_by_key(|p| p.order).copied() else { return };
+        let Some(p) = self.keys.iter().filter(|p| !p.written && p.pitch == pitch).max_by_key(|p| p.order).copied() else { return };
         if self.n_pending == MAX_PENDING {
             // full (only after repeated re-alignments): end the earliest note now
             if let Some(i) = (0..MAX_PENDING).min_by_key(|&i| self.pending[i].map_or(i64::MAX, |q| q.at))
@@ -1167,6 +1208,7 @@ impl Arp {
         // the ledger moves whole (both preallocated: no allocation)
         std::mem::swap(&mut self.keys, &mut old.keys);
         old.keys.clear();
+        self.n_written = std::mem::take(&mut old.n_written);
         self.order = old.order;
         std::mem::swap(&mut self.pedal, &mut old.pedal);
         self.inst_pedal = old.inst_pedal;
@@ -1333,6 +1375,9 @@ pub fn arpeggiate_pattern(
             crate::engine::MAX_ACTIVE_SCHEDULED
         ));
     }
+    if !ledger_has_room(&written, ch, period, block) {
+        return Err(format!("written out, its notes would sound with more notes at once on the channel than its note stage keeps ({LEDGER_KEYS})"));
+    }
     Ok(out.notes)
 }
 
@@ -1405,6 +1450,19 @@ fn pool_has_room(notes: &[crate::schedule::ScheduledNote], period: i64, block: i
     // (each note ends at or after it starts: the ones ended by then started by then too; the
     // note itself is one of them)
     starts.all(|at| ons.below(at + block) - ends.below(at - 2 * block) <= crate::engine::MAX_ACTIVE_SCHEDULED as i64)
+}
+
+/// Whether channel `ch`'s note stage finds a key in its ledger ([`LEDGER_KEYS`]) for each
+/// written step of `sched` (a pattern looping every `period`), however playback cuts its blocks:
+/// every note of the channel holds a key from its attack to its release, the release counted a
+/// block late as in [`pool_has_room`] (where the scheduler owes it), and a note not written out
+/// for the rest of the pass when the lane presses the sustain pedal (the pedal keeps its key).
+fn ledger_has_room(sched: &crate::schedule::Schedule, ch: u16, period: i64, block: i64) -> bool {
+    let pedal = sched.controllers.iter().any(|c| c.channel_index == ch && matches!(c.event(0).kind, EventKind::Control { cc: 64, value } if value >= 0.5));
+    let notes = || sched.notes.iter().filter(|n| n.channel_index == ch && n.on_frame < period);
+    let ons = Looped::new(notes().map(|n| n.on_frame), period);
+    let ends = Looped::new(notes().map(|n| if pedal && !n.written { period - 1 } else { n.off_frame.min(period - 1).max(n.on_frame) }), period);
+    notes().filter(|n| n.written).all(|n| ons.below(n.on_frame + 1) - ends.below(n.on_frame - 2 * block) <= LEDGER_KEYS as i64)
 }
 
 /// What [`write_out`] wrote, what the stage refused or dropped (steps past a block's bound,

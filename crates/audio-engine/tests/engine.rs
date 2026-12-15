@@ -3843,7 +3843,10 @@ fn dense_recorded_controllers_leave_room_for_notes_and_bounded_work_per_block() 
     let (events, dropped) = play(&p, 12);
     let block_of_note: Vec<&(i64, EventKind)> = events.iter().filter(|(f, _)| (2_304..2_560).contains(f)).collect();
     assert!(block_of_note.iter().any(|(_, k)| matches!(k, EventKind::NoteOn { pitch: 60, .. })), "the note plays");
-    let staged = block_of_note.iter().filter(|(_, k)| matches!(k, EventKind::Control { .. })).count();
+    // (the channel's note stage keeps the two CC 123s among them, on MIDI channels 0 and 1, which
+    // address its sender's notes alone: it sends their releases instead, review 6355865288)
+    let staged = block_of_note.iter().filter(|(_, k)| matches!(k, EventKind::Control { .. })).count() + 2;
+    assert!(block_of_note.iter().all(|(_, k)| !matches!(k, EventKind::Control { cc: 123, .. })), "CC 123 stays in the note stage");
     assert!(staged <= rawdawg_audio_engine::engine::MAX_CONTROLLERS_PER_BLOCK, "{staged} controllers staged in one block");
     assert!(dropped >= (2048 - staged) as u64, "the rest counted: {dropped}");
     // the next block restores the state of the first 256 restorable controllers, one write each,

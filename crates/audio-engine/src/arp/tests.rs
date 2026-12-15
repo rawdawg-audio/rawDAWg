@@ -526,9 +526,9 @@ type Sounding = BTreeSet<(EventSource, u8, u32)>;
 struct Instrument {
     sounding: Sounding,
     panicked: Option<(i64, Sounding)>,
-    /// Notes a CC 120/123 ended here (as a native instrument does) whose own release, which a
-    /// hosted VST3 plugin acts on, may still come: a note Arpeggiate wrote out, whose release is
-    /// the schedule's (the stage sends a key's own release before the controller).
+    /// Notes a CC 120 ended here (every source's on its MIDI channel, as a native instrument
+    /// does) whose own release may still come: another source's key-up (the sender's keys got
+    /// theirs from the stage before the controller).
     controller_ended: Sounding,
 }
 
@@ -542,14 +542,15 @@ impl Instrument {
                 let after_controller = self.controller_ended.remove(&key);
                 assert!(self.sounding.remove(&key) || after_panic || after_controller, "stray note-off {e:?} at {at}");
             }
-            EventKind::Control { cc: 120 | 123, .. } => {
-                let ended: Vec<(EventSource, u8, u32)> = self.sounding.iter().copied().filter(|(s, c, _)| *s == e.source && *c == e.channel).collect();
+            // All Notes Off stays in the stage, which sends its sender's releases on that MIDI
+            // channel instead: a hosted plugin would end every source's notes there (review
+            // 6355865288)
+            EventKind::Control { cc: 123, .. } => panic!("CC 123 reached the instrument at {at}: {e:?}"),
+            EventKind::Control { cc: 120, .. } => {
+                let ended: Vec<(EventSource, u8, u32)> = self.sounding.iter().copied().filter(|(_, c, _)| *c == e.channel).collect();
                 for k in ended {
                     self.sounding.remove(&k);
-                    // only a written note's release can come after the controller
-                    if k.2 & rawdawg_types::events::WRITTEN_NOTE_ID != 0 {
-                        self.controller_ended.insert(k);
-                    }
+                    self.controller_ended.insert(k);
                 }
             }
             EventKind::AllNotesOff { source: Some(src) } => {
@@ -841,6 +842,54 @@ fn all_notes_off_ends_a_direct_note_with_its_own_release_once() {
     let mut inst = Instrument::default();
     out.iter().for_each(|(t, e)| inst.apply(*t, e));
     assert!(inst.sounding.is_empty());
+}
+
+#[test]
+fn a_written_step_is_released_by_the_stage_at_a_panic_a_cancellation_or_its_senders_cc_123() {
+    // review 6355865288 (1): a written step is a key of the stage's (on or off): a panic of the
+    // channel alone, the transport's cancellation or the transport's CC 123 on its MIDI channel
+    // ends it with its own release there; the schedule's own note-off, at its end, reaches
+    // nothing. A CC 123 on another MIDI channel leaves it sounding
+    let written = rawdawg_types::events::WRITTEN_NOTE_ID | 3;
+    let t = EventSource::Transport;
+    for on in [false, true] {
+        for (what, end, ends) in [
+            ("panic", TimedEvent::new(0, KB, 0, EventKind::AllNotesOff { source: None }), true),
+            ("cancellation", TimedEvent::new(0, t, 0, EventKind::AllNotesOff { source: Some(t) }), true),
+            ("CC 123", TimedEvent::new(0, t, 1, EventKind::Control { cc: 123, value: 0.0 }), true),
+            ("another channel's CC 123", TimedEvent::new(0, t, 2, EventKind::Control { cc: 123, value: 0.0 }), false),
+        ] {
+            let input = vec![(100, TimedEvent::note_on(0, t, 1, written, 64, 0.8)), (2000, end), (40_000, TimedEvent::note_off(0, t, 1, written, 64))];
+            let mut a = arp_with(ArpSettings { on, ..ArpSettings::default() }, SR);
+            let out = render(&mut a, &bpm120(), playing(), &input, &[], 50_000, 512);
+            let offs: Vec<i64> = out.iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { note_id, .. } if note_id == written)).map(|(t, _)| *t).collect();
+            assert_eq!(offs, [if ends { 2000 } else { 40_000 }], "on {on}, {what}: one release");
+            assert!(out.iter().any(|(t, e)| *t == 100 && matches!(e.kind, EventKind::NoteOn { note_id, .. } if note_id == written)), "on {on}, {what}: the step played as it is");
+            assert_eq!(a.keys_held(), 0, "on {on}, {what}: nothing left in the ledger");
+        }
+    }
+}
+
+#[test]
+fn a_written_step_plays_through_a_switch_of_the_arpeggiator() {
+    // a written step sounding when the arpeggiator is switched on (or off) plays on to its own
+    // end: the arpeggiator takes no written step, so the switch gives it no release, and its
+    // pitch is no key of the arpeggio (a key played live there is stepped from the switch on)
+    let written = rawdawg_types::events::WRITTEN_NOTE_ID | 3;
+    let t = EventSource::Transport;
+    for on in [true, false] {
+        let switched = if on { "on" } else { "off" };
+        let input = vec![(100, TimedEvent::note_on(0, t, 0, written, 64, 0.8)), (40_000, TimedEvent::note_off(0, t, 0, written, 64))];
+        let mut a = arp_with(ArpSettings { on: !on, ..ArpSettings::default() }, SR);
+        let out = render(&mut a, &bpm120(), playing(), &input, &[param(2000, P_ON, if on { 1.0 } else { 0.0 })], 50_000, 512);
+        let offs: Vec<i64> = out.iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. })).map(|(t, _)| *t).collect();
+        assert_eq!(offs, [40_000], "switched {switched}: its one release, at its end");
+        assert_eq!(out.iter().filter(|(_, e)| e.kind.is_note_on()).count(), 1, "switched {switched}: no step of it");
+    }
+    let input = vec![key(100, KB, 64), key_up(40_000, KB, 64)];
+    let mut a = arp_with(ArpSettings::default(), SR);
+    let out = render(&mut a, &bpm120(), playing(), &input, &[param(2000, P_ON, 1.0)], 50_000, 512);
+    assert!(out.iter().filter(|(_, e)| e.kind.is_note_on()).count() > 2, "a live key is stepped");
 }
 
 #[test]
@@ -1187,7 +1236,7 @@ fn ledger_performance(seed: u64, total: i64, switch_gap: i64) -> (Vec<Abs>, Vec<
     let sources = [KB, DEV, EventSource::MidiDevice(2), EventSource::Transport, EventSource::Mouse];
     let mut held: BTreeMap<(EventSource, u8, u8), u32> = BTreeMap::new();
     // written notes sounding: MIDI channel, pitch, id, when the schedule releases them (at a panic
-    // or the transport's cancellation at the latest, as the engine does)
+    // of every channel or the transport's cancellation at the latest, as the engine does)
     let mut written: Vec<(u8, u8, u32, i64)> = Vec::new();
     let mut next_id = 1u32;
     let (mut input, mut params) = (Vec::new(), Vec::new());
@@ -1246,7 +1295,12 @@ fn ledger_performance(seed: u64, total: i64, switch_gap: i64) -> (Vec<Abs>, Vec<
             153 if f.below(4) == 0 => {
                 input.push(at(EventKind::AllNotesOff { source: None }));
                 held.clear();
-                written.iter_mut().for_each(|w| w.3 = w.3.min(t));
+                // a panic of every channel: the schedule releases its notes there too; a panic
+                // of this channel alone: the schedule's releases come at the notes' ends, and
+                // the stage must end the written notes itself (review 6355865288)
+                if f.below(2) == 0 {
+                    written.iter_mut().for_each(|w| w.3 = w.3.min(t));
+                }
             }
             // a note Arpeggiate wrote out: the schedule sends its release, also at a panic
             154..=159 => {

@@ -103,7 +103,10 @@ Stored state (`state_version` 1), with enums as stable strings (PROJECT_FORMAT.m
   them. Turning Latch off drops the keys nobody holds.
 - **Note ends from a sender:** CC 123 (All Notes Off) and CC 120 (All Sound Off) release the
   sender's presses on that MIDI channel, as note-offs do (the pedal and Latch still hold them),
-  and pass on, so the instrument ends the sender's sounding notes there at once.
+  and end the sender's sounding notes there with note-offs. CC 120 then passes on (it silences
+  the channel, every source's voices, in a native instrument as in a plugin); CC 123 does not:
+  those note-offs are all of it, and a hosted plugin would take the controller for every
+  source's notes on the channel (review 6355865288).
 - **Cancellation:** `AllNotesOff { source: Some(_) }` (a device ended, the transport's Stop)
   drops that source's presses and lifts the pedals it pressed. `AllNotesOff { source: None }`
   (the engine's panic of every source, Escape) and `Reset` drop every key, latched ones
@@ -179,7 +182,7 @@ pressed at frame 0 with the transport playing from tick 0. Note-ons C4 at 0, E4 
 |---|---|
 | Note-on, note-off | taken; the instrument gets the arpeggio's notes |
 | CC 64 | taken (the pedal rule above) |
-| CC 120, CC 123 | release the sender's keys on that MIDI channel, end the arpeggio's notes of that sender there with note-offs, then pass |
+| CC 120, CC 123 | release the sender's keys on that MIDI channel, end the arpeggio's notes of that sender there with note-offs; CC 120 then passes, CC 123 stays in the stage |
 | CC 121 | lifts the stage's pedal on that MIDI channel, and passes |
 | Pitch bend, other CCs, channel pressure | pass, in order |
 | Parameter and modulation events for the instrument | pass, in order |
@@ -316,8 +319,10 @@ state there is: no watching mode, no raw-input path, no table of forgotten or lo
 **Invariants** (they replace invariants 1, 2 and 9 below where they differ):
 
 - **N1, admission.** The stage sends an attack only if it owns its release: a key in the ledger
-  (forwarded), a pending note of its own, or a note Arpeggiate wrote out (the scheduler owns
-  its release). An attack it cannot own is refused and counted, never sent.
+  (forwarded) or a pending note of its own. A step Arpeggiate wrote out is a forwarded key like
+  any other, on or off, which the arpeggiator never steps, never gives up at a switch and never
+  counts among its keys (review 6355865288: outside the ledger, a panic of its channel alone
+  had no release to send for it). An attack it cannot own is refused and counted, never sent.
 - **N2, one release each.** Every forwarded attack gets exactly one release from the stage: at
   its key-up, or when the stage gives the key up (its sender's CC 120/123 on its MIDI channel,
   its source's cancellation, a panic, a switch to On). Every note of its own gets exactly one
@@ -330,8 +335,9 @@ state there is: no watching mode, no raw-input path, no table of forgotten or lo
   A key-up of a refused, taken or already ended key never reaches the instrument (in a plugin
   that addresses notes by key, it could end another).
 - **N4, no arpeggiator or off.** The instrument gets the channel's events as they come, except
-  that a key beyond the ledger is refused with its key-up, a key-up with no key is dropped, and
-  a key the stage gives up (CC 120/123, cancellation, panic) gets its own note-off there. Every
+  that a key beyond the ledger is refused with its key-up, a key-up with no key is dropped, a
+  key the stage gives up (CC 120/123, cancellation, panic) gets its own note-off there, and
+  CC 123 is not passed (its note-offs are what it does). Every
   existing project and fixture renders bit-identically (none overflows the ledger).
 - **N5, bounded and partition-free.** In one block the stage sends at most
   `Arp::delivery_bound` events (below). Within the supported envelope (the arpeggiator's timing,

@@ -62,8 +62,9 @@ Where the arpeggiator sits decides most of what it can do:
    calls, with no dynamic dispatch and no downcast on the audio thread.
 6. **Held keys are the stage's.** While on, the stage takes note-ons, note-offs and the
    sustain pedal (CC 64, one per MIDI channel, last presser decides, as in ADR 0012) of its
-   channel. All Notes Off (CC 123) and All Sound Off (CC 120) release the sender's keys there
-   and pass on. It sends the instrument notes of its own
+   channel. All Notes Off (CC 123) and All Sound Off (CC 120) release the sender's keys there;
+   All Sound Off passes on, All Notes Off is replaced by those releases (amendment, review
+   6355865288). It sends the instrument notes of its own
    (each with the source and MIDI channel of the key it plays, and an id from the stage's own
    counter). Everything else passes through unchanged and in order: pitch bend, other CCs,
    channel pressure, CC 121, parameter events, `Reset`, `AllNotesOff`. A cancellation or panic also
@@ -107,7 +108,10 @@ taken, lost and uncounted keys.
   owes it exactly one release; a taken key is the arpeggiator's. An attack whose release the
   stage cannot own is refused and counted, never sent; a key-up with no key is dropped; a key
   the stage gives up (CC 120/123 of its sender, its source's cancellation, a panic, a switch
-  to On) gets its own note-off there.
+  to On) gets its own note-off there. A step Arpeggiate wrote out is a forwarded key too, which
+  the arpeggiator never takes (review 6355865288: kept outside the ledger, a panic of its
+  channel alone left it sounding in a plugin), and CC 123 reaches the instrument only as those
+  note-offs (a plugin takes the controller for every source on the channel).
 - **Every channel has its stage**, prepared with the plan. Creating an arpeggiator changes the
   settings, removing it switches it off, and a plan swap carries the stage by channel id.
 - **A formal output budget.** `delivery_bound = 3I + K + P + 16 + 64·S + W·80` (input stage `I`,

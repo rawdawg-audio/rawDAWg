@@ -91,7 +91,10 @@ fn panic_scenario() -> (Timeline, Timeline) {
 /// Review 6316106932: a written-out C4 (Arpeggiate, index 1) starts while the arpeggio's own C4
 /// (the first note it generates, id 1) sounds and lasts past that note's gate; with `panic`, a
 /// panic in a later block, before the written note's end. A plugin must tell the two apart, and
-/// the written note's release at the panic (the schedule's, `Engine::cancel`) must reach it.
+/// the written note must end at the panic: the panic is the channel's alone (review
+/// 6355865288), so the schedule's own release comes at the note's end as without one, and the
+/// note stage, which keeps the written note's key, sends its release at the panic (the
+/// schedule's, later, reaches nothing).
 fn written_scenario(panic: bool) -> (Timeline, Timeline) {
     let written = rawdawg_types::events::WRITTEN_NOTE_ID | 1;
     let t = EventSource::Transport;
@@ -103,13 +106,9 @@ fn written_scenario(panic: bool) -> (Timeline, Timeline) {
         at(7, 208, EventKind::NoteOff { note_id: 7, pitch: 60 }),
     ];
     if panic {
-        // what the engine sends at a panic: the all-notes-off, and the release of every note the
-        // schedule has sounding (`Engine::cancel`), which a VST3 plugin needs
         input.push(at(40, 30, EventKind::AllNotesOff { source: None }));
-        input.push(at(40, 30, EventKind::NoteOff { note_id: written, pitch: 60 }));
-    } else {
-        input.push(at(46, 224, EventKind::NoteOff { note_id: written, pitch: 60 }));
     }
+    input.push(at(46, 224, EventKind::NoteOff { note_id: written, pitch: 60 }));
     (input, Vec::new())
 }
 
@@ -129,8 +128,9 @@ fn saturated_scenario(id: ParamId, value: f32) -> (Timeline, Timeline) {
 }
 
 /// Review 6318754212 (3): the arpeggiator off, a written note on MIDI channel 1 under that
-/// channel's sustain pedal, then a panic (on channel 0, as the engine's) with the note's own
-/// release (`Engine::cancel`). The release is held by the pedal: the panic must lift it.
+/// channel's sustain pedal, then a panic (on channel 0, as the engine's), the schedule's own
+/// release of the note only at its end, much later. The note stage's release at the panic is
+/// held by the pedal: the panic must lift it.
 fn pedal_panic_scenario() -> (Timeline, Timeline) {
     let written = rawdawg_types::events::WRITTEN_NOTE_ID | 5;
     let t = EventSource::Transport;
@@ -138,7 +138,22 @@ fn pedal_panic_scenario() -> (Timeline, Timeline) {
         (0, TimedEvent::new(0, t, 1, EventKind::Control { cc: 64, value: 1.0 })),
         (0, TimedEvent::new(10, t, 1, EventKind::NoteOn { note_id: written, pitch: 64, velocity: 0.8 })),
         (20, TimedEvent::new(0, t, 0, EventKind::AllNotesOff { source: None })),
-        (20, TimedEvent::new(0, t, 1, EventKind::NoteOff { note_id: written, pitch: 64 })),
+        (200, TimedEvent::new(0, t, 1, EventKind::NoteOff { note_id: written, pitch: 64 })),
+    ];
+    (input, Vec::new())
+}
+
+/// Review 6355865288 (2): the arpeggiator off, devices A and B hold C4 and E4 on MIDI channel 0;
+/// A sends CC 123 (All Notes Off), which is A's alone: C4 ends, and E4 plays on to B's key-up.
+fn device_all_notes_off_scenario() -> (Timeline, Timeline) {
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    let input = vec![
+        (0, TimedEvent::new(3, a, 0, EventKind::NoteOn { note_id: 1, pitch: 60, velocity: 0.8 })),
+        (0, TimedEvent::new(9, b, 0, EventKind::NoteOn { note_id: 1, pitch: 64, velocity: 0.8 })),
+        (10, TimedEvent::new(0, a, 0, EventKind::Control { cc: 123, value: 0.0 })),
+        (150, TimedEvent::new(0, b, 0, EventKind::NoteOff { note_id: 1, pitch: 64 })),
+        // A's key-up after its CC 123 finds no key: dropped
+        (160, TimedEvent::new(0, a, 0, EventKind::NoteOff { note_id: 1, pitch: 60 })),
     ];
     (input, Vec::new())
 }
@@ -396,6 +411,19 @@ fn check(format: &str, hosted: &mut dyn Processor) {
     let (got, _, _) = render_scenario(hosted, false, false, all_notes_off_scenario());
     assert!(got[2 * BLOCK..10 * BLOCK].iter().any(|s| s.abs() > 0.01), "{format}: C4 sounds");
     assert!(got[100 * BLOCK..150 * BLOCK].iter().all(|s| s.abs() < 1e-6), "{format}: C4 ended at the CC 123, before its key-up");
+    // one device's CC 123 ends its notes only, not another device's on the same MIDI channel
+    hosted.reset();
+    let (got, _, _) = render_scenario(hosted, false, false, device_all_notes_off_scenario());
+    let (reference, _, _) = render_scenario(native().as_mut(), false, false, device_all_notes_off_scenario());
+    let d = max_diff(&got, &reference);
+    assert!(d < 1e-5, "{format}: one device's CC 123 as in the native synth (max diff {d})");
+    assert!(got[100 * BLOCK..150 * BLOCK].iter().any(|s| s.abs() > 0.01), "{format}: device B's E4 sounds on after A's CC 123, to its own key-up");
+    let n = got.len() / 2;
+    assert!(got[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "{format}: E4 ended at B's key-up");
+    let only_b: Timeline = device_all_notes_off_scenario().0.into_iter().filter(|(_, e)| e.source != EventSource::MidiDevice(0)).collect();
+    let (only_b, _, _) = render_scenario(native().as_mut(), false, false, (only_b, Vec::new()));
+    let d = max_diff(&got[100 * BLOCK..150 * BLOCK], &only_b[100 * BLOCK..150 * BLOCK]);
+    assert!(d < 1e-5, "{format}: after C4's release, E4 alone, as if A had not played (max diff {d})");
     // a key refused while the presses were full, played again and switched over: the arpeggio's
     // note of that key plays through its gate as in the native synth, and nothing hangs
     hosted.reset();

@@ -835,25 +835,100 @@ fn a_panic_releases_every_written_note_on_its_own_with_or_without_an_arpeggiator
 
 #[test]
 fn the_scheduler_attacks_a_note_only_with_its_release_owned() {
-    // (1) 2049 written notes start in one block and end in a later one: the scheduler keeps 2048
-    // releases for later, so the 2049th attack is refused (counted), and a panic releases every
-    // note it did attack (a VST3 plugin takes no all-notes-off)
+    // (1) 2049 written notes start in one block and end in a later one, on five racks (each
+    // rack's note stage keeps 512 keys): the scheduler keeps 2048 releases for later, so the
+    // 2049th attack is refused (counted), and a panic releases every note it did attack (a VST3
+    // plugin takes no all-notes-off)
     let mut p = project(None, &[]);
-    p.patterns[0].lanes[0].notes = (0..2049usize)
-        .map(|k| Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(3000), pitch: (k % 128) as u8, velocity: 0.8, channel: ((k / 128) % 16) as u8, arpeggiated: true })
-        .collect();
+    for _ in 0..4 {
+        let c = rawdawg_project::Channel {
+            id: rawdawg_types::ChannelId::new(),
+            name: "more".into(),
+            instrument: Instance::native(rawdawg_types::ids::native_types::SYNTH, serde_json::json!({})),
+            ..p.channels[0].clone()
+        };
+        p.patterns[0].lanes.push(rawdawg_project::Lane { channel_id: c.id, notes: vec![], controllers: vec![] });
+        p.channels.push(c);
+    }
+    for k in 0..2049usize {
+        let note = Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(3000), pitch: (k % 128) as u8, velocity: 0.8, channel: ((k / 128) % 16) as u8, arpeggiated: true };
+        p.patterns[0].lanes[k % 5].notes.push(note);
+    }
     rawdawg_project::validate(&p).unwrap();
     let mut rig = Rig::new(&p, 256);
     rig.send(EngineCommand::Play);
     rig.run_to(10_000, &mut || 256);
-    let attacked = rig.ons(0).len();
+    let attacked: usize = (0..5).map(|c| rig.ons(c).len()).sum();
     assert_eq!(attacked, 2048, "an attack with no release owned is refused");
     assert!(rig.engine.status().dropped_events.get() >= 1, "and counted");
     let panic = rig.left.len() as u64;
     rig.send(EngineCommand::Panic { source: None });
     rig.run_to(panic + 4096, &mut || 256);
-    let released = rig.events(0).iter().filter(|(t, e)| *t >= panic && matches!(e.kind, EventKind::NoteOff { .. })).count();
+    let released: usize = (0..5).map(|c| rig.events(c).iter().filter(|(t, e)| *t >= panic && matches!(e.kind, EventKind::NoteOff { .. })).count()).sum();
     assert_eq!(released, attacked, "every attack gets its own release at the panic");
+    for c in 0..5 {
+        as_vst3(&rig, c).assert_clean(&format!("rack {c}"));
+    }
+}
+
+#[test]
+fn written_steps_take_keys_in_the_channels_note_stage() {
+    // review 6355865288: a written step is a key of its channel's note stage like any other: 513
+    // sounding at once on one rack, the 513th is refused (counted), never sent; a panic gives
+    // each of the 512 its own release, and the schedule's own note-offs, later, reach nothing
+    let mut p = project(None, &[]);
+    p.patterns[0].lanes[0].notes = (0..513usize)
+        .map(|k| Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(3000), pitch: (k % 128) as u8, velocity: 0.8, channel: (k / 128) as u8, arpeggiated: true })
+        .collect();
+    rawdawg_project::validate(&p).unwrap();
+    let mut rig = Rig::new(&p, 256);
+    rig.send(EngineCommand::Play);
+    rig.run_to(10_000, &mut || 256);
+    assert_eq!(rig.ons(0).len(), 512, "the ledger's 512 keys");
+    assert!(rig.engine.status().dropped_events.get() >= 1, "the refused one counted");
+    let panic = rig.left.len() as u64;
+    rig.send(EngineCommand::Panic { source: None });
+    rig.run_to(panic + 96_000, &mut || 256);
+    let offs: Vec<u64> = rig.events(0).iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. })).map(|(t, _)| *t).collect();
+    assert_eq!(offs.len(), 512, "one release each, none for the refused attack");
+    assert!(offs.iter().all(|t| (panic..panic + 256).contains(t)), "all at the panic");
+    as_vst3(&rig, 0).assert_clean("written steps");
+}
+
+#[test]
+fn a_channel_panic_releases_its_written_steps_once_and_leaves_other_racks_playing() {
+    // review 6355865288 (1): rack A plays a written step (and two pattern notes), rack B a long
+    // note; a panic of rack A alone (an all-notes-off sent to it live) gives each of A's notes
+    // its own release there, the written step included (a hosted plugin acts on that one), and
+    // none again at its scheduled end; B's note plays to its own end
+    for arp in [None, Some(on_with(Mode::Up))] {
+        let what = format!("arpeggiator {}", arp.is_some());
+        let p = two_racks(arp);
+        let a = p.channels[0].id;
+        let mut rig = Rig::new(&p, 256);
+        rig.send(EngineCommand::Play);
+        rig.run_to(20_000, &mut || 256);
+        let panic = rig.left.len() as u64;
+        rig.send(EngineCommand::Live { channel: a, event: TimedEvent::new(0, EventSource::Mouse, 0, EventKind::AllNotesOff { source: None }) });
+        // (past every scheduled end, tick 3000, before the pattern's next pass at tick 3840)
+        rig.run_to(90_000, &mut || 256);
+        let written_offs: Vec<u64> = rig
+            .events(0)
+            .iter()
+            .filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { note_id, .. } if note_id & rawdawg_types::events::WRITTEN_NOTE_ID != 0))
+            .map(|(t, _)| *t)
+            .collect();
+        assert_eq!(written_offs.len(), 1, "{what}: the written step released once: {written_offs:?}");
+        assert!((panic..panic + 256).contains(&written_offs[0]), "{what}: at the panic ({panic}): {written_offs:?}");
+        let vst3 = as_vst3(&rig, 0);
+        vst3.assert_clean(&format!("{what}, rack A"));
+        assert!(vst3.sounding.is_empty(), "{what}: nothing of rack A sounds on in a plugin that takes no all-notes-off: {:?}", vst3.sounding);
+        assert!(rig.events(0).iter().all(|(t, e)| *t < panic + 256 || !matches!(e.kind, EventKind::NoteOff { .. })), "{what}: no release of rack A after the panic's block");
+        let b_offs: Vec<u64> = rig.events(1).iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. })).map(|(t, _)| *t).collect();
+        assert_eq!(b_offs.len(), 1, "{what}: rack B's note released once");
+        assert!(b_offs[0] > panic + 40_000, "{what}: at its own end ({}), not at rack A's panic ({panic})", b_offs[0]);
+        as_vst3(&rig, 1).assert_clean(&format!("{what}, rack B"));
+    }
 }
 
 /// A key at tick 12 (Up, sixteenths), and `points` step points of automation at tick 12 on the
