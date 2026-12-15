@@ -97,7 +97,7 @@ impl ParamPort for ClapPort {
     fn edit(&self, id: ParamId, normalized: f32) {
         let n = normalized.clamp(0.0, 1.0);
         if !self.core.set_wrapper_param(id.0, n)
-            && let Ok(mut main) = self.core.main.lock()
+            && let Some(mut main) = self.core.main()
         {
             main.set_param(id, n);
         }
@@ -247,7 +247,7 @@ impl PluginGuiImpl for MainThread<'_> {
         };
         let wrapper = rawdawg_plugin_api::wrap::wrapper_descriptors(self.shared.is_synth, self.shared.has_mix);
         let descriptors: Vec<ParamDescriptor> = {
-            let main = self.shared.main.lock().map_err(|_| PluginError::Message("state lock poisoned"))?;
+            let main = self.shared.main().ok_or(PluginError::Message("state lock poisoned"))?;
             main.descriptors().iter().filter(|d| !d.flags.hidden).chain(wrapper.iter()).copied().collect()
         };
         let port = ClapPort { core: self.shared.core.clone(), descriptors };

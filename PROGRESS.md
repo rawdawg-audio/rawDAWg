@@ -8,6 +8,13 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - **Environment used:** Ubuntu 22.04 (WSL2, WSLg), Rust 1.99.0, 16 cores. Audio output available through WSLg's PulseAudio bridge via ALSA (`Default Audio Device`), which is *not* a real Ubuntu desktop/hardware device. No Windows machine, no display screenshots captured, no MIDI hardware, no independent plugin hosts or validators installed.
 - **Build label:** pre-release (version 0.1.0 in `Cargo.toml`; releases are versioned by tag through `.github/workflows/release.yml`).
 
+### Exported CLAP state while active (2026-12-15, issue #84, PLUG-01, branch `fix/clap-state-sync` from `main` at `eb4f6d1`)
+
+- Two defects, both reproduced by `crates/plugin-clap/tests/state_while_active.rs` before the fix: a parameter the host moved while the plugin was active was missing from the saved state and from `get_value`; a state loaded while active was not heard until the host reactivated the plugin.
+- Fix: the audio thread notes the host's changes lock-free and the main-thread copy takes them on before it is read; a loaded state goes to the audio thread as a prepared processor through `rawdawg_rt::handoff`. The owner wants it fixed before PR #81 merges.
+- Commands, all exit 0: `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`, also for the Windows target; `cargo test --workspace --locked`; `cargo xtask verify --suite headless` and `--suite plugins` (PL-03, PL-04, PL-05 BLOCKED as before).
+- Next action: the owner's review.
+
 ### Repository transferred to `rawdawg-audio` (2026-12-11, on `main` at `ca709fd`)
 
 - The owner transferred the repository from the personal account `leo-aa88` to the organization `rawdawg-audio`: `gh repo view` reports `rawdawg-audio/rawDAWg`. GitHub redirects the old URLs.
