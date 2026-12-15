@@ -603,15 +603,17 @@ impl Arp {
                 self.lift_pedal(ch);
                 out(f, Out::Pass(ev));
             }
-            EventKind::Control { cc: 120 | 123, .. } => {
-                // the sender's keys on that MIDI channel come up, and the notes of them end
+            EventKind::Control { cc: cc @ (120 | 123), .. } => {
+                // the sender's keys on that MIDI channel go and the notes of them end, latched
+                // ones too (it is what many hosts send at a panic). The pedal keeps them through
+                // an All Notes Off, as it keeps a note played directly, not an All Sound Off
                 self.end_notes(f, |p| p.source == ev.source && usize::from(p.channel) == ch, out);
-                for i in (0..self.keys.len()).rev() {
-                    let k = self.keys[i];
-                    if k.held && k.source == ev.source && usize::from(k.channel) == ch {
-                        self.key_up(i);
-                    }
-                }
+                let pedal = cc == 123 && self.pedal[ch].is_some();
+                self.keys.retain_mut(|k| {
+                    let addressed = k.source == ev.source && usize::from(k.channel) == ch;
+                    k.held &= !addressed;
+                    !addressed || pedal
+                });
                 out(f, Out::Pass(ev));
             }
             EventKind::AllNotesOff { source: Some(s) } => {

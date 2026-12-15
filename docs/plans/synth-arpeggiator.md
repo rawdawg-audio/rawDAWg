@@ -1,6 +1,6 @@
 # Migration plan — the arpeggiator moves into the native synthesizer (PR #81)
 
-Status: **approved by the owner on 2026-12-15, with the decisions and requirements below** ·
+Status: **approved by the owner on 2026-12-15, with the decisions and requirements below**; implemented the same day (ADR 0019 in PR #85, issue #84 in PR #86, ADR 0020 in PR #81) ·
 Audited at: `57fc3f9` plus the uncommitted fix for review 6360404367 ·
 Supersedes ADR 0018 and `docs/plans/arpeggiator.md`
 
@@ -91,10 +91,11 @@ project notes, live input
 - Switching On releases the directly played notes in the synth itself, which knows its voices.
   The arpeggiator therefore needs no ledger of forwarded notes.
 - Its notes use a reserved `NoteKey` source, so they never match a host's or a device's note id.
-- Bounds kept: 128 presses, 32 pitches, 128 own notes, 16 timing changes a block. Refused presses
-  are counted in `SynthStats`. The step bound uses 999 BPM, the fastest tempo the adapters
-  accept (today 400 BPM, the project's limit).
-- `Synth::migrate_from` carries keys, latch, position and pending notes, also when the voice
+- Bounds: 128 presses, 32 pitches, 128 own notes, and one step a frame. With no output buffer to
+  fill, the caps on steps and on timing changes a block are gone. Refused presses are counted in
+  `SynthStats`.
+- *(As built: the engine rebuilds a synth whose patch changed from silence, so this is
+  `Processor::keep_playing_from`.)* `Synth::migrate_from` carries keys, latch, position and pending notes, also when the voice
   count changes. The new patch's settings apply at the next block, as a parameter change does.
 - `Synth::tail` is `Infinite` while the arpeggiator holds keys. The CLAP status, the VST3 tail and
   the morph rack's skip test use it (findings 3 and 4).

@@ -1,6 +1,7 @@
 # ADR 0018 — An arpeggiator for each rack channel, between the event stage and the instrument
 
-Status: accepted · Date: 2026-12-12 · The owner accepted the plan's seven default decisions
+Status: **superseded by ADR 0020 on 2026-12-15** (the arpeggiator is part of the native synth; the
+channel note stage of its amendment became ADR 0019). Never released · Date: 2026-12-12 · The owner accepted the plan's seven default decisions
 and the CORE-09 / T-ARP amendments on 2026-12-12 (`docs/plans/arpeggiator.md`) ·
 Requirements: **CORE-09** (new); touches
 CORE-02, CORE-07, CORE-08, IO-01, IO-03, IO-06, SYN-10, DATA-01, QUAL-01 · Amends

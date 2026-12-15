@@ -1,5 +1,10 @@
 # Implementation plan — Channel arpeggiator
 
+> Superseded on 2026-12-15 by `docs/plans/synth-arpeggiator.md` (ADR 0020). Its "Behaviour" section
+> stays the reference for the modes, timing, pedal and latch of the synth's arpeggiator, with four
+> changes: CC 120 and 123 drop their sender's latched keys too, the parameters are the synth's (60 to 65), a gate is measured at the tempo where its step
+> starts, and On ends the directly played notes in the synth itself. The rest is history.
+
 Status: accepted 2026-12-12 with the seven defaults and the amendments below (applied to
 SPECIFICATION.md and TESTING.md); slices 1–5 implemented on branch `feat/arpeggiator` (manual
 gates open, see "Not provable here") · Date:

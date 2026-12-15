@@ -287,6 +287,8 @@ fn a_panic_stops_every_corners_latched_arpeggio_and_different_arpeggiators_are_n
     let arp = |on: bool| Patch { arp: ArpSettings { on, latch: true, ..ArpSettings::default() }, ..sine() };
     assert!(compatible(&[&arp(true), &arp(true), &arp(true), &arp(true)]));
     assert!(!compatible(&[&arp(true), &arp(false), &arp(true), &arp(true)]), "they keep their own in a rack");
+    let gate = Patch { arp: ArpSettings { gate: 0.9, ..ArpSettings::default() }, ..sine() };
+    assert!(compatible(&[&arp(false), &gate, &arp(false), &gate]), "off, their settings do not matter");
     let mut r = rack([arp(true), arp(false), arp(true), arp(true)], 0.5, 0.5);
     let (out, _) = render(r.as_mut(), 400, |b| match b {
         0 => vec![note_on(60)],

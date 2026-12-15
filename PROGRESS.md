@@ -8,6 +8,15 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - **Environment used:** Ubuntu 22.04 (WSL2, WSLg), Rust 1.99.0, 16 cores. Audio output available through WSLg's PulseAudio bridge via ALSA (`Default Audio Device`), which is *not* a real Ubuntu desktop/hardware device. No Windows machine, no display screenshots captured, no MIDI hardware, no independent plugin hosts or validators installed.
 - **Build label:** pre-release (version 0.1.0 in `Cargo.toml`; releases are versioned by tag through `.github/workflows/release.yml`).
 
+### Arpeggiator in the native synth (2026-12-15, SYN-11, PR #81, branch `feat/arpeggiator`, ADR 0020, plan `docs/plans/synth-arpeggiator.md`)
+
+- Owner decision (2026-12-15): the arpeggiator is a feature of the native synth, not of every channel. Supersedes ADR 0018. The piano roll's Arpeggiate is gone (issue #83 for offline note transformations). Two prerequisites have PRs of their own and are merged into this branch: #85 (note release ownership, Panic resets hosted plugins) and #86 (exported CLAP state, issue #84). Merge them first.
+- Done: settings in the patch, parameters 60 to 65, runtime between the synth's events and voices, transport segments shared by the engine and both plugin formats, keys kept when a preset is loaded, the morph rack's corners in time at any weight, Randomize/Evolve/Breed leave it alone, the Arp row and the rack's ARP badge, the fixture `demo-arp` and HL-ARP.
+- Evidence: `docs/verification/requirements.md` SYN-11. The fixtures demo, demo-graph, demo-song and demo-sampler render byte for byte as on `main`. Nineteen mutations of the new code, each caught. Soak, 10 minutes, with random parameter changes that include the arpeggiator's: 10 of 10 stuck-note checks clean, 0 non-finite blocks, no memory growth (342 late blocks while the machine was also compiling). Benchmarks in `docs/verification/benchmarks.md`. The row was looked at in the app under WSLg (not GUI-01 evidence).
+- Commands, all exit 0: `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`, also with `DOCS_RS=1 … --target x86_64-pc-windows-msvc`; `cargo test --workspace --locked`; `cargo xtask verify --suite headless`; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` (PL-03, PL-04, PL-05 BLOCKED as before).
+- Open: a MIDI keyboard with a pedal (MIDI-01, HW-02), real desktops (GUI-01), third-party hosts (PL-03, PL-04, PL-05).
+- Next action: the owner's review of #85, #86 and then #81.
+
 ### Exported CLAP state while active (2026-12-15, issue #84, PLUG-01, branch `fix/clap-state-sync` from `main` at `eb4f6d1`)
 
 - Two defects, both reproduced by `crates/plugin-clap/tests/state_while_active.rs` before the fix: a parameter the host moved while the plugin was active was missing from the saved state and from `get_value`; a state loaded while active was not heard until the host reactivated the plugin.

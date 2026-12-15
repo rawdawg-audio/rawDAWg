@@ -158,6 +158,14 @@ Memory: 20 616 B a channel, and one pair of output and sort buffers an engine (4
 shared event capacity `MAX_BLOCK_EVENTS` grew from 4096 to 8720 events, and the hosting adapters'
 and exported plugins' event lists with it.
 
+## The synth's arpeggiator (SYN-11, ADR 0020, 2026-12-15)
+
+Same machine and command. Worst case: 32 keys in Chord mode, every one restarted at each 1/32T of
+400 BPM, through a synth of one voice (the voices' own cost is above): mean 16.9 µs a 256-frame
+block, p99 27.8 µs (0.5% of the deadline), against 12.2 µs and 19.8 µs for one held voice. The
+reference workload, whose synths have it off: 256 frames p50 0.723 ms, p99 1.248 ms; 128 frames p50
+0.363 ms, p99 0.664 ms; no block over its deadline.
+
 ## Not measured yet
 
 - UI frame times, dense-playlist frame rate, waveform mouse-to-audible latency (need a display

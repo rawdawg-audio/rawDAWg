@@ -496,9 +496,16 @@ fn latch_keeps_the_chord_until_a_new_one_and_panic_clears_it() {
     let input: Vec<Abs> = chord.iter().copied().chain([key(13_000, KB, 67), key(15_000, KB, 72)]).collect();
     let out = render(&mut arp_with(latch, SR), &bpm120(), playing(), &input, 5 * STEP, 512);
     assert_eq!(ons(&out), [(0, 60), (6000, 64), (12_000, 60), (13_000, 67), (18_000, 72), (24_000, 67)]);
-    // Latch off drops the keys nobody holds; a panic, a reset and the source's cancellation drop
-    // latched keys
-    let stops = [param(8000, P_LATCH, 0.0), panic_at(8000), ev(8000, KB, EventKind::Reset), ev(8000, KB, EventKind::AllNotesOff { source: Some(KB) })];
+    // Latch off drops the keys nobody holds; a panic, a reset, the source's cancellation and its
+    // All Notes Off and All Sound Off (a host's panic) drop latched keys
+    let stops = [
+        param(8000, P_LATCH, 0.0),
+        panic_at(8000),
+        ev(8000, KB, EventKind::Reset),
+        ev(8000, KB, EventKind::AllNotesOff { source: Some(KB) }),
+        cc(8000, KB, 123, 0.0),
+        cc(8000, KB, 120, 0.0),
+    ];
     for stop in stops {
         let input: Vec<Abs> = chord.iter().copied().chain([stop]).collect();
         let out = render(&mut arp_with(latch, SR), &bpm120(), playing(), &input, 6 * STEP, 512);
@@ -525,6 +532,11 @@ fn the_pedal_holds_keys_in_the_arpeggiator_one_per_midi_channel() {
     // a device cancelled with its pedal down lets go of what the pedal held
     let cancel = ev(7000, DEV, EventKind::AllNotesOff { source: Some(DEV) });
     assert_eq!(ons(&run(&[cc(0, DEV, 64, 1.0), key(0, KB, 60), key_up(1000, KB, 60), cancel], up)), [(0, 60), (6000, 60)]);
+    // the pedal keeps keys through their sender's All Notes Off, not through All Sound Off
+    for (number, steps) in [(123, 4), (120, 2)] {
+        let out = run(&[cc(0, KB, 64, 1.0), key(0, KB, 60), cc(7000, KB, number, 0.0)], up);
+        assert_eq!(ons(&out).len(), steps, "CC {number}");
+    }
     // a pedal on another MIDI channel holds nothing here
     let mut other = cc(0, KB, 64, 1.0);
     other.1.channel = 1;

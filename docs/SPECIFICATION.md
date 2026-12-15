@@ -64,6 +64,7 @@ Out of v1: web/mobile/macOS, multiplayer, cloud sync, video timeline, notation e
 | SYN-08 | Preset browser: original presets by character (bass, pad, lead, keys, percussive, texture, noise, experimental), audition, save/favorite/rename; import/export self-contained user preset including assets. |
 | SYN-09 | Native sample instrument (one-shot/loop, pitch, start/end, gain/envelope) and SF2 player (bank/preset, key/velocity zones, loop, envelopes, supported generators/modulators, percussion bank). Clear unsupported SF2 feature notice instead of silent approximation. |
 | SYN-10 | Safe voice allocation/stealing, mono/legato/poly modes, tuning, pitch bend, sustain, per-note expression where available; bounded CPU and no hanging notes. |
+| SYN-11 | Arpeggiator of the native synth (amendment, ADR 0020): part of the patch and its presets, off by default, the same in the app, in export and in the exported CLAP/VST3 synth. Modes up, down, up-down, down-up, as played, random and chord; tempo-synced rates with dotted and triplet values; 1–4 octaves; gate; latch. Sample-accurate against the tempo and position of the app or host; held keys follow the sustain pedal; recording keeps the notes played; automatable and MIDI-learnable; Panic ends it, also in a hosted plugin; no stuck notes. |
 
 ## 6. Native effects
 
