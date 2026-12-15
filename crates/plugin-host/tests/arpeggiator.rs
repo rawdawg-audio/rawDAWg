@@ -224,6 +224,23 @@ fn sustained_cancel_scenario() -> (Timeline, Timeline) {
     (input, Vec::new())
 }
 
+/// Review 6346498604 (1): the arpeggiator off, device 2 holds the sustain pedal on MIDI channel 1;
+/// at one frame device 2 is cancelled and device 1 (a lower source) presses the pedal. The
+/// cancellation's lift must reach the instrument before device 1's press, so a C4 device 1
+/// plays and releases after sustains until device 1 lifts the pedal.
+fn pedal_handover_scenario() -> (Timeline, Timeline) {
+    let (d1, d2) = (EventSource::MidiDevice(1), EventSource::MidiDevice(2));
+    let input = vec![
+        (0, TimedEvent::new(0, d2, 1, EventKind::Control { cc: 64, value: 1.0 })),
+        (5, TimedEvent::new(0, d2, 0, EventKind::AllNotesOff { source: Some(d2) })),
+        (5, TimedEvent::new(0, d1, 1, EventKind::Control { cc: 64, value: 1.0 })),
+        (6, TimedEvent::new(0, d1, 1, EventKind::NoteOn { note_id: 1, pitch: 60, velocity: 0.8 })),
+        (8, TimedEvent::new(0, d1, 1, EventKind::NoteOff { note_id: 1, pitch: 60 })),
+        (60, TimedEvent::new(0, d1, 1, EventKind::Control { cc: 64, value: 0.0 })),
+    ];
+    (input, Vec::new())
+}
+
 fn scenario() -> (Timeline, Timeline) {
     let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
     let at = |block: usize, frame: u32, source: EventSource, channel: u8, kind: EventKind| (block, TimedEvent::new(frame, source, channel, kind));
@@ -342,6 +359,17 @@ fn check(format: &str, hosted: &mut dyn Processor) {
     let n = got.len() / 2;
     assert!(got[10 * BLOCK..20 * BLOCK].iter().any(|s| s.abs() > 0.01), "{format}: the live key sounds");
     assert!(got[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "{format}: the panic ended the live key on channel 1");
+    // a device cancelled at the frame another presses the pedal: the press holds the next note
+    // (a VST3 plugin gets no pedal: there the note ends at its key-up)
+    hosted.reset();
+    let (got, _, _) = render_scenario(hosted, false, false, pedal_handover_scenario());
+    let n = got.len() / 2;
+    if format != "VST3" {
+        assert!(got[30 * BLOCK..50 * BLOCK].iter().any(|s| s.abs() > 0.01), "{format}: device 1's pedal holds C4 after its key-up");
+    }
+    assert!(got[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "{format}: C4 ends when device 1 lifts");
+    let (reference, _, _) = render_scenario(native().as_mut(), false, false, pedal_handover_scenario());
+    assert!(reference[30 * BLOCK..50 * BLOCK].iter().any(|s| s.abs() > 0.01), "the native synth holds it too");
     // a device cancelled with its pedal down over a released note: the pedal lifts, the note ends
     hosted.reset();
     let (got, _, _) = render_scenario(hosted, false, false, sustained_cancel_scenario());
@@ -409,10 +437,11 @@ fn vst3_a_hosted_instrument_plays_the_arpeggio_as_the_native_one() {
 }
 
 #[test]
-fn clap_a_panic_in_a_full_block_expands_whole_and_allocates_nothing() {
-    // review 6322210675 (2): a pedal down on MIDI channel 1 with a key under it, then a block of
-    // 4607 parameter writes and a panic: the panic's lift and all-notes-offs go on in full, and
-    // the adapter's event list never grows on the audio thread
+fn clap_a_panic_in_a_full_block_ends_every_note_and_allocates_nothing() {
+    // reviews 6322210675 (2), 6346498604 (2): through the channel's note stage, a pedal down on
+    // MIDI channel 1 with a key released under it, then a full block of parameter writes and a
+    // panic: the stage's own release and pedal lift end the note (the adapter adds nothing for
+    // the panic), and neither the stage nor the adapter allocates on the audio thread
     let module = built_module("rawdawg-plugin-clap", "rawdawg_clap");
     // SAFETY: our own freshly built module.
     let library = unsafe { rawdawg_plugin_host::describe::describe_clap_library(&module) }.expect("describe");
@@ -427,12 +456,19 @@ fn clap_a_panic_in_a_full_block_expands_whole_and_allocates_nothing() {
     let a = EventSource::MidiDevice(0);
     let transport = TransportView::stopped(SR);
     let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
-    let mut run = |rt: &mut dyn Processor, events: &[TimedEvent]| {
+    let mut stage = Arp::new(ArpSettings::default());
+    stage.prepare_for(4096, BLOCK, SR);
+    let tempo = TempoMap::constant(UsPerQuarter(500_000));
+    let mut run = |rt: &mut dyn Processor, input: &[TimedEvent]| {
         l.fill(0.0);
         r.fill(0.0);
-        let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
-        let mut ctx = ProcessContext { audio: AudioBlock::output_only(BLOCK, &mut outs), events, transport: &transport };
-        let ((), allocs) = rawdawg_rt::alloc_guard::measure_rt(|| rt.process(&mut ctx));
+        let clock = StepClock::stopped(BLOCK as u32, 0, &tempo, SampleRate(48_000));
+        let ((), allocs) = rawdawg_rt::alloc_guard::measure_rt(|| {
+            let events = stage.run(input, &[], &clock);
+            let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+            let mut ctx = ProcessContext { audio: AudioBlock::output_only(BLOCK, &mut outs), events, transport: &transport };
+            rt.process(&mut ctx);
+        });
         (allocs, l.iter().fold(0.0f32, |m, s| m.max(s.abs())))
     };
     let held = [
@@ -444,28 +480,28 @@ fn clap_a_panic_in_a_full_block_expands_whole_and_allocates_nothing() {
     for _ in 0..10 {
         run(&mut rt, &[]);
     }
-    let mut full: Vec<TimedEvent> = (0..rawdawg_plugin_host::clap::MAX_EVENTS - 1).map(|_| TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id, value })).collect();
+    // a channel's event stage takes 4096 events a block
+    let mut full: Vec<TimedEvent> = (0..4095).map(|_| TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id, value })).collect();
     full.push(TimedEvent::new(1, EventSource::Transport, 0, EventKind::AllNotesOff { source: None }));
     let (allocs, before) = run(&mut rt, &full);
     assert!(before > 0.01, "the pedal held the note until the panic");
-    assert_eq!(allocs, 0, "the panic's expansion fits the event list it was given");
+    assert_eq!(allocs, 0, "nothing allocated on the audio thread");
     let mut tail = 0.0f32;
     for _ in 0..60 {
         tail = run(&mut rt, &[]).1;
     }
     assert!(tail < 1e-6, "the panic lifted the pedal and ended the note");
     // reviews 6323958831 (1), 6324340546 (1): pedals down and notes on all 16 channels, then a
-    // panic at the start of a block (its 32 lifts and all-notes-offs), 4607 writes and a new key:
-    // the panic's events take none of the room of the key after them, in the adapter or in the
-    // plugin, and the key sounds; its release in a later block ends it
+    // panic at the start of a block (the stage's 16 releases and 16 lifts), a full block of
+    // writes and a new key: the key reaches the plugin and sounds; its release ends it
     let mut setup: Vec<TimedEvent> = (0..16u8).map(|ch| TimedEvent::new(0, a, ch, EventKind::Control { cc: 64, value: 1.0 })).collect();
     setup.extend((0..16u8).map(|ch| TimedEvent::new(1, a, ch, EventKind::NoteOn { note_id: 10 + u32::from(ch), pitch: 48 + ch, velocity: 0.5 })));
     run(&mut rt, &setup);
     let mut after: Vec<TimedEvent> = vec![TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None })];
-    after.extend((0..rawdawg_plugin_host::clap::MAX_EVENTS - 1).map(|_| TimedEvent::new(1, EventSource::Transport, 0, EventKind::Param { id, value })));
+    after.extend((0..4094).map(|_| TimedEvent::new(1, EventSource::Transport, 0, EventKind::Param { id, value })));
     after.push(TimedEvent::new(2, a, 0, EventKind::NoteOn { note_id: 99, pitch: 72, velocity: 0.8 }));
     let (allocs, _) = run(&mut rt, &after);
-    assert_eq!(allocs, 0, "the panic's events and the full allowance fit the event list");
+    assert_eq!(allocs, 0, "nothing allocated on the audio thread");
     // (past the release of the notes the panic ended)
     for _ in 0..60 {
         run(&mut rt, &[]);
@@ -597,6 +633,62 @@ fn vst3_an_attack_beyond_what_a_panic_can_end_is_refused() {
     }
     assert!(tail < 1e-6, "nothing sounds after the panic: the 513th key was never sent");
     assert!(synth.problem_count() >= 1, "the refused attack is counted");
+}
+
+#[test]
+fn clap_a_panic_gives_each_attack_one_release_and_later_notes_play() {
+    // review 6346498604 (2): a plugin taking CLAP notes only, a direct C4 held, then a panic in a
+    // later block: the note stage sends C4's own note-off and the panic, and the adapter adds
+    // nothing for the panic, so the plugin gets one release for C4; a D4 played after the panic
+    // reaches it and sounds
+    let module = built_module("rawdawg-plugin-clap", "rawdawg_clap");
+    // SAFETY: our own freshly built module.
+    let library = unsafe { rawdawg_plugin_host::describe::describe_clap_library(&module) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.plugin_id == "rawdawg.synth").expect("synth").clone();
+    let mut cache = ModuleCache::default();
+    for clap_only in [true, false] {
+        // SAFETY: the module passed the description above.
+        let loaded = unsafe { cache.load(&library.path) }.expect("load");
+        let mut synth = ClapInstance::new(loaded, &desc).expect("instantiate");
+        if clap_only {
+            assert!(synth.use_clap_dialect_only());
+        } else {
+            assert!(synth.use_midi_dialect());
+        }
+        let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+        let mut arp = Arp::new(ArpSettings::default());
+        arp.prepare_for(4096, BLOCK, SR);
+        let tempo = TempoMap::constant(UsPerQuarter(500_000));
+        let transport = TransportView::stopped(SR);
+        let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+        let a = EventSource::MidiDevice(0);
+        let mut run = |rt: &mut rawdawg_plugin_host::clap::ClapProcessor, arp: &mut Arp, input: &[TimedEvent]| {
+            let clock = StepClock::stopped(BLOCK as u32, 0, &tempo, SampleRate(48_000));
+            let events = arp.run(input, &[], &clock).to_vec();
+            let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+            let mut ctx = ProcessContext { audio: AudioBlock::output_only(BLOCK, &mut outs), events: &events, transport: &transport };
+            rt.process(&mut ctx);
+            (rt.delivered_notes(), l.iter().fold(0.0f32, |m, s| m.max(s.abs())))
+        };
+        run(&mut rt, &mut arp, &[TimedEvent::new(5, a, 0, EventKind::NoteOn { note_id: 1, pitch: 60, velocity: 0.8 })]);
+        for _ in 0..4 {
+            run(&mut rt, &mut arp, &[]);
+        }
+        let (panic, _) = run(&mut rt, &mut arp, &[TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None })]);
+        // a release reaching C4: its own note-off, or one for any key on its channel
+        let ends_c4 = |n: &&(&str, i16, i16, i32)| n.0 == "off" && (n.1 == 0 || n.1 == -1) && (n.2 == 60 || n.2 == -1);
+        assert_eq!(panic.iter().filter(ends_c4).count(), 1, "clap only {clap_only}: one release for C4's one attack: {panic:?}");
+        for _ in 0..40 {
+            run(&mut rt, &mut arp, &[]);
+        }
+        let (after, _) = run(&mut rt, &mut arp, &[TimedEvent::new(0, a, 0, EventKind::NoteOn { note_id: 2, pitch: 62, velocity: 0.8 })]);
+        assert!(after.iter().any(|n| n.0 == "on" && n.2 == 62), "clap only {clap_only}: D4 reaches the plugin: {after:?}");
+        let mut heard = 0.0f32;
+        for _ in 0..10 {
+            heard = heard.max(run(&mut rt, &mut arp, &[]).1);
+        }
+        assert!(heard > 0.01, "clap only {clap_only}: D4 sounds after the panic");
+    }
 }
 
 #[test]

@@ -135,7 +135,7 @@ fn render_with(
         let block = arp.run(&inp, &par, &clock);
         assert!(block.len() <= Arp::delivery_bound(DEFAULT_INPUT_CAPACITY, 8192, rate.as_f64()), "a block within the delivery bound: {} events", block.len());
         for w in block.windows(2) {
-            assert_ne!(w[0].schedule_cmp(&w[1]), std::cmp::Ordering::Greater, "a block's output is in schedule order");
+            assert_ne!(w[0].delivery_cmp(&w[1]), std::cmp::Ordering::Greater, "a block's output is in delivery order");
         }
         for e in block {
             assert!(e.frame < n, "every event inside its block");
@@ -1367,4 +1367,24 @@ fn rate_automation_plays_the_same_steps_in_any_block_partition() {
     assert_eq!((dropped, put_off), (0, 0), "no step dropped, no change put off");
     assert!(large.len() >= 19, "the grid's steps and the extra ones: {}", large.len());
     assert_eq!(cut(64).0, large, "blocks of 64 frames play what blocks of 8192 do");
+}
+
+#[test]
+fn a_cancellation_lifts_the_pedal_before_a_press_at_the_same_frame() {
+    // review 6346498604 (1): off, device 2 holds the pedal on MIDI channel 1; at one frame it is
+    // cancelled and device 1 (a lower source) presses the pedal: the lift the cancellation owes
+    // reaches the instrument first and the press last, whatever their sources
+    let (d1, d2) = (EventSource::MidiDevice(1), EventSource::MidiDevice(2));
+    let pedal = |at: i64, src: EventSource, v: f32| (at, TimedEvent::new(0, src, 1, EventKind::Control { cc: 64, value: v }));
+    let input = vec![pedal(0, d2, 1.0), (1000, TimedEvent::new(0, d2, 0, EventKind::AllNotesOff { source: Some(d2) })), pedal(1000, d1, 1.0)];
+    let mut a = arp_with(ArpSettings::default(), SR);
+    let out = render(&mut a, &bpm120(), playing(), &input, &[], 2000, 512);
+    let at_1000: Vec<(EventSource, f32)> = out
+        .iter()
+        .filter_map(|(t, e)| match e.kind {
+            EventKind::Control { cc: 64, value } if *t == 1000 && e.channel == 1 => Some((e.source, value)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(at_1000, [(d2, 0.0), (d1, 1.0)], "the lift, then the press");
 }

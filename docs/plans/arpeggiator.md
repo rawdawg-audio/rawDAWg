@@ -321,7 +321,11 @@ state there is: no watching mode, no raw-input path, no table of forgotten or lo
 - **N2, one release each.** Every forwarded attack gets exactly one release from the stage: at
   its key-up, or when the stage gives the key up (its sender's CC 120/123 on its MIDI channel,
   its source's cancellation, a panic, a switch to On). Every note of its own gets exactly one
-  note-off (its gate, a switch to Off, a cancellation, a panic).
+  note-off (its gate, a switch to Off, a cancellation, a panic). Every pedal it passed down it
+  lifts itself at a cancellation of its source and at a panic, and the hosting adapters add no
+  release of their own (the VST3 adapter's end of what is still sounding at a panic consumes
+  each note once). The stage delivers the events of one frame and kind in the order it sent
+  them, so a lift and a press that follows it arrive in that order.
 - **N3, no foreign release.** The stage passes a key-up only for a forwarded key in its ledger.
   A key-up of a refused, taken or already ended key never reaches the instrument (in a plugin
   that addresses notes by key, it could end another).

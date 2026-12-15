@@ -23,7 +23,7 @@
 use rawdawg_dsp::processor::{PrepareError, PrepareSpec, ProcessContext, Processor};
 use rawdawg_transport::TempoMap;
 pub use rawdawg_types::arp::*;
-use rawdawg_types::events::{EventKind, EventSource, PITCH_NOTE_ID, TimedEvent, WRITTEN_NOTE_ID, sort_events_with};
+use rawdawg_types::events::{EventKind, EventSource, PITCH_NOTE_ID, TimedEvent, WRITTEN_NOTE_ID, sort_delivery_with};
 use rawdawg_types::params::{ParamDescriptor, ParamId};
 use rawdawg_types::units::{PPQ, SampleRate, Tick};
 
@@ -381,7 +381,7 @@ impl Arp {
 
     /// Run one block: `input` is the channel's staged events and `params` the arpeggiator's own
     /// parameter events (each sorted by frame, every frame below `clock.frames`). Returns what
-    /// the instrument gets, in schedule order.
+    /// the instrument gets, in delivery order (by frame and kind, then as the stage sent them).
     pub fn run(&mut self, input: &[TimedEvent], params: &[TimedEvent], clock: &StepClock<'_>) -> &[TimedEvent] {
         self.out.clear();
         let frames = clock.frames;
@@ -435,7 +435,8 @@ impl Arp {
             }
         }
         self.end_block(clock);
-        sort_events_with(&mut self.out, &mut self.scratch);
+        // in delivery order: the order the stage sent them in, within a frame and kind
+        sort_delivery_with(&mut self.out, &mut self.scratch);
         &self.out
     }
 
@@ -618,7 +619,13 @@ impl Arp {
                 }
                 self.clear_all();
                 self.emit(ev);
-                self.inst_pedal = [None; 16];
+                // and every pedal it passed down is lifted with its own CC 64 (a hosted CLAP
+                // plugin is told nothing more of a panic, review 6346498604)
+                for ch in 0..16 {
+                    if let Some(s) = self.inst_pedal[ch].take() {
+                        self.emit(TimedEvent::new(f, s, ch as u8, EventKind::Control { cc: 64, value: 0.0 }));
+                    }
+                }
             }
             EventKind::NotePressure { .. } | EventKind::NoteExpression { .. } if on => {}
             _ => self.emit(ev),

@@ -226,6 +226,11 @@ channel's events.
   whole quiet blocks, so a short note in the longest pattern takes moments. (Running in the
   largest block did not make it as strict as playback: other alignments, other channels and
   the loop could leave less room; see review 6317460712.)
+- Review 6346498604 (owner, 2026-12-15): the stage's output is sorted in delivery order (by frame
+  and kind, then as the stage sent the events), so a cancellation's pedal lift reaches the
+  instrument before another source's press at the same frame; at a panic the stage lifts every
+  pedal it passed down itself, and the CLAP adapter no longer expands a panic (its all-notes-offs
+  and pedal lifts duplicated the stage's own releases).
 - Review 6337249090 (owner, 2026-12-15): a cancellation lifts, with its own CC 64, each pedal its
   source pressed on the instrument (a hosted plugin drops the source's all-notes-off, and a
   note released under the pedal sounded on); Rate changes count with switches in the 16 frames
