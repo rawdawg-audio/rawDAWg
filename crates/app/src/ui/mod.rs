@@ -2599,6 +2599,15 @@ impl App {
                     other => other,
                 };
                 ui.label(egui::RichText::new(kind).color(theme::TEXT_SECONDARY));
+                if synth_panel::arp_on(self, ch.instrument.id)
+                    && ui
+                        .small_button(egui::RichText::new("ARP").strong().color(theme::ACCENT))
+                        .on_hover_text("This synth's arpeggiator is on: click to open its controls")
+                        .clicked()
+                {
+                    select = Some(ch.id);
+                    self.editor_view = EditorView::Synth;
+                }
                 let mixer_name = self.project.mixer_channel(ch.mixer_id).map(|m| m.name.clone()).unwrap_or_else(|| "?".into());
                 egui::ComboBox::from_id_salt(("ch-mixer", ch.id)).selected_text(format!("→ {mixer_name}")).width(90.0).show_ui(ui, |ui| {
                     for m in &self.project.mixer.channels {

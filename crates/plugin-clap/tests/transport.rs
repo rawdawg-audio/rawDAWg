@@ -1,0 +1,111 @@
+//! SYN-11: where the exported CLAP synth's arpeggiator is in the song. A host may send a block
+//! longer than the plugin prepares for, and tell a loop wrap or a tempo change inside a block with
+//! a transport event: the steps fall where they do when the same song comes in short blocks.
+
+use clack_host::events::{EventFlags, EventHeader, event_types::*};
+use clack_host::prelude::*;
+use clack_host::utils::{BeatTime, SecondsTime};
+use rawdawg_clap::{RawdawgEntry, SYNTH_CLAP_ID};
+use rawdawg_synthesizer::arp::{P_GATE, P_ON};
+use rawdawg_synthesizer::{Patch, params};
+
+struct Shared;
+impl<'a> SharedHandler<'a> for Shared {
+    fn request_restart(&self) {}
+    fn request_process(&self) {}
+    fn request_callback(&self) {}
+}
+struct Host;
+impl HostHandlers for Host {
+    type Shared<'a> = Shared;
+    type MainThread<'a> = ();
+    type AudioProcessor<'a> = ();
+}
+
+const SR: f64 = 48_000.0;
+
+fn transport(at: u32, beats: f64, tempo: f64) -> TransportEvent {
+    TransportEvent {
+        header: EventHeader::new_core(at, EventFlags::empty()),
+        flags: TransportFlags::HAS_TEMPO | TransportFlags::HAS_BEATS_TIMELINE | TransportFlags::IS_PLAYING,
+        song_pos_beats: BeatTime::from_float(beats),
+        song_pos_seconds: SecondsTime::from_int(0),
+        tempo,
+        tempo_inc: 0.0,
+        loop_start_beats: BeatTime::from_int(0),
+        loop_end_beats: BeatTime::from_int(0),
+        loop_start_seconds: SecondsTime::from_int(0),
+        loop_end_seconds: SecondsTime::from_int(0),
+        bar_start: BeatTime::from_int(0),
+        bar_number: 0,
+        time_signature_numerator: 4,
+        time_signature_denominator: 4,
+    }
+}
+
+/// A block: its length, the position and tempo at its start, and the transport events inside it.
+type Block = (usize, f64, f64, Vec<(u32, f64, f64)>);
+
+/// Frames at which the synth, arpeggiating one key in short notes with silence between, starts to
+/// sound over `blocks`.
+fn onsets(blocks: &[Block]) -> Vec<usize> {
+    let max = blocks.iter().map(|b| b.0).max().unwrap();
+    let entry = PluginEntry::load_from_clack::<RawdawgEntry>(c"/test").unwrap();
+    let info = HostInfo::new("test", "rawDAWg", "https://github.com/rawdawg-audio/rawDAWg", "0.1.0").unwrap();
+    let mut instance = PluginInstance::<Host>::new(|_| Shared, |_| (), &entry, &std::ffi::CString::new(SYNTH_CLAP_ID).unwrap(), &info).unwrap();
+    let config = PluginAudioConfiguration { sample_rate: SR, min_frames_count: 1, max_frames_count: max as u32 };
+    let mut audio = instance.activate(|_, _| (), config).unwrap().start_processing().unwrap();
+    let mut out = Vec::new();
+    for (b, (n, beats, tempo, inside)) in blocks.iter().enumerate() {
+        let mut events = EventBuffer::new();
+        if b == 0 {
+            for (id, v) in [(P_ON, 1.0), (P_GATE, 0.05), (params::AMP_ATTACK, 0.0), (params::AMP_RELEASE, 0.0)] {
+                events.push(&ParamValueEvent::new(0, ClapId::new(id), Pckn::match_all(), v));
+            }
+            events.push(&NoteOnEvent::new(0, Pckn::new(0u16, 0u16, 69u16, 1u32), 0.9));
+        }
+        for &(at, beats, tempo) in inside {
+            events.push(&transport(at, beats, tempo));
+        }
+        let (mut l, mut r) = (vec![0.0f32; *n], vec![0.0f32; *n]);
+        let (mut ins, mut outs) = (AudioPorts::with_capacity(0, 0), AudioPorts::with_capacity(2, 1));
+        let ins = ins.with_input_buffers::<[AudioPortBuffer<std::iter::Empty<InputChannel<f32>>, std::iter::Empty<InputChannel<f64>>>; 0], _, _, _>([]);
+        let mut outs = outs.with_output_buffers([AudioPortBuffer { latency: 0, channels: AudioPortBufferType::f32_output_only([l.as_mut_slice(), r.as_mut_slice()].into_iter()) }]);
+        let mut sent = EventBuffer::new();
+        audio.process(&ins, &mut outs, &InputEvents::from_buffer(&events), &mut OutputEvents::from_buffer(&mut sent), None, Some(&transport(0, *beats, *tempo))).unwrap();
+        out.extend(l);
+    }
+    instance.deactivate(audio.stop_processing());
+    let (mut quiet, mut found) = (400, Vec::new());
+    for (i, s) in out.iter().enumerate() {
+        if s.abs() > 1e-6 {
+            if quiet >= 400 {
+                // (the note's first sample is the wave's zero)
+                found.push(i - 1);
+            }
+            quiet = 0;
+        } else {
+            quiet += 1;
+        }
+    }
+    found
+}
+
+#[test]
+fn steps_fall_in_place_in_a_block_longer_than_the_plugin_prepares_for() {
+    assert!(!Patch::default().arp.on);
+    // 120 BPM from beat 0: a sixteenth every 6000 frames
+    let want: Vec<usize> = (0..10).map(|k| k * 6000).collect();
+    assert_eq!(onsets(&[(60_000, 0.0, 120.0, vec![])]), want);
+    let short: Vec<Block> = (0..60).map(|b| (1000, b as f64 * 1000.0 / 24_000.0, 120.0, vec![])).collect();
+    assert_eq!(onsets(&short), want);
+}
+
+#[test]
+fn a_loop_wrap_and_a_tempo_change_inside_a_block_move_the_steps_at_their_frame() {
+    // from beat 0 at 120 BPM; at frame 14 000 back to beat 0; at frame 26 000 (beat 0.5 on) 240 BPM
+    let one = onsets(&[(40_000, 0.0, 120.0, vec![(14_000, 0.0, 120.0), (26_000, 0.5, 240.0)])]);
+    assert_eq!(one, [0, 6000, 12_000, 14_000, 20_000, 26_000, 29_000, 32_000, 35_000, 38_000]);
+    let split = onsets(&[(14_000, 0.0, 120.0, vec![]), (12_000, 0.0, 120.0, vec![]), (14_000, 0.5, 240.0, vec![])]);
+    assert_eq!(split, one);
+}

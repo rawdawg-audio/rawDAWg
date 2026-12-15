@@ -384,15 +384,24 @@ pub fn effect_costs(seconds: f64) -> anyhow::Result<Vec<UnitCost>> {
 
 /// One default synth holding `voices` notes (256-frame blocks).
 pub fn synth_voice_costs(seconds: f64) -> anyhow::Result<Vec<UnitCost>> {
+    use rawdawg_synthesizer::arp::{ArpSettings, Mode, Rate};
     use rawdawg_types::events::{EventSource, TimedEvent};
     let block = 256usize;
     let deadline_us = block as f64 * 1e6 / f64::from(SR);
     let mut out = Vec::new();
-    for voices in [1u32, 8, 32, 64] {
-        let mut synth = rawdawg_synthesizer::Synth::default();
+    // the arpeggiator alone (SYN-11): its work is the same whatever the voices cost, so it plays
+    // through a synth of one voice. 32 keys, every one of them restarted at each 1/32T of 400 BPM
+    let worst = ArpSettings { on: true, mode: Mode::Chord, rate: Rate::ThirtySecondTriplet, octaves: 4, gate: 1.0, latch: false };
+    for (voices, arp) in [(1u32, None), (8, None), (32, None), (64, None), (32, Some(worst))] {
+        let patch = rawdawg_synthesizer::Patch::default();
+        let patch = match arp {
+            Some(arp) => rawdawg_synthesizer::Patch { arp, max_voices: 1, ..patch },
+            None => patch,
+        };
+        let mut synth = rawdawg_synthesizer::Synth::new(patch);
         rawdawg_dsp::processor::Processor::prepare(&mut synth, &PrepareSpec::new(f64::from(SR), block, BusLayout::Stereo)).map_err(|e| anyhow::anyhow!("{e}"))?;
         let ons: Vec<TimedEvent> = (0..voices).map(|k| TimedEvent::note_on(0, EventSource::Host, 0, k + 1, (24 + k) as u8, 0.7)).collect();
-        let transport = TransportView::stopped(f64::from(SR));
+        let transport = TransportView { tempo_bpm: 400.0, ..TransportView::stopped(f64::from(SR)) };
         let mut ol = vec![0.0f32; block];
         let mut or = vec![0.0f32; block];
         let n = ((seconds * f64::from(SR)) / block as f64) as usize;
@@ -411,7 +420,7 @@ pub fn synth_voice_costs(seconds: f64) -> anyhow::Result<Vec<UnitCost>> {
         }
         let d = distribution(&mut times);
         out.push(UnitCost {
-            name: format!("{voices} requested, {sounding} sounding"),
+            name: format!("{voices} requested, {sounding} sounding{}", if arp.is_some() { ", arpeggiated (Chord, 1/32T, 400 BPM)" } else { "" }),
             mean_us: d.mean_ms,
             p99_us: d.p99_ms,
             percent_of_deadline_p99: d.p99_ms / deadline_us * 100.0,

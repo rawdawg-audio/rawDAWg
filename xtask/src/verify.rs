@@ -125,6 +125,43 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
         }
         Ok((format!("max abs error {worst:.2e} ≤ 1e-5"), None))
     }));
+    checks.push(check("HL-ARP arpeggiator demo renders its steps on the grid, as the notes written out would", &["SYN-11", "T-ARP", "QUAL-01"], || {
+        use rawdawg_project::Note;
+        use rawdawg_types::NoteId;
+        use rawdawg_types::units::Tick;
+        let dir = root.join("fixtures/demo-arp.rawdawg");
+        let p = rawdawg_project::load_project_dir(&dir)?;
+        let path = out.join("demo-arp.wav");
+        let stats = render_project_to_wav(&p, &OfflineOptions { tail_seconds: 0.5, ..Default::default() }, WavFormat::Float32, &path)?;
+        if stats.nonfinite_blocks > 0 || stats.dropped_events > 0 || stats.peak <= 0.01 {
+            bail!("render: nonfinite {} dropped {} peak {}", stats.nonfinite_blocks, stats.dropped_events, stats.peak);
+        }
+        let arpeggiated = render_project(&p, &OfflineOptions { tail_seconds: 0.5, ..Default::default() })?;
+        // the oracle: no arpeggiator, the steps it should play written out as notes on the grid
+        // lines of the tempo map (eighths, half an eighth long). Up-down over two octaves: C E G C'
+        // for the C major half bar, then the A minor chord starts over: A C E A'
+        let mut oracle = p.clone();
+        let mut patch: rawdawg_synthesizer::Patch = serde_json::from_value(oracle.channels[0].instrument.state.clone())?;
+        patch.arp = Default::default();
+        oracle.channels[0].instrument.state = serde_json::to_value(patch)?;
+        let steps = [60u8, 64, 67, 72, 57, 60, 64, 69];
+        oracle.patterns[0].lanes[0].notes = steps
+            .iter()
+            .enumerate()
+            .map(|(k, &pitch)| Note { id: NoteId::new(), tick: Tick(k as i64 * 480), duration_ticks: Tick(240), pitch, velocity: 0.8, channel: 0 })
+            .collect();
+        let written = render_project(&oracle, &OfflineOptions { tail_seconds: 0.5, ..Default::default() })?;
+        if arpeggiated.0 != written.0 || arpeggiated.1 != written.1 {
+            bail!("the arpeggiated render differs from the render of its steps written out");
+        }
+        for block in [37usize, 1000, 4096] {
+            let opts = || OfflineOptions { block_frames: block, tail_seconds: 0.5, ..Default::default() };
+            if render_project(&p, &opts())?.0 != render_project(&oracle, &opts())?.0 {
+                bail!("block {block}: the render differs");
+            }
+        }
+        Ok((format!("{} steps, bit-identical to the notes written out and at blocks 37/256/1000/4096; peak {:.3}", steps.len(), stats.peak), Some(path.display().to_string())))
+    }));
     checks.push(check("HL-05 repeated render identical (determinism)", &["DATA-02", "QUAL-01"], || {
         let p = rawdawg_project::load_project_dir(&demo)?;
         let a = render_project(&p, &OfflineOptions::default())?;

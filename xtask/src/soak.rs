@@ -268,7 +268,9 @@ pub fn run(root: &Path, minutes: f64, seed: u64) -> anyhow::Result<()> {
                 if let Some(i) = project.instance(inst) {
                     let mut s = rawdawg_synthesizer::Synth::default();
                     if s.load_state(&serde_json::to_vec(&i.state)?).is_ok() {
-                        let d: Vec<_> = s.descriptors().iter().filter(|d| !d.flags.hidden && d.flags.automatable).collect();
+                        // (not Latch: a latched chord plays on after its keys and Stop by design, which
+                        // the stuck-note check would take for a stuck note)
+                        let d: Vec<_> = s.descriptors().iter().filter(|d| !d.flags.hidden && d.flags.automatable && d.id.0 != rawdawg_synthesizer::arp::P_LATCH).collect();
                         let pick = d[rng.below(d.len())];
                         s.set_param(pick.id, rng.unit());
                         cmd = Some(Command::SetInstanceState { instance_id: inst, state_version: 1, state: serde_json::from_slice(&s.save_state())? });

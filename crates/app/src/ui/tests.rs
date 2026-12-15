@@ -3572,6 +3572,9 @@ fn a_live_morph_plays_every_wavetable_frame_freeze_keeps() {
         p
     };
     h.app.synth_panel.evolve.morph_corners = [Some(corner(0.0)), Some(corner(0.0)), Some(corner(0.0)), Some(corner(1.0))];
+    // (Freeze may have scrolled the panel: the pad is found again)
+    let freeze = h.scroll_into_view("Freeze as current sound", |h| h.node("Freeze as current sound"));
+    let (top_left, bottom_right) = (egui::pos2(freeze.left() + 8.0, freeze.top() - 215.0), egui::pos2(freeze.left() + 212.0, freeze.top() - 14.0));
     pause(&mut h);
     h.click_at(top_left, egui::PointerButton::Primary);
     let near_a = rms(&h.listen_loop());
@@ -7626,10 +7629,12 @@ fn the_amplitude_envelope_is_edited_by_dragging_its_points_and_the_values_follow
         sustain: phys(h, params::AMP_SUSTAIN),
         release_s: phys(h, params::AMP_RELEASE),
     };
-    let rect = h.scroll_into_view("the envelope", |h| {
+    // the envelope and the Release row below it, in view together
+    h.scroll_into_view("the envelope and its Release row", |h| {
         h.frame(vec![]);
-        h.ctx.read_response(id).map(|r| r.rect)
+        Some(h.ctx.read_response(id)?.rect.union(h.node("Release")?))
     });
+    let rect = h.ctx.read_response(id).map(|r| r.rect).expect("the envelope");
     for name in ["Attack", "Decay", "Sustain", "Release"] {
         assert!(h.node(name).is_some(), "{name} slider");
     }
@@ -17167,4 +17172,199 @@ fn a_stroke_under_way_keeps_sounding_on_the_engine_that_replaced_the_one_that_pl
     play_a_held_note(&mut h);
     let heard = rms(&h.listen_loop());
     assert!(heard > 0.01, "the new engine plays the stroke's sine: {heard}");
+}
+
+// ---- SYN-11: the arpeggiator in the synth view ----
+
+const ARP_CONTROLS: [&str; 6] = ["Arp On", "Arp Mode", "Arp Rate", "Arp Octaves", "Arp Gate", "Arp Latch"];
+
+/// The arpeggiator of the first channel's synth as the project stores it.
+fn stored_arp(h: &Harness) -> rawdawg_synthesizer::arp::ArpSettings {
+    serde_json::from_value::<rawdawg_synthesizer::Patch>(h.app.project.channels[0].instrument.state.clone()).unwrap().arp
+}
+
+/// What the engine's synth plays for parameter `id`.
+fn engine_value(h: &Harness, id: u32) -> f32 {
+    h.engine.as_ref().unwrap().plan().channels[0].processor.param(rawdawg_types::ParamId(id)).unwrap()
+}
+
+#[test]
+fn the_arp_row_is_the_synths_alone_off_by_default_with_its_six_controls() {
+    let shown = |h: &mut Harness| {
+        h.app.editor_view = EditorView::Synth;
+        h.frame(vec![]);
+        h.frame(vec![]);
+        ARP_CONTROLS.iter().filter(|n| h.node(n).is_some()).count()
+    };
+    let mut h = Harness::new(None);
+    let before = h.app.project.clone();
+    assert_eq!(shown(&mut h), 6);
+    assert_eq!(h.app.project, before, "looking changes nothing");
+    assert!(stored_arp(&h).is_default());
+    // a sampler and a SoundFont have none
+    let mut h = Harness::sampler_demo();
+    for ci in 0..h.app.project.channels.len() {
+        h.app.selected_channel = Some(h.app.project.channels[ci].id);
+        let what = h.app.project.channels[ci].instrument.type_id.as_str().to_owned();
+        assert_eq!(shown(&mut h), 0, "{what}");
+    }
+}
+
+#[test]
+fn switching_the_arpeggiator_on_is_one_undo_step_heard_at_once_and_escape_ends_a_latched_chord() {
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    h.frame(vec![]);
+    let steps = h.app.history.undo_len();
+    click(&mut h, "Arp On");
+    assert!(stored_arp(&h).on);
+    assert_eq!(h.app.history.undo_len(), steps + 1, "one undo step");
+    click(&mut h, "Arp Latch");
+    h.frame(vec![]);
+    assert_eq!((engine_value(&h, rawdawg_synthesizer::arp::P_ON), engine_value(&h, rawdawg_synthesizer::arp::P_LATCH)), (1.0, 1.0));
+    // a key pressed and let go: Latch keeps it playing
+    h.key(egui::Key::Z, egui::Modifiers::NONE);
+    h.play_blocks(200);
+    assert!(h.play_blocks(100).iter().any(|s| *s > 0.01), "latched: it plays on after the key came up");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    h.play_blocks(200);
+    assert!(h.play_blocks(200).iter().all(|s| *s == 0.0), "silent after Escape");
+    // undo takes the two switches back
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert!(stored_arp(&h).is_default(), "{}", h.app.status_line);
+}
+
+#[test]
+fn a_gate_drag_is_live_and_one_undo_step_and_the_lists_change_one_value_each() {
+    use rawdawg_synthesizer::arp::{Mode, P_GATE, Rate};
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    h.frame(vec![]);
+    let steps = h.app.history.undo_len();
+    let r = h.node("Arp Gate").expect("the gate slider");
+    let (from, to) = (r.center(), egui::pos2(r.right() - 2.0, r.center().y));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.move_to(from);
+    h.frame(vec![button(from, true)]);
+    for i in 1..=4 {
+        h.frame(vec![egui::Event::PointerMoved(from + (to - from) * (i as f32 / 4.0))]);
+    }
+    h.frame(vec![]);
+    assert!(engine_value(&h, P_GATE) > 0.9, "the engine plays the dragged gate: {}", engine_value(&h, P_GATE));
+    assert_eq!(stored_arp(&h).gate, 0.5, "the project has not got it yet");
+    h.frame(vec![button(to, false)]);
+    h.frame(vec![]);
+    assert!(stored_arp(&h).gate > 0.9, "kept when let go");
+    assert_eq!(h.app.history.undo_len(), steps + 1, "one undo step for the drag");
+    click(&mut h, "Arp Mode");
+    click(&mut h, "Down");
+    click(&mut h, "Arp Rate");
+    click(&mut h, "1/4T");
+    assert_eq!((stored_arp(&h).mode, stored_arp(&h).rate), (Mode::Down, Rate::QuarterTriplet));
+    assert_eq!(h.app.history.undo_len(), steps + 3);
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!((stored_arp(&h).mode, stored_arp(&h).rate), (Mode::Down, Rate::Sixteenth), "undo takes one value back");
+}
+
+#[test]
+fn a_right_click_on_the_arp_row_offers_reset_midi_learn_and_automation_and_no_randomize_lock() {
+    use rawdawg_synthesizer::arp::{P_ON, P_RATE};
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::Synth;
+    h.frame(vec![]);
+    let synth = h.app.project.channels[0].instrument.id;
+    let at = h.node("Arp Rate").unwrap().center();
+    h.click_at(at, egui::PointerButton::Secondary);
+    let texts = h.drawn_texts();
+    for item in ["Reset to default", "MIDI learn (then move a controller)", "Create automation clip", "Automate in this pattern"] {
+        assert!(texts.iter().any(|t| t == item), "{item}: {texts:?}");
+    }
+    assert!(!texts.iter().any(|t| t == "Lock for randomize"));
+    click(&mut h, "Create automation clip");
+    let curve = h.app.project.automation.last().expect("a curve");
+    assert_eq!((curve.target.instance_id, curve.target.param_id), (synth, P_RATE));
+    assert_eq!(super::automation::target_label(&h.app, &curve.target), format!("{} · Arp Rate", h.app.project.channels[0].name));
+    // MIDI learn: the next controller moved switches the arpeggiator
+    h.app.editor_view = EditorView::Synth;
+    h.frame(vec![]);
+    let at = h.node("Arp On").unwrap().center();
+    h.click_at(at, egui::PointerButton::Secondary);
+    click(&mut h, "MIDI learn (then move a controller)");
+    let cc =
+        |value: f32| rawdawg_types::events::TimedEvent::new(0, rawdawg_types::events::EventSource::MidiDevice(0), 0, rawdawg_types::events::EventKind::Control { cc: 20, value });
+    assert!(h.app.handle_midi_control(&cc(1.0)), "learned");
+    assert!(h.app.project.midi_mappings.iter().any(|m| m.target.instance_id == synth && m.target.param_id == P_ON));
+    assert!(h.app.handle_midi_control(&cc(0.0)) && h.app.handle_midi_control(&cc(1.0)), "moved");
+    h.app.commit_midi_changes(true);
+    assert!(stored_arp(&h).on, "the controller switched it on");
+}
+
+#[test]
+fn the_rack_shows_arp_while_a_synths_arpeggiator_is_on_and_its_click_opens_the_synth() {
+    let mut h = Harness::new(None);
+    let badge = |h: &mut Harness| {
+        h.app.editor_view = EditorView::Rack;
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h.drawn_texts().iter().any(|t| t == "ARP")
+    };
+    assert!(!badge(&mut h));
+    h.app.editor_view = EditorView::Synth;
+    h.frame(vec![]);
+    click(&mut h, "Arp On");
+    assert!(badge(&mut h));
+    click(&mut h, "ARP");
+    assert_eq!(h.app.editor_view, EditorView::Synth, "the click opens the synth");
+    click(&mut h, "Arp On");
+    assert!(!badge(&mut h));
+}
+
+#[test]
+fn loading_a_preset_and_reset_to_init_bring_their_own_arpeggiator() {
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    h.frame(vec![]);
+    click(&mut h, "Arp On");
+    let synth = h.app.project.channels[0].instrument.id;
+    // a factory preset holds none: the arpeggiator goes off with the old sound, and undo brings
+    // both back
+    let preset = rawdawg_synthesizer::presets::factory_presets().into_iter().next().expect("a preset").patch;
+    assert!(preset.arp.is_default());
+    super::synth_panel::commit_patch(&mut h.app, synth, preset);
+    h.frame(vec![]);
+    assert!(!stored_arp(&h).on);
+    assert_eq!(engine_value(&h, rawdawg_synthesizer::arp::P_ON), 0.0);
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    h.frame(vec![]);
+    assert!(stored_arp(&h).on);
+    assert_eq!(engine_value(&h, rawdawg_synthesizer::arp::P_ON), 1.0);
+    click(&mut h, "Reset to Init");
+    assert!(!stored_arp(&h).on);
+}
+
+#[test]
+fn a_take_holds_the_chord_played_and_replays_to_what_the_arpeggiator_played_live() {
+    use rawdawg_types::events::{EventSource, TimedEvent};
+    // the take gets the keys, not the steps; replayed through the same synth it sounds as it did
+    // live. The chord is pressed and let go on ticks (2 500 and 59 000 frames are ticks 100 and
+    // 2 360) and between steps: a take places a key on a tick, so a step within a tick of a key
+    // can differ
+    let mut h = Harness::new(None);
+    let arp = rawdawg_synthesizer::arp::ArpSettings { on: true, mode: rawdawg_synthesizer::arp::Mode::UpDown, octaves: 2, ..Default::default() };
+    h.app.project.channels[0].instrument.state = serde_json::to_value(rawdawg_synthesizer::Patch { arp, ..Default::default() }).unwrap();
+    let src = EventSource::MidiDevice(0);
+    let key = |id: u32, pitch: u8| Some(TimedEvent::note_on(0, src, 0, id, pitch, 0.9));
+    let up = |id: u32, pitch: u8| Some(TimedEvent::note_off(0, src, 0, id, pitch));
+    let (live, replay) = record_and_replay(
+        &mut h,
+        &[(key(1, 60), src, 2_500), (key(2, 64), src, 2_500), (key(3, 67), src, 2_500), (up(1, 60), src, 59_000), (up(2, 64), src, 59_000), (up(3, 67), src, 59_000)],
+        300,
+    );
+    let channel = h.app.project.channels[0].id;
+    let mut notes: Vec<(u8, i64)> = h.app.project.patterns[0].lanes.iter().find(|l| l.channel_id == channel).unwrap().notes.iter().map(|n| (n.pitch, n.tick.0)).collect();
+    notes.sort();
+    assert_eq!(notes, [(60, 100), (64, 100), (67, 100)], "the take holds the chord as played");
+    assert!(live.iter().any(|p| *p > 0.01));
+    assert!(live.iter().zip(&replay).all(|(a, b)| (a - b).abs() < 1e-6), "the replay sounds as it did live, block for block");
 }
