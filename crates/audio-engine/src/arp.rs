@@ -35,9 +35,10 @@ pub const MAX_KEYS: usize = 32;
 /// Notes of its own a stage has sounding at once (their note-offs pending); a further one ends
 /// the earliest first.
 pub const MAX_PENDING: usize = 128;
-/// Frames of one block at which On or Off may change: a switch at a further frame waits for the
-/// next block (counted). The envelope within which the stage's output does not depend on the
-/// block partition.
+/// Frames of one block at which the arpeggiator's timing may change (On or Off, or the Rate): a
+/// change at a further frame waits for the next block (counted). Each such frame adds at most one
+/// grid step (a Rate change re-aligns the grid) or one chord start; the envelope within which the
+/// stage's output does not depend on the block partition.
 pub const SWITCHES_PER_BLOCK: usize = 16;
 /// Input events a stage built through [`Processor::prepare`] is sized for (the engine's default
 /// event stage per channel and block).
@@ -204,8 +205,9 @@ pub struct Arp {
     chord_start_now: bool,
     steps_this_block: u32,
     max_steps_per_block: u32,
-    /// Frames of this block at which On or Off changed ([`SWITCHES_PER_BLOCK`]), and the last
-    /// of them: switches at one frame settle the pedals and start a chord once.
+    /// Frames of this block at which On, Off or the Rate changed ([`SWITCHES_PER_BLOCK`]), and the
+    /// last of them: changes at one frame settle the pedals, start a chord and re-align the grid
+    /// once.
     switches_this_block: usize,
     last_switch_frame: Option<u32>,
     /// The output of [`Self::run`] (a stage run by the engine borrows the engine's, shared by
@@ -288,17 +290,19 @@ impl Arp {
     /// budget"): each input event once; two more for each note-on (the release the stage owes
     /// when it gives the key up, or while on the chord-start note it starts and that note's
     /// note-off); a release for each key and note of its own carried in; each grid step's notes
-    /// and their note-offs; and each switch's pedal events and chord start. Within
-    /// [`SWITCHES_PER_BLOCK`] switches a block nothing is refused for room.
+    /// and their note-offs; a lift for each pedal carried in down (a cancellation lifts its
+    /// source's); and each change of timing's pedal events and chord start or extra step. Within
+    /// [`SWITCHES_PER_BLOCK`] changes of timing a block nothing is refused for room.
     pub fn delivery_bound(input_capacity: usize, max_frames: usize, sample_rate: f64) -> usize {
-        3 * input_capacity + LEDGER_KEYS + MAX_PENDING + 2 * MAX_KEYS * max_steps(max_frames, sample_rate) as usize + SWITCHES_PER_BLOCK * (16 + 2 * MAX_KEYS)
+        3 * input_capacity + LEDGER_KEYS + MAX_PENDING + 16 + 2 * MAX_KEYS * max_steps(max_frames, sample_rate) as usize + SWITCHES_PER_BLOCK * (16 + 2 * MAX_KEYS)
     }
 
     /// Give the stage its ledger and step bound for blocks up to `max_frames` at this sample
     /// rate (non-RT: allocates). Enough for [`Self::run_into`], which writes into buffers the
     /// caller lends.
     pub fn prepare_ledger(&mut self, max_frames: usize, sample_rate: f64) {
-        self.max_steps_per_block = max_steps(max_frames, sample_rate);
+        // the grid's own steps, and one more for each change of timing a block takes
+        self.max_steps_per_block = max_steps(max_frames, sample_rate) + SWITCHES_PER_BLOCK as u32;
         if self.keys.capacity() < LEDGER_KEYS {
             self.keys = Vec::with_capacity(LEDGER_KEYS);
         }
@@ -587,16 +591,19 @@ impl Arp {
             EventKind::AllNotesOff { source: Some(s) } => {
                 // the source's keys go, each key the instrument got with its own note-off (CLAP
                 // and VST3 cannot be told one source's all-notes-off, so the adapters drop it),
-                // and so do the stage's notes of it; passed while off (the instrument lifts the
-                // pedals that source pressed)
+                // and so do the stage's notes of it; passed while off. The pedals that source
+                // pressed on the instrument are lifted with their own CC 64 (a note already
+                // released under one would sound on in a plugin that drops the all-notes-off,
+                // review 6337249090)
                 self.end_pending(f, |p| p.source == s);
                 self.cancel_source(s, f);
                 if !on {
                     self.emit(ev);
-                    for p in self.inst_pedal.iter_mut() {
-                        if *p == Some(s) {
-                            *p = None;
-                        }
+                }
+                for ch in 0..16 {
+                    if self.inst_pedal[ch] == Some(s) {
+                        self.emit(TimedEvent::new(f, s, ch as u8, EventKind::Control { cc: 64, value: 0.0 }));
+                        self.inst_pedal[ch] = None;
                     }
                 }
             }
@@ -768,10 +775,10 @@ impl Arp {
 
     fn apply_settings(&mut self, s: ArpSettings, f: u32, clock: &StepClock<'_>) {
         let old = self.settings;
-        if s.on != old.on && self.last_switch_frame != Some(f) {
+        if (s.on != old.on || s.rate != old.rate) && self.last_switch_frame != Some(f) {
             if self.switches_this_block >= SWITCHES_PER_BLOCK {
-                // past the envelope: this switch, and every change after it, waits for the next
-                // block (counted); releases never wait
+                // past the envelope: this change of timing, and every change after it, waits for
+                // the next block (counted); releases never wait
                 self.overflows += 1;
                 self.queued = Some(s);
                 return;

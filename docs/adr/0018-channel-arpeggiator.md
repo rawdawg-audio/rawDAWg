@@ -110,11 +110,11 @@ taken, lost and uncounted keys.
   to On) gets its own note-off there.
 - **Every channel has its stage**, prepared with the plan. Creating an arpeggiator changes the
   settings, removing it switches it off, and a plan swap carries the stage by channel id.
-- **A formal output budget.** `delivery_bound = 3I + K + P + 64·S + W·80` (input stage `I`, ledger
-  `K`, pending notes `P`, grid steps a block `S`, switches a block `W` = 16), derived in the
-  plan. Within the envelope (16 switches a block) nothing is refused for room, so the output
-  does not depend on the block partition; a 17th switch waits for the next block, never a
-  release. The output buffers are shared by an engine's channels; the hosting adapters and the
+- **A formal output budget.** `delivery_bound = 3I + K + P + 16 + 64·S + W·80` (input stage `I`,
+  ledger `K`, pending notes `P`, carried pedals, grid steps a block `S`, frames of a block at
+  which the timing (On, Off, Rate) changes `W` = 16), derived in the plan. Within the envelope
+  nothing is refused for room and no step dropped, so the output does not depend on the block
+  partition; a change of timing at a 17th frame waits for the next block, never a release. The output buffers are shared by an engine's channels; the hosting adapters and the
   exported plugins take the bound (`MAX_BLOCK_EVENTS`).
 - **Limits stay distinct:** the sequencer's (2048 notes sounding, 4096 events a channel and
   block), the channel's (512 keys), the arpeggiator's (32 pitches, 128 notes of its own, 16
@@ -226,6 +226,13 @@ channel's events.
   whole quiet blocks, so a short note in the longest pattern takes moments. (Running in the
   largest block did not make it as strict as playback: other alignments, other channels and
   the loop could leave less room; see review 6317460712.)
+- Review 6337249090 (owner, 2026-12-15): a cancellation lifts, with its own CC 64, each pedal its
+  source pressed on the instrument (a hosted plugin drops the source's all-notes-off, and a
+  note released under the pedal sounded on); Rate changes count with switches in the 16 frames
+  of timing a block takes, and the block's step bound has a step for each (a Rate change
+  re-aligns the grid; legal automation dropped steps in large blocks only); and the VST3
+  adapter passes a note-off only for a note it still has sounding, consuming it, so a panic's
+  note-offs and the stage's own release never both reach one attack.
 - Review 6325509934 and the owner's decision (2026-12-14): implemented as "The channel note
   stage" above. `Arp` keeps one dense ledger (`LEDGER_KEYS` = 512, preallocated); the
   watching mode, the raw path, the taken/lost/uncounted tables and the room checks are gone;

@@ -2677,7 +2677,15 @@ fn a_cancel_releases_its_notes_even_when_its_block_is_full() {
         assert!(live.send_cancel(a));
         render_peak(&mut engine, 256, 4);
         let controls: Vec<EventKind> = seen.lock().unwrap().iter().map(|(_, k)| *k).filter(|k| matches!(k, EventKind::Control { cc: 64 | 121, .. })).collect();
-        assert_eq!(controls, vec![EventKind::Control { cc: 64, value: 1.0 }, EventKind::Control { cc: 64, value: 0.0 }], "{:?}: the pedal lifts after the cancellation", lift.kind);
+        // (the channel's note stage lifts the device's pedal at the cancellation itself, review
+        // 6337249090; the lift owed from the full block follows as the device sent it)
+        assert_eq!(
+            controls[..2],
+            [EventKind::Control { cc: 64, value: 1.0 }, EventKind::Control { cc: 64, value: 0.0 }],
+            "{:?}: the pedal lifts after the cancellation",
+            lift.kind
+        );
+        assert!(controls[2..].iter().all(|k| *k == EventKind::Control { cc: 64, value: 0.0 }), "{:?}: nothing presses it again: {controls:?}", lift.kind);
     }
     // in the instrument: the cancellation itself lifts the device's pedal, so its next note,
     // played with the pedal up, ends

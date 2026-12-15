@@ -1555,6 +1555,30 @@ impl Vst3Processor {
         }
     }
 
+    /// The note-ons and note-offs (type, channel, pitch, note id) the plugin got in the last block,
+    /// in order: what the adapter delivered, for tests of its release rule.
+    pub fn delivered_notes(&self) -> Vec<(u16, i16, i16, i32)> {
+        // SAFETY: the list is written only inside `process`, on the thread that called it, which
+        // is the one calling this between blocks (no other reference to it is alive here).
+        let list = unsafe { &*self.events_in.events.get() };
+        list.iter()
+            .filter_map(|e| {
+                let t = e.r#type;
+                if t == Event_::EventTypes_::kNoteOnEvent as u16 {
+                    // SAFETY: a note-on event holds its fields in `noteOn`
+                    let n = unsafe { e.__field0.noteOn };
+                    Some((t, n.channel, n.pitch, n.noteId))
+                } else if t == Event_::EventTypes_::kNoteOffEvent as u16 {
+                    // SAFETY: a note-off event holds its fields in `noteOff`
+                    let n = unsafe { e.__field0.noteOff };
+                    Some((t, n.channel, n.pitch, n.noteId))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     fn push_events(&mut self, events: &[TimedEvent], frames: usize) {
         // SAFETY: only the audio thread touches these cells, and only inside `process`.
         let list = unsafe { &mut *self.events_in.events.get() };
@@ -1616,11 +1640,14 @@ impl Vst3Processor {
                     ev.sampleOffset = t;
                     ev.r#type = Event_::EventTypes_::kNoteOffEvent as u16;
                     let id = vst3_note_id(e.source, note_id);
+                    // one release for each attack passed on: a note-off goes only for a note
+                    // still sounding here, which it consumes (a panic's note-offs may have ended
+                    // it already, review 6337249090; every attack passed on is kept, so none
+                    // goes without)
+                    let Some(k) = self.sounding.iter().position(|n| *n == (ch, i16::from(pitch), id)) else { continue };
+                    self.sounding.swap_remove(k);
                     ev.__field0.noteOff = NoteOffEvent { channel: ch, pitch: i16::from(pitch), velocity: 0.0, noteId: id, tuning: 0.0 };
                     list.push(ev);
-                    if let Some(k) = self.sounding.iter().position(|n| *n == (ch, i16::from(pitch), id)) {
-                        self.sounding.swap_remove(k);
-                    }
                 }
                 // a panic ends every note passed on with its own note-off (VST3 has no
                 // all-notes-off; a live key held has no note-off coming). Counted apart from the

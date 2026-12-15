@@ -1343,3 +1343,28 @@ fn the_stage_sends_the_same_for_any_block_partition() {
         assert!(large == small, "seed {seed}: the same events whatever the blocks ({} and {} events)", large.len(), small.len());
     }
 }
+
+#[test]
+fn rate_automation_plays_the_same_steps_in_any_block_partition() {
+    // review 6337249090 (2): at 44.1 kHz and 400 BPM a key held from tick 0 at 1/32T, with the
+    // Rate briefly at 1/32 around ticks 120, 360, 600, 840 and 1080 (back to 1/32T 20 ticks
+    // after each): each change re-aligns the grid and can add a step, ten changes in one block of
+    // 8192 frames. The bound has a step for each, so blocks of 8192 frames play what blocks of 64
+    // do, none dropped
+    let rate = SampleRate(44_100);
+    let tempo = tempo_map(&[(0, 150_000)]);
+    let frame = |tick: i64| tempo.tick_to_frame(Tick(tick), rate);
+    let input = vec![(0, TimedEvent::note_on(0, KB, 0, 1, 60, 0.8)), (frame(1500), TimedEvent::note_off(0, KB, 0, 1, 60))];
+    let (fast, slow) = (norm(P_RATE, |s| s.rate = Rate::ThirtySecond), norm(P_RATE, |s| s.rate = Rate::ThirtySecondTriplet));
+    let params: Vec<Abs> = [120, 360, 600, 840, 1080].iter().flat_map(|&t| [param(frame(t), P_RATE, fast), param(frame(t + 20), P_RATE, slow)]).collect();
+    let settings = ArpSettings { rate: Rate::ThirtySecondTriplet, ..on_with(Mode::Up) };
+    let cut = |size: u32| {
+        let mut a = arp_with(settings, rate);
+        let out = render_with(&mut a, &tempo, rate, playing(), &input, &params, frame(1600), &mut || size, &mut |_, _| None);
+        (ons(&out), a.dropped_steps(), a.overflows())
+    };
+    let (large, dropped, put_off) = cut(8192);
+    assert_eq!((dropped, put_off), (0, 0), "no step dropped, no change put off");
+    assert!(large.len() >= 19, "the grid's steps and the extra ones: {}", large.len());
+    assert_eq!(cut(64).0, large, "blocks of 64 frames play what blocks of 8192 do");
+}

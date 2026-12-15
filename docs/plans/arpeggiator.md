@@ -330,11 +330,12 @@ state there is: no watching mode, no raw-input path, no table of forgotten or lo
   a key the stage gives up (CC 120/123, cancellation, panic) gets its own note-off there. Every
   existing project and fixture renders bit-identically (none overflows the ledger).
 - **N5, bounded and partition-free.** In one block the stage sends at most
-  `Arp::delivery_bound` events (below). Within the supported envelope (at most 16 switches of
-  On or Off in one block of the largest size), nothing is refused for room, so what the stage
-  sends depends only on the events, their frames, the spans, the tempo map and the settings,
-  never on how the engine cuts blocks. A switch past the 16th of a block waits for the next
-  block (counted): the only partition-dependent case, and it never delays a release.
+  `Arp::delivery_bound` events (below). Within the supported envelope (the arpeggiator's timing,
+  On, Off or the Rate, changes at most at 16 frames of one block of the largest size), nothing
+  is refused for room and no step is dropped, so what the stage sends depends only on the
+  events, their frames, the spans, the tempo map and the settings, never on how the engine cuts
+  blocks. A change of timing at a 17th frame of a block waits for the next block (counted): the
+  only partition-dependent case, and it never delays a release.
 - **N6, one stage per channel, carried.** Every channel has its stage from the moment the plan
   holds the channel. Creating an arpeggiator changes the stage's settings; removing one
   switches it off (N2's releases apply). A plan swap carries the whole stage by channel id. A
@@ -342,14 +343,16 @@ state there is: no watching mode, no raw-input path, no table of forgotten or lo
 
 **The output budget.** With `I` the channel's event stage (4096), `K` the ledger (512), `P` the
 pending notes (128), `S` the most grid steps in one block (shortest rate, fastest tempo,
-largest block, the plan's sample rate: 17 at 44.1 kHz and 8192 frames) and `W` the switches a
-block takes (16): each input event passes at most once (`I`); each note-on causes at most two
-events beyond itself (the release the stage owes when it gives the key up, or, while on, the
-chord-start note it starts and that note's note-off), so `2I`; the keys and pending notes
-carried in from earlier blocks owe at most `K + P` releases; grid steps send at most
-`S × 32` notes and as many note-offs; and each switch adds at most 16 pedal events and a
-32-note chord start with its note-offs. So
-`delivery_bound = 3I + K + P + 64·S + W·(16 + 64)`. The buffers that hold it are shared by every
+largest block, the plan's sample rate: 17 at 44.1 kHz and 8192 frames) and `W` the frames of
+a block at which the timing may change (16): each input event passes at most once (`I`); each
+note-on causes at most two events beyond itself (the release the stage owes when it gives the
+key up, or, while on, the chord-start note it starts and that note's note-off), so `2I`; the
+keys and pending notes carried in from earlier blocks owe at most `K + P` releases, and the
+pedals carried in down at most 16 lifts (a cancellation lifts its source's); grid steps send at
+most `S × 32` notes and as many note-offs; and each change of timing adds at most 16 pedal
+events and either a 32-note chord start or one more grid step (a Rate change re-aligns the
+grid), with their note-offs. So `delivery_bound = 3I + K + P + 16 + 64·S + W·(16 + 64)`, and a
+block takes `S + W` grid steps. The buffers that hold it are shared by every
 channel of an engine (channels render one after another), so a channel costs its ledger, not
 an output buffer. The hosting adapters and the exported plugins take that many events in a
 block (`rawdawg_types::limits::MAX_BLOCK_EVENTS`).

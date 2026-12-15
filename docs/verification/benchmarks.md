@@ -181,7 +181,8 @@ environment; runs 2 and 3 are at or below the baseline).
 **Memory.** Per channel: the stage itself 3 608 B and its ledger 12 288 B (512 keys). Per
 engine: one shared pair of output and sort buffers, 2 × 15 232 events × 24 B = 731 136 B at
 48 kHz (the delivery bound). The shared event capacity `MAX_BLOCK_EVENTS` grew from 4 608 to
-15 296 events (the bound at 44.1 kHz), so the hosting adapters' and exported plugins' event
+15 296 events (the bound at 44.1 kHz; 15 312 since review 6337249090 added the 16 pedal lifts a
+cancellation can owe), so the hosting adapters' and exported plugins' event
 lists grew with it: a hosted CLAP instance's input and output event buffers from about 1.4 MB
 to 4.8 MB (CLAP events are reserved at 104 B), a hosted VST3 instance's from about 0.7 MB to
 2.2 MB (48 B events), and an exported plugin instance's event and sort vectors from 0.5 MB to
