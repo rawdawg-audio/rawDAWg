@@ -23,10 +23,11 @@ use clack_extensions::state::{PluginState, PluginStateImpl};
 use clack_extensions::tail::{PluginTail, PluginTailImpl, TailLength};
 use clack_plugin::entry::prelude::*;
 use clack_plugin::prelude::*;
-use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, TransportSegment, TransportView};
+use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, Tail, TransportSegment, TransportView};
 use rawdawg_dsp::{AudioBlock, BusLayout};
 use rawdawg_plugin_api::ExportedPlugin;
 use rawdawg_plugin_api::wrap::{EffectWrapper, parse_state, save_envelope, wrapper_descriptors};
+use rawdawg_rt::handoff::{Handoff, HandoffConsumer, HandoffProducer};
 use rawdawg_types::events::{EventKind, EventSource, TimedEvent, sort_delivery_with};
 use rawdawg_types::{ParamDescriptor, ParamId, ParamMapping};
 use std::ffi::{CStr, CString};
@@ -42,6 +43,9 @@ pub use rawdawg_plugin_api::wrap::{WRAP_BYPASS, WRAP_MIX};
 const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS + rawdawg_types::limits::RELEASE_ALLOWANCE;
 /// Transport segments taken from one block: its start and the host's transport events in it.
 const MAX_SEGMENTS: usize = 64;
+/// States loaded while active that wait for the audio thread; past them the host is asked to
+/// restart the plugin, which starts with the last one.
+const PENDING_LOADS: usize = 4;
 /// Maximum frames per process call we prepare for; larger host blocks are split.
 const MAX_FRAMES: usize = 8192;
 /// Hard cap for host-provided state blobs.
@@ -103,9 +107,30 @@ pub struct Core {
     /// Parameter edits made in the editor, for the audio thread (or an inactive flush) to
     /// apply and report to the host.
     edits: gui::PendingEdits,
+    /// The host's parameter changes the audio thread played, for `main` to take on
+    /// ([`Self::main`]): CLAP gives them to the audio thread alone, and the saved state, the
+    /// values a host asks for and the editor read `main`.
+    played: gui::PendingEdits,
 }
 
 impl Core {
+    /// The main-thread copy, with every change the host made while the plugin was active (main
+    /// thread only).
+    fn main(&self) -> Option<std::sync::MutexGuard<'_, Box<dyn Processor>>> {
+        let mut main = self.main.lock().ok()?;
+        self.played.drain(|id, _, n| {
+            main.set_param(ParamId(id), n);
+        });
+        Some(main)
+    }
+
+    /// Note a parameter change the host sent while active (audio thread: lock-free).
+    fn note_played(&self, id: u32, value: f32) {
+        if !self.set_wrapper_param(id, value) {
+            self.played.push(id, gui::VALUE, value);
+        }
+    }
+
     fn mix(&self) -> f32 {
         f32::from_bits(self.mix_bits.load(Ordering::Relaxed))
     }
@@ -127,7 +152,7 @@ impl Core {
         match id {
             WRAP_BYPASS if !self.is_synth => Some(if self.bypass.load(Ordering::Relaxed) { 1.0 } else { 0.0 }),
             WRAP_MIX if self.has_mix => Some(self.mix()),
-            id => self.main.lock().ok()?.param(ParamId(id)),
+            id => self.main()?.param(ParamId(id)),
         }
     }
 }
@@ -140,6 +165,15 @@ pub struct Shared<'a> {
     core: Arc<Core>,
     /// Latency of the active (or default-prepared) processor, for the latency extension.
     latency: AtomicU32,
+    /// Gives the audio thread a processor with a state loaded while active (`None` while
+    /// inactive).
+    loader: Mutex<Option<Loader>>,
+}
+
+/// The main thread's end of the handoff to the active audio processor.
+struct Loader {
+    handoff: HandoffProducer<Box<dyn Processor>>,
+    spec: PrepareSpec,
 }
 
 impl std::ops::Deref for Shared<'_> {
@@ -159,7 +193,9 @@ impl<'a> Shared<'a> {
         let latency = main.latency_frames();
         let wrapper = wrapper_descriptors(exported.is_synth(), exported.has_mix);
         let ids = main.descriptors().iter().filter(|d| !d.flags.hidden).chain(wrapper.iter()).map(|d| d.id.0);
-        let edits = gui::PendingEdits::new(ids);
+        let ids: Vec<u32> = ids.collect();
+        let edits = gui::PendingEdits::new(ids.iter().copied());
+        let played = gui::PendingEdits::new(ids.into_iter());
         let core = Core {
             main: Mutex::new(main),
             bypass: AtomicBool::new(false),
@@ -167,8 +203,9 @@ impl<'a> Shared<'a> {
             is_synth: exported.is_synth(),
             has_mix: exported.has_mix,
             edits,
+            played,
         };
-        Ok(Self { exported, core: Arc::new(core), latency: AtomicU32::new(latency) })
+        Ok(Self { exported, core: Arc::new(core), latency: AtomicU32::new(latency), loader: Mutex::new(None) })
     }
     fn wrapper_descriptors(&self) -> &'static [ParamDescriptor] {
         wrapper_descriptors(self.exported.is_synth(), self.exported.has_mix)
@@ -185,20 +222,24 @@ impl<'a> Shared<'a> {
     }
     /// Serialized state: raw processor state for the synth; the shared envelope for effects.
     fn save_state(&self) -> Result<Vec<u8>, PluginError> {
-        let bytes = self.main.lock().map_err(|_| PluginError::Message("state lock poisoned"))?.save_state();
+        let bytes = self.main().ok_or(PluginError::Message("state lock poisoned"))?.save_state();
         if self.exported.is_synth() {
             return Ok(bytes);
         }
         save_envelope(self.exported.native_type_id, &bytes, self.bypass.load(Ordering::Relaxed), self.mix()).map_err(|_| PluginError::Message("state serialization failed"))
     }
-    /// Accepts both the envelope and a bare processor state (app preset).
-    fn load_state(&self, bytes: &[u8]) -> Result<(), PluginError> {
+    /// Accepts both the envelope and a bare processor state (app preset). While active, the audio
+    /// thread takes the new state on at its next block: it gets a processor prepared here, and
+    /// hands the old one back. Returns whether only a restart by the host can finish the load
+    /// (the latency changed, or the audio thread has not taken earlier loads yet).
+    fn load_state(&self, bytes: &[u8]) -> Result<bool, PluginError> {
         let parsed = if self.exported.is_synth() {
             rawdawg_plugin_api::wrap::ParsedState { processor: bytes.to_vec(), bypass: None, mix: None }
         } else {
             parse_state(self.exported.native_type_id, bytes).map_err(|_| PluginError::Message("state belongs to a different rawDAWg plugin or is malformed"))?
         };
-        let mut s = self.main.lock().map_err(|_| PluginError::Message("state lock poisoned"))?;
+        // (with what the host changed before: those changes are not the new state's)
+        let mut s = self.main().ok_or(PluginError::Message("state lock poisoned"))?;
         s.load_state(&parsed.processor).map_err(|_| PluginError::Message("invalid state rejected; current state kept"))?;
         if let Some(b) = parsed.bypass {
             self.bypass.store(b, Ordering::Relaxed);
@@ -206,7 +247,19 @@ impl<'a> Shared<'a> {
         if let Some(m) = parsed.mix {
             self.mix_bits.store(m.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
         }
-        Ok(())
+        let mut loader = self.loader.lock().map_err(|_| PluginError::Message("state lock poisoned"))?;
+        let Some(loader) = loader.as_mut() else { return Ok(false) };
+        let next = self.prepared_copy(s.as_ref(), &loader.spec)?;
+        let same_latency = next.latency_frames() == self.latency.load(Ordering::Relaxed);
+        drop(loader.handoff.collect_retired());
+        Ok(loader.handoff.publish(next).is_err() || !same_latency)
+    }
+    /// A processor for the audio thread with the state of `main`.
+    fn prepared_copy(&self, main: &dyn Processor, spec: &PrepareSpec) -> Result<Box<dyn Processor>, PluginError> {
+        let mut p = self.exported.make().map_err(|_| PluginError::Message("processor construction failed"))?;
+        p.load_state(&main.save_state()).map_err(|_| PluginError::Message("invalid processor state"))?;
+        p.prepare(spec).map_err(|_| PluginError::Message("prepare failed"))?;
+        Ok(p)
     }
 }
 
@@ -287,6 +340,8 @@ clack_export_entry!(RawdawgEntry);
 
 pub struct AudioProcessor<'a> {
     processor: Box<dyn Processor>,
+    /// Processors with a state loaded while active, in order ([`Shared::load_state`]).
+    loaded: HandoffConsumer<Box<dyn Processor>>,
     events: Vec<TimedEvent>,
     /// Scratch of the events' sort, as large as they can be: sorting allocates nothing on the
     /// audio thread (review 6323958831).
@@ -601,6 +656,19 @@ fn transport_view(process: &Process, sample_rate: f64) -> TransportView<'static>
 }
 
 impl<'a> AudioProcessor<'a> {
+    /// Go on with the state last loaded while active, from silence, with the keys the player holds
+    /// (allocates and frees nothing here).
+    fn take_loaded(&mut self) {
+        let mut taken = false;
+        while self.loaded.try_swap_with(&mut self.processor, |new, old| new.keep_playing_from(old.as_mut())) {
+            taken = true;
+        }
+        if taken && !self.is_synth {
+            self.wrapper.bypass = self.shared.bypass.load(Ordering::Relaxed);
+            self.wrapper.set_mix(self.shared.mix());
+        }
+    }
+
     /// Copy frames `start..start + frames` of the host's input port `index` into `(l, r)`;
     /// mono inputs feed both. Returns false when the port is absent or empty.
     fn copy_input(audio: &Audio, index: usize, start: usize, frames: usize, l: &mut [f32], r: &mut [f32]) -> bool {
@@ -632,7 +700,9 @@ impl<'a> AudioProcessor<'a> {
 
     fn status(&self) -> ProcessStatus {
         if self.is_synth {
-            return if self.processor.active_voices() > 0 { ProcessStatus::Continue } else { ProcessStatus::ContinueIfNotQuiet };
+            // (an arpeggiator that is on starts notes after a silence of its own making)
+            let goes_on = self.processor.active_voices() > 0 || self.processor.tail() == Tail::Infinite;
+            return if goes_on { ProcessStatus::Continue } else { ProcessStatus::ContinueIfNotQuiet };
         }
         match self.wrapper.tail_frames(self.processor.as_ref()) {
             Some(0) => ProcessStatus::ContinueIfNotQuiet,
@@ -645,11 +715,11 @@ impl<'a> AudioProcessor<'a> {
 impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor<'a> {
     fn activate(_host: HostAudioProcessorHandle<'a>, _main_thread: &MainThread<'a>, shared: &'a Shared<'a>, config: PluginAudioConfiguration) -> Result<Self, PluginError> {
         // Copy the authoritative main-thread state into a fresh processor instance.
-        let bytes = shared.main.lock().map_err(|_| PluginError::Message("state lock poisoned"))?.save_state();
-        let mut processor = shared.exported.make().map_err(|_| PluginError::Message("processor construction failed"))?;
-        processor.load_state(&bytes).map_err(|_| PluginError::Message("invalid processor state"))?;
         let max_frames = (config.max_frames_count as usize).clamp(1, MAX_FRAMES);
-        processor.prepare(&PrepareSpec::new(config.sample_rate, max_frames, BusLayout::Stereo)).map_err(|_| PluginError::Message("prepare failed"))?;
+        let spec = PrepareSpec::new(config.sample_rate, max_frames, BusLayout::Stereo);
+        let processor = shared.prepared_copy(shared.main().ok_or(PluginError::Message("state lock poisoned"))?.as_ref(), &spec)?;
+        let (handoff, loaded) = Handoff::create(PENDING_LOADS);
+        *shared.loader.lock().map_err(|_| PluginError::Message("state lock poisoned"))? = Some(Loader { handoff, spec });
         let latency = processor.latency_frames();
         shared.latency.store(latency, Ordering::Relaxed);
         let is_synth = shared.exported.is_synth();
@@ -663,6 +733,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
         let discrete = integer_table(processor.descriptors());
         Ok(Self {
             processor,
+            loaded,
             events: Vec::with_capacity(MAX_EVENTS + 1),
             sort_scratch: Vec::with_capacity(MAX_EVENTS + 1),
             segments: Vec::with_capacity(MAX_SEGMENTS),
@@ -682,11 +753,24 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
         })
     }
 
+    fn deactivate(self, _main_thread: &MainThread<'a>) {
+        if let Ok(mut l) = self.shared.loader.lock() {
+            *l = None;
+        }
+    }
+
     fn process(&mut self, process: Process, mut audio: Audio, events: Events) -> Result<ProcessStatus, PluginError> {
+        self.take_loaded();
         let frames = audio.frames_count();
         let total = frames as usize;
         translate_events(events.input, &mut self.events, &mut self.sort_scratch, frames, &self.discrete);
-        // edits made in the editor: applied at the start of this block, reported to the host
+        for e in &self.events {
+            if let EventKind::Param { id, value } = e.kind {
+                self.shared.note_played(id.0, value);
+            }
+        }
+        // edits made in the editor (`main` has them): applied at the start of this block, reported
+        // to the host
         let (discrete, evs) = (&self.discrete, &mut self.events);
         self.shared.edits.drain(|id, flags, n| {
             if flags & gui::VALUE != 0 && evs.len() < evs.capacity() {
@@ -903,7 +987,7 @@ impl PluginMainThreadParams for MainThread<'_> {
             WRAP_BYPASS if !self.shared.exported.is_synth() => Some(if self.shared.bypass.load(Ordering::Relaxed) { 1.0 } else { 0.0 }),
             WRAP_MIX if self.shared.exported.has_mix => Some(f64::from(self.shared.mix())),
             id => {
-                let s = self.shared.main.lock().ok()?;
+                let s = self.shared.main()?;
                 let d = s.descriptors().iter().find(|d| d.id.0 == id)?;
                 s.param(ParamId(id)).map(|n| to_plain(d, n))
             }
@@ -924,10 +1008,10 @@ impl PluginMainThreadParams for MainThread<'_> {
 
     fn flush(&self, input: &InputEvents, output: &mut OutputEvents) {
         // Inactive flush: editor edits (already in the main-thread state) go to the host ...
-        let discrete = self.shared.main.lock().map(|m| integer_table(m.descriptors())).unwrap_or_default();
+        let discrete = self.shared.main().map(|m| integer_table(m.descriptors())).unwrap_or_default();
         self.shared.edits.drain(|id, flags, n| report_edits(output, id, flags, to_plain_rt(&discrete, id, n)));
         // ... and parameter events from the host apply to the main-thread state.
-        let Ok(mut s) = self.shared.main.lock() else { return };
+        let Some(mut s) = self.shared.main() else { return };
         for ev in input.iter() {
             if let Some(p) = ev.as_event::<clack_plugin::events::event_types::ParamValueEvent>()
                 && let Some(id) = p.param_id()
@@ -952,6 +1036,7 @@ fn module_of(key: &str) -> &'static [u8] {
 
 impl PluginAudioProcessorParams for AudioProcessor<'_> {
     fn flush(&mut self, input: &InputEvents, output: &mut OutputEvents) {
+        self.take_loaded();
         // editor edits while active but not processing: apply and report them
         let (discrete, processor, wrapper, is_synth) = (&self.discrete, &mut self.processor, &mut self.wrapper, self.is_synth);
         self.shared.edits.drain(|id, flags, n| {
@@ -964,9 +1049,11 @@ impl PluginAudioProcessorParams for AudioProcessor<'_> {
             if let Some(p) = ev.as_event::<clack_plugin::events::event_types::ParamValueEvent>()
                 && let Some(id) = p.param_id()
                 && let Some(v) = from_plain_rt(&self.discrete, id.get(), p.value())
-                && (self.is_synth || !self.wrapper.apply_param(id.get(), v))
             {
-                self.processor.set_param(ParamId(id.get()), v);
+                self.shared.note_played(id.get(), v);
+                if self.is_synth || !self.wrapper.apply_param(id.get(), v) {
+                    self.processor.set_param(ParamId(id.get()), v);
+                }
             }
         }
     }
@@ -982,6 +1069,9 @@ impl PluginStateImpl for MainThread<'_> {
     fn load(&self, input: &mut clack_plugin::stream::InputStream) -> Result<(), PluginError> {
         let mut bytes = Vec::new();
         input.take(MAX_STATE_BYTES).read_to_end(&mut bytes).map_err(|_| PluginError::Message("state read failed"))?;
-        self.shared.load_state(&bytes)
+        if self.shared.load_state(&bytes)? {
+            self.host.shared().request_restart();
+        }
+        Ok(())
     }
 }

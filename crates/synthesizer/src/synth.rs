@@ -217,8 +217,9 @@ impl Synth {
                 v.set_graph(self.voice_graph.as_ref());
             }
         }
+        // the voices are gone; the keys the player holds are not (a preset loaded into a plugin)
         if let Some(a) = &mut self.arp {
-            a.reset();
+            a.voices_gone();
         }
         self.master.snap(rawdawg_dsp::math::db_to_lin(self.patch.master_db));
         self.master.set_time(0.01, self.sample_rate as f32);
@@ -1085,6 +1086,9 @@ impl Processor for Synth {
         self.sample_rate = spec.sample_rate;
         self.prepared = true;
         self.voices.clear();
+        if let Some(a) = &mut self.arp {
+            a.reset();
+        }
         self.rebuild_engines();
         Ok(())
     }

@@ -16,7 +16,7 @@
 #![allow(non_snake_case, non_upper_case_globals, clippy::missing_safety_doc)]
 #![allow(clippy::unnecessary_cast, reason = "The VST3 binding's enum constants are `u32` on Linux and `i32` on MSVC: a cast that one platform needs is redundant on the other")]
 
-use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, TransportSegment, TransportView};
+use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, Tail, TransportSegment, TransportView};
 use rawdawg_dsp::{AudioBlock, BusLayout};
 use rawdawg_plugin_api::wrap::{EffectWrapper, parse_state, save_envelope, wrapper_descriptors};
 use rawdawg_plugin_api::{ExportedPlugin, WRAP_BYPASS, WRAP_MIX};
@@ -742,10 +742,11 @@ impl IAudioProcessorTrait for Component {
         kResultOk
     }
     unsafe fn getTailSamples(&self) -> u32 {
-        if self.plugin.is_synth() {
-            return 0;
-        }
         let Ok(st) = self.audio.try_lock() else { return kInfiniteTail };
+        if self.plugin.is_synth() {
+            // (an arpeggiator that is on starts notes after a silence of its own making)
+            return if st.processor.tail() == Tail::Infinite { kInfiniteTail } else { 0 };
+        }
         match st.wrapper.tail_frames(st.processor.as_ref()) {
             Some(n) => n,
             None => kInfiniteTail,
