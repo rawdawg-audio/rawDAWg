@@ -18,6 +18,9 @@ pub struct ScheduledNote {
     pub id: u32,
     /// `Note::arpeggiated`: the channel's arpeggiator passes it as it is.
     pub written: bool,
+    /// The engine's: the stream frame its attack was staged at, once attacked (0 in a
+    /// schedule). A panic of its channel staged after it ends it (`Engine::retire_panicked`).
+    pub attacked: u64,
 }
 
 /// A recorded controller (CC, pitch bend, channel pressure of a pattern's expression lane) to
@@ -221,6 +224,7 @@ impl Schedule {
                     midi_channel: n.channel,
                     id: 0,
                     written: n.arpeggiated,
+                    attacked: 0,
                 });
             }
             // the lane's expression, inside the pattern (it loops with it)
@@ -371,6 +375,7 @@ impl Schedule {
                             midi_channel: n.channel,
                             id: 0,
                             written: n.arpeggiated,
+                            attacked: 0,
                         });
                     }
                     // the lane's expression, placed and repeated as its notes are

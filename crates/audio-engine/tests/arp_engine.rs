@@ -1665,3 +1665,58 @@ fn a_panic_of_one_rack_frees_its_notes_places_for_the_schedule_at_once() {
         }
     }
 }
+
+#[test]
+fn a_timed_panic_of_one_rack_ends_only_what_sounds_at_its_frame_and_only_while_it_stands() {
+    // review 6360404367: notes around a rack-local all-notes-off timed for frame 25 800 (offset
+    // 200 of the block from 25 600): a note carried in that ends at 25 650, one attacked and
+    // released before the panic (25 625 to 25 675), one attacked before it at 25 700 and due to
+    // end at 30 700, and one from 22 500 to 32 500. (1) The panic stands: the first two end at
+    // their own frames, the last two at the panic, once. (2) A panic of the whole graph, or a
+    // rack panic at the block's first frame, takes the timed one away: what sounds at 25 600
+    // ends there, and the notes attacked after it end at their own frames (25 675 and 30 700).
+    // The same at any block size.
+    let p = project(None, &[(1000, 26, 60), (1025, 2, 62), (1028, 200, 64), (900, 400, 67)]);
+    let rack = p.channels[0].id;
+    let timed = TimedEvent::new(0, EventSource::Mouse, 0, EventKind::AllNotesOff { source: None });
+    let run = |size: usize, purge: Option<bool>| {
+        let mut rig = Rig::new(&p, 256);
+        rig.send(EngineCommand::Play);
+        rig.run_to(25_600, &mut || size);
+        rig.send(EngineCommand::LiveAt { channel: rack, event: timed, stream_frame: 25_800 });
+        match purge {
+            Some(false) => rig.send(EngineCommand::Panic { source: None }),
+            Some(true) => rig.send(EngineCommand::Live { channel: rack, event: TimedEvent::new(0, EventSource::Preview, 0, EventKind::AllNotesOff { source: None }) }),
+            None => {}
+        }
+        rig.run_to(40_000, &mut || size);
+        rig.events(0)
+            .into_iter()
+            .filter_map(|(t, e)| match e.kind {
+                EventKind::NoteOn { pitch, .. } if t >= 25_600 => Some((t, true, pitch)),
+                EventKind::NoteOff { pitch, .. } => Some((t, false, pitch)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let sorted = |mut v: Vec<(u64, bool, u8)>| {
+        v.sort();
+        v
+    };
+    let stands = sorted(run(256, None));
+    assert_eq!(stands, sorted(vec![(25_625, true, 62), (25_650, false, 60), (25_675, false, 62), (25_700, true, 64), (25_800, false, 64), (25_800, false, 67)]), "the panic stands");
+    for purge in [Some(false), Some(true)] {
+        let got = sorted(run(256, purge));
+        assert_eq!(
+            got,
+            sorted(vec![(25_600, false, 60), (25_600, false, 67), (25_625, true, 62), (25_675, false, 62), (25_700, true, 64), (30_700, false, 64)]),
+            "the timed panic taken away ({purge:?}: by a second rack panic: true)"
+        );
+    }
+    for purge in [None, Some(false), Some(true)] {
+        let at_256 = sorted(run(256, purge));
+        for size in [128, 64] {
+            assert_eq!(sorted(run(size, purge)), at_256, "{purge:?}: blocks of {size} as of 256");
+        }
+    }
+}

@@ -859,11 +859,11 @@ pub struct Engine {
     /// arrival number (cleared with the stage). Bounded ([`ECHO_CAPACITY`], the live events a
     /// block can place).
     staged_releases: Vec<(rawdawg_types::ChannelId, Sent, u64)>,
-    /// Panics of one channel staged in this block, (channel index, offset): its note stage ends
-    /// every scheduled note attacked there before it, so the schedule keeps none of their
-    /// places ([`Self::retire_scheduled`]). Preallocated; one more than it holds keeps its
-    /// notes' places until their ends (counted nowhere: a place held longer, never a note lost).
-    block_panics: Vec<(u16, u32)>,
+    /// Channels a panic of one channel was staged on in this block (an all-notes-off of every
+    /// source or of the transport), to look at once the block's events are final
+    /// ([`Self::retire_panicked`]). Preallocated; one more than it holds keeps its notes'
+    /// places until their ends (a place held longer, never a note lost).
+    block_panics: Vec<u16>,
     /// Arrival number of the next live event.
     live_seq: u64,
     sample_rate: SampleRate,
@@ -1603,7 +1603,7 @@ impl Engine {
                 Some(ci) if self.stage.push(ci, ev) => {
                     self.echo_event(ci, ev);
                     if let EventKind::AllNotesOff { source } = ev.kind {
-                        self.retire_scheduled(ci, source, 0);
+                        self.note_panic(ci, source);
                     }
                 }
                 Some(_) => {
@@ -1842,7 +1842,7 @@ impl Engine {
         if staged {
             self.echo_event(ci, ev);
             if let EventKind::AllNotesOff { source } = ev.kind {
-                self.retire_scheduled(ci, source, offset);
+                self.note_panic(ci, source);
             }
             // (kept for this block: a cancellation in it, and the fences, look it up)
             if matches!(ev.kind, EventKind::AllNotesOff { source: None }) {
@@ -2049,21 +2049,36 @@ impl Engine {
         id | if written { rawdawg_types::events::WRITTEN_NOTE_ID } else { 0 }
     }
 
-    /// An all-notes-off of `source` (every source when `None`) staged on channel `ci` at offset
-    /// `at` of this block: when it ends the transport's notes, that channel's note stage gives
-    /// each scheduled note it holds its release there (written steps included, N2), so the
-    /// schedule lets go of the channel's notes now, not at their ends: their places in the pool
-    /// (and in `releasing`) are free for other notes from this block on (review 6359260330), and
-    /// their own note-offs, which would find no key, are never sent. A note the schedule attacks
-    /// later in this block, before `at`, is let go of when it is attacked (`block_panics`).
-    fn retire_scheduled(&mut self, ci: usize, source: Option<EventSource>, at: u32) {
-        if !source.is_none_or(|s| s == EventSource::Transport) {
-            return;
+    /// An all-notes-off of `source` (every source when `None`) was staged on channel `ci`: when
+    /// it ends the transport's notes, the channel is looked at once the block's events are final
+    /// ([`Self::retire_panicked`]). A later purge may still take it away, so nothing is decided
+    /// here (review 6360404367).
+    fn note_panic(&mut self, ci: usize, source: Option<EventSource>) {
+        if source.is_none_or(|s| s == EventSource::Transport) && !self.block_panics.contains(&(ci as u16)) && self.block_panics.len() < self.block_panics.capacity() {
+            self.block_panics.push(ci as u16);
         }
-        self.active.retain(|n| usize::from(n.channel_index) != ci);
-        self.releasing.retain(|n| usize::from(n.channel_index) != ci);
-        if self.block_panics.len() < self.block_panics.capacity() {
-            self.block_panics.push((ci as u16, at));
+    }
+
+    /// Once the block's events are final (after the schedule): on each channel that a panic of
+    /// the transport's notes was staged on and still is, the channel's note stage gives every
+    /// scheduled note attacked before the latest such panic its release there (written steps
+    /// included, N2), so the schedule lets go of those notes now, not at their ends: their places
+    /// in the pool (and in `releasing`) are free for other notes from the next block on (review
+    /// 6359260330). A note released before the panic got its own release where it was due (it
+    /// is no longer kept), a note-off staged after it finds no key (N3), and a note attacked at
+    /// or after it plays on, its release kept (review 6360404367). Bounded: the channels noted,
+    /// each stage's events once.
+    fn retire_panicked(&mut self) {
+        for i in 0..self.block_panics.len() {
+            let ci = usize::from(self.block_panics[i]);
+            let latest = self.stage.events.get(ci).and_then(|v| {
+                v.iter().filter(|e| matches!(e.kind, EventKind::AllNotesOff { source } if source.is_none_or(|s| s == EventSource::Transport))).map(|e| e.frame).max()
+            });
+            let Some(at) = latest else { continue };
+            let at = self.rendered + u64::from(at);
+            let before = |n: &ScheduledNote| usize::from(n.channel_index) != ci || n.attacked >= at;
+            self.active.retain(before);
+            self.releasing.retain(before);
         }
     }
 
@@ -2326,15 +2341,10 @@ impl Engine {
                 // the attack's own id, kept with its release whatever the schedule becomes: a
                 // schedule's ids are its notes' places, which an edit gives to other notes
                 // (review 6318754212)
-                let n = ScheduledNote { id: self.attack_id(n.written), ..n };
+                let n = ScheduledNote { id: self.attack_id(n.written), attacked: self.rendered + u64::from(on_at), ..n };
                 let ev = TimedEvent::note_on(on_at, EventSource::Transport, n.midi_channel, n.id, n.pitch, n.velocity);
                 if !owned || !self.stage.push(n.channel_index as usize, ev) {
                     self.status.dropped_events.incr();
-                    continue;
-                }
-                if self.block_panics.iter().any(|&(c, at)| c == n.channel_index && on_at < at) {
-                    // a panic of its channel later in this block ends it: its release is the
-                    // note stage's (`retire_scheduled`)
                     continue;
                 }
                 if ends_here {
@@ -2858,6 +2868,9 @@ impl Engine {
         self.prepared = None;
         // 3. transport schedule
         self.schedule_block(frames);
+        // the block's events are final: a panic of one channel still staged lets the schedule go
+        // of the notes it ends
+        self.retire_panicked();
         // the recorder gets the live events this block plays, now that no input can drop them,
         // placed on the transport spans the schedule played
         self.send_echo(frames);
