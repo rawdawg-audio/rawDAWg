@@ -971,6 +971,8 @@ impl Plan {
             if node.carry_over {
                 carry_processor(&mut node.processor, &mut prev.processor);
                 node.built_at = prev.built_at;
+            } else {
+                node.processor.keep_playing_from(prev.processor.as_mut());
             }
             node.gain.continue_from(&prev.gain);
             if node.comp_frames == prev.comp_frames {

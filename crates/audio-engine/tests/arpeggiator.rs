@@ -1,0 +1,229 @@
+//! SYN-11, T-ARP through the engine: a project whose synth arpeggiates sounds, sample for sample,
+//! as the project with the steps written as notes on the tempo map's grid: in playback, in export,
+//! at any block size, across tempo changes and loop wraps inside a block.
+
+use rawdawg_audio_engine::commands::{EngineCommand, TransportMode};
+use rawdawg_audio_engine::engine::{Engine, EngineHandle};
+use rawdawg_audio_engine::offline::{OfflineOptions, render_project};
+use rawdawg_audio_engine::plan::compile;
+use rawdawg_dsp::math::peak;
+use rawdawg_project::{AutomationCurve, AutomationMode, AutomationPoint, AutomationTarget, Clip, ClipContent, Interpolation, Note, Project, TempoPoint, Track};
+use rawdawg_synthesizer::Patch;
+use rawdawg_synthesizer::arp::{ArpSettings, Mode, P_ON, P_RATE, Rate};
+use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+use rawdawg_types::limits::EngineLimits;
+use rawdawg_types::units::{SampleRate, Tick, UsPerQuarter};
+use rawdawg_types::{InstanceId, NoteId};
+use std::collections::HashMap;
+
+const SR: SampleRate = SampleRate(48_000);
+/// A bar of 4/4 at 120 BPM.
+const BAR: usize = 96_000;
+
+fn on_with(mode: Mode) -> ArpSettings {
+    ArpSettings { on: true, mode, ..ArpSettings::default() }
+}
+
+fn patch(arp: ArpSettings) -> serde_json::Value {
+    serde_json::to_value(Patch { arp, ..Patch::default() }).unwrap()
+}
+
+/// The default project (one synth, one bar, looping, 120 BPM) with `notes` (tick, length, pitch).
+fn project(arp: ArpSettings, notes: &[(i64, i64, u8)]) -> Project {
+    let mut p = Project::new_default("t", patch(arp));
+    p.patterns[0].lanes[0].notes =
+        notes.iter().map(|&(tick, dur, pitch)| Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(dur), pitch, velocity: 0.8, channel: 0 }).collect();
+    rawdawg_project::validate(&p).unwrap();
+    p
+}
+
+const CEG_BAR: [(i64, i64, u8); 3] = [(0, 3840, 60), (0, 3840, 64), (0, 3840, 67)];
+
+/// `n` steps of C E G going up, `ticks` apart from tick `from`, at a 50 % gate.
+fn steps(from: i64, n: i64, ticks: i64) -> Vec<(i64, i64, u8)> {
+    (0..n).map(|k| (from + k * ticks, ticks / 2, [60, 64, 67][k as usize % 3])).collect()
+}
+
+struct Rig {
+    engine: Engine,
+    handle: EngineHandle,
+    live: HashMap<InstanceId, u64>,
+    revision: u64,
+    left: Vec<f32>,
+}
+
+impl Rig {
+    fn new(p: &Project) -> Self {
+        let (engine, handle) = Engine::new(SR, 8192, &EngineLimits::DEFAULT);
+        let mut rig = Rig { engine, handle, live: HashMap::new(), revision: 0, left: Vec::new() };
+        rig.install(p);
+        rig
+    }
+    /// Compile `p` against what plays and swap it in at the next block, as the app does.
+    fn install(&mut self, p: &Project) {
+        self.revision += 1;
+        let out = compile(p, self.revision, 8192, &EngineLimits::DEFAULT, &self.live, &rawdawg_audio_engine::NoAssets).unwrap();
+        self.live = out.fingerprints;
+        drop(self.engine.install_plan(out.plan));
+    }
+    fn send(&mut self, c: EngineCommand) {
+        self.handle.send(c).unwrap();
+    }
+    fn run_to(&mut self, total: usize, block: usize) {
+        while self.left.len() < total {
+            let n = block.min(total - self.left.len());
+            let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
+            self.engine.render_block(&mut l, &mut r);
+            self.left.extend(l);
+        }
+    }
+}
+
+fn played(p: &Project, mode: TransportMode, total: usize, block: usize) -> Vec<f32> {
+    let mut rig = Rig::new(p);
+    rig.send(EngineCommand::SetMode(mode));
+    rig.send(EngineCommand::Play);
+    rig.run_to(total, block);
+    assert_eq!(rig.engine.status().dropped_events.get(), 0);
+    rig.left
+}
+
+#[test]
+fn playback_and_export_sound_as_the_steps_written_as_notes_at_any_block_size_and_round_the_loop() {
+    let arp = project(on_with(Mode::Up), &CEG_BAR);
+    let written = project(ArpSettings::default(), &steps(0, 16, 240));
+    for block in [64, 333, 1000, 8192] {
+        // (three passes: the loop wraps inside a block)
+        let got = played(&arp, TransportMode::Pattern, 3 * BAR, block);
+        assert!(peak(&got) > 0.05);
+        assert!(got == played(&written, TransportMode::Pattern, 3 * BAR, block), "blocks of {block}");
+    }
+    let export = |p: &Project| render_project(p, &OfflineOptions { tail_seconds: 0.5, ..Default::default() }).unwrap().0;
+    assert!(export(&arp) == export(&written));
+    assert!(export(&arp)[..BAR - 4096] == played(&arp, TransportMode::Pattern, BAR, 256)[..BAR - 4096], "export equals playback");
+}
+
+/// `p`'s pattern looped over three bars of a song, 120 BPM, then 60 from beat 2, then 400 from an
+/// eighth into bar 3 (gates end on whole frames there, as notes do; the synth's own tests hold the
+/// grid to the tempo map at any tempo).
+fn song(mut p: Project) -> Project {
+    let track = Track { id: rawdawg_types::TrackId::new(), name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
+    p.clips.push(Clip {
+        id: rawdawg_types::ClipId::new(),
+        track_id: track.id,
+        start_tick: Tick(0),
+        length_ticks: Tick(3 * 3840),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: p.patterns[0].id, source_offset_ticks: Tick(0), looped: true },
+    });
+    p.tracks.push(track);
+    for (tick, us) in [(960, 1_000_000), (2 * 3840 + 480, 150_000)] {
+        p.tempo.push(TempoPoint { tick: Tick(tick), us_per_quarter: UsPerQuarter(us) });
+    }
+    rawdawg_project::validate(&p).unwrap();
+    p
+}
+
+#[test]
+fn in_a_song_the_steps_follow_the_tempo_map_across_changes_inside_a_block() {
+    let (arp, written) = (song(project(on_with(Mode::Up), &CEG_BAR)), song(project(ArpSettings::default(), &steps(0, 16, 240))));
+    let total = arp.tempo_map().unwrap().tick_to_frame(Tick(3 * 3840), SR) as usize;
+    for block in [256, 777, 8192] {
+        let got = played(&arp, TransportMode::Song, total, block);
+        assert!(got == played(&written, TransportMode::Song, total, block), "blocks of {block}");
+    }
+}
+
+#[test]
+fn automation_of_the_rate_and_the_switch_takes_effect_at_its_own_frame_and_survives_an_edit() {
+    let curve = |p: &Project, id: u32, points: &[(i64, f32)]| AutomationCurve {
+        id: rawdawg_types::CurveId::new(),
+        name: "c".into(),
+        target: AutomationTarget { instance_id: p.channels[0].instrument.id, param_id: id },
+        points: points.iter().map(|&(tick, value)| AutomationPoint { id: rawdawg_types::PointId::new(), tick: Tick(tick), value, interpolation: Interpolation::Step }).collect(),
+        mode: AutomationMode::Read,
+        disabled: false,
+        pattern_id: Some(p.patterns[0].id),
+    };
+    // sixteenths, then eighths from beat 3
+    let value = |rate: Rate| ArpSettings { rate, ..ArpSettings::default() }.normalized(P_RATE).unwrap();
+    let mut p = project(on_with(Mode::Up), &CEG_BAR);
+    let c = curve(&p, P_RATE, &[(0, value(Rate::Sixteenth)), (1920, value(Rate::Eighth))]);
+    p.automation.push(c);
+    let mut want = steps(0, 8, 240);
+    want.extend((0..4).map(|k| (1920 + k * 480, 240, [67, 60, 64][k as usize % 3])));
+    let written = project(ArpSettings::default(), &want);
+    let got = played(&p, TransportMode::Pattern, BAR, 500);
+    assert!(got == played(&written, TransportMode::Pattern, BAR, 500));
+    // stored off, switched on by automation: an edit elsewhere in the project, and one of the
+    // synth itself, leave the arpeggio playing on
+    let mut p = project(ArpSettings::default(), &CEG_BAR);
+    let c = curve(&p, P_ON, &[(0, 1.0)]);
+    p.automation.push(c);
+    assert!(played(&p, TransportMode::Pattern, BAR, 500) == played(&project(ArpSettings::default(), &steps(0, 16, 240)), TransportMode::Pattern, BAR, 500));
+    // (compared with the same edit while the steps play as notes: the swap itself may be heard)
+    let edited = |mut p: Project| {
+        let mut rig = Rig::new(&p);
+        rig.send(EngineCommand::Play);
+        rig.run_to(40_000, 500);
+        p.channels[0].instrument.state = serde_json::to_value(Patch { name: "renamed".into(), ..Patch::default() }).unwrap();
+        rig.install(&p);
+        rig.run_to(BAR, 500);
+        rig.left
+    };
+    assert!(edited(p) == edited(project(ArpSettings::default(), &steps(0, 16, 240))), "the arpeggio plays on through the edit");
+}
+
+#[test]
+fn stop_ends_the_patterns_keys_and_panic_a_latched_chord() {
+    let p = project(ArpSettings { latch: true, ..on_with(Mode::Up) }, &[(0, 3000, 48)]);
+    let ch = p.channels[0].id;
+    let mut rig = Rig::new(&p);
+    rig.send(EngineCommand::Play);
+    rig.run_to(20_000, 256);
+    rig.send(EngineCommand::Stop);
+    rig.run_to(80_000, 256);
+    assert_eq!(peak(&rig.left[60_000..]), 0.0, "Stop lets go of the pattern's keys, latched or not");
+    let key = |on: bool| if on { TimedEvent::note_on(0, EventSource::Mouse, 0, 1, 60, 0.8) } else { TimedEvent::note_off(0, EventSource::Mouse, 0, 1, 60) };
+    rig.send(EngineCommand::Live { channel: ch, event: key(true) });
+    rig.run_to(82_000, 256);
+    rig.send(EngineCommand::Live { channel: ch, event: key(false) });
+    rig.run_to(180_000, 256);
+    assert!(peak(&rig.left[160_000..]) > 0.05, "latched");
+    rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::new(0, EventSource::Mouse, 0, EventKind::AllNotesOff { source: None }) });
+    rig.run_to(260_000, 256);
+    assert_eq!(peak(&rig.left[240_000..]), 0.0, "a panic of the rack ends it");
+}
+
+#[test]
+fn a_preset_loaded_while_a_chord_is_latched_plays_it_with_the_presets_arpeggiator() {
+    let mut p = project(ArpSettings { latch: true, ..on_with(Mode::Up) }, &[]);
+    let ch = p.channels[0].id;
+    let mut rig = Rig::new(&p);
+    let key = |on: bool, id: u32, pitch: u8| EngineCommand::Live {
+        channel: ch,
+        event: if on { TimedEvent::note_on(0, EventSource::Mouse, 0, id, pitch, 0.8) } else { TimedEvent::note_off(0, EventSource::Mouse, 0, id, pitch) },
+    };
+    rig.send(EngineCommand::Play);
+    rig.send(key(true, 1, 60));
+    rig.send(key(true, 2, 64));
+    rig.run_to(2560, 256);
+    rig.send(key(false, 1, 60));
+    rig.send(key(false, 2, 64));
+    rig.run_to(24_064, 256);
+    // another sound whose arpeggiator plays eighths, an octave up too
+    let next = ArpSettings { latch: true, rate: Rate::Eighth, octaves: 2, ..on_with(Mode::Up) };
+    p.channels[0].instrument.state = serde_json::to_value(Patch { master_db: -14.0, arp: next, ..Patch::default() }).unwrap();
+    rig.install(&p);
+    rig.run_to(BAR, 256);
+    for k in 0..5 {
+        // (a step sounds from each eighth, for half of it)
+        let at = 36_000 + k * 12_000;
+        assert!(peak(&rig.left[at + 500..at + 5500]) > 0.02, "a step at {at}");
+    }
+    // and one without an arpeggiator ends it
+    p.channels[0].instrument.state = patch(ArpSettings::default());
+    rig.install(&p);
+    rig.run_to(2 * BAR, 256);
+    assert_eq!(peak(&rig.left[BAR + 20_000..]), 0.0);
+}

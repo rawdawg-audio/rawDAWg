@@ -1,0 +1,311 @@
+//! SYN-11, T-ARP: the arpeggiator inside `native.synth`. What it plays is checked against a synth
+//! without one that is given the same notes by hand, sample for sample.
+
+use rawdawg_dsp::math::peak;
+use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, Tail, TransportSegment, TransportView};
+use rawdawg_dsp::{AudioBlock, BusLayout};
+use rawdawg_rt::alloc_guard::{GuardAllocator, measure_rt};
+use rawdawg_synthesizer::arp::{ArpSettings, Mode, P_GATE, P_LATCH, P_OCTAVES, P_ON, P_RATE, Rate};
+use rawdawg_synthesizer::mutate::{breed, mutate_once};
+use rawdawg_synthesizer::patch::{Layer, Locks, Patch, VoiceMode};
+use rawdawg_synthesizer::{Synth, params};
+use rawdawg_types::ParamId;
+use rawdawg_types::events::{EventKind, EventSource, TimedEvent, sort_events};
+
+#[global_allocator]
+static GLOBAL: GuardAllocator = GuardAllocator;
+
+const SR: f64 = 48_000.0;
+/// A sixteenth at 120 BPM.
+const STEP: usize = 6000;
+const KB: EventSource = EventSource::TypingKeyboard;
+
+type Abs = (usize, TimedEvent);
+
+fn prepared(patch: Patch) -> Synth {
+    let mut s = Synth::new(patch);
+    s.prepare(&PrepareSpec::new(SR, 8192, BusLayout::Stereo)).unwrap();
+    s
+}
+
+fn with(arp: ArpSettings) -> Patch {
+    Patch { arp, ..Patch::default() }
+}
+
+fn on_with(mode: Mode) -> ArpSettings {
+    ArpSettings { on: true, mode, ..ArpSettings::default() }
+}
+
+fn on(at: usize, id: u32, pitch: u8) -> Abs {
+    (at, TimedEvent::note_on(0, KB, 0, id, pitch, 0.8))
+}
+
+fn off(at: usize, id: u32, pitch: u8) -> Abs {
+    (at, TimedEvent::note_off(0, KB, 0, id, pitch))
+}
+
+fn param(at: usize, id: u32, v: f32) -> Abs {
+    (at, TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id: ParamId(id), value: v }))
+}
+
+fn cc(at: usize, cc: u8, value: f32) -> Abs {
+    (at, TimedEvent::new(0, KB, 0, EventKind::Control { cc, value }))
+}
+
+fn panic_at(at: usize) -> Abs {
+    (at, TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None }))
+}
+
+/// Frames `from..to` of `events` at 120 BPM, playing from the song's start (frame 0) or stopped.
+fn render(s: &mut Synth, from: usize, to: usize, block: usize, playing: bool, events: &[Abs]) -> Vec<f32> {
+    let (mut l, mut r, mut out) = (vec![0.0f32; block], vec![0.0f32; block], Vec::new());
+    let mut at = from;
+    while at < to {
+        let n = block.min(to - at);
+        let mut evs: Vec<TimedEvent> = events.iter().filter(|(t, _)| (at..at + n).contains(t)).map(|(t, e)| TimedEvent { frame: (t - at) as u32, ..*e }).collect();
+        sort_events(&mut evs);
+        let segments = [TransportSegment { offset: 0, position_quarters: at as f64 / 24_000.0, tempo_bpm: 120.0 }];
+        let view = TransportView { playing, segments: if playing { &segments } else { &[] }, ..TransportView::stopped(SR) };
+        let mut outs: [&mut [f32]; 2] = [&mut l[..n], &mut r[..n]];
+        s.process(&mut ProcessContext { audio: AudioBlock::output_only(n, &mut outs), events: &evs, transport: &view });
+        out.extend_from_slice(&l[..n]);
+        at += n;
+    }
+    out
+}
+
+/// The notes `steps` (start, end, pitch) as played by hand.
+fn by_hand(steps: &[(usize, usize, u8)]) -> Vec<Abs> {
+    steps.iter().enumerate().flat_map(|(i, &(a, b, p))| [on(a, 100 + i as u32, p), off(b, 100 + i as u32, p)]).collect()
+}
+
+const CEG: [(u32, u8); 3] = [(1, 60), (2, 64), (3, 67)];
+
+fn chord(at: usize) -> Vec<Abs> {
+    CEG.iter().map(|&(id, p)| on(at, id, p)).collect()
+}
+
+#[test]
+fn the_arpeggio_sounds_as_its_notes_played_by_hand_in_every_voice_mode() {
+    for voice_mode in [VoiceMode::Poly, VoiceMode::MonoRetrigger, VoiceMode::MonoLegato] {
+        for gate in [0.5, 1.0] {
+            let patch = Patch { voice_mode, ..with(ArpSettings { octaves: 2, gate, ..on_with(Mode::UpDown) }) };
+            let len = (STEP as f32 * gate) as usize;
+            let steps: Vec<_> = [60u8, 64, 67, 72, 76, 79, 76, 72].iter().enumerate().map(|(k, &p)| (k * STEP, k * STEP + len, p)).collect();
+            for playing in [true, false] {
+                let got = render(&mut prepared(patch.clone()), 0, 8 * STEP, 256, playing, &chord(0));
+                let want = render(&mut prepared(Patch { arp: ArpSettings::default(), ..patch.clone() }), 0, 8 * STEP, 256, playing, &by_hand(&steps));
+                assert!(peak(&want) > 0.05);
+                assert!(got == want, "{voice_mode:?}, gate {gate}, playing {playing}");
+            }
+        }
+    }
+}
+
+#[test]
+fn off_with_any_settings_the_synth_plays_as_without_an_arpeggiator() {
+    let mut events = chord(100);
+    events.extend([cc(3000, 64, 1.0), off(5000, 1, 60), on(7000, 4, 72), cc(20_000, 64, 0.0), off(21_000, 2, 64), panic_at(30_000), on(31_000, 5, 50)]);
+    let settings = ArpSettings { on: false, mode: Mode::Random, rate: Rate::ThirtySecondTriplet, octaves: 4, gate: 0.9, latch: true };
+    let plain = render(&mut prepared(Patch::default()), 0, 40_000, 333, true, &events);
+    assert!(render(&mut prepared(with(settings)), 0, 40_000, 333, true, &events) == plain);
+}
+
+#[test]
+fn the_notes_fall_on_the_same_frames_whatever_the_block_size() {
+    // (the synth's control rate starts at each block and event, so audio is compared by onset:
+    // a plain sine with instant edges, silent between steps)
+    let patch = || {
+        let mut p =
+            Patch { layers: vec![Layer::basic(rawdawg_dsp::oscillator::BasicWave::Saw)], ..with(ArpSettings { rate: Rate::EighthTriplet, gate: 0.3, ..on_with(Mode::Up) }) };
+        (p.amp_env.attack_s, p.amp_env.release_s) = (0.0, 0.0);
+        p
+    };
+    let mut events = chord(0);
+    events.extend([param(50_000, P_RATE, 8.0 / 13.0), param(90_000, P_ON, 0.0), param(91_111, P_ON, 1.0), off(100_000, 2, 64)]);
+    let edges = |block: usize| {
+        let out = render(&mut prepared(patch()), 0, 120_000, block, true, &events);
+        let mut v = Vec::new();
+        let mut quiet = 400;
+        for (i, s) in out.iter().enumerate() {
+            if s.abs() > 1e-6 {
+                if quiet >= 400 {
+                    v.push(i);
+                }
+                quiet = 0;
+            } else {
+                quiet += 1;
+            }
+        }
+        v
+    };
+    let reference = edges(256);
+    assert!(reference.len() >= 15, "{reference:?}");
+    for block in [1, 37, 64, 1000, 4096, 8192] {
+        assert_eq!(edges(block), reference, "blocks of {block}");
+    }
+}
+
+#[test]
+fn panic_reset_and_switching_off_stop_a_latched_arpeggio() {
+    let patch = with(ArpSettings { latch: true, ..on_with(Mode::Up) });
+    let mut held = chord(0);
+    held.extend(CEG.iter().map(|&(id, p)| off(1000, id, p)));
+    let last = (40_000, TimedEvent::new(0, KB, 0, EventKind::Reset));
+    for stop in [Some(panic_at(40_000)), Some(last), Some(param(40_000, P_ON, 0.0)), Some(param(40_000, P_LATCH, 0.0)), None] {
+        let mut s = prepared(patch.clone());
+        let events: Vec<Abs> = held.iter().copied().chain(stop).collect();
+        let out = render(&mut s, 0, 40_000, 256, false, &events);
+        assert!(peak(&out[30_000..]) > 0.05, "latched");
+        if stop.is_none() {
+            // what a host's reset calls (CLAP `reset`, VST3 `setProcessing`)
+            s.reset();
+        }
+        let out = render(&mut s, 40_000, 100_000, 256, false, &events);
+        assert_eq!(peak(&out[40_000..]), 0.0, "{stop:?}");
+        // and it plays again
+        assert!(peak(&render(&mut s, 100_000, 110_000, 256, false, &[param(100_000, P_ON, 1.0), on(100_000, 9, 60)])) > 0.05, "{stop:?}");
+    }
+}
+
+#[test]
+fn the_synth_asks_to_go_on_while_the_arpeggiator_is_on() {
+    let mut s = prepared(with(ArpSettings { gate: 0.05, rate: Rate::Whole, ..on_with(Mode::Up) }));
+    s.load_state(&Patch { amp_env: rawdawg_dsp::envelope::AdsrParams { release_s: 0.01, ..Default::default() }, ..s.patch().clone() }.to_json()).unwrap();
+    render(&mut s, 0, 30_000, 256, true, &chord(0));
+    assert_eq!(s.active_voices(), 0, "silent between steps");
+    assert_eq!(s.tail(), Tail::Infinite);
+    render(&mut s, 30_000, 30_256, 256, true, &[param(30_000, P_ON, 0.0)]);
+    assert!(matches!(s.tail(), Tail::Frames(_)));
+}
+
+/// A patch swapped in while playing, as the engine does: into a synth that starts silent.
+fn swap(s: &mut Synth, patch: Patch) {
+    let mut fresh = prepared(patch);
+    fresh.keep_playing_from(s);
+    *s = fresh;
+}
+
+#[test]
+fn loading_a_patch_while_playing_carries_the_keys_and_takes_its_arpeggiator() {
+    let plain = Patch::default();
+    let arp = with(on_with(Mode::Up));
+    // Off to On with keys held: they arpeggiate from there; the direct notes end
+    let mut s = prepared(plain.clone());
+    render(&mut s, 0, 9 * 512, 512, true, &chord(0));
+    swap(&mut s, arp.clone());
+    let out = render(&mut s, 9 * 512, 60_000, 512, true, &[]);
+    assert!(peak(&out[30_000..]) > 0.05, "the held keys arpeggiate");
+    assert!(s.active_voices() <= 2, "a step and the tail of the one before: {} voices", s.active_voices());
+    // On to Off: its notes end, and nothing sounds until a key is pressed again
+    swap(&mut s, plain.clone());
+    assert_eq!(peak(&render(&mut s, 60_000, 130_000, 512, true, &[])[50_000..]), 0.0);
+    // an unrelated edit leaves the arpeggio where it was, also with another voice count
+    let edited = Patch { max_voices: 12, ..arp.clone() };
+    for next in [Patch { name: "renamed".into(), ..arp.clone() }, edited] {
+        let mut s = prepared(arp.clone());
+        render(&mut s, 0, 2 * STEP, 512, true, &chord(0));
+        swap(&mut s, next.clone());
+        let got = render(&mut s, 2 * STEP, 5 * STEP, 512, true, &[]);
+        // the third step is G, as if nothing had happened
+        let want = render(&mut prepared(plain.clone()), 2 * STEP, 5 * STEP, 512, true, &by_hand(&[(12_000, 15_000, 67), (18_000, 21_000, 60), (24_000, 27_000, 64)]));
+        let d = got[STEP..].iter().zip(&want[STEP..]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(d < 0.02, "{}: max difference {d}", next.name);
+    }
+}
+
+#[test]
+fn an_edit_while_automation_holds_it_on_does_not_restart_the_arpeggio() {
+    // the patch stores Off and automation switched it on. An edit swaps in a patch that stores Off
+    // too; the engine restores the automated On at the block's first frame
+    let mut s = prepared(with(ArpSettings::default()));
+    let mut events = vec![param(0, P_ON, 1.0)];
+    events.extend(chord(0));
+    let mut whole = prepared(with(ArpSettings::default()));
+    let want = render(&mut whole, 0, 5 * STEP, 500, true, &events);
+    let mut got = render(&mut s, 0, 2 * STEP + 1000, 500, true, &events);
+    let mut fresh = prepared(with(ArpSettings::default()));
+    fresh.migrate_from(&mut s);
+    s = fresh;
+    got.extend(render(&mut s, 2 * STEP + 1000, 5 * STEP, 500, true, &[param(2 * STEP + 1000, P_ON, 1.0)]));
+    assert!(got == want);
+}
+
+#[test]
+fn a_patch_keeps_its_arpeggiator_and_one_without_loads_off_and_saves_as_before() {
+    let arp = ArpSettings { on: true, mode: Mode::AsPlayed, rate: Rate::SixteenthTriplet, octaves: 3, gate: 0.25, latch: true };
+    let patch = with(arp);
+    let back = Patch::from_json(&patch.to_json()).unwrap();
+    assert_eq!((back.arp, &back), (arp, &patch));
+    let mut s = Synth::default();
+    s.load_state(&patch.to_json()).unwrap();
+    assert_eq!(s.save_state(), patch.to_json());
+    // as every patch saved before: no `arp`
+    let json = String::from_utf8(Patch::default().to_json()).unwrap();
+    assert!(!json.contains("\"arp\""));
+    let mut s = Synth::new(patch.clone());
+    s.load_state(json.as_bytes()).unwrap();
+    assert!(!s.patch().arp.on && s.patch().arp.is_default());
+    for (id, v) in [(P_ON, 1.0), (P_OCTAVES, 1.0), (P_GATE, 0.0)] {
+        assert!(s.set_param(ParamId(id), v));
+        assert!((s.param(ParamId(id)).unwrap() - v).abs() < 1e-6);
+    }
+    assert!(s.patch().arp.on && s.patch().arp.octaves == 4);
+    for bad in [r#""octaves": 5"#, r#""gate": 0.0"#, r#""mode": "sideways""#] {
+        let json = String::from_utf8(patch.to_json()).unwrap();
+        let key = bad.split(':').next().unwrap();
+        let broken: Vec<String> = json.lines().map(|l| if l.trim().starts_with(key) { format!("{bad},") } else { l.to_owned() }).collect();
+        assert!(Patch::from_json(broken.join("\n").as_bytes()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn randomize_evolve_and_breed_leave_the_arpeggiator_alone_and_old_seeds_give_the_same_sounds() {
+    let arp = ArpSettings { on: true, octaves: 2, latch: true, ..ArpSettings::default() };
+    let none = Locks { categories: vec![], params: vec![] };
+    for seed in 0..50 {
+        let (plain, arped) = (mutate_once(&Patch::default(), seed, 100.0, &none), mutate_once(&with(arp), seed, 100.0, &none));
+        assert_eq!(arped.arp, arp);
+        assert_eq!(Patch { arp: ArpSettings::default(), ..arped }, plain, "the sound is the one the seed gave");
+        assert_eq!(breed(&with(arp), &plain, seed, &none).arp, arp);
+        assert_eq!(breed(&plain, &with(arp), seed, &none).arp, ArpSettings::default());
+    }
+}
+
+#[test]
+fn the_worst_block_allocates_nothing() {
+    // Chord over four octaves, 32 keys at 1/32T, and a switch, a rate change or a key at every
+    // other frame, in the largest block
+    let mut s = prepared(with(ArpSettings { rate: Rate::ThirtySecondTriplet, octaves: 4, gate: 1.0, ..on_with(Mode::Chord) }));
+    render(&mut s, 0, 8192, 8192, true, &(0..32).map(|k| on(0, k + 1, 30 + k as u8)).collect::<Vec<_>>());
+    let events: Vec<TimedEvent> = (0..4096u32)
+        .map(|i| match i % 4 {
+            0 => param(0, P_ON, if i % 8 == 0 { 0.0 } else { 1.0 }).1,
+            1 => param(0, P_RATE, (i % 14) as f32 / 13.0).1,
+            2 => on(0, 1000 + i, 30 + (i % 90) as u8).1,
+            _ => off(0, 999 + i, 30 + ((i - 1) % 90) as u8).1,
+        })
+        .enumerate()
+        .map(|(i, e)| TimedEvent { frame: 2 * i as u32, ..e })
+        .collect();
+    let segments = [TransportSegment { offset: 0, position_quarters: 1.0, tempo_bpm: 400.0 }, TransportSegment { offset: 5000, position_quarters: 0.0, tempo_bpm: 999.0 }];
+    let view = TransportView { playing: true, segments: &segments, ..TransportView::stopped(SR) };
+    let (mut l, mut r) = (vec![0.0f32; 8192], vec![0.0f32; 8192]);
+    let ((), allocs) = measure_rt(|| {
+        for _ in 0..4 {
+            let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+            s.process(&mut ProcessContext { audio: AudioBlock::output_only(8192, &mut outs), events: &events, transport: &view });
+        }
+        s.reset();
+    });
+    assert_eq!(allocs, 0);
+    assert_eq!(s.stats().nonfinite_samples, 0);
+}
+
+#[test]
+fn its_parameters_are_the_synths_own() {
+    for id in P_ON..=P_LATCH {
+        assert_eq!(params::decode(id), Some(params::ParamBlock::Arp));
+        assert!(params::DESCRIPTORS.iter().any(|d| d.id.0 == id && !d.flags.hidden && !d.flags.read_only));
+    }
+}

@@ -18,7 +18,7 @@ struct Harness {
     synth: Synth,
     l: Vec<f32>,
     r: Vec<f32>,
-    transport: TransportView,
+    transport: TransportView<'static>,
 }
 
 impl Harness {

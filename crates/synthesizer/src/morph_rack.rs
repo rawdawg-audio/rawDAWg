@@ -191,6 +191,15 @@ impl Processor for MorphRack {
         self.y.continue_from(&old.y);
     }
 
+    /// Each corner's arpeggiator goes on with the keys held (a corner the old rack did not render
+    /// starts with the next key).
+    fn keep_playing_from(&mut self, old: &mut dyn Processor) {
+        let Some(old) = old.as_any_mut().downcast_mut::<MorphRack>() else { return };
+        for (n, o) in self.synths.iter_mut().zip(old.synths.iter_mut()) {
+            n.keep_playing_from(o);
+        }
+    }
+
     fn descriptors(&self) -> &'static [ParamDescriptor] {
         &DESCRIPTORS
     }
@@ -240,8 +249,10 @@ impl Processor for MorphRack {
         let (first, rest) = ctx.audio.outputs.split_at_mut(1);
         let out_l: &mut [f32] = &mut first[0][..frames];
         let out_r: &mut [f32] = &mut rest[0][..frames];
+        // (a corner whose arpeggiator is on plays every block, also without weight: its steps stay
+        // where they are however the pad moves)
         for (r, synth) in self.synths.iter_mut().enumerate() {
-            let silent_and_weightless = start[r] == 0.0 && end[r] == 0.0 && settled && synth.stats().active_voices == 0 && !has_events;
+            let silent_and_weightless = start[r] == 0.0 && end[r] == 0.0 && settled && synth.stats().active_voices == 0 && !has_events && !synth.arp_active();
             if silent_and_weightless {
                 continue;
             }

@@ -16,7 +16,7 @@
 #![allow(non_snake_case, non_upper_case_globals, clippy::missing_safety_doc)]
 #![allow(clippy::unnecessary_cast, reason = "The VST3 binding's enum constants are `u32` on Linux and `i32` on MSVC: a cast that one platform needs is redundant on the other")]
 
-use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, TransportView};
+use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, TransportSegment, TransportView};
 use rawdawg_dsp::{AudioBlock, BusLayout};
 use rawdawg_plugin_api::wrap::{EffectWrapper, parse_state, save_envelope, wrapper_descriptors};
 use rawdawg_plugin_api::{ExportedPlugin, WRAP_BYPASS, WRAP_MIX};
@@ -176,6 +176,8 @@ struct AudioState {
     prepared: bool,
     /// Pending state from `setState` while inactive (applied on the next prepare).
     steady_frame: i64,
+    /// The transport segments of the chunk being played (preallocated, one).
+    segments: Vec<TransportSegment>,
 }
 
 /// Audio component + processor for one exported plugin.
@@ -219,6 +221,7 @@ impl Component {
             max_frames: 512,
             prepared: false,
             steady_frame: 0,
+            segments: Vec::with_capacity(1),
         };
         Ok(Self {
             plugin,
@@ -373,7 +376,11 @@ impl Component {
         }
     }
 
-    fn transport(&self, pd: &ProcessData, st: &AudioState) -> TransportView {
+    /// The host's transport at the block's start, and where the song position goes from there
+    /// (nowhere while stopped or where the host reports no position). VST3 tells one position and
+    /// tempo a block, so a loop wrap inside one is followed from the next block on.
+    fn transport(&self, pd: &ProcessData, st: &AudioState) -> (TransportView<'static>, Option<TransportSegment>) {
+        let mut segment = None;
         let mut t = TransportView::stopped(st.sample_rate);
         t.block_start_frame = st.steady_frame;
         if let Some(ctx) = unsafe { pd.processContext.as_ref() } {
@@ -386,6 +393,8 @@ impl Component {
             }
             if s & F::kProjectTimeMusicValid as u32 != 0 && ctx.projectTimeMusic.is_finite() {
                 t.position_quarters = ctx.projectTimeMusic.max(0.0);
+                // (negative in a pre-roll: the position itself, not clamped)
+                segment = t.playing.then_some(TransportSegment { offset: 0, position_quarters: ctx.projectTimeMusic, tempo_bpm: t.tempo_bpm });
             }
             if s & F::kTimeSigValid as u32 != 0 && ctx.timeSigNumerator > 0 && ctx.timeSigDenominator > 0 {
                 t.meter_numerator = ctx.timeSigNumerator.min(32) as u8;
@@ -395,7 +404,7 @@ impl Component {
                 t.block_start_frame = ctx.projectTimeSamples;
             }
         }
-        t
+        (t, segment)
     }
 }
 
@@ -657,7 +666,7 @@ impl IAudioProcessorTrait for Component {
             self.bypass.store(st.wrapper.bypass, Ordering::Relaxed);
             self.mix_bits.store(st.wrapper.mix_target().to_bits(), Ordering::Relaxed);
         }
-        let transport = self.transport(pd, st);
+        let (transport, segment) = self.transport(pd, st);
         let mut done = 0usize;
         let mut ev_cursor = 0usize;
         while done < total {
@@ -673,7 +682,9 @@ impl IAudioProcessorTrait for Component {
             }
             let chunk_events = std::mem::take(&mut st.events);
             let chunk = &chunk_events[start_idx..slice_end];
-            let AudioState { processor, wrapper, in_l, in_r, sc_l, sc_r, out_l, out_r, .. } = st;
+            TransportSegment::part(segment.as_slice(), done as u32, end as u32, st.sample_rate, &mut st.segments);
+            let AudioState { segments, processor, wrapper, in_l, in_r, sc_l, sc_r, out_l, out_r, .. } = st;
+            let transport = TransportView { segments, ..transport.advanced(done) };
             if self.plugin.is_synth() {
                 {
                     let mut outs: [&mut [f32]; 2] = [&mut out_l[..n], &mut out_r[..n]];

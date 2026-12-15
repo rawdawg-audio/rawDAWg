@@ -8,7 +8,7 @@ use crate::schedule::{Schedule, ScheduledNote};
 use rawdawg_dsp::AudioBlock;
 use rawdawg_dsp::AudioBuffer;
 use rawdawg_dsp::math::sanitize;
-use rawdawg_dsp::processor::{ProcessContext, TransportView};
+use rawdawg_dsp::processor::{ProcessContext, TransportSegment, TransportView};
 use rawdawg_rt::handoff::{Handoff, HandoffConsumer, HandoffProducer};
 use rawdawg_rt::queue::{ControlQueue, QueueConsumer, QueueProducer};
 use rawdawg_rt::shared::{AtomicF32, AtomicF64, Counter};
@@ -887,6 +887,9 @@ pub struct Engine {
     /// at most `MAX_SPANS`): the first span (project start frame, length), then, when the block
     /// wrapped the loop, passes of the loop (start frame, length; 0: no wrap) one after another.
     block_map: BlockMap,
+    /// `block_map` on the tempo map, for the processors ([`TransportView::segments`]).
+    /// Preallocated: a segment is at least a frame long.
+    segments: Vec<TransportSegment>,
     /// Post-fader copies of every mixer channel's block (offline stem export only; `None` live).
     stems: Option<Vec<AudioBuffer>>,
     /// Live input monitoring: the capture stream's monitor queue and a bounded ring that
@@ -1068,6 +1071,7 @@ impl Engine {
             spans: [(0, 0, 0); MAX_SPANS],
             span_count: 0,
             block_map: BlockMap::default(),
+            segments: Vec::with_capacity(max_frames),
             stems: None,
             monitor: None,
             monitor_target: None,
@@ -2884,8 +2888,25 @@ impl Engine {
         let start_ticks = tempo.frame_to_tick_f64(block_start, self.sample_rate);
         let bpm = tempo.tempo_at(rawdawg_types::units::Tick(start_ticks.floor() as i64)).bpm().0;
         self.status.tempo_bpm.store(bpm);
+        // where the transport went in this block, on the tempo map its mode plays
+        self.segments.clear();
+        let (map, segments) = (self.block_map, &mut self.segments);
+        let (mut offset, mut span_start, mut len) = (0usize, map.first_start, map.first_len.min(frames));
+        loop {
+            tempo.for_each_segment(span_start, len as u32, offset as u32, self.sample_rate, |offset, position_quarters, tempo_bpm| {
+                if segments.len() < segments.capacity() {
+                    segments.push(TransportSegment { offset, position_quarters, tempo_bpm });
+                }
+            });
+            offset += len;
+            if offset >= frames || map.loop_len == 0 {
+                break;
+            }
+            (span_start, len) = (map.loop_start, map.loop_len.min(frames - offset));
+        }
         let plan = &mut self.plan;
         let transport = TransportView {
+            segments: &self.segments,
             playing: self.playing,
             block_start_frame: block_start,
             tempo_bpm: bpm,

@@ -5,6 +5,10 @@ use rawdawg_types::events::EventSource;
 /// Number of distinct source slots tracked for sustain/isolation.
 pub const SOURCE_SLOTS: usize = 32;
 
+/// The slot of the notes the arpeggiator plays: no input's, so its notes never share a key with
+/// one played directly.
+pub const ARP_SLOT: u8 = SOURCE_SLOTS as u8;
+
 /// Map an [`EventSource`] onto a bounded slot index.
 pub fn source_slot(src: EventSource) -> u8 {
     match src {

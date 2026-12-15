@@ -1,10 +1,11 @@
 //! The `native.synth` processor.
 
+use crate::arp::{Arp, Out};
 use crate::graph::{self, CompiledGraph, GraphState, Workspace};
 use crate::modulation::LfoState;
 use crate::params::{self, DESCRIPTORS, ParamBlock};
 use crate::patch::{FmAlgorithm, Generator, GrainWindow, Layer, LfoShape, MAX_LAYERS, MAX_LFOS, MAX_MOD_ROUTES, ModRoute, ModSource, ModTarget, Patch, VoiceMode};
-use crate::registry::{HeldNotes, NoteKey, SustainTable, source_slot};
+use crate::registry::{ARP_SLOT, HeldNotes, NoteKey, SustainTable, source_slot};
 use crate::tables::TableInbox;
 use crate::voice::{CONTROL_INTERVAL, LayerEngine, Voice, lfo_defs};
 use rawdawg_dsp::math::sanitize;
@@ -40,10 +41,14 @@ pub struct SynthStats {
     pub stolen_voices: u64,
     pub nonfinite_samples: u64,
     pub rejected_events: u64,
+    /// Key presses the arpeggiator had no room for (128 presses, 32 distinct pitches).
+    pub arp_refused_presses: u64,
 }
 
 pub struct Synth {
     patch: Patch,
+    /// Between the events and the voices (SYN-11). Taken out while it plays a block.
+    arp: Option<Box<Arp>>,
     layers: [LayerEngine; MAX_LAYERS],
     inbox: Option<TableInbox>,
     /// Boxed on purpose: unboxing would free the `Box` allocation on the audio thread.
@@ -96,6 +101,7 @@ impl Synth {
     pub fn new(patch: Patch) -> Self {
         let layers = std::array::from_fn(|_| LayerEngine::disabled());
         Self {
+            arp: Some(Box::new(Arp::new(patch.arp))),
             patch,
             layers,
             inbox: None,
@@ -127,6 +133,12 @@ impl Synth {
             #[cfg(test)]
             before_admission: None,
         }
+    }
+
+    /// Whether the arpeggiator is on, or a note it started still sounds: the synth must go on
+    /// being processed although no voice sounds.
+    pub fn arp_active(&self) -> bool {
+        self.patch.arp.on || self.arp.as_ref().is_some_and(|a| a.is_active())
     }
 
     /// Compiled voice/global graphs (for tests and UI diagnostics).
@@ -162,6 +174,7 @@ impl Synth {
 
     pub fn stats(&self) -> SynthStats {
         let mut s = self.stats;
+        s.arp_refused_presses = self.arp.as_ref().map_or(0, |a| a.refused());
         s.active_voices = self.voices.iter().filter(|v| v.is_active()).count() as u32;
         s
     }
@@ -203,6 +216,9 @@ impl Synth {
                 v.set_envelopes(self.patch.amp_env, self.patch.filter_env);
                 v.set_graph(self.voice_graph.as_ref());
             }
+        }
+        if let Some(a) = &mut self.arp {
+            a.reset();
         }
         self.master.snap(rawdawg_dsp::math::db_to_lin(self.patch.master_db));
         self.master.set_time(0.01, self.sample_rate as f32);
@@ -545,6 +561,10 @@ impl Synth {
     }
 
     fn hard_reset(&mut self) {
+        // (taken out while it plays a block: it resets itself before it passes a reset on)
+        if let Some(a) = &mut self.arp {
+            a.reset();
+        }
         for v in self.voices.iter_mut() {
             v.kill();
         }
@@ -556,6 +576,24 @@ impl Synth {
         self.bend = [0.0; 16];
         self.timbre = [0.5; 16];
         self.mono_active = None;
+    }
+
+    /// What the arpeggiator hands the voices.
+    fn take_from_arp(&mut self, out: Out<'_>) {
+        let key = |channel: u8, note_id: u32, pitch: u8| NoteKey { source: ARP_SLOT, channel, note_id, pitch };
+        match out {
+            Out::Pass(ev) => self.handle_event(ev),
+            Out::Pedal { channel, source, down } => {
+                self.sustain.set(source_slot(source), channel, down);
+                if !down {
+                    self.release_sustained(channel);
+                }
+            }
+            // (its own notes have ended: every voice still held is played directly)
+            Out::EndDirect => self.all_notes_off(None),
+            Out::Start { channel, id, pitch, velocity } => self.handle_note_on(key(channel, id, pitch), velocity),
+            Out::End { channel, id, pitch } => self.handle_note_off(key(channel, id, pitch)),
+        }
     }
 
     fn handle_event(&mut self, ev: &TimedEvent) {
@@ -694,6 +732,8 @@ impl Synth {
         let mut env_changed = false;
         let mut mode_changed = false;
         match block {
+            // (the arpeggiator reads the patch; a change inside a block reached it first)
+            ParamBlock::Arp => return self.patch.arp.set_normalized(id.0, normalized),
             ParamBlock::Global => {
                 let p = &mut self.patch;
                 match id.0 {
@@ -961,7 +1001,16 @@ impl Processor for Synth {
     /// instance's fresh (silent) state and is retired by the worker.
     fn migrate_from(&mut self, old: &mut dyn Processor) {
         let Some(old) = old.as_any_mut().downcast_mut::<Synth>() else { return };
-        if !old.prepared || !self.prepared || old.sample_rate != self.sample_rate || old.voices.len() != self.voices.len() {
+        if !old.prepared || !self.prepared || old.sample_rate != self.sample_rate {
+            return;
+        }
+        // the arpeggiator plays on: keys held or latched, the cycle, the clock, its notes still to
+        // end. It takes on this patch's settings at the next block, as parameter changes there
+        std::mem::swap(&mut self.arp, &mut old.arp);
+        if old.voices.len() != self.voices.len() {
+            if let Some(a) = &mut self.arp {
+                a.voices_gone();
+            }
             return;
         }
         // Voice graph state: carry over when the node layout is unchanged, otherwise move the
@@ -1008,6 +1057,17 @@ impl Processor for Synth {
         }
     }
 
+    /// Keys held or latched go on arpeggiating (or start to) with this patch's arpeggiator.
+    fn keep_playing_from(&mut self, old: &mut dyn Processor) {
+        let Some(old) = old.as_any_mut().downcast_mut::<Synth>() else { return };
+        if old.prepared && self.prepared && old.sample_rate == self.sample_rate {
+            std::mem::swap(&mut self.arp, &mut old.arp);
+            if let Some(a) = &mut self.arp {
+                a.voices_gone();
+            }
+        }
+    }
+
     fn descriptors(&self) -> &'static [rawdawg_types::ParamDescriptor] {
         &DESCRIPTORS
     }
@@ -1043,13 +1103,16 @@ impl Processor for Synth {
         let out_l: &mut [f32] = &mut first[0][..frames];
         let out_r: &mut [f32] = &mut rest[0][..frames];
         let mut pos = 0usize;
-        for ev in ctx.events {
-            let at = (ev.frame as usize).min(frames);
-            if at > pos {
-                self.render_span(&mut out_l[pos..at], &mut out_r[pos..at]);
-                pos = at;
-            }
-            self.handle_event(ev);
+        if let Some(mut arp) = self.arp.take() {
+            arp.run(ctx.events, self.patch.arp, frames as u32, ctx.transport, self.sample_rate, &mut |frame, out| {
+                let at = (frame as usize).min(frames);
+                if at > pos {
+                    self.render_span(&mut out_l[pos..at], &mut out_r[pos..at]);
+                    pos = at;
+                }
+                self.take_from_arp(out);
+            });
+            self.arp = Some(arp);
         }
         if pos < frames {
             self.render_span(&mut out_l[pos..], &mut out_r[pos..]);
@@ -1071,6 +1134,10 @@ impl Processor for Synth {
     }
 
     fn tail(&self) -> Tail {
+        // between two steps no voice may sound, and more notes come
+        if self.arp_active() {
+            return Tail::Infinite;
+        }
         Tail::Frames((self.patch.amp_env.release_s * self.sample_rate as f32).ceil() as u32 + 64)
     }
 
@@ -1086,6 +1153,7 @@ impl Processor for Synth {
         let d = find_descriptor(&DESCRIPTORS, id)?;
         let p = &self.patch;
         let phys: f64 = match params::decode(id.0)? {
+            ParamBlock::Arp => return p.arp.normalized(id.0),
             ParamBlock::Global => match id.0 {
                 params::MASTER_GAIN => p.master_db.into(),
                 params::VELOCITY_SENS => p.velocity_sensitivity.into(),

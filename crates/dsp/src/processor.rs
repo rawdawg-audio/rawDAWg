@@ -38,9 +38,42 @@ pub enum PrepareError {
     InvalidState(String),
 }
 
+/// A stretch of one block over which the song position moves at a constant tempo. A loop wrap, a
+/// jump or a tempo change starts another.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransportSegment {
+    /// The block frame it starts at; it lasts to the next segment or the block's end.
+    pub offset: u32,
+    /// Song position at `offset`, in quarter notes (negative in a host's pre-roll).
+    pub position_quarters: f64,
+    pub tempo_bpm: f64,
+}
+
+impl TransportSegment {
+    /// The stretch as seen from block frame `frame`, where it is already under way.
+    fn from(&self, frame: u32, sample_rate: f64) -> Self {
+        let frames = f64::from(frame) - f64::from(self.offset);
+        Self { offset: frame, position_quarters: self.position_quarters + frames * self.tempo_bpm / (60.0 * sample_rate), ..*self }
+    }
+
+    /// The part `start..end` of a block's `segments`, with offsets from `start`, into `out` (what
+    /// a block split into several `process` calls gives each). Pushes no more than `out` has room
+    /// for.
+    pub fn part(segments: &[Self], start: u32, end: u32, sample_rate: f64, out: &mut Vec<Self>) {
+        out.clear();
+        for (i, s) in segments.iter().enumerate() {
+            let until = segments.get(i + 1).map_or(end, |n| n.offset.min(end));
+            let from = s.offset.max(start);
+            if from < until && out.len() < out.capacity() {
+                out.push(Self { offset: from - start, ..s.from(from, sample_rate) });
+            }
+        }
+    }
+}
+
 /// Transport information visible to processors during `process`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TransportView {
+pub struct TransportView<'a> {
     pub playing: bool,
     /// Absolute frame of the first sample in this block (may be negative during count-in).
     pub block_start_frame: i64,
@@ -50,22 +83,29 @@ pub struct TransportView {
     pub meter_numerator: u8,
     pub meter_denominator: u8,
     pub sample_rate: f64,
+    /// Where the song position goes during the block, in order of offset. Empty while it stands
+    /// still (stopped, counting in) and where a host reports none; a block whose first segment
+    /// starts later stands still until then.
+    pub segments: &'a [TransportSegment],
 }
 
-impl TransportView {
-    /// The view `frames` later in the block (the tempo going on as it is): what a block split
-    /// into several `process` calls gives each of them.
-    pub fn advanced(&self, frames: usize) -> Self {
-        let mut t = *self;
+impl TransportView<'_> {
+    /// The view `frames` later in the block, without its segments: what a hosted plugin is told
+    /// when a block is split into several `process` calls.
+    pub fn advanced(&self, frames: usize) -> TransportView<'static> {
+        let mut t = TransportView { segments: &[], ..*self };
         if self.playing && self.sample_rate > 0.0 {
             t.block_start_frame += frames as i64;
-            t.position_quarters += frames as f64 * self.tempo_bpm / (60.0 * self.sample_rate);
+            let here = TransportSegment { offset: 0, position_quarters: self.position_quarters, tempo_bpm: self.tempo_bpm };
+            let under_way = self.segments.iter().rev().find(|s| s.offset as usize <= frames).unwrap_or(&here);
+            let now = under_way.from(frames as u32, self.sample_rate);
+            (t.position_quarters, t.tempo_bpm) = (now.position_quarters, now.tempo_bpm);
         }
         t
     }
 
     pub fn stopped(sample_rate: f64) -> Self {
-        Self { playing: false, block_start_frame: 0, tempo_bpm: 120.0, position_quarters: 0.0, meter_numerator: 4, meter_denominator: 4, sample_rate }
+        Self { playing: false, block_start_frame: 0, tempo_bpm: 120.0, position_quarters: 0.0, meter_numerator: 4, meter_denominator: 4, sample_rate, segments: &[] }
     }
 }
 
@@ -74,7 +114,7 @@ pub struct ProcessContext<'a> {
     pub audio: AudioBlock<'a>,
     /// Sorted by `frame`; every `frame < audio.frames`.
     pub events: &'a [TimedEvent],
-    pub transport: &'a TransportView,
+    pub transport: &'a TransportView<'a>,
 }
 
 /// Tail length after input stops.
@@ -103,6 +143,10 @@ pub trait Processor: Send + std::any::Any {
     /// RT-safe, bounded: take over live state (voices, queues, tables) from `old`,
     /// an instance of the same type prepared with the same spec. Default: nothing.
     fn migrate_from(&mut self, _old: &mut dyn Processor) {}
+    /// RT-safe, bounded: `old` is this instrument before its sound was replaced (another preset, a
+    /// structural edit), and this instance starts silent. Take over what is the player's rather
+    /// than the sound's: the keys an arpeggiator holds. Default: nothing.
+    fn keep_playing_from(&mut self, _old: &mut dyn Processor) {}
     /// `true` when the live audio state lives outside the plan and follows the main-thread
     /// instance regardless of the project's stored state (hosted plugins): the compiler then
     /// always migrates such a node instead of restarting it. Default: `false`.

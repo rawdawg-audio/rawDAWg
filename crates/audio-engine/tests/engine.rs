@@ -3218,7 +3218,7 @@ fn pattern_mode_converts_ticks_and_frames_with_the_tempo_its_schedule_plays() {
 }
 
 /// A processor that keeps the transport it was last given (tests of what hosted plugins see).
-struct TransportSpy(std::sync::Arc<std::sync::Mutex<Option<rawdawg_dsp::processor::TransportView>>>);
+struct TransportSpy(std::sync::Arc<std::sync::Mutex<Option<rawdawg_dsp::processor::TransportView<'static>>>>);
 
 impl rawdawg_dsp::processor::Processor for TransportSpy {
     fn type_id(&self) -> &'static str {
@@ -3234,7 +3234,7 @@ impl rawdawg_dsp::processor::Processor for TransportSpy {
         Ok(())
     }
     fn process(&mut self, ctx: &mut rawdawg_dsp::processor::ProcessContext<'_>) {
-        *self.0.lock().unwrap() = Some(*ctx.transport);
+        *self.0.lock().unwrap() = Some(rawdawg_dsp::processor::TransportView { segments: &[], ..*ctx.transport });
     }
     fn reset(&mut self) {}
     fn param(&self, _id: rawdawg_types::ParamId) -> Option<f32> {

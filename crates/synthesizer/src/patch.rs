@@ -684,6 +684,10 @@ pub struct Patch {
     /// Optional modular graph (SYN-07); empty = pass-through.
     #[serde(default)]
     pub graph: crate::graph::Graph,
+    /// The arpeggiator (SYN-11, ADR 0020). Stored only when it differs from the default, which is
+    /// off: a patch without it loads with the arpeggiator off and saves as before.
+    #[serde(default, skip_serializing_if = "crate::arp::ArpSettings::is_default")]
+    pub arp: crate::arp::ArpSettings,
 }
 
 /// Randomization bookkeeping stored in the patch (PROJECT_FORMAT.md §4).
@@ -780,6 +784,7 @@ impl Default for Patch {
             mod_routes: vec![],
             mutation: MutationInfo::default(),
             graph: crate::graph::Graph::default(),
+            arp: crate::arp::ArpSettings::default(),
         }
     }
 }
@@ -814,6 +819,7 @@ impl Patch {
             return Err("master gain out of range".into());
         }
         self.graph.validate().map_err(|e| format!("graph: {e}"))?;
+        self.arp.validate()?;
         if !self.velocity_sensitivity.is_finite() || !(0.0..=1.0).contains(&self.velocity_sensitivity) {
             return Err("velocity sensitivity out of range".into());
         }

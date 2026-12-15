@@ -3790,6 +3790,7 @@ version = "0.1.0"
 dependencies = [
  "rawdawg-dsp",
  "rawdawg-rt",
+ "rawdawg-transport",
  "rawdawg-types",
  "realfft",
  "serde",

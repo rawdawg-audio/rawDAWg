@@ -31,6 +31,9 @@ pub fn compatible(corners: &[&Patch; 4]) -> bool {
             })
             && p.mod_routes.len() == a.mod_routes.len()
             && p.graph.same_topology(&a.graph)
+            // one arpeggiator cannot be half of two: with different ones each corner keeps its own
+            // in the morph rack, where moving the pad never switches one
+            && p.arp == a.arp
     })
 }
 

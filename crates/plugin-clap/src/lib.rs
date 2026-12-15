@@ -23,7 +23,7 @@ use clack_extensions::state::{PluginState, PluginStateImpl};
 use clack_extensions::tail::{PluginTail, PluginTailImpl, TailLength};
 use clack_plugin::entry::prelude::*;
 use clack_plugin::prelude::*;
-use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, TransportView};
+use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, TransportSegment, TransportView};
 use rawdawg_dsp::{AudioBlock, BusLayout};
 use rawdawg_plugin_api::ExportedPlugin;
 use rawdawg_plugin_api::wrap::{EffectWrapper, parse_state, save_envelope, wrapper_descriptors};
@@ -40,6 +40,8 @@ pub use rawdawg_plugin_api::wrap::{WRAP_BYPASS, WRAP_MIX};
 /// Maximum events translated per process call (bounded, preallocated): other events and
 /// releases, each within its own allowance.
 const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS + rawdawg_types::limits::RELEASE_ALLOWANCE;
+/// Transport segments taken from one block: its start and the host's transport events in it.
+const MAX_SEGMENTS: usize = 64;
 /// Maximum frames per process call we prepare for; larger host blocks are split.
 const MAX_FRAMES: usize = 8192;
 /// Hard cap for host-provided state blobs.
@@ -289,6 +291,9 @@ pub struct AudioProcessor<'a> {
     /// Scratch of the events' sort, as large as they can be: sorting allocates nothing on the
     /// audio thread (review 6323958831).
     sort_scratch: Vec<TimedEvent>,
+    /// The block's transport segments, and those of the chunk being played (preallocated).
+    segments: Vec<TransportSegment>,
+    chunk_segments: Vec<TransportSegment>,
     /// Scratch copies of the host inputs (handles in-place and mono hosts uniformly).
     in_l: Vec<f32>,
     in_r: Vec<f32>,
@@ -545,7 +550,34 @@ fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, scratch:
     }
 }
 
-fn transport_view(process: &Process, sample_rate: f64) -> TransportView {
+/// Where a transport event leaves the song position from `offset` on, if it moves and is known.
+fn segment_of(tr: &clack_plugin::events::event_types::TransportEvent, offset: u32, last_tempo: f64) -> Option<TransportSegment> {
+    use clack_plugin::events::event_types::TransportFlags as F;
+    let position_quarters = tr.song_pos_beats.to_float();
+    let moves = tr.flags.contains(F::IS_PLAYING | F::HAS_BEATS_TIMELINE) && position_quarters.is_finite();
+    let tempo_bpm = if tr.flags.contains(F::HAS_TEMPO) && tr.tempo.is_finite() && tr.tempo > 0.0 { tr.tempo.clamp(1.0, 999.0) } else { last_tempo };
+    moves.then_some(TransportSegment { offset, position_quarters, tempo_bpm })
+}
+
+/// The block's transport segments into `out`: the host's position at its start, then every
+/// transport event inside it (a loop wrap, a tempo change), as many as `out` has room for. One
+/// that stops the transport inside a block counts from the next block on.
+fn transport_segments(process: &Process, input: &InputEvents<'_>, out: &mut Vec<TransportSegment>) {
+    out.clear();
+    out.extend(process.transport.and_then(|tr| segment_of(tr, 0, 120.0)));
+    for ev in input.iter().take(rawdawg_types::limits::MAX_INSPECTED_EVENTS) {
+        let last = out.last().copied();
+        if out.len() < out.capacity()
+            && let Some(tr) = ev.as_event::<clack_plugin::events::event_types::TransportEvent>()
+            && let Some(s) = segment_of(tr, ev.header().time(), last.map_or(120.0, |s| s.tempo_bpm))
+            && last.is_none_or(|l| l.offset <= s.offset)
+        {
+            out.push(s);
+        }
+    }
+}
+
+fn transport_view(process: &Process, sample_rate: f64) -> TransportView<'static> {
     use clack_plugin::events::event_types::TransportFlags;
     let mut t = TransportView::stopped(sample_rate);
     t.block_start_frame = process.steady_time.map(|s| s.min(i64::MAX as u64) as i64).unwrap_or(0);
@@ -633,6 +665,8 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
             processor,
             events: Vec::with_capacity(MAX_EVENTS + 1),
             sort_scratch: Vec::with_capacity(MAX_EVENTS + 1),
+            segments: Vec::with_capacity(MAX_SEGMENTS),
+            chunk_segments: Vec::with_capacity(MAX_SEGMENTS),
             in_l: scratch(fx_len),
             in_r: scratch(fx_len),
             sc_l: scratch(fx_len),
@@ -663,7 +697,8 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
         if !self.is_synth {
             self.wrapper.take_wrapper_events(&mut self.events);
         }
-        let transport = transport_view(&process, self.sample_rate);
+        let block_transport = transport_view(&process, self.sample_rate);
+        transport_segments(&process, events.input, &mut self.segments);
         // Split oversized host blocks into prepared chunks; events keep their offsets.
         let mut done = 0usize;
         let mut ev_cursor = 0usize;
@@ -681,6 +716,9 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
             // Borrow juggling: events are moved out of self for the chunk and restored after.
             let chunk_events = std::mem::take(&mut self.events);
             let chunk = &chunk_events[start_idx..slice_end];
+            let mut chunk_segments = std::mem::take(&mut self.chunk_segments);
+            TransportSegment::part(&self.segments, done as u32, end as u32, self.sample_rate, &mut chunk_segments);
+            let transport = TransportView { segments: &chunk_segments, ..block_transport.advanced(done) };
             if self.is_synth {
                 if let Some(mut port) = audio.output_port(0)
                     && let Some(mut channels) = port.channels()?.into_f32()
@@ -732,6 +770,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
                     self.out_r = or;
                 }
             }
+            self.chunk_segments = chunk_segments;
             self.events = chunk_events;
             done = end;
         }
