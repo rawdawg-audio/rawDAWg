@@ -1,0 +1,211 @@
+//! The channel note stage (CORE-09, ADR 0019): every rack channel's events reach its instrument
+//! through it. It owns note admission and releases in one ledger of keys:
+//!
+//! - **N1, admission.** An attack is sent only with its release owned: a key in the ledger. One it
+//!   cannot own is refused and counted, never sent.
+//! - **N2, one release each.** Every attack sent gets exactly one release: at its key-up, or when
+//!   the stage gives the key up (its sender's CC 120/123 on its MIDI channel, its source's
+//!   cancellation, a panic). Keys given up together go oldest press first. A pedal it passed down
+//!   it lifts itself at its source's cancellation and at a panic.
+//! - **N3, no foreign release.** A key-up with no key in the ledger (refused, or already ended)
+//!   never reaches the instrument: in a plugin that addresses notes by key it could end another.
+//! - **N4, otherwise as they come.** Every other event passes unchanged and in order.
+//! - **N5, bounded.** A block of `I` input events gives at most [`NoteStage::delivery_bound`].
+//! - **N6, carried.** A plan swap carries the stage by channel id.
+//!
+//! Real-time: [`NoteStage::run_into`] allocates nothing, takes no lock and does bounded work.
+
+use rawdawg_types::events::{EventKind, EventSource, PITCH_NOTE_ID, TimedEvent, sort_delivery_with};
+
+/// The channel's admission limit: keys sounding at once, every source and MIDI channel together.
+pub const LEDGER_KEYS: usize = 512;
+
+/// A key the instrument got the attack of, and the stage owes one release.
+#[derive(Clone, Copy, Debug)]
+struct Key {
+    source: EventSource,
+    note_id: u32,
+    pitch: u8,
+    channel: u8,
+    order: u64,
+}
+
+/// One channel's note stage.
+pub struct NoteStage {
+    /// The release ledger: at most [`LEDGER_KEYS`], dense, preallocated.
+    keys: Vec<Key>,
+    order: u64,
+    /// Who pressed the instrument's sustain pedal on each MIDI channel, while down.
+    pedal: [Option<EventSource>; 16],
+    /// The keys a group of releases gives up, by press (preallocated, [`LEDGER_KEYS`]).
+    group: Vec<(u64, u16)>,
+    refused: u64,
+    reported: u64,
+}
+
+impl Default for NoteStage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NoteStage {
+    /// A stage with its ledger (non-RT: allocates).
+    pub fn new() -> Self {
+        Self { keys: Vec::with_capacity(LEDGER_KEYS), order: 0, pedal: [None; 16], group: Vec::with_capacity(LEDGER_KEYS), refused: 0, reported: 0 }
+    }
+
+    /// The most events [`Self::run_into`] sends for `input` events: each once; one more for each
+    /// attack (the release of a key given up) or pedal press (its lift), each of which is an input
+    /// event itself; and the releases and lifts of what was carried in.
+    pub const fn delivery_bound(input: usize) -> usize {
+        2 * input + LEDGER_KEYS + 16
+    }
+
+    /// Attacks refused: the ledger was full.
+    pub fn refused(&self) -> u64 {
+        self.refused
+    }
+
+    /// Attacks refused since the last call (for the engine's status).
+    pub fn take_refused(&mut self) -> u64 {
+        let n = self.refused - self.reported;
+        self.reported = self.refused;
+        n
+    }
+
+    /// Keys in the ledger.
+    pub fn keys_held(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Bytes a stage allocates (the engine's shared output buffers aside), for the benchmark.
+    pub const fn ledger_bytes() -> usize {
+        LEDGER_KEYS * (std::mem::size_of::<Key>() + std::mem::size_of::<(u64, u16)>())
+    }
+
+    /// Run one block: `input` is the channel's staged events, sorted. What the instrument gets is
+    /// left in `out`, in delivery order (by frame and kind, then as the stage sent them), with
+    /// `scratch` for the sort: buffers the caller lends, each with room for
+    /// [`Self::delivery_bound`]. `sender_all_notes_off` is what the instrument takes
+    /// (`Processor::takes_sender_all_notes_off`).
+    pub fn run_into(&mut self, input: &[TimedEvent], sender_all_notes_off: bool, out: &mut Vec<TimedEvent>, scratch: &mut Vec<TimedEvent>) {
+        out.clear();
+        for ev in input {
+            self.take(*ev, sender_all_notes_off, out);
+        }
+        sort_delivery_with(out, scratch);
+    }
+
+    fn take(&mut self, ev: TimedEvent, sender_all_notes_off: bool, out: &mut Vec<TimedEvent>) {
+        let ch = ev.channel & 15;
+        match ev.kind {
+            EventKind::NoteOn { note_id, pitch, .. } => {
+                if self.keys.len() >= LEDGER_KEYS.min(self.keys.capacity()) {
+                    self.refused += 1;
+                    return;
+                }
+                self.order += 1;
+                self.keys.push(Key { source: ev.source, note_id, pitch: pitch & 127, channel: ch, order: self.order });
+                emit(out, ev);
+            }
+            EventKind::NoteOff { note_id, pitch } => {
+                if let Some(i) = self.find(ev.source, note_id, pitch) {
+                    self.keys.swap_remove(i);
+                    emit(out, ev);
+                }
+            }
+            EventKind::Control { cc: 64, value } => {
+                self.pedal[usize::from(ch)] = (value >= 0.5).then_some(ev.source);
+                emit(out, ev);
+            }
+            EventKind::Control { cc: 121, .. } => {
+                // Reset All Controllers lifts the instrument's pedal too
+                self.pedal[usize::from(ch)] = None;
+                emit(out, ev);
+            }
+            EventKind::Control { cc: cc @ (120 | 123), .. } => {
+                let mine = |k: &Key| k.source == ev.source && k.channel == ch;
+                if cc == 123 && sender_all_notes_off {
+                    // the instrument lets them go together, as one release (a mono patch keeps
+                    // the pitch it would, review 6359260330): the controller is their release
+                    self.keys.retain(|k| !mine(k));
+                    emit(out, ev);
+                    return;
+                }
+                // otherwise each key ends with its own note-off (a hosted VST3 plugin takes no
+                // controller; a CLAP plugin would take CC 123 for every source's notes on the
+                // channel, review 6355865288). All Sound Off silences the channel, every source's
+                // voices, in the native instruments as in a plugin: it passes. All Notes Off is
+                // the sender's, and those releases are all of it: it stays here
+                self.give_up(ev.frame, mine, out);
+                if cc == 120 {
+                    emit(out, ev);
+                }
+            }
+            EventKind::AllNotesOff { source: Some(s) } => {
+                // CLAP and VST3 cannot be told one source's all-notes-off, so the adapters drop
+                // it: its keys end with their own note-offs, and its pedals with their own lifts
+                // (a note released under one would sound on, review 6337249090)
+                self.give_up(ev.frame, |k| k.source == s, out);
+                emit(out, ev);
+                self.lift(ev.frame, |p| p == s, out);
+            }
+            EventKind::AllNotesOff { source: None } | EventKind::Reset => {
+                self.give_up(ev.frame, |_| true, out);
+                emit(out, ev);
+                self.lift(ev.frame, |_| true, out);
+            }
+            _ => emit(out, ev),
+        }
+    }
+
+    /// The earliest key a note-off of `source` addresses (by note id, or by pitch for a note
+    /// known only by its pitch).
+    fn find(&self, source: EventSource, note_id: u32, pitch: u8) -> Option<usize> {
+        let by_pitch = note_id & PITCH_NOTE_ID != 0;
+        let addressed = |k: &Key| k.source == source && if by_pitch { k.pitch == pitch } else { k.note_id == note_id };
+        self.keys.iter().enumerate().filter(|(_, k)| addressed(k)).min_by_key(|(_, k)| k.order).map(|(i, _)| i)
+    }
+
+    /// Give up every key `which` selects: their note-offs go oldest press first, as the keys
+    /// would have come up together (a mono instrument, which plays the last key still held, then
+    /// ends where one release of them all leaves it, review 6359260330).
+    fn give_up(&mut self, frame: u32, which: impl Fn(&Key) -> bool, out: &mut Vec<TimedEvent>) {
+        self.group.clear();
+        // (the ledger never holds more than `group` has room for)
+        self.group.extend(self.keys.iter().enumerate().filter(|(_, k)| which(k)).map(|(i, k)| (k.order, i as u16)));
+        self.group.sort_unstable();
+        for &(_, i) in &self.group {
+            let k = self.keys[usize::from(i)];
+            emit(out, TimedEvent::note_off(frame, k.source, k.channel, k.note_id, k.pitch));
+        }
+        self.keys.retain(|k| !which(k));
+    }
+
+    /// Lift every pedal the stage passed down whose presser `which` selects.
+    fn lift(&mut self, frame: u32, which: impl Fn(EventSource) -> bool, out: &mut Vec<TimedEvent>) {
+        for ch in 0..16u8 {
+            let p = &mut self.pedal[usize::from(ch)];
+            if let Some(s) = p.filter(|s| which(*s)) {
+                *p = None;
+                emit(out, TimedEvent::new(frame, s, ch, EventKind::Control { cc: 64, value: 0.0 }));
+            }
+        }
+    }
+
+    /// Take over the state of `old` (a plan swap). Both ledgers are preallocated: no allocation.
+    pub fn migrate_from(&mut self, old: &mut NoteStage) {
+        std::mem::swap(self, old);
+    }
+}
+
+fn emit(out: &mut Vec<TimedEvent>, ev: TimedEvent) {
+    debug_assert!(out.len() < out.capacity(), "note stage output exceeds its delivery bound");
+    if out.len() < out.capacity() {
+        out.push(ev);
+    }
+}
+
+#[cfg(test)]
+mod tests;

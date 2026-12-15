@@ -13,6 +13,9 @@ use vst3::Steinberg::Vst::*;
 use vst3::Steinberg::*;
 use vst3::{Class, ComPtr, ComWrapper, Interface};
 
+#[global_allocator]
+static GLOBAL: rawdawg_rt::alloc_guard::GuardAllocator = rawdawg_rt::alloc_guard::GuardAllocator;
+
 fn built_module_path() -> std::path::PathBuf {
     let status = std::process::Command::new(env!("CARGO")).args(["build", "-q", "-p", "rawdawg-plugin-vst3"]).status().expect("cargo build");
     assert!(status.success());
@@ -235,7 +238,11 @@ unsafe fn run(
         data.inputParameterChanges = if b == 0 { changes_ptr.as_ptr() } else { empty_ptr.as_ptr() };
         data.inputEvents = if b == 0 { events_ptr.as_ptr() } else { no_events_ptr.as_ptr() };
         data.processContext = &mut ctx;
-        assert_eq!(unsafe { processor.process(&mut data) }, kResultOk);
+        // the plugin (in process here) allocates nothing on the audio thread, dense blocks
+        // included (review 6323958831: their sort)
+        let (status, allocs) = rawdawg_rt::alloc_guard::measure_rt(|| unsafe { processor.process(&mut data) });
+        assert_eq!(status, kResultOk);
+        assert_eq!(allocs, 0, "the plugin's processing allocates nothing");
         out.extend_from_slice(&ol);
         out_r.extend_from_slice(&or);
     }
@@ -443,8 +450,64 @@ fn exercise(factory: ComPtr<IPluginFactory>) {
         let f = dominant_frequency(sounding, SR);
         assert!((f - 440.0).abs() < 0.5, "{f}");
         let mut r = Vec::new();
-        let out = run(&processor, &[], None, vec![], vec![note_event(0, 69, false)], 60, false, &mut r);
+        // a host sending more than rawDAWg's does in one block (review 6318754212): past what the
+        // synth takes it keeps the release, so the note still ends
+        let mut flood: Vec<Event> = (0..rawdawg_types::limits::MAX_BLOCK_EVENTS + 100)
+            .map(|_| {
+                let mut e: Event = std::mem::zeroed();
+                e.r#type = Event_::EventTypes_::kPolyPressureEvent as uint16;
+                e.__field0.polyPressure = PolyPressureEvent { channel: 0, pitch: 69, pressure: 0.0, noteId: 7 };
+                e
+            })
+            .collect();
+        flood.push(note_event(0, 69, false));
+        let out = run(&processor, &[], None, vec![], flood, 60, false, &mut r);
         assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "note released after note-off");
+        // review 6322210675 (4): a key held, then a list longer than the synth looks at with no
+        // release in it: the block ends every note instead
+        let mut r = Vec::new();
+        let out = run(&processor, &[], None, vec![], vec![note_event(0, 69, true)], 20, false, &mut r);
+        assert!(rms(&out[4096..]) > 0.02, "the key sounds");
+        let flood: Vec<Event> = (0..rawdawg_types::limits::MAX_INSPECTED_EVENTS + 10)
+            .map(|_| {
+                let mut e: Event = std::mem::zeroed();
+                e.r#type = Event_::EventTypes_::kPolyPressureEvent as uint16;
+                e.__field0.polyPressure = PolyPressureEvent { channel: 0, pitch: 69, pressure: 0.0, noteId: 7 };
+                e
+            })
+            .collect();
+        let mut r = Vec::new();
+        let out = run(&processor, &[], None, vec![], flood, 60, false, &mut r);
+        assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "a list longer than the synth reads ends every note");
+        let pressure = |offset: i32| {
+            let mut e: Event = std::mem::zeroed();
+            e.sampleOffset = offset;
+            e.r#type = Event_::EventTypes_::kPolyPressureEvent as uint16;
+            e.__field0.polyPressure = PolyPressureEvent { channel: 0, pitch: 69, pressure: 0.0, noteId: 7 };
+            e
+        };
+        // review 6323692355 (2): a key held, then a full block, note-offs of keys not sounding
+        // that fill the releases' allowance, and the key's own: the block could not take that
+        // release, so it ends every note
+        let mut r = Vec::new();
+        run(&processor, &[], None, vec![], vec![note_event(0, 69, true)], 20, false, &mut r);
+        let mut full: Vec<Event> = (0..rawdawg_types::limits::MAX_BLOCK_EVENTS).map(|_| pressure(0)).collect();
+        full.extend((0..rawdawg_types::limits::RELEASE_ALLOWANCE).map(|k| {
+            let mut e = note_event(0, (k % 60) as i16, false);
+            e.__field0.noteOff.noteId = 1000 + k as i32;
+            e
+        }));
+        full.push(note_event(0, 69, false));
+        let mut r = Vec::new();
+        let out = run(&processor, &[], None, vec![], full, 60, false, &mut r);
+        assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "a release the reserve had no room for ends every note");
+        // review 6323692355 (3): a key on the last sample of an oversized block: the block's
+        // ending of every note comes after it
+        let mut last: Vec<Event> = vec![note_event(BLOCK as i32 - 1, 69, true)];
+        last.extend((0..rawdawg_types::limits::MAX_INSPECTED_EVENTS + 10).map(|_| pressure(BLOCK as i32 - 1)));
+        let mut r = Vec::new();
+        let out = run(&processor, &[], None, vec![], last, 60, false, &mut r);
+        assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "the key on the last sample ends with the block's recovery");
         let stream = MemStream::new(vec![]);
         let stream_ptr: ComPtr<IBStream> = stream.to_com_ptr().unwrap();
         assert_eq!(component.getState(stream_ptr.as_ptr()), kResultOk);

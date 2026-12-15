@@ -51,8 +51,12 @@ impl HostHandlers for RawdawgHost {
     }
 }
 
-/// Maximum events forwarded to a plugin per block (bounded, preallocated).
-pub const MAX_EVENTS: usize = 4096;
+/// Maximum events forwarded to a plugin per block (bounded, preallocated): what rawDAWg's own
+/// plugins take ([`rawdawg_types::limits::MAX_BLOCK_EVENTS`]): a channel note stage's delivery
+/// bound (checked in `tests/note_release.rs`). The adapter adds nothing to what the stage sends
+/// (a panic is not expanded: the stage sends every release and pedal lift itself), so the list
+/// never grows on the audio thread.
+pub const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS;
 /// Maximum parameter sets queued from the non-RT `set_param` path between blocks.
 const MAX_PENDING_PARAMS: usize = 512;
 /// Opaque state larger than this is refused (PROJECT_FORMAT.md: 64 MiB per instance).
@@ -337,6 +341,27 @@ impl ClapInstance {
     }
     pub fn layout(&self) -> &PortLayout {
         &self.layout
+    }
+
+    /// Send notes as CLAP note events only and no MIDI (no controllers either), as to a plugin
+    /// that takes only the CLAP dialect. False (nothing changed) when the plugin takes no CLAP
+    /// notes. Lets the adapter's CLAP-only path be tested with a plugin that takes both.
+    pub fn use_clap_dialect_only(&mut self) -> bool {
+        if self.layout.accepts_clap_notes {
+            self.layout.accepts_midi = false;
+        }
+        self.layout.accepts_clap_notes
+    }
+
+    /// Send notes as MIDI messages (channel and key) rather than CLAP note events, as to a
+    /// plugin that takes only the MIDI dialect: notes are then addressed by key, not by id.
+    /// Applies to the audio half activated after it; false (nothing changed) when the plugin
+    /// takes no MIDI. Lets the adapter's MIDI path be tested with a plugin that takes both.
+    pub fn use_midi_dialect(&mut self) -> bool {
+        if self.layout.accepts_midi {
+            self.layout.accepts_clap_notes = false;
+        }
+        self.layout.accepts_midi
     }
     pub fn is_instrument(&self) -> bool {
         self.info.is_instrument
@@ -817,12 +842,40 @@ fn expression_target(ch: u16, source: rawdawg_types::events::EventSource, note_i
 }
 
 impl ClapProcessor {
-    fn push_note_events(&mut self, events: &[TimedEvent]) {
+    /// The note events the plugin got in the last block, in order: ("on" or "off", MIDI channel,
+    /// key, note id; -1 for "any", as CLAP writes a wildcard), from CLAP note events and MIDI
+    /// note messages alike. What the adapter delivered, for tests of its release rule.
+    pub fn delivered_notes(&self) -> Vec<(&'static str, i16, i16, i32)> {
+        self.events_in
+            .iter()
+            .filter_map(|e| {
+                if let Some(n) = e.as_event::<NoteOnEvent>() {
+                    let r = n.as_raw();
+                    Some(("on", r.channel, r.key, r.note_id))
+                } else if let Some(n) = e.as_event::<NoteOffEvent>() {
+                    let r = n.as_raw();
+                    Some(("off", r.channel, r.key, r.note_id))
+                } else if let Some(m) = e.as_event::<MidiEvent>() {
+                    let d = m.data();
+                    match d[0] & 0xF0 {
+                        0x90 if d[2] > 0 => Some(("on", i16::from(d[0] & 0x0F), i16::from(d[1]), -1)),
+                        0x80 | 0x90 => Some(("off", i16::from(d[0] & 0x0F), i16::from(d[1]), -1)),
+                        0xB0 if d[1] == 120 || d[1] == 123 => Some(("off", i16::from(d[0] & 0x0F), -1, -1)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn push_note_events(&mut self, events: &[TimedEvent], start: usize) {
         for e in events {
             if self.events_in.len() as usize >= MAX_EVENTS {
                 break;
             }
-            let t = e.frame;
+            let t = e.frame - start as u32;
             let ch = u16::from(e.channel & 0x0F);
             match e.kind {
                 EventKind::NoteOn { note_id, pitch, velocity } => {
@@ -844,15 +897,14 @@ impl ClapProcessor {
                 // it on would also cut the other devices' notes. The device's own note-offs
                 // come before it; only an all-notes-off of every source (a panic) goes through.
                 EventKind::AllNotesOff { source: Some(_) } => {}
-                EventKind::AllNotesOff { source: None } | EventKind::Reset => {
-                    if self.layout.accepts_midi {
-                        self.events_in.push(&MidiEvent::new(t, 0, [0xB0 | ch as u8, 123, 0]));
-                    } else if self.layout.accepts_clap_notes {
-                        self.events_in.push(&NoteOffEvent::new(t, Pckn::new(0u16, ch, Match::<u16>::All, Match::<u32>::All), 0.0));
-                    }
-                }
+                // a panic: the channel's note stage sends a release for every note the plugin
+                // got and a lift for every pedal it pressed (ADR 0019), so nothing is added here:
+                // an all-notes-off or a note-off for every note would end each attack a second
+                // time (review 6346498604). The plugin is reset at it (`process`)
+                EventKind::AllNotesOff { source: None } | EventKind::Reset => {}
                 EventKind::Control { cc, value } if self.layout.accepts_midi => {
-                    self.events_in.push(&MidiEvent::new(t, 0, [0xB0 | ch as u8, cc & 0x7F, (value * 127.0).round().clamp(0.0, 127.0) as u8]));
+                    let byte = (value * 127.0).round().clamp(0.0, 127.0) as u8;
+                    self.events_in.push(&MidiEvent::new(t, 0, [0xB0 | ch as u8, cc & 0x7F, byte]));
                 }
                 EventKind::PitchBend { value } if self.layout.accepts_midi => {
                     let v = rawdawg_types::events::bend_to_midi(value);
@@ -887,8 +939,87 @@ impl ClapProcessor {
         }
     }
 
-    fn transport_event(&self, ctx: &ProcessContext<'_>) -> TransportEvent {
-        let t = ctx.transport;
+    /// Play frames `start..end` of the block: one `process` call of the plugin.
+    fn process_span(&mut self, ctx: &mut ProcessContext<'_>, start: usize, end: usize) {
+        let frames = end - start;
+        self.events_in.clear();
+        self.events_out.clear();
+        // queued non-RT sets first (bypassed inserts, UI), then this block's events
+        for &(id, v) in &self.pending {
+            if let Some(i) = self.descriptors.iter().position(|d| d.id.0 == id) {
+                self.events_in.push(&ParamValueEvent::new(0, ClapId::new(id), Pckn::match_all(), to_plugin_value(&self.descriptors[i], v)));
+            }
+        }
+        self.pending.clear();
+        self.push_note_events(crate::hosted::span_events(ctx.events, start, end), start);
+        // inputs: main port gets the chain audio (mono downmix when the port is mono),
+        // the second port the sidechain when fed, further ports silence
+        let mut ch_i = 0usize;
+        for (pi, &chans) in self.layout.inputs.iter().enumerate() {
+            let src: Option<(&[f32], &[f32])> = match pi {
+                0 if ctx.audio.inputs.len() >= 2 => Some((&ctx.audio.inputs[0][start..end], &ctx.audio.inputs[1][start..end])),
+                0 if ctx.audio.inputs.len() == 1 => Some((&ctx.audio.inputs[0][start..end], &ctx.audio.inputs[0][start..end])),
+                1 if ctx.audio.sidechain.len() >= 2 => Some((&ctx.audio.sidechain[0][start..end], &ctx.audio.sidechain[1][start..end])),
+                _ => None,
+            };
+            for c in 0..chans as usize {
+                let buf = &mut self.in_bufs[ch_i + c][..frames];
+                match (src, chans, c) {
+                    (Some((l, r)), 1, _) => {
+                        for i in 0..frames {
+                            buf[i] = 0.5 * (l[i] + r[i]);
+                        }
+                    }
+                    (Some((l, _)), _, 0) => buf.copy_from_slice(l),
+                    (Some((_, r)), _, 1) => buf.copy_from_slice(r),
+                    _ => buf.fill(0.0),
+                }
+            }
+            ch_i += chans as usize;
+        }
+        for b in &mut self.out_bufs {
+            b[..frames].fill(0.0);
+        }
+        let transport = self.transport_event(ctx, start);
+        let Self { audio, layout, in_bufs, out_bufs, in_ports, out_ports, events_in, events_out, steady_time, .. } = self;
+        let status = {
+            let input_audio = in_ports.with_input_buffers(PortChunks::new(in_bufs, &layout.inputs).map(|chunk| AudioPortBuffer {
+                latency: 0,
+                channels: AudioPortBufferType::f32_input_only(chunk.iter_mut().map(move |b| InputChannel::variable(&mut b[..frames]))),
+            }));
+            let mut output_audio = out_ports.with_output_buffers(
+                PortChunks::new(out_bufs, &layout.outputs)
+                    .map(|chunk| AudioPortBuffer { latency: 0, channels: AudioPortBufferType::f32_output_only(chunk.iter_mut().map(move |b| &mut b[..frames])) }),
+            );
+            let in_events = events_in.as_input();
+            let mut out_events = events_out.as_output();
+            audio.as_mut().expect("checked above").process(&input_audio, &mut output_audio, &in_events, &mut out_events, Some(*steady_time), Some(&transport))
+        };
+        self.steady_time = self.steady_time.wrapping_add(frames as u64);
+        let mut bad = status.is_err();
+        // main output port → chain outputs (mono out duplicated), non-finite → silence
+        let main_out = self.layout.outputs.first().copied().unwrap_or(0) as usize;
+        for (oi, out) in ctx.audio.outputs.iter_mut().enumerate() {
+            let src = if main_out == 0 { None } else { Some(&self.out_bufs[oi.min(main_out - 1)][..frames]) };
+            match src {
+                Some(s) if !bad => out[start..end].copy_from_slice(s),
+                _ => out[start..end].fill(0.0),
+            }
+        }
+        if !bad && ctx.audio.outputs.iter().any(|out| out[start..end].iter().any(|v| !v.is_finite())) {
+            bad = true;
+            for out in ctx.audio.outputs.iter_mut() {
+                out[start..end].fill(0.0);
+            }
+        }
+        if bad {
+            self.problems.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The transport at frame `start` of the block.
+    fn transport_event(&self, ctx: &ProcessContext<'_>, start: usize) -> TransportEvent {
+        let t = &ctx.transport.advanced(start);
         let mut flags = TransportFlags::HAS_TEMPO | TransportFlags::HAS_BEATS_TIMELINE | TransportFlags::HAS_SECONDS_TIMELINE | TransportFlags::HAS_TIME_SIGNATURE;
         if t.playing {
             flags |= TransportFlags::IS_PLAYING;
@@ -954,79 +1085,21 @@ impl Processor for ClapProcessor {
             ctx.audio.copy_input_to_output();
             return;
         }
-        self.events_in.clear();
-        self.events_out.clear();
-        // queued non-RT sets first (bypassed inserts, UI), then this block's events
-        for &(id, v) in &self.pending {
-            if let Some(i) = self.descriptors.iter().position(|d| d.id.0 == id) {
-                self.events_in.push(&ParamValueEvent::new(0, ClapId::new(id), Pckn::match_all(), to_plugin_value(&self.descriptors[i], v)));
+        let takes_notes = self.layout.accepts_clap_notes || self.layout.accepts_midi;
+        let mut start = 0;
+        if let Some(at) = crate::hosted::panic_frame(ctx.events, frames).filter(|_| takes_notes) {
+            // a panic stops everything the plugin plays, what its own latch or sequencer holds
+            // included, which note-offs do not end: CLAP's reset (audio thread) kills every
+            // voice and keeps the parameters. At the panic's frame, so what comes after it plays
+            if at > 0 {
+                self.process_span(ctx, 0, at);
             }
-        }
-        self.pending.clear();
-        self.push_note_events(ctx.events);
-        // inputs: main port gets the chain audio (mono downmix when the port is mono),
-        // the second port the sidechain when fed, further ports silence
-        let mut ch_i = 0usize;
-        for (pi, &chans) in self.layout.inputs.iter().enumerate() {
-            let src: Option<(&[f32], &[f32])> = match pi {
-                0 if ctx.audio.inputs.len() >= 2 => Some((&ctx.audio.inputs[0][..frames], &ctx.audio.inputs[1][..frames])),
-                0 if ctx.audio.inputs.len() == 1 => Some((&ctx.audio.inputs[0][..frames], &ctx.audio.inputs[0][..frames])),
-                1 if ctx.audio.sidechain.len() >= 2 => Some((&ctx.audio.sidechain[0][..frames], &ctx.audio.sidechain[1][..frames])),
-                _ => None,
-            };
-            for c in 0..chans as usize {
-                let buf = &mut self.in_bufs[ch_i + c][..frames];
-                match (src, chans, c) {
-                    (Some((l, r)), 1, _) => {
-                        for i in 0..frames {
-                            buf[i] = 0.5 * (l[i] + r[i]);
-                        }
-                    }
-                    (Some((l, _)), _, 0) => buf.copy_from_slice(l),
-                    (Some((_, r)), _, 1) => buf.copy_from_slice(r),
-                    _ => buf.fill(0.0),
-                }
+            if let Some(a) = self.audio.as_mut() {
+                a.reset();
             }
-            ch_i += chans as usize;
+            start = at;
         }
-        for b in &mut self.out_bufs {
-            b[..frames].fill(0.0);
-        }
-        let transport = self.transport_event(ctx);
-        let Self { audio, layout, in_bufs, out_bufs, in_ports, out_ports, events_in, events_out, steady_time, .. } = self;
-        let status = {
-            let input_audio = in_ports.with_input_buffers(PortChunks::new(in_bufs, &layout.inputs).map(|chunk| AudioPortBuffer {
-                latency: 0,
-                channels: AudioPortBufferType::f32_input_only(chunk.iter_mut().map(move |b| InputChannel::variable(&mut b[..frames]))),
-            }));
-            let mut output_audio = out_ports.with_output_buffers(
-                PortChunks::new(out_bufs, &layout.outputs)
-                    .map(|chunk| AudioPortBuffer { latency: 0, channels: AudioPortBufferType::f32_output_only(chunk.iter_mut().map(move |b| &mut b[..frames])) }),
-            );
-            let in_events = events_in.as_input();
-            let mut out_events = events_out.as_output();
-            audio.as_mut().expect("checked above").process(&input_audio, &mut output_audio, &in_events, &mut out_events, Some(*steady_time), Some(&transport))
-        };
-        self.steady_time = self.steady_time.wrapping_add(frames as u64);
-        let mut bad = status.is_err();
-        // main output port → chain outputs (mono out duplicated), non-finite → silence
-        let main_out = self.layout.outputs.first().copied().unwrap_or(0) as usize;
-        for (oi, out) in ctx.audio.outputs.iter_mut().enumerate() {
-            let src = if main_out == 0 { None } else { Some(&self.out_bufs[oi.min(main_out - 1)][..frames]) };
-            match src {
-                Some(s) if !bad => out[..frames].copy_from_slice(s),
-                _ => out[..frames].fill(0.0),
-            }
-        }
-        if !bad && ctx.audio.outputs.iter().any(|out| out[..frames].iter().any(|v| !v.is_finite())) {
-            bad = true;
-            for out in ctx.audio.outputs.iter_mut() {
-                out[..frames].fill(0.0);
-            }
-        }
-        if bad {
-            self.problems.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.process_span(ctx, start, frames);
     }
     fn reset(&mut self) {
         if let Some(a) = self.audio.as_mut() {

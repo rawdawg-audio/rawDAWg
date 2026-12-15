@@ -4,8 +4,22 @@
 use crate::clap::ClapInstance;
 use crate::vst3::Vst3Instance;
 use rawdawg_dsp::processor::{PrepareSpec, Processor};
+use rawdawg_types::events::{EventKind, TimedEvent};
 use std::cell::RefCell;
 use std::collections::HashMap;
+
+/// The frame of the last panic (an all-notes-off of every source, or a reset) in a block's
+/// events, sorted by frame: where the adapters split the block and reset the plugin.
+pub(crate) fn panic_frame(events: &[TimedEvent], frames: usize) -> Option<usize> {
+    let panic = events.iter().rev().find(|e| matches!(e.kind, EventKind::AllNotesOff { source: None } | EventKind::Reset))?;
+    Some((panic.frame as usize).min(frames.saturating_sub(1)))
+}
+
+/// The events of frames `start..end` of a block, sorted by frame.
+pub(crate) fn span_events(events: &[TimedEvent], start: usize, end: usize) -> &[TimedEvent] {
+    let at = |frame: usize| events.partition_point(|e| (e.frame as usize) < frame);
+    &events[at(start)..at(end)]
+}
 
 /// Longest readout taken from a plugin's own value text (characters).
 pub const MAX_PARAM_TEXT_CHARS: usize = 48;

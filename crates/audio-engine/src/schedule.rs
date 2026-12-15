@@ -13,8 +13,11 @@ pub struct ScheduledNote {
     pub pitch: u8,
     pub velocity: f32,
     pub midi_channel: u8,
-    /// Deterministic unique id within the schedule (index).
+    /// Deterministic unique id within the schedule (index); the engine gives each attack its own.
     pub id: u32,
+    /// The engine's: the stream frame its attack was staged at, once attacked (0 in a
+    /// schedule). A panic of its channel staged after it ends it (`Engine::retire_panicked`).
+    pub attacked: u64,
 }
 
 /// A recorded controller (CC, pitch bend, channel pressure of a pattern's expression lane) to
@@ -209,7 +212,16 @@ impl Schedule {
             for n in &lane.notes {
                 let on = constant.tick_to_frame(n.tick, rate);
                 let off = constant.tick_to_frame(n.end_tick(), rate).max(on + 1);
-                notes.push(ScheduledNote { on_frame: on, off_frame: off, channel_index: ci as u16, pitch: n.pitch, velocity: n.velocity, midi_channel: n.channel, id: 0 });
+                notes.push(ScheduledNote {
+                    on_frame: on,
+                    off_frame: off,
+                    channel_index: ci as u16,
+                    pitch: n.pitch,
+                    velocity: n.velocity,
+                    midi_channel: n.channel,
+                    id: 0,
+                    attacked: 0,
+                });
             }
             // the lane's expression, inside the pattern (it loops with it)
             for c in lane.controllers.iter().filter(|c| (0..pat.length_ticks.0.max(1)).contains(&c.tick.0)) {
@@ -350,7 +362,16 @@ impl Schedule {
                         let off_tick = Tick(clip.start_tick.0 + local_off);
                         let on = tempo.tick_to_frame(on_tick, rate);
                         let off = tempo.tick_to_frame(off_tick, rate).max(on + 1);
-                        notes.push(ScheduledNote { on_frame: on, off_frame: off, channel_index: ci as u16, pitch: n.pitch, velocity: n.velocity, midi_channel: n.channel, id: 0 });
+                        notes.push(ScheduledNote {
+                            on_frame: on,
+                            off_frame: off,
+                            channel_index: ci as u16,
+                            pitch: n.pitch,
+                            velocity: n.velocity,
+                            midi_channel: n.channel,
+                            id: 0,
+                            attacked: 0,
+                        });
                     }
                     // the lane's expression, placed and repeated as its notes are
                     for c in &playable {

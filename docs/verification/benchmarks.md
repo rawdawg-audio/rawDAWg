@@ -141,6 +141,23 @@ Default synth patch, one instance:
 
 The default patch's polyphony is 32 voices per instance, so 64 requested notes sound as 32.
 
+## Channel note stage (CORE-09, ADR 0019, 2026-12-15)
+
+Every rack channel runs its note stage. `cargo run --release -p xtask -- bench-audio --seconds 60`
+on the machine above (WSL2, ordinary thread). The reference workload with it: 256 frames p50
+0.735 ms, p99 1.222 ms, max 2.717 ms; 128 frames p50 0.370 ms, p99 0.656 ms, max 1.802 ms; no block
+over its deadline.
+
+| The stage alone, 48 kHz | Block | mean µs | p99 µs | p99 / deadline |
+|---|---|---|---|---|
+| Idle | 256 | 0.0 | 0.0 | 0.0% |
+| 128 keys held, 32 key events a block | 256 | 1.5 | 1.5 | 0.0% |
+| Ledger full (512 keys), 4096 key events a block | 8192 | 577 | 801 | 0.5% |
+
+Memory: 20 616 B a channel, and one pair of output and sort buffers an engine (418 560 B). The
+shared event capacity `MAX_BLOCK_EVENTS` grew from 4096 to 8720 events, and the hosting adapters'
+and exported plugins' event lists with it.
+
 ## Not measured yet
 
 - UI frame times, dense-playlist frame rate, waveform mouse-to-audible latency (need a display

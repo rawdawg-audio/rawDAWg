@@ -578,6 +578,42 @@ fn machine() -> serde_json::Value {
     serde_json::json!({ "cpu": cpu, "os": os, "kernel": kernel, "hardware_threads": threads, "build": if cfg!(debug_assertions) { "debug" } else { "release" } })
 }
 
+/// A channel's note stage alone (CORE-09, ADR 0019); every rack channel runs one. Per block, at
+/// 48 kHz: nothing to do; 128 keys held with key churn; and the ledger full (512 keys) with a full
+/// block of key events (the longest ledger scans).
+fn note_stage_costs(seconds: f64) -> Vec<UnitCost> {
+    use rawdawg_audio_engine::note_stage::{LEDGER_KEYS, NoteStage};
+    use rawdawg_types::events::{EventSource, TimedEvent};
+    let key = |k: u32, on: bool, frame: u32| {
+        let (src, ch, pitch) = (EventSource::MidiDevice(0), (k / 128) as u8, (k % 128) as u8);
+        if on { TimedEvent::note_on(frame, src, ch, k + 1, pitch, 0.5) } else { TimedEvent::note_off(frame, src, ch, k + 1, pitch) }
+    };
+    // (name, block, keys held throughout, keys pressed and released each block)
+    let cases = [("idle", 256, 0, 0), ("128 keys held, 32 key events a block", 256, 128, 16), ("ledger full (512 keys), 4096 key events a block", 8192, LEDGER_KEYS as u32, 2048)];
+    let bound = NoteStage::delivery_bound(4096);
+    let (mut out, mut scratch) = (Vec::with_capacity(bound), Vec::with_capacity(bound));
+    cases
+        .into_iter()
+        .map(|(name, block, held, churn)| {
+            let mut stage = NoteStage::new();
+            stage.run_into(&(0..held).map(|k| key(k, true, 0)).collect::<Vec<_>>(), true, &mut out, &mut scratch);
+            let input: Vec<TimedEvent> = (0..churn).flat_map(|i| [key(600 + i % 64, true, i * 4), key(600 + i % 64, false, i * 4 + 2)]).collect();
+            let n = ((seconds * f64::from(SR)) / f64::from(block)).max(20.0) as usize;
+            let mut times: Vec<f64> = (0..n)
+                .map(|_| {
+                    let t = Instant::now();
+                    stage.run_into(&input, true, &mut out, &mut scratch);
+                    std::hint::black_box(&out);
+                    t.elapsed().as_secs_f64() * 1e6
+                })
+                .collect();
+            let d = distribution(&mut times);
+            let deadline_us = f64::from(block) * 1e6 / f64::from(SR);
+            UnitCost { name: format!("{name} ({block} frames)"), mean_us: d.mean_ms, p99_us: d.p99_ms, percent_of_deadline_p99: d.p99_ms / deadline_us * 100.0 }
+        })
+        .collect()
+}
+
 pub fn run(root: &Path, seconds: f64, units_only: bool) -> anyhow::Result<()> {
     if cfg!(debug_assertions) {
         eprintln!("warning: debug build — run `cargo run --release -p xtask -- bench-audio` for reference numbers");
@@ -596,6 +632,7 @@ pub fn run(root: &Path, seconds: f64, units_only: bool) -> anyhow::Result<()> {
     let voices = synth_voice_costs(5.0)?;
     let conv = convolution_costs(5.0)?;
     let morph = morph_costs(5.0)?;
+    let stage = note_stage_costs(5.0);
     let print_w = |w: &WorkloadResult| {
         println!(
             "reference workload @48 kHz/{} frames: {:.0} s audio in {:.2} s ({:.1}x realtime); block ms p50 {:.3} p95 {:.3} p99 {:.3} max {:.3} (deadline {:.3}; p99 {:.0}%, max {:.0}%); peak voices {}; rms {:.3}; non-finite {}; compile {:.1} ms",
@@ -645,8 +682,14 @@ pub fn run(root: &Path, seconds: f64, units_only: bool) -> anyhow::Result<()> {
     for c in &morph {
         println!("  {:<52} mean {:>7.1} µs  p99 {:>7.1} µs  ({:.1}% of a 256-frame deadline)", c.name, c.mean_us, c.p99_us, c.percent_of_deadline_p99);
     }
-    let report =
-        serde_json::json!({ "machine": machine(), "workload_256": w256, "workload_128": w128, "effects": fx, "synth_voices": voices, "convolution": conv, "morph": morph });
+    println!("channel note stage (every channel):");
+    for c in &stage {
+        println!("  {:<62} mean {:>7.1} µs  p99 {:>7.1} µs  ({:.1}% of its block's deadline)", c.name, c.mean_us, c.p99_us, c.percent_of_deadline_p99);
+    }
+    use rawdawg_audio_engine::note_stage::NoteStage;
+    let shared = 2 * NoteStage::delivery_bound(4096) * std::mem::size_of::<rawdawg_types::events::TimedEvent>();
+    println!("  memory: {} B per channel; {} B per engine (shared output and sort buffers)", std::mem::size_of::<NoteStage>() + NoteStage::ledger_bytes(), shared);
+    let report = serde_json::json!({ "machine": machine(), "workload_256": w256, "workload_128": w128, "effects": fx, "synth_voices": voices, "convolution": conv, "morph": morph, "note_stage": stage });
     std::fs::write(out.join("bench-audio.json"), serde_json::to_vec_pretty(&report)?)?;
     println!("report: {}", out.join("bench-audio.json").display());
     Ok(())

@@ -617,6 +617,10 @@ impl Processor for Sampler {
     fn tail(&self) -> Tail {
         Tail::Frames((self.patch.env.release_s * self.sample_rate as f32).ceil() as u32 + 64)
     }
+    /// CC 123 releases the sender's notes on its MIDI channel together (`notes_off_channel`).
+    fn takes_sender_all_notes_off(&self) -> bool {
+        true
+    }
     fn active_voices(&self) -> u32 {
         self.active_voice_count() as u32
     }

@@ -27,7 +27,7 @@ use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, TransportVi
 use rawdawg_dsp::{AudioBlock, BusLayout};
 use rawdawg_plugin_api::ExportedPlugin;
 use rawdawg_plugin_api::wrap::{EffectWrapper, parse_state, save_envelope, wrapper_descriptors};
-use rawdawg_types::events::{EventKind, EventSource, TimedEvent, sort_events};
+use rawdawg_types::events::{EventKind, EventSource, TimedEvent, sort_delivery_with};
 use rawdawg_types::{ParamDescriptor, ParamId, ParamMapping};
 use std::ffi::{CStr, CString};
 use std::io::{Read, Write};
@@ -37,8 +37,9 @@ use std::sync::{Arc, Mutex};
 pub use rawdawg_plugin_api::exported::{FX_CLAP_ID_PREFIX, SYNTH_CLAP_ID, URL, VENDOR, clap_id_for_native, native_type_id_for_clap};
 pub use rawdawg_plugin_api::wrap::{WRAP_BYPASS, WRAP_MIX};
 
-/// Maximum events translated per process call (bounded, preallocated).
-const MAX_EVENTS: usize = 4096;
+/// Maximum events translated per process call (bounded, preallocated): other events and
+/// releases, each within its own allowance.
+const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS + rawdawg_types::limits::RELEASE_ALLOWANCE;
 /// Maximum frames per process call we prepare for; larger host blocks are split.
 const MAX_FRAMES: usize = 8192;
 /// Hard cap for host-provided state blobs.
@@ -285,6 +286,9 @@ clack_export_entry!(RawdawgEntry);
 pub struct AudioProcessor<'a> {
     processor: Box<dyn Processor>,
     events: Vec<TimedEvent>,
+    /// Scratch of the events' sort, as large as they can be: sorting allocates nothing on the
+    /// audio thread (review 6323958831).
+    sort_scratch: Vec<TimedEvent>,
     /// Scratch copies of the host inputs (handles in-place and mono hosts uniformly).
     in_l: Vec<f32>,
     in_r: Vec<f32>,
@@ -432,13 +436,52 @@ fn note_expression_of(t: clack_plugin::events::event_types::NoteExpressionType) 
     })
 }
 
-fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, frames: u32, discrete: &[(u32, f64, f64)]) {
+/// Whether a host event can end a sounding voice: a note-off, a choke, a note-on of velocity 0,
+/// a MIDI note-off, a sustain or sostenuto pedal lifted (review 6322210675: a voice the pedal
+/// holds ends there), All Sound Off, Reset All Controllers or All Notes Off.
+fn is_release(ev: &clack_plugin::events::UnknownEvent) -> bool {
+    use clack_plugin::events::event_types::{MidiEvent, NoteChokeEvent, NoteOffEvent, NoteOnEvent};
+    if ev.as_event::<NoteOffEvent>().is_some() || ev.as_event::<NoteChokeEvent>().is_some() {
+        return true;
+    }
+    if let Some(n) = ev.as_event::<NoteOnEvent>() {
+        return n.as_raw().velocity <= 0.0;
+    }
+    ev.as_event::<MidiEvent>().is_some_and(|m| {
+        let d = m.data();
+        match d[0] & 0xF0 {
+            0x80 => true,
+            0x90 => d[2] == 0,
+            0xB0 => matches!(d[1], 64 | 66 if d[2] < 64) || matches!(d[1], 120 | 121 | 123),
+            _ => false,
+        }
+    })
+}
+
+fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, scratch: &mut Vec<TimedEvent>, frames: u32, discrete: &[(u32, f64, f64)]) {
     use clack_plugin::events::Match;
     use clack_plugin::events::event_types::{MidiEvent, NoteChokeEvent, NoteExpressionEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent};
     out.clear();
-    for ev in input.iter() {
-        if out.len() >= MAX_EVENTS {
-            break;
+    // a bounded look at the host's list: past `MAX_INSPECTED_EVENTS` the rest is not read, and
+    // the block ends every note and lifts every pedal instead (a release there would be missed);
+    // so does a block whose release found the reserve full (review 6323692355)
+    let mut over = input.len() as usize > rawdawg_types::limits::MAX_INSPECTED_EVENTS;
+    // releases and other events each have an allowance of their own (review 6324340546: the
+    // note-offs a host adds at a panic never take the room of an attack after them)
+    let (mut others, mut releases) = (0usize, 0usize);
+    for ev in input.iter().take(rawdawg_types::limits::MAX_INSPECTED_EVENTS) {
+        if is_release(ev) {
+            if releases >= rawdawg_types::limits::RELEASE_ALLOWANCE {
+                // a release with no room: the block ends every note instead
+                over = true;
+                continue;
+            }
+            releases += 1;
+        } else {
+            if others >= rawdawg_types::limits::MAX_BLOCK_EVENTS {
+                continue;
+            }
+            others += 1;
         }
         let time = ev.header().time().min(frames.saturating_sub(1));
         if let Some(n) = ev.as_event::<NoteOnEvent>() {
@@ -492,7 +535,14 @@ fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, frames: 
             }
         }
     }
-    sort_events(out);
+    // in time, keeping the host's order within a frame (by kind: note-offs before note-ons): a
+    // mono patch lets the notes of a frame go in the order they come, not by key
+    sort_delivery_with(out, scratch);
+    if over {
+        // its own room past `MAX_EVENTS`: always taken, and last, after every event of the final
+        // frame (an attack or a pedal press there would otherwise outlive it)
+        out.push(TimedEvent::new(frames.saturating_sub(1), EventSource::Host, 0, EventKind::AllNotesOff { source: None }));
+    }
 }
 
 fn transport_view(process: &Process, sample_rate: f64) -> TransportView {
@@ -581,7 +631,8 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
         let discrete = integer_table(processor.descriptors());
         Ok(Self {
             processor,
-            events: Vec::with_capacity(MAX_EVENTS),
+            events: Vec::with_capacity(MAX_EVENTS + 1),
+            sort_scratch: Vec::with_capacity(MAX_EVENTS + 1),
             in_l: scratch(fx_len),
             in_r: scratch(fx_len),
             sc_l: scratch(fx_len),
@@ -600,7 +651,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
     fn process(&mut self, process: Process, mut audio: Audio, events: Events) -> Result<ProcessStatus, PluginError> {
         let frames = audio.frames_count();
         let total = frames as usize;
-        translate_events(events.input, &mut self.events, frames, &self.discrete);
+        translate_events(events.input, &mut self.events, &mut self.sort_scratch, frames, &self.discrete);
         // edits made in the editor: applied at the start of this block, reported to the host
         let (discrete, evs) = (&self.discrete, &mut self.events);
         self.shared.edits.drain(|id, flags, n| {

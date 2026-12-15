@@ -20,7 +20,7 @@ use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, TransportVi
 use rawdawg_dsp::{AudioBlock, BusLayout};
 use rawdawg_plugin_api::wrap::{EffectWrapper, parse_state, save_envelope, wrapper_descriptors};
 use rawdawg_plugin_api::{ExportedPlugin, WRAP_BYPASS, WRAP_MIX};
-use rawdawg_types::events::{EventKind, EventSource, NoteExpression, TimedEvent, sort_events};
+use rawdawg_types::events::{EventKind, EventSource, NoteExpression, TimedEvent, sort_delivery_with};
 use rawdawg_types::{ParamDescriptor, ParamId, ParamMapping, ParamUnit};
 use std::cell::{Cell, RefCell};
 use std::ffi::{CString, c_char, c_void};
@@ -39,8 +39,9 @@ pub use rawdawg_plugin_api::wrap::{WRAP_BYPASS as WRAP_BYPASS_ID, WRAP_MIX as WR
 pub const SDK_VERSION: &str = "VST 3.7.9";
 /// Maximum frames per process call we prepare for; larger host blocks are split.
 const MAX_FRAMES: usize = 8192;
-/// Maximum events accepted per process call (bounded, preallocated).
-const MAX_EVENTS: usize = 4096;
+/// Maximum events accepted per process call (bounded, preallocated): other events and
+/// releases, each within its own allowance.
+const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS + rawdawg_types::limits::RELEASE_ALLOWANCE;
 /// Hard cap for host-provided state blobs.
 const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -161,6 +162,9 @@ struct AudioState {
     processor: Box<dyn Processor>,
     wrapper: EffectWrapper,
     events: Vec<TimedEvent>,
+    /// Scratch of the events' sort, as large as they can be: sorting allocates nothing on the
+    /// audio thread (review 6323958831).
+    sort_scratch: Vec<TimedEvent>,
     in_l: Vec<f32>,
     in_r: Vec<f32>,
     sc_l: Vec<f32>,
@@ -181,6 +185,9 @@ pub struct Component {
     latency: AtomicU32,
     active: AtomicBool,
     processing: AtomicBool,
+    /// Processing was switched off while a state operation held the audio state: the next block
+    /// resets the processor first.
+    reset_due: AtomicBool,
     /// Mix target as f32 bits (shared with state save while active).
     mix_bits: AtomicU32,
     bypass: AtomicBool,
@@ -200,7 +207,8 @@ impl Component {
         let state = AudioState {
             processor,
             wrapper: EffectWrapper::new(plugin.has_mix),
-            events: Vec::with_capacity(MAX_EVENTS),
+            events: Vec::with_capacity(MAX_EVENTS + 1),
+            sort_scratch: Vec::with_capacity(MAX_EVENTS + 1),
             in_l: Vec::new(),
             in_r: Vec::new(),
             sc_l: Vec::new(),
@@ -218,6 +226,7 @@ impl Component {
             latency: AtomicU32::new(latency),
             active: AtomicBool::new(false),
             processing: AtomicBool::new(false),
+            reset_due: AtomicBool::new(false),
             mix_bits: AtomicU32::new(1.0f32.to_bits()),
             bypass: AtomicBool::new(false),
             skipped_blocks: AtomicU64::new(0),
@@ -232,6 +241,12 @@ impl Component {
         f32::from_bits(self.mix_bits.load(Ordering::Relaxed))
     }
 
+    /// Silence every voice and tail; the parameters keep their values. Allocates nothing.
+    fn reset_processor(&self, st: &mut AudioState) {
+        st.processor.reset();
+        st.wrapper.reset(self.mix());
+    }
+
     fn audio_bus_count(&self, dir: BusDirection) -> i32 {
         if dir as BusDirections == BusDirections_::kInput { if self.plugin.is_synth() { 0 } else { 1 + i32::from(self.plugin.has_sidechain) } } else { 1 }
     }
@@ -240,15 +255,44 @@ impl Component {
     fn collect_events(&self, pd: &ProcessData, st: &mut AudioState, frames: u32) {
         st.events.clear();
         let clamp_t = |t: i32| (t.max(0) as u32).min(frames.saturating_sub(1));
+        // a bounded look at the host's lists (events, parameter queues and their points): past
+        // `MAX_INSPECTED_EVENTS` the rest is not read, and the block ends every note instead (a
+        // release there would be missed), review 6322210675
+        let mut budget = rawdawg_types::limits::MAX_INSPECTED_EVENTS;
+        let mut over = false;
+        let (mut others, mut releases) = (0usize, 0usize);
         if let Some(list) = unsafe { ComRef::from_raw(pd.inputEvents) } {
             let n = unsafe { list.getEventCount() };
-            for i in 0..n {
-                if st.events.len() >= MAX_EVENTS {
+            for i in 0..n.max(0) {
+                if budget == 0 {
+                    over = true;
                     break;
                 }
+                budget -= 1;
                 let mut e: Event = unsafe { std::mem::zeroed() };
                 if unsafe { list.getEvent(i, &mut e) } != kResultOk {
                     continue;
+                }
+                // past what rawDAWg's host sends, only the end of a note (the reserve): a note
+                // that sounds is never left without its release
+                // SAFETY: `noteOn` is read only for a note-on event (its type says which field holds it)
+                let release = e.r#type as Event_::EventTypes == Event_::EventTypes_::kNoteOffEvent
+                    || (e.r#type as Event_::EventTypes == Event_::EventTypes_::kNoteOnEvent && unsafe { e.__field0.noteOn }.velocity <= 0.0);
+                // releases and other events each have an allowance of their own (review
+                // 6324340546: the note-offs a host adds at a panic never take the room of an
+                // attack after them)
+                if release {
+                    if releases >= rawdawg_types::limits::RELEASE_ALLOWANCE {
+                        // a release with no room: the block ends every note instead
+                        over = true;
+                        continue;
+                    }
+                    releases += 1;
+                } else {
+                    if others >= rawdawg_types::limits::MAX_BLOCK_EVENTS {
+                        continue;
+                    }
+                    others += 1;
                 }
                 let t = clamp_t(e.sampleOffset);
                 match e.r#type as Event_::EventTypes {
@@ -291,23 +335,42 @@ impl Component {
         }
         if let Some(changes) = unsafe { ComRef::from_raw(pd.inputParameterChanges) } {
             let n = unsafe { changes.getParameterCount() };
-            for i in 0..n {
+            'queues: for i in 0..n.max(0) {
+                if budget == 0 {
+                    over = true;
+                    break;
+                }
+                budget -= 1;
                 let Some(q) = (unsafe { ComRef::from_raw(changes.getParameterData(i)) }) else { continue };
                 let id = unsafe { q.getParameterId() };
                 let points = unsafe { q.getPointCount() };
-                for p in 0..points {
-                    if st.events.len() >= MAX_EVENTS {
-                        break;
+                for p in 0..points.max(0) {
+                    if others >= rawdawg_types::limits::MAX_BLOCK_EVENTS {
+                        // parameter points past the allowance are dropped unread
+                        continue 'queues;
                     }
+                    if budget == 0 {
+                        over = true;
+                        break 'queues;
+                    }
+                    budget -= 1;
                     let mut off = 0;
                     let mut v = 0.0;
                     if unsafe { q.getPoint(p, &mut off, &mut v) } == kResultTrue && v.is_finite() {
+                        others += 1;
                         st.events.push(TimedEvent::new(clamp_t(off), EventSource::Host, 0, EventKind::Param { id: ParamId(id), value: (v as f32).clamp(0.0, 1.0) }));
                     }
                 }
             }
         }
-        sort_events(&mut st.events);
+        // in time, keeping the host's order within a frame (by kind: note-offs before
+        // note-ons): a mono patch lets the notes of a frame go in the order they come, not by key
+        sort_delivery_with(&mut st.events, &mut st.sort_scratch);
+        if over {
+            // its own room past `MAX_EVENTS`: always taken, and last, after every event of the
+            // final frame (an attack there would otherwise outlive it)
+            st.events.push(TimedEvent::new(frames.saturating_sub(1), EventSource::Host, 0, EventKind::AllNotesOff { source: None }));
+        }
     }
 
     fn transport(&self, pd: &ProcessData, st: &AudioState) -> TransportView {
@@ -512,12 +575,13 @@ impl IAudioProcessorTrait for Component {
     }
     unsafe fn setProcessing(&self, state: TBool) -> tresult {
         self.processing.store(state != 0, Ordering::Relaxed);
-        if state == 0
-            && let Ok(mut st) = self.audio.lock()
-        {
-            st.processor.reset();
-            let mix = self.mix();
-            st.wrapper.reset(mix);
+        if state == 0 {
+            // a host may call this on its processing thread (rawDAWg does at a panic): never wait
+            // for a state operation there
+            match self.audio.try_lock() {
+                Ok(mut st) => self.reset_processor(&mut st),
+                Err(_) => self.reset_due.store(true, Ordering::Release),
+            }
         }
         kResultOk
     }
@@ -563,6 +627,9 @@ impl IAudioProcessorTrait for Component {
             return kResultOk;
         };
         let st = &mut *st;
+        if self.reset_due.swap(false, Ordering::AcqRel) {
+            self.reset_processor(st);
+        }
         if !st.prepared {
             // the host skipped setActive(true): prepare lazily (allocates once, off the hot path)
             let spec = PrepareSpec::new(st.sample_rate, st.max_frames, BusLayout::Stereo);

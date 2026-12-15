@@ -287,6 +287,10 @@ impl Processor for MorphRack {
         if longest == 0 { Tail::None } else { Tail::Frames(longest) }
     }
 
+    /// The corner synths take CC 123 as the sender's release (`Synth::takes_sender_all_notes_off`).
+    fn takes_sender_all_notes_off(&self) -> bool {
+        true
+    }
     fn active_voices(&self) -> u32 {
         self.synths.iter().map(|s| s.stats().active_voices).sum()
     }

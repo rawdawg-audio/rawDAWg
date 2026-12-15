@@ -37,6 +37,7 @@ Out of v1: web/mobile/macOS, multiplayer, cloud sync, video timeline, notation e
 | CORE-06 | Browser: instruments, effects, samples, projects, presets, search, favorites, drag-and-drop and audio preview at safe level. Native asset paths and local content. |
 | CORE-07 | Shared undo/redo for persistent edits including gestures, mutations, routing and automation. Save/open/new/save-as, dirty status, recoverable autosave. No undo for transport/monitoring/meters. |
 | CORE-08 | Parameter automation: draw/edit curves, step/linear interpolation, record supported parameters, MIDI learn, read/touch/write with explicit arming; sample-accurate where format permits. |
+| CORE-09 | Note release ownership (amendment, ADR 0019): every rack channel's notes, for every instrument, native or hosted, reach it through one note stage that owns their releases. An attack is sent only when its release is owned, every attack sent gets exactly one release, and no release is sent for an attack the instrument did not get, through edits while playing, rack moves, a source's cancellation, Stop and Panic. A channel holds at most 512 keys at once; further attacks are refused and counted. Panic also stops what a hosted plugin plays by itself. |
 
 ## 4. Musical input and audio
 

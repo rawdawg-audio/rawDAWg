@@ -222,6 +222,15 @@ impl TimedEvent {
             .then_with(|| self.secondary_key().cmp(&other.secondary_key()))
     }
 
+    /// Delivery order: by frame, then kind (a reset, all-notes-off, note-offs, controllers and
+    /// parameters, note-ons), and nothing else: with a stable sort, events of one frame and kind
+    /// keep the order they were sent in. A note stage sends in causal order (a cancellation's
+    /// pedal lift, then a press that comes after it): sorting by source as well could deliver
+    /// them the other way round (review 6346498604).
+    pub fn delivery_cmp(&self, other: &Self) -> Ordering {
+        self.frame.cmp(&other.frame).then_with(|| self.kind.rank().cmp(&other.kind.rank()))
+    }
+
     fn secondary_key(&self) -> u64 {
         match self.kind {
             EventKind::NoteOn { note_id, pitch, .. } | EventKind::NoteOff { note_id, pitch } => (u64::from(pitch) << 32) | u64::from(note_id),
@@ -252,15 +261,26 @@ const SORT_RUN: usize = 16;
 /// one wins). If `scratch` is too small it sorts by insertion instead (still stable, still no
 /// allocation, slower).
 pub fn sort_events_with(events: &mut [TimedEvent], scratch: &mut Vec<TimedEvent>) {
+    sort_events_by_with(events, scratch, TimedEvent::schedule_cmp);
+}
+
+/// [`sort_events_with`] in delivery order ([`TimedEvent::delivery_cmp`]): by frame and kind,
+/// events equal in both keeping the order they came in (what a stage sent first, first).
+pub fn sort_delivery_with(events: &mut [TimedEvent], scratch: &mut Vec<TimedEvent>) {
+    sort_events_by_with(events, scratch, TimedEvent::delivery_cmp);
+}
+
+/// A stable merge sort through `scratch` by `cmp` (see [`sort_events_with`]).
+fn sort_events_by_with(events: &mut [TimedEvent], scratch: &mut Vec<TimedEvent>, cmp: fn(&TimedEvent, &TimedEvent) -> Ordering) {
     let n = events.len();
     for run in events.chunks_mut(SORT_RUN) {
-        insertion_sort(run);
+        insertion_sort(run, cmp);
     }
     if n <= SORT_RUN {
         return;
     }
     if scratch.capacity() < n {
-        insertion_sort(events);
+        insertion_sort(events, cmp);
         return;
     }
     scratch.clear();
@@ -269,9 +289,9 @@ pub fn sort_events_with(events: &mut [TimedEvent], scratch: &mut Vec<TimedEvent>
     let mut in_events = true;
     while width < n {
         if in_events {
-            merge_pass(events, scratch, width);
+            merge_pass(events, scratch, width, cmp);
         } else {
-            merge_pass(scratch, events, width);
+            merge_pass(scratch, events, width, cmp);
         }
         in_events = !in_events;
         width *= 2;
@@ -281,10 +301,10 @@ pub fn sort_events_with(events: &mut [TimedEvent], scratch: &mut Vec<TimedEvent>
     }
 }
 
-fn insertion_sort(v: &mut [TimedEvent]) {
+fn insertion_sort(v: &mut [TimedEvent], cmp: fn(&TimedEvent, &TimedEvent) -> Ordering) {
     for i in 1..v.len() {
         let mut j = i;
-        while j > 0 && v[j].schedule_cmp(&v[j - 1]) == Ordering::Less {
+        while j > 0 && cmp(&v[j], &v[j - 1]) == Ordering::Less {
             v.swap(j, j - 1);
             j -= 1;
         }
@@ -292,7 +312,7 @@ fn insertion_sort(v: &mut [TimedEvent]) {
 }
 
 /// Merge adjacent sorted runs of `width` from `src` into `dst` (same length), stably.
-fn merge_pass(src: &[TimedEvent], dst: &mut [TimedEvent], width: usize) {
+fn merge_pass(src: &[TimedEvent], dst: &mut [TimedEvent], width: usize, cmp: fn(&TimedEvent, &TimedEvent) -> Ordering) {
     let n = src.len();
     let mut start = 0;
     while start < n {
@@ -301,7 +321,7 @@ fn merge_pass(src: &[TimedEvent], dst: &mut [TimedEvent], width: usize) {
         let (mut i, mut j, mut k) = (start, mid, start);
         while i < mid && j < end {
             // the right run's event goes first only when strictly earlier: equal ones keep order
-            if src[j].schedule_cmp(&src[i]) == Ordering::Less {
+            if cmp(&src[j], &src[i]) == Ordering::Less {
                 dst[k] = src[j];
                 j += 1;
             } else {

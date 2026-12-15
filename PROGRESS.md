@@ -8,6 +8,15 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - **Environment used:** Ubuntu 22.04 (WSL2, WSLg), Rust 1.99.0, 16 cores. Audio output available through WSLg's PulseAudio bridge via ALSA (`Default Audio Device`), which is *not* a real Ubuntu desktop/hardware device. No Windows machine, no display screenshots captured, no MIDI hardware, no independent plugin hosts or validators installed.
 - **Build label:** pre-release (version 0.1.0 in `Cargo.toml`; releases are versioned by tag through `.github/workflows/release.yml`).
 
+### Note release ownership (2026-12-15, CORE-09, branch `fix/note-release-ownership` from `main` at `eb4f6d1`, ADR 0019)
+
+- Split out of PR #81 by owner decision (2026-12-15): the general note lifecycle and engine fixes, independent of arpeggiation. PR #81 is reworked on top of it (the arpeggiator moves into the native synth).
+- Done: the channel note stage (`note_stage.rs`, one release ledger per rack channel); the scheduler owns its releases (attack ids, full pool, rack moves, global and rack panics); hosting adapters and exported plugins take the stage's delivery bound and sort without allocating; Panic resets hosted plugins at its frame (CLAP `reset`, VST3 `setProcessing` off and on).
+- Issues touched: #48 and #57 (fixed here), #56 (the exported plugins now keep the host's order within one kind of event; note-offs still go before note-ons of the same sample). Filed: #83 (offline note transformations), #84 (exported CLAP state).
+- Commands, all exit 0: `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`, also with `DOCS_RS=1 … --target x86_64-pc-windows-msvc`; `cargo test --workspace --locked`; `cargo xtask verify --suite headless`; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` (PL-03, PL-04, PL-05 BLOCKED as before). Fourteen mutations, each caught. `bench-audio --seconds 60`: `docs/verification/benchmarks.md`.
+- Open: an independent third-party instrument through the reset and the releases (PL-05); a MIDI keyboard (MIDI-01, HW-02).
+- Next action: the owner's review; then PR #81.
+
 ### Repository transferred to `rawdawg-audio` (2026-12-11, on `main` at `ca709fd`)
 
 - The owner transferred the repository from the personal account `leo-aa88` to the organization `rawdawg-audio`: `gh repo view` reports `rawdawg-audio/rawDAWg`. GitHub redirects the old URLs.

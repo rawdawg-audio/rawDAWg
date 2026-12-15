@@ -1,6 +1,7 @@
 //! Compile a project into a prepared render plan (off the RT thread).
 
 use crate::assets::AssetResolver;
+use crate::note_stage::NoteStage;
 use crate::schedule::Schedule;
 use rawdawg_dsp::delayline::DelayLine;
 use rawdawg_dsp::limiter::PeakLimiter;
@@ -55,6 +56,12 @@ pub struct ChannelNode {
     pub latency: u32,
     pub comp_frames: usize,
     pub comp: [DelayLine; 2],
+    /// The note stage between the channel's events and its instrument (CORE-09). It belongs to
+    /// the channel: a plan swap carries it by channel id, whatever happened to the instrument.
+    pub notes: NoteStage,
+    /// Scratch of a plan swap: this channel's index in the plan replacing this one (`u16::MAX`:
+    /// that plan has no such channel). Written by [`Plan::record_moves`].
+    pub moved_to: u16,
 }
 
 /// What a processor slot refers to (slots: channels first, then inserts in mixer order).
@@ -690,6 +697,8 @@ pub fn compile_with(
             latency: 0,
             comp_frames: 0,
             comp: [DelayLine::new(0), DelayLine::new(0)],
+            notes: NoteStage::new(),
+            moved_to: u16::MAX,
         });
     }
     for ch in channels.iter_mut() {
@@ -913,6 +922,15 @@ impl Plan {
         self.channels.iter().position(|c| c.id == id)
     }
 
+    /// RT-safe, bounded (`old`'s channels times this plan's, once a swap): record in each of
+    /// `old`'s channels its index in this plan ([`ChannelNode::moved_to`]), for the engine to
+    /// move what it keeps by channel index (a reorder moves a channel to another row).
+    pub fn record_moves(&self, old: &mut Plan) {
+        for c in old.channels.iter_mut() {
+            c.moved_to = self.channel_index(c.id).map_or(u16::MAX, |i| i as u16);
+        }
+    }
+
     /// RT-safe, bounded linear scan: processor slot of an instance.
     pub fn slot_of(&self, id: InstanceId) -> Option<usize> {
         self.slot_instances.iter().position(|x| *x == id)
@@ -940,6 +958,7 @@ impl Plan {
     ///   this plan was compiled with: an edited volume glides to the new value, an unchanged
     ///   one stays where it is.
     /// - The master limiter keeps its envelope and lookahead.
+    /// - Every channel's note stage continues, matched by channel.
     ///
     /// Only pointer swaps and smoother hand-overs; `old` ends up holding the fresh state and is
     /// retired off the audio thread.
@@ -956,6 +975,12 @@ impl Plan {
             node.gain.continue_from(&prev.gain);
             if node.comp_frames == prev.comp_frames {
                 std::mem::swap(&mut node.comp, &mut prev.comp);
+            }
+        }
+        // the note stage belongs to the channel, whatever happened to its instrument
+        for node in self.channels.iter_mut() {
+            if let Some(prev) = old.channels.iter_mut().find(|o| o.id == node.id) {
+                node.notes.migrate_from(&mut prev.notes);
             }
         }
         for mi in 0..self.mixer.len() {

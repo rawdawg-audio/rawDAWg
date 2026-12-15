@@ -24,4 +24,5 @@ clack-extensions = { workspace = true, features = ["clack-plugin", "clack-host"]
 
 [dev-dependencies]
 clack-host = { workspace = true, features = ["clack-plugin"] }
+rawdawg-rt = { path = "../rt", features = ["alloc-guard"] }
 rawdawg-dsp = { path = "../dsp" }
