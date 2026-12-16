@@ -25,6 +25,11 @@ use rawdawg_types::events::{EventKind, EventSource, PITCH_NOTE_ID, TimedEvent};
 /// The channel's admission limit: keys sounding at once, every source and MIDI channel together.
 pub const LEDGER_KEYS: usize = 512;
 
+/// Attacks of the transport a stage refused that it remembers until the scheduler takes them
+/// ([`NoteStage::refused_transport_attack`]): the scheduler's pool holds 2048 notes, so a block
+/// refuses at most that many of its attacks that keep a place in it.
+pub const REFUSED_TRANSPORT_IDS: usize = 2048;
+
 /// The hold pedals a note stage keeps track of, by MIDI controller: sustain (64), sostenuto (66)
 /// and hold 2 (69). Each holds a released note on in an instrument that takes it, a hosted plugin
 /// that takes MIDI included, so the stage lifts the ones it passed down when their presser goes
@@ -110,6 +115,11 @@ pub struct NoteStage {
     group: Vec<(u64, u16)>,
     refused: u64,
     reported: u64,
+    /// The note ids of the transport's attacks refused since the scheduler last looked, sorted
+    /// once it looks (preallocated, [`REFUSED_TRANSPORT_IDS`]): the scheduler frees their places
+    /// (review 6382386841: a refused attack kept its place to its end, so one rack past its
+    /// ledger left the whole pool full).
+    refused_transport: Vec<u32>,
 }
 
 impl Default for NoteStage {
@@ -121,7 +131,15 @@ impl Default for NoteStage {
 impl NoteStage {
     /// A stage with its ledger (non-RT: allocates).
     pub fn new() -> Self {
-        Self { keys: Vec::with_capacity(LEDGER_KEYS), order: 0, pedal: [[None; 16]; HOLD_PEDALS.len()], group: Vec::with_capacity(LEDGER_KEYS), refused: 0, reported: 0 }
+        Self {
+            keys: Vec::with_capacity(LEDGER_KEYS),
+            order: 0,
+            pedal: [[None; 16]; HOLD_PEDALS.len()],
+            group: Vec::with_capacity(LEDGER_KEYS),
+            refused: 0,
+            reported: 0,
+            refused_transport: Vec::with_capacity(REFUSED_TRANSPORT_IDS),
+        }
     }
 
     /// The most events [`Self::run_into`] sends for `input` events: each once; one more for each
@@ -144,6 +162,24 @@ impl NoteStage {
         n
     }
 
+    /// Whether the stage refused an attack of the transport since [`Self::forget_refused_transport`];
+    /// sorts their ids for [`Self::refused_transport_attack`] (in place, no allocation).
+    pub fn sort_refused_transport(&mut self) -> bool {
+        self.refused_transport.sort_unstable();
+        !self.refused_transport.is_empty()
+    }
+
+    /// Whether the transport's attack `note_id` was refused here (after
+    /// [`Self::sort_refused_transport`]).
+    pub fn refused_transport_attack(&self, note_id: u32) -> bool {
+        self.refused_transport.binary_search(&note_id).is_ok()
+    }
+
+    /// The scheduler has freed the places of the refused attacks.
+    pub fn forget_refused_transport(&mut self) {
+        self.refused_transport.clear();
+    }
+
     /// Keys in the ledger.
     pub fn keys_held(&self) -> usize {
         self.keys.len()
@@ -151,7 +187,7 @@ impl NoteStage {
 
     /// Bytes a stage allocates (the engine's shared output buffers aside), for the benchmark.
     pub const fn ledger_bytes() -> usize {
-        LEDGER_KEYS * (std::mem::size_of::<Key>() + std::mem::size_of::<(u64, u16)>())
+        LEDGER_KEYS * (std::mem::size_of::<Key>() + std::mem::size_of::<(u64, u16)>()) + REFUSED_TRANSPORT_IDS * std::mem::size_of::<u32>()
     }
 
     /// Run one block: `input` is the channel's staged events, sorted (by frame, then as the
@@ -174,6 +210,9 @@ impl NoteStage {
             EventKind::NoteOn { note_id, pitch, .. } => {
                 if self.keys.len() >= LEDGER_KEYS.min(self.keys.capacity()) {
                     self.refused += 1;
+                    if ev.source == EventSource::Transport && self.refused_transport.len() < self.refused_transport.capacity() {
+                        self.refused_transport.push(note_id);
+                    }
                     return;
                 }
                 self.order += 1;

@@ -126,7 +126,18 @@ their ends). Bounded work (review 6381624428: each look walked the whole pool on
 the transport's notes once, when an attack first finds the pool full (nothing purges the stage
 while the schedule plays), at most 1024 of them (`BLOCK_RELEASE_CUTS`; one staged after joins the
 index); each look fills a table per rack and MIDI channel from the index and walks the pool once.
-The end of the block reads the stage itself, every release, and walks the pool once.
+The end of the block reads the stage itself, every release, and walks the pool once. A release of
+the transport's notes on every rack (a panic of the transport's notes, or one owed and staged
+later, as a recorded All Notes Off falls back to when the owed channel releases are full) lets
+the schedule go of them as a rack's own release does (review 6382386841: it was not registered,
+and the notes kept their places to their ends).
+
+**The scheduler's places follow the ledger's admission.** A rack's ledger refuses an attack
+past its 512 keys; it remembers the note ids of the transport's attacks it refuses
+(`NoteStage::refused_transport_attack`, at most 2048 a block, preallocated), and before its next
+admission the scheduler lets go of those notes, one walk of the pool after a block with such a
+refusal (review 6382386841: a refused note kept its place to its end, so 2048 notes on one rack
+left the whole pool full and other racks' notes were refused).
 
 **A panic of the whole graph has a place of its own** in every rack's stage
 (`GLOBAL_PANIC_RESERVE`), which nothing else takes: whatever fills a stage (the schedule's
@@ -196,7 +207,9 @@ Accepted:
   sequencer outlives `setProcessing` off and on, as its format allows, plays on after a panic too.
 - A note sounding in an instrument that is rebuilt or replaced ends with that instrument (it is
   dropped), not with a release.
-- More than 512 keys at once on a channel: the extra ones do not sound (counted).
+- More than 512 keys at once on a channel: the extra ones do not sound (counted). The schedule's
+  ones free their places from the next block on; past 2048 refused in one block on one rack, the
+  rest keep theirs to their ends.
 - CC 120 owed to its rack holds every source's input there, every MIDI channel's, until it plays
   (the next block). One owed beyond the engine's 64 owed pedal lifts and channel releases in a
   block becomes a panic of the whole graph, as a rack's own all-notes-off does there.
@@ -279,7 +292,11 @@ an owed recorded CC 120 and a replaced or carried instrument
 (`an_owed_recorded_release_goes_only_to_the_instrument_it_was_for`); a release staged after the
 admission's index, past a loop wrap (`a_release_after_a_loop_wrap_frees_places_for_a_later_attack_in_its_block`);
 the callback cost of 64 release frames on 64 racks with a full pool
-(`bench-audio`, "release saturation", `docs/verification/benchmarks.md`).
+(`bench-audio`, "release saturation", `docs/verification/benchmarks.md`). Review 6382386841: a
+panic of the transport's notes on a full pool (`a_release_of_the_transports_notes_frees_their_places_for_the_schedule`)
+and one owed to the next block (`an_owed_release_of_the_transports_notes_lets_the_schedule_go_of_them`,
+in the engine's unit tests); 2048 notes on one rack and another rack's later note
+(`a_rack_past_its_ledger_leaves_the_pool_to_the_other_racks`).
 Cost: `docs/verification/benchmarks.md`. Open: an independent third-party instrument (PL-05),
 including a VST3 plugin whose latch outlives `setProcessing` (not available here: our exported
 VST3 resets in it; what such a plugin gets is the note-off of every note, checked by

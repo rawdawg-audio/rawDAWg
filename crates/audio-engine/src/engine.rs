@@ -1704,7 +1704,13 @@ impl Engine {
         // "full" owed the release again every block, for good, cutting every other channel's
         // notes each block (independent review of 6180048666; more racks than the stage)
         for ci in 0..self.plan.channels.len().min(self.stage.events.len()) {
-            staged &= if source.is_none() { self.stage.push_panic(ci, ev) } else { self.stage.push(ci, ev) };
+            let on_rack = if source.is_none() { self.stage.push_panic(ci, ev) } else { self.stage.push(ci, ev) };
+            // (the transport's release, a command's or one owed, ends the schedule's notes on
+            // that rack: they leave the pool with it, review 6382386841)
+            if on_rack {
+                self.note_staged_release(ci, &ev);
+            }
+            staged &= on_rack;
         }
         if !staged {
             self.owe_release(source);
@@ -2434,6 +2440,29 @@ impl Engine {
         self.releasing.retain(keep);
     }
 
+    /// Let go of the scheduled notes whose attack a rack's ledger refused (it was full: their
+    /// release goes nowhere, N3), before the schedule's admission looks for places: one walk of
+    /// the pool, only after a block with such a refusal (review 6382386841: the refused notes kept
+    /// their places to their ends, so a rack past its 512 keys left the whole pool full, and
+    /// other racks' notes were refused). A note whose refusal is past what a stage remembers
+    /// ([`crate::note_stage::REFUSED_TRANSPORT_IDS`] a block) keeps its place to its end.
+    fn retire_refused(&mut self) {
+        let mut any = false;
+        for ch in self.plan.channels.iter_mut() {
+            any |= ch.notes.sort_refused_transport();
+        }
+        if !any {
+            return;
+        }
+        let channels = &self.plan.channels;
+        let kept = |n: &ScheduledNote| !channels.get(usize::from(n.channel_index)).is_some_and(|c| c.notes.refused_transport_attack(n.id));
+        self.active.retain(kept);
+        self.releasing.retain(kept);
+        for ch in self.plan.channels.iter_mut() {
+            ch.notes.forget_refused_transport();
+        }
+    }
+
     fn release_all_scheduled(&mut self) {
         // note-offs for every active scheduled note at frame 0
         while let Some(n) = self.active.pop() {
@@ -2473,6 +2502,7 @@ impl Engine {
     /// Schedule transport note events for `[self.position, self.position + frames)`.
     /// Handles loop wrap inside the block (notes crossing the end are truncated).
     fn schedule_block(&mut self, frames: usize) {
+        self.retire_refused();
         self.span_count = 0;
         self.ctrl_budget = MAX_CONTROLLERS_PER_BLOCK;
         self.ctrl_chased = false;
@@ -3575,6 +3605,35 @@ mod tests {
             peak = l.iter().chain(&r).fold(peak, |m, s| m.max(s.abs()));
         }
         peak
+    }
+
+    /// Review 6382386841 (1): a release of the transport's notes that a full stage put off (owed,
+    /// as a recorded All Notes Off falls back to when the owed channel releases are full) ends the
+    /// schedule's notes when it is staged, in the next block: the schedule lets go of them there
+    /// (it kept them, their places taken to their ends).
+    #[test]
+    fn an_owed_release_of_the_transports_notes_lets_the_schedule_go_of_them() {
+        let mut p = rawdawg_project::Project::new_default("t", serde_json::json!({}));
+        p.patterns[0].lanes[0].notes = (0..3u8)
+            .map(|k| rawdawg_project::Note {
+                id: rawdawg_types::NoteId::new(),
+                tick: rawdawg_types::units::Tick(0),
+                duration_ticks: rawdawg_types::units::Tick(3000),
+                pitch: 60 + k,
+                velocity: 0.8,
+                channel: 0,
+            })
+            .collect();
+        let limits = EngineLimits::DEFAULT;
+        let plan = crate::plan::compile(&p, 1, 256, &limits, &Default::default(), &crate::NoAssets).unwrap().plan;
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(plan);
+        handle.send(EngineCommand::Play).unwrap();
+        peak(&mut engine, 4);
+        assert_eq!(engine.active.len(), 3, "the three notes sound");
+        engine.owe_release(Some(EventSource::Transport));
+        peak(&mut engine, 1);
+        assert!(engine.active.is_empty(), "the owed release ended them: {} kept", engine.active.len());
     }
 
     #[test]

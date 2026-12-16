@@ -1333,3 +1333,55 @@ fn a_release_after_a_loop_wrap_frees_places_for_a_later_attack_in_its_block() {
     assert!(!fifth.iter().any(|&(_, k)| k == 72), "the attack at tick 3835 is refused, the pool full: {fifth:?}");
     assert!(fifth.contains(&(96_075, 74)), "after the wrap, the attack at tick 3 finds a place in its block: {fifth:?}");
 }
+
+#[test]
+fn a_release_of_the_transports_notes_frees_their_places_for_the_schedule() {
+    // review 6382386841 (1): with the pool full (2048 long notes on four racks), a panic of the
+    // transport's notes (`Panic { source: Some(Transport) }`) ends them on every rack; the
+    // schedule lets go of them with it, so the fifth rack's note at frame 25 000 finds a place
+    // and plays (they kept their places to their scheduled ends, and it was skipped)
+    let p = five_racks();
+    let mut rig = Rig::new(&p, 256);
+    rig.send(EngineCommand::Play);
+    rig.run_to(10_240, &mut || 256);
+    assert_eq!((0..4).map(|c| rig.ons(c).len()).sum::<usize>(), 2048, "every place taken");
+    rig.send(EngineCommand::Panic { source: Some(EventSource::Transport) });
+    rig.run_to(30_000, &mut || 256);
+    let fifth = rig.ons(4);
+    assert!(fifth.len() == 1 && (25_000..25_256).contains(&fifth[0].0), "the fifth rack's note finds a place at its time: {fifth:?}");
+    rig.run_to(100_000, &mut || 256);
+    for c in 0..5 {
+        as_vst3(&rig, c).assert_clean(&format!("rack {c}"));
+    }
+}
+
+#[test]
+fn a_rack_past_its_ledger_leaves_the_pool_to_the_other_racks() {
+    // review 6382386841 (2): 2048 long notes on one rack (every key of every MIDI channel, from
+    // tick 0 for 3000 ticks): its ledger takes 512 and refuses the rest, and the schedule lets go
+    // of the refused ones (their releases go nowhere), so another rack's long note at tick 100
+    // (frame 2 500) finds a place and plays (the refused notes kept their places to their ends,
+    // and it was skipped)
+    let mut p = project(&[]);
+    let c = rawdawg_project::Channel {
+        id: rawdawg_types::ChannelId::new(),
+        name: "B".into(),
+        instrument: Instance::native(rawdawg_types::ids::native_types::SYNTH, serde_json::json!({})),
+        ..p.channels[0].clone()
+    };
+    p.patterns[0].lanes.push(rawdawg_project::Lane { channel_id: c.id, notes: vec![], controllers: vec![] });
+    p.channels.push(c);
+    p.patterns[0].lanes[0].notes =
+        (0..2048usize).map(|k| Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(3000), pitch: (k % 128) as u8, velocity: 0.8, channel: (k / 128) as u8 }).collect();
+    p.patterns[0].lanes[1].notes = vec![Note { id: NoteId::new(), tick: Tick(100), duration_ticks: Tick(1000), pitch: 60, velocity: 0.8, channel: 0 }];
+    rawdawg_project::validate(&p).unwrap();
+    let mut rig = Rig::new(&p, 256);
+    rig.send(EngineCommand::Play);
+    rig.run_to(10_000, &mut || 256);
+    assert_eq!(rig.ons(0).len(), 512, "the first rack's ledger takes 512 keys");
+    assert_eq!(rig.ons(1), [(2_500, 60)], "the other rack's note finds a place at its time");
+    rig.run_to(100_000, &mut || 256);
+    for c in 0..2 {
+        as_vst3(&rig, c).assert_clean(&format!("rack {c}"));
+    }
+}

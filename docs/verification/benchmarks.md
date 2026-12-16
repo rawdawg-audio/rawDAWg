@@ -185,6 +185,11 @@ The releases cost 6.5 ms of that block before (each refused attack walked the po
 release frame). Same machine; not an idle one (load average 6–10 on 16 cores during the runs), so
 the figures show the difference, not reference times.
 
+Review 6382386841 (2026-12-16): a stage also remembers the transport's attacks it refuses (2048
+ids): 28 960 B a channel (`bench-audio --units-only`, memory line). The release saturation block
+on the same run: 12.7 ms mean without the releases, 13.0 ms with them (load average about 5 on 16
+cores). The stage timings were not re-measured.
+
 ## Not measured yet
 
 - UI frame times, dense-playlist frame rate, waveform mouse-to-audible latency (need a display
