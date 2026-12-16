@@ -20,7 +20,7 @@ use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, TransportVi
 use rawdawg_dsp::{AudioBlock, BusLayout};
 use rawdawg_plugin_api::wrap::{EffectWrapper, parse_state, save_envelope, wrapper_descriptors};
 use rawdawg_plugin_api::{ExportedPlugin, WRAP_BYPASS, WRAP_MIX};
-use rawdawg_types::events::{EventKind, EventSource, NoteExpression, TimedEvent, sort_events};
+use rawdawg_types::events::{EventKind, EventSource, NoteExpression, TimedEvent, sort_events_with};
 use rawdawg_types::{ParamDescriptor, ParamId, ParamMapping, ParamUnit};
 use std::cell::{Cell, RefCell};
 use std::ffi::{CString, c_char, c_void};
@@ -161,6 +161,8 @@ struct AudioState {
     processor: Box<dyn Processor>,
     wrapper: EffectWrapper,
     events: Vec<TimedEvent>,
+    /// Room for sorting `events` without allocating ([`sort_events_with`]).
+    sort_scratch: Vec<TimedEvent>,
     in_l: Vec<f32>,
     in_r: Vec<f32>,
     sc_l: Vec<f32>,
@@ -201,6 +203,7 @@ impl Component {
             processor,
             wrapper: EffectWrapper::new(plugin.has_mix),
             events: Vec::with_capacity(MAX_EVENTS),
+            sort_scratch: Vec::with_capacity(MAX_EVENTS),
             in_l: Vec::new(),
             in_r: Vec::new(),
             sc_l: Vec::new(),
@@ -307,7 +310,7 @@ impl Component {
                 }
             }
         }
-        sort_events(&mut st.events);
+        sort_events_with(&mut st.events, &mut st.sort_scratch);
     }
 
     fn transport(&self, pd: &ProcessData, st: &AudioState) -> TransportView {

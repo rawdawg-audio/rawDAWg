@@ -7,11 +7,20 @@
 
 use rawdawg_dsp::analysis::dominant_frequency;
 use rawdawg_dsp::math::{peak, rms};
+use rawdawg_rt::alloc_guard::{GuardAllocator, measure_rt};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use vst3::Steinberg::Vst::*;
 use vst3::Steinberg::*;
 use vst3::{Class, ComPtr, ComWrapper, Interface};
+
+#[global_allocator]
+static GLOBAL: GuardAllocator = GuardAllocator;
+
+thread_local! {
+    /// Allocations made inside the plugin's `process` calls by [`run`] on this thread.
+    static PROCESS_ALLOCS: Cell<u64> = const { Cell::new(0) };
+}
 
 fn built_module_path() -> std::path::PathBuf {
     let status = std::process::Command::new(env!("CARGO")).args(["build", "-q", "-p", "rawdawg-plugin-vst3"]).status().expect("cargo build");
@@ -235,7 +244,9 @@ unsafe fn run(
         data.inputParameterChanges = if b == 0 { changes_ptr.as_ptr() } else { empty_ptr.as_ptr() };
         data.inputEvents = if b == 0 { events_ptr.as_ptr() } else { no_events_ptr.as_ptr() };
         data.processContext = &mut ctx;
-        assert_eq!(unsafe { processor.process(&mut data) }, kResultOk);
+        let (result, allocs) = measure_rt(|| unsafe { processor.process(&mut data) });
+        assert_eq!(result, kResultOk);
+        PROCESS_ALLOCS.with(|c| c.set(c.get() + allocs));
         out.extend_from_slice(&ol);
         out_r.extend_from_slice(&or);
     }
@@ -467,6 +478,32 @@ fn exercise(factory: ComPtr<IPluginFactory>) {
         component.setActive(0);
         component.terminate();
         controller.terminate();
+    }
+}
+
+#[test]
+fn a_block_of_thousands_of_events_is_sorted_and_played_without_allocating() {
+    // parameter queues come per parameter, so their points reach the plugin out of time order
+    // and are merged with the notes by a sort on the audio thread
+    use rawdawg_synthesizer::params::{FILTER_RESONANCE, PORTAMENTO};
+    let factory = unsafe { ComPtr::from_raw(rawdawg_vst3::create_factory()) }.unwrap();
+    let synth = rawdawg_vst3::exported_plugins().iter().find(|p| p.is_synth()).unwrap();
+    let (pcid, _) = rawdawg_vst3::class_ids(synth);
+    let points = |n: i32| (0..n).map(|i| (i * BLOCK as i32 / n, f64::from(i % 7) / 7.0)).collect::<Vec<_>>();
+    unsafe {
+        let component: ComPtr<IComponent> = create(&factory, &pcid);
+        let processor: ComPtr<IAudioProcessor> = component.cast().expect("IAudioProcessor");
+        assert_eq!(component.initialize(std::ptr::null_mut()), kResultOk);
+        activate(&component, &processor, 0);
+        PROCESS_ALLOCS.with(|c| c.set(0));
+        let mut out_r = Vec::new();
+        let out = run(&processor, &[], None, vec![(FILTER_RESONANCE, points(1000)), (PORTAMENTO, points(1000))], vec![note_event(0, 69, true)], 1, false, &mut out_r);
+        let allocs = PROCESS_ALLOCS.with(|c| c.get());
+        assert_eq!(allocs, 0, "the audio thread allocated or freed {allocs} times");
+        assert!(out.iter().all(|s| s.is_finite()) && out.iter().any(|s| s.abs() > 1e-4), "the note plays");
+        assert_eq!(processor.setProcessing(0), kResultOk);
+        assert_eq!(component.setActive(0), kResultOk);
+        assert_eq!(component.terminate(), kResultOk);
     }
 }
 
