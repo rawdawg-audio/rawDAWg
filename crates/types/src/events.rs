@@ -120,6 +120,22 @@ impl NoteExpression {
 /// no note ids; the low 7 bits hold the pitch.
 pub const PITCH_NOTE_ID: u32 = 0x8000_0000;
 
+/// A release's (or choke's) note id meaning "every note on this key" (a CLAP host's `note_id = -1`
+/// on a note-off or choke): it ends every press of the key on the channel, where a pitch id
+/// (MIDI's note-off) ends one, the earliest. Its top bit is set, so it is a pitch id to code that
+/// tells no difference.
+pub const ANY_NOTE_ID: u32 = u32::MAX;
+
+/// A release's (or choke's) pitch meaning "on any key" (a CLAP host's `key = -1` beside a note id).
+pub const ANY_KEY: u8 = u8::MAX;
+
+/// Whether a release or choke `(note_id, pitch)` from a note's own source on its own MIDI channel
+/// ends the note started as `(started_id, started_pitch)`: by its key when it gives no id, by its
+/// id (and its key, when it gives one) otherwise.
+pub fn release_addresses(note_id: u32, pitch: u8, started_id: u32, started_pitch: u8) -> bool {
+    if note_id & PITCH_NOTE_ID != 0 { started_pitch == pitch } else { started_id == note_id && (pitch == ANY_KEY || started_pitch == pitch) }
+}
+
 /// The note id for a note known only by its pitch.
 pub fn pitch_note_id(pitch: u8) -> u32 {
     u32::from(pitch & 0x7F) | PITCH_NOTE_ID
@@ -177,7 +193,7 @@ impl EventKind {
         }
         match self {
             EventKind::Reset | EventKind::AllNotesOff { .. } => true,
-            EventKind::NoteOff { pitch, .. } | EventKind::NoteChoke { pitch, .. } => *pitch <= 127,
+            EventKind::NoteOff { pitch, .. } | EventKind::NoteChoke { pitch, .. } => *pitch <= 127 || *pitch == ANY_KEY,
             EventKind::NoteOn { pitch, velocity, .. } => *pitch <= 127 && velocity.is_finite() && *velocity > 0.0 && *velocity <= 1.0,
             EventKind::Control { cc, value } => *cc <= 127 && unit(*value),
             EventKind::PitchBend { value } => value.is_finite() && (-1.0..=1.0).contains(value),

@@ -957,3 +957,53 @@ fn a_tempo_ramp_moves_the_grid_as_the_song_moves_however_blocks_are_cut() {
     assert_eq!(down, [(0, 0)]);
     assert_eq!(a.n_pending, 0, "its gate ended");
 }
+
+// ---- review 6365867980 ----
+
+#[test]
+fn a_release_of_every_note_on_a_key_ends_stacked_presses_and_a_midi_note_off_ends_one() {
+    // C4 pressed twice on one channel by one sender, with two note ids
+    let press = |at: i64, id: u32| (at, TimedEvent::note_on(0, KB, 0, id, 60, 0.8));
+    let release = |at: i64, id: u32| (at, TimedEvent::note_off(0, KB, 0, id, 60));
+    let any = release(7000, rawdawg_types::events::ANY_NOTE_ID);
+    let out = render(&mut arp_with(on_with(Mode::Up), SR), &bpm120(), playing(), &[press(0, 1), press(10, 2), any], 5 * STEP, 512);
+    assert_eq!(ons(&out), [(0, 60), (6000, 60)], "a host's release of every note on the key ends both presses");
+    assert!(Voices::play(&out).silent());
+    // MIDI's note-off (a pitch id) ends one press, the earliest: the other plays on
+    let midi = release(7000, rawdawg_types::events::pitch_note_id(60));
+    let out = render(&mut arp_with(on_with(Mode::Up), SR), &bpm120(), playing(), &[press(0, 1), press(10, 2), midi], 5 * STEP, 512);
+    assert_eq!(ons(&out).len(), 5);
+}
+
+#[test]
+fn a_choke_after_its_key_is_up_still_cuts_the_step_it_plays() {
+    // a full-gate step from frame 0, the key up at 100 (Latch off, pedal up), the choke of that
+    // key's note at 200: the step is cut there, before its gate
+    let input = [key(0, KB, 60), key_up(100, KB, 60), (200, TimedEvent::new(0, KB, 0, EventKind::NoteChoke { note_id: 61, pitch: 60 }))];
+    let out = render(&mut arp_with(ArpSettings { gate: 1.0, ..on_with(Mode::Up) }, SR), &bpm120(), playing(), &input, 2 * STEP, 512);
+    let own_ends: Vec<(i64, EventKind)> = out.iter().filter(|(_, e)| e.source == OWN && !e.kind.is_note_on()).map(|(t, e)| (*t, e.kind)).collect();
+    assert!(matches!(own_ends.as_slice(), [(200, EventKind::NoteChoke { pitch: 60, .. })]), "{own_ends:?}");
+    // another key's choke, or a choke of an id it does not have, cuts nothing
+    for (id, pitch) in [(63, 62), (99, 60)] {
+        let input = [key(0, KB, 60), key_up(100, KB, 60), (200, TimedEvent::new(0, KB, 0, EventKind::NoteChoke { note_id: id, pitch }))];
+        let out = render(&mut arp_with(ArpSettings { gate: 1.0, ..on_with(Mode::Up) }, SR), &bpm120(), playing(), &input, 2 * STEP, 512);
+        assert!(!out.iter().any(|(_, e)| matches!(e.kind, EventKind::NoteChoke { .. }) && e.source == OWN), "{id} {pitch}");
+    }
+}
+
+#[test]
+fn a_tempo_ramp_while_stopped_moves_the_free_clock_however_blocks_are_cut() {
+    // stopped, 120 BPM rising by 0.01 BPM a frame, a key at 0: the next sixteenth where the clock
+    // has gone a quarter of a beat, near frame 4971, in one block or cut at 3000 (where the host
+    // reports 150 BPM)
+    let still = |bpm: f64| vec![TransportSegment { tempo_ramp: 0.01, ..TransportSegment::still(0, bpm) }];
+    let one = starts(&mut Arp::new(on_with(Mode::Up)), &[(8192, still(120.0))], &[key(0, KB, 60)], 120.0);
+    let two = starts(&mut Arp::new(on_with(Mode::Up)), &[(3000, still(120.0)), (5192, still(150.0))], &[key(0, KB, 60)], 150.0);
+    assert_eq!(one.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [0, 4971]);
+    assert_eq!(two, one);
+    // and in blocks of any size, as long as the ramp goes on
+    let per_frame = |n: u32, b: u32| (0..n.div_ceil(b)).map(|k| (b.min(n - k * b), still(120.0 + 0.01 * f64::from(k * b)))).collect::<Vec<_>>();
+    for b in [1, 97, 1000] {
+        assert_eq!(starts(&mut Arp::new(on_with(Mode::Up)), &per_frame(8192, b), &[key(0, KB, 60)], 120.0), one, "blocks of {b}");
+    }
+}

@@ -129,3 +129,41 @@ fn a_key_known_only_by_its_pitch_comes_up_on_its_own_midi_channel() {
     assert!(peak(&out[6000..6300]) > 0.05 && peak(&out[12_000..12_300]) > 0.05, "channel 1's key plays on after channel 2's is up");
     assert_eq!(peak(&out[31 * BLOCK..]), 0.0, "and goes with channel 1's notes");
 }
+
+#[test]
+fn a_release_of_every_note_on_a_key_ends_stacked_presses() {
+    // review 6365867980 (1): C4 twice on channel 1 with two note ids, then one note-off for the
+    // key with no note id: nothing steps after the gate
+    let mut events = arpeggio();
+    events[3] = (0, 0, Ev::On(1, 60, 1));
+    events.extend([(1, 0, Ev::On(1, 60, 2)), (13, 344, Ev::Off(1, 60, -1))]);
+    let out = play(60, &events);
+    assert!(peak(&out[6000..6300]) > 0.05);
+    assert_eq!(peak(&out[9000..]), 0.0);
+}
+
+#[test]
+fn a_release_with_a_note_id_and_a_key_ends_only_that_note_on_that_key() {
+    // the note started as C4 with id 1: a release of id 1 on D4 is no release of it, one of id 1
+    // on no key is
+    let ring = |end: Ev| {
+        let out = play(40, &[(0, 0, release(0.0)), (0, 0, Ev::On(0, 60, 1)), (10, 0, end)]);
+        peak(&out[11 * BLOCK..]) > 0.05
+    };
+    assert!(ring(Ev::Off(0, 62, 1)));
+    assert!(!ring(Ev::Off(0, -1, 1)));
+    assert!(!ring(Ev::Off(0, 60, 1)));
+}
+
+#[test]
+fn a_choke_after_the_key_is_up_cuts_the_sounding_step() {
+    // review 6365867980 (2): a full-gate step from frame 0 with a long release, the key up at 100,
+    // the choke of its note at 200: silent soon after, long before the gate (6000) and release end
+    let mut events = arpeggio();
+    events[1] = (0, 0, Ev::Param(P_GATE, 1.0));
+    events[2] = (0, 0, release(2.0));
+    events.extend([(0, 100, Ev::Off(0, 60, 1)), (0, 200, Ev::Choke(0, 60, 1))]);
+    let out = play(30, &events);
+    assert!(peak(&out[..200]) > 0.05);
+    assert_eq!(peak(&out[2 * BLOCK..]), 0.0);
+}

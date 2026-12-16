@@ -29,8 +29,10 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   and tempo change; the CLAP export at the block's start and at each transport event, a stop, a
   start and a ramp (`tempo_inc`) included (review 6365021479); the VST3 export at the block's start,
   the only one VST3 tells. A block split into several `process` calls gives each part its own. No
-  segment, or one that stands still, means the steps run on a free clock at its tempo. It
-  describes transport only.
+  segment, or one that stands still, means the steps run on a free clock: a time of its own in
+  quarter notes that goes on along the tempo (and ramp) the song stands still at, so a ramp gives
+  the same steps however blocks are cut (review 6365867980). A tempo change while stopped applies
+  to the rest of the step under way. It describes transport only.
 - **A line is stepped once.** In a run of blocks the arpeggiator counts grid lines, and converts each
   to a frame once, rounded as the tempo map rounds it. A position up to half a tick off the expected
   one goes on with the run (hosts report it a little off); anything more is a jump, and the next
@@ -38,12 +40,15 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
 - **Keys are the player's, not the sound's.** Another preset or a structural edit rebuilds the synth
   from silence. `Processor::keep_playing_from` hands the new one the keys held or latched, and they
   play on with the new patch's arpeggiator. The plugins do the same for a state loaded while active.
-- **A note is ended as the host addresses it** (review 6365021479). A release or a choke from a
-  sender ends its notes on its MIDI channel, by note id or, without one, by key, in the arpeggiator
-  and the synth alike. The CLAP export keeps a host's wildcards: one on every channel is one on each;
-  one with neither key nor id ends every note of the channel (All Notes Off for a release, All Sound
-  Off for a choke). A choke (`EventKind::NoteChoke`) drops its key whatever holds it and cuts the
-  sounding notes of it with no release.
+- **A note is ended as the host addresses it** (reviews 6365021479, 6365867980). A release or a
+  choke from a sender ends its notes on its MIDI channel, in the arpeggiator and the synth alike
+  (`release_addresses`): by note id, and by key too when it gives one; without an id, by key. MIDI's
+  note-off ends one press of the key, the earliest; a CLAP host's note-off without an id
+  (`ANY_NOTE_ID`) ends every press of it. The CLAP export keeps the host's wildcards: one on every
+  channel is one on each, a key of -1 beside an id is `ANY_KEY`, and one with neither key nor id ends
+  every note of the channel (All Notes Off for a release, All Sound Off for a choke). A choke
+  (`EventKind::NoteChoke`) drops its key whatever holds it and cuts the arpeggiator's sounding steps
+  of that key's press, also once the key is up, with no release.
 - **It asks to go on.** While on, the synth's tail is infinite, so a host does not put the plugin to
   sleep between two steps.
 - **The morph rack.** Each renderer plays its own patch's arpeggiator, every block, also without

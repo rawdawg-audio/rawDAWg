@@ -542,9 +542,11 @@ fn note_end(out: &mut Vec<TimedEvent>, time: u32, channel: i16, key: i16, note_i
         let kind = if key < 0 && note_id < 0 {
             EventKind::Control { cc: if choke { 120 } else { 123 }, value: 0.0 }
         } else {
-            // (an id and no key: the id addresses it, the pitch is not looked at)
-            let pitch = key.clamp(0, 127) as u8;
-            let note_id = note_id_of(note_id, pitch);
+            // a key without an id: every note on it (CLAP's wildcard, unlike MIDI's note-off, which
+            // ends one); an id without a key: the note with that id, whatever its key
+            use rawdawg_types::events::{ANY_KEY, ANY_NOTE_ID};
+            let pitch = if key < 0 { ANY_KEY } else { key.min(127) as u8 };
+            let note_id = if note_id < 0 { ANY_NOTE_ID } else { note_id as u32 };
             if choke { EventKind::NoteChoke { note_id, pitch } } else { EventKind::NoteOff { note_id, pitch } }
         };
         out.push(TimedEvent::new(time, EventSource::Host, ch, kind));

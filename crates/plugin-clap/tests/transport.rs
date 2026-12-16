@@ -146,3 +146,13 @@ fn a_tempo_ramp_moves_the_steps_as_the_song_moves_however_blocks_are_cut() {
         .collect();
     assert_eq!(onsets(&cut), one);
 }
+
+#[test]
+fn a_tempo_ramp_while_stopped_moves_the_steps_however_blocks_are_cut() {
+    // review 6365867980 (3): stopped at 120 BPM rising by 0.01 BPM a frame: the second step near
+    // frame 4971, in one block and cut at 3000 where the host reports 150 BPM
+    let still = |tempo: f64| TransportEvent { tempo_inc: 0.01, ..stopped(0, tempo) };
+    let one = onsets(&[(8192, still(120.0), vec![])]);
+    assert_eq!(one, [0, 4971]);
+    assert_eq!(onsets(&[(3000, still(120.0), vec![]), (5192, still(150.0), vec![])]), one);
+}

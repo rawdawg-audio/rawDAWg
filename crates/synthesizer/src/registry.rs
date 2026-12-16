@@ -32,12 +32,10 @@ pub struct NoteKey {
 
 impl NoteKey {
     /// Whether a release (or choke) `by` ends this note: one of its source on its MIDI channel,
-    /// with its note id, or (`by` known only by its pitch: a MIDI note-off, a host without note
-    /// ids) with its key. A host may give an id and no key (CLAP's `key = -1`).
+    /// with its note id, or (`by` known only by its key) with its key
+    /// ([`rawdawg_types::events::release_addresses`]).
     pub fn ended_by(&self, by: &NoteKey) -> bool {
-        self.source == by.source
-            && self.channel == by.channel
-            && if by.note_id & rawdawg_types::events::PITCH_NOTE_ID != 0 { self.pitch == by.pitch } else { self.note_id == by.note_id }
+        self.source == by.source && self.channel == by.channel && rawdawg_types::events::release_addresses(by.note_id, by.pitch, self.note_id, self.pitch)
     }
 }
 

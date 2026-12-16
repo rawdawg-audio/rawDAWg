@@ -16,7 +16,7 @@
 //! Real-time: [`Arp::run`] allocates nothing, takes no lock, and takes at most one step a frame.
 
 use rawdawg_dsp::processor::{TransportSegment, TransportView};
-use rawdawg_types::events::{EventKind, EventSource, PITCH_NOTE_ID, TimedEvent};
+use rawdawg_types::events::{ANY_NOTE_ID, EventKind, EventSource, PITCH_NOTE_ID, TimedEvent, release_addresses};
 use rawdawg_types::params::{ParamCategory, ParamDescriptor, ParamMapping, ParamUnit};
 use rawdawg_types::units::PPQ;
 use serde::{Deserialize, Serialize};
@@ -267,16 +267,23 @@ struct Pending {
     channel: u8,
     id: u32,
     pitch: u8,
-    /// The key it plays (`pitch` is that key's, octaves up).
+    /// The key it plays (`pitch` is that key's, octaves up), and the note id of the press that
+    /// played it: a choke of that press cuts it, also once the press is up (review 6365867980).
     key: u8,
+    key_id: u32,
 }
 
-/// The free clock: step `n` of the chord sounds at `anchor + round(n · step_frames)`.
+/// The free clock, while the song stands still: a time of its own in quarter notes that goes on
+/// at the tempo (and along the tempo ramp) the song stands still at, so steps follow the tempo
+/// curve however blocks are cut (review 6365867980). A step sounds each time it reaches `next`.
 #[derive(Clone, Copy, Debug)]
 struct Free {
-    anchor: i64,
-    n: u64,
-    step_frames: f64,
+    /// Its time at the start of the span being played.
+    pos: f64,
+    /// When the next step sounds.
+    next: f64,
+    /// When the last step sounded.
+    last: Option<f64>,
 }
 
 /// The grid: the next line to step on (its number, in steps of the rate from the song's start),
@@ -304,8 +311,9 @@ struct Span {
     end: u32,
     segment: Option<TransportSegment>,
     sample_rate: f64,
-    /// Tempo while the position stands still.
+    /// Tempo while the position stands still, at the span's start, and its change a frame.
     tempo_bpm: f64,
+    tempo_ramp: f64,
 }
 
 impl Span {
@@ -362,7 +370,7 @@ pub(crate) struct Arp {
 /// Whether a release from `source` on MIDI `channel` addresses the press `k`: by its note id, or
 /// (a pitch id) by its key, as the synth's voices are addressed ([`crate::registry::NoteKey::ended_by`]).
 fn addressed(k: &Press, source: EventSource, channel: u8, note_id: u32, pitch: u8) -> bool {
-    k.source == source && k.channel == channel & 15 && if note_id & PITCH_NOTE_ID != 0 { k.pitch == pitch & 127 } else { k.note_id == note_id }
+    k.source == source && k.channel == channel & 15 && release_addresses(note_id, pitch, k.note_id, k.pitch)
 }
 
 fn splitmix(mut x: u64) -> u64 {
@@ -449,8 +457,9 @@ impl Arp {
             let end = segments.peek().map_or(frames, |s| s.offset.min(frames));
             if end > start {
                 // a stretch that stands still keeps the tempo it was given there, for the free clock
-                let tempo_bpm = segment.map_or(transport.tempo_bpm, |s| s.tempo_bpm);
-                let span = Span { start, end, segment: segment.filter(|s| s.moving), sample_rate, tempo_bpm };
+                let tempo_bpm = segment.map_or(transport.tempo_bpm, |s| s.tempo_after(f64::from(start) - f64::from(s.offset)));
+                let tempo_ramp = segment.map_or(0.0, |s| s.tempo_ramp);
+                let span = Span { start, end, segment: segment.filter(|s| s.moving), sample_rate, tempo_bpm, tempo_ramp };
                 let from = next;
                 while next < events.len() && (events[next].frame < end || end == frames) {
                     next += 1;
@@ -495,11 +504,7 @@ impl Arp {
 
     // ---- the clock ----
 
-    /// A step's length in frames at the tempo of the span's start (the free clock's).
-    fn step_frames(&self, span: &Span) -> f64 {
-        self.step_frames_at(span, span.start)
-    }
-
+    /// A step's length in frames at the tempo at block offset `f`.
     fn step_frames_at(&self, span: &Span, f: u32) -> f64 {
         (self.settings.rate.ticks() as f64 * span.frames_per_tick(f)).max(1.0)
     }
@@ -515,18 +520,13 @@ impl Arp {
                 self.grid = Some(Grid { next: self.first_line(&s, span, span.start), expected_quarters: s.position_quarters });
             }
         } else {
-            let step_frames = self.step_frames(span);
             let was_moving = self.grid.take().is_some();
             let playing = self.settings.on && !self.keys.is_empty();
             if was_moving || (playing && self.free.is_none()) {
-                // stopped with keys held: go on from the last step on the free clock
-                let anchor = self.last_step.unwrap_or(self.now + i64::from(span.start));
-                self.free = playing.then_some(Free { anchor, n: u64::from(self.last_step.is_some()), step_frames });
-            } else if let Some(fr) = self.free
-                && fr.step_frames != step_frames
-            {
-                // the tempo changed: the next step is one new step after the last
-                self.free = Some(Free { anchor: self.last_step.unwrap_or(self.now + i64::from(span.start)), n: 1, step_frames });
+                // stopped with keys held: go on from the last step, a step on at this tempo
+                let since = self.last_step.map_or(0.0, |l| (self.now + i64::from(span.start) - l) as f64 * span.tempo_bpm / (60.0 * span.sample_rate));
+                let first = if self.last_step.is_some() { self.step_quarters() } else { since };
+                self.free = playing.then_some(Free { pos: since, next: first, last: self.last_step.map(|_| 0.0) });
             }
         }
     }
@@ -535,6 +535,26 @@ impl Arp {
         if let (Some(g), Some(s)) = (self.grid.as_mut(), span.segment) {
             g.expected_quarters = span.tick(&s, span.end) / PPQ as f64;
         }
+        if span.segment.is_none()
+            && let Some(fr) = self.free.as_mut()
+        {
+            fr.pos += Self::free_clock(span, fr).quarters_after(f64::from(span.end - span.start), span.sample_rate);
+        }
+    }
+
+    /// A step in quarter notes.
+    fn step_quarters(&self) -> f64 {
+        self.settings.rate.ticks() as f64 / PPQ as f64
+    }
+
+    /// The free clock over a span the song stands still in, as a song moving from its time.
+    fn free_clock(span: &Span, fr: &Free) -> TransportSegment {
+        TransportSegment { tempo_ramp: span.tempo_ramp, ..TransportSegment::moving(span.start, fr.pos, span.tempo_bpm) }
+    }
+
+    /// The free clock's time at block offset `f` of a span the song stands still in.
+    fn free_time(span: &Span, fr: &Free, f: u32) -> f64 {
+        span.tick(&Self::free_clock(span, fr), f) / PPQ as f64
     }
 
     /// The first grid line at or after block offset `from`.
@@ -557,7 +577,7 @@ impl Arp {
             (Some(s), Some(g)) => span.frame(&s, (g.next * self.settings.rate.ticks()) as f64)?,
             _ => {
                 let fr = self.free?;
-                fr.anchor + (fr.n as f64 * fr.step_frames).round() as i64 - self.now
+                span.frame(&Self::free_clock(span, &fr), fr.next * PPQ as f64)?
             }
         };
         let at = at.max(i64::from(from));
@@ -588,7 +608,7 @@ impl Arp {
                     self.latch_new_chord();
                     let was_empty = self.keys.is_empty();
                     if self.press(ev, note_id, pitch, velocity) && was_empty {
-                        self.chord_start(f, span);
+                        self.chord_start(span);
                     }
                 } else {
                     self.press(ev, note_id, pitch, velocity);
@@ -598,15 +618,19 @@ impl Arp {
             EventKind::NoteChoke { note_id, pitch } => {
                 // the key goes, the pedal and Latch keeping it or not, and the notes of it are cut
                 let at = |k: &Press| addressed(k, ev.source, ev.channel, note_id, pitch);
-                if self.keys.iter().any(at) {
-                    let mut keys = 0u128;
-                    for k in self.keys.iter().filter(|k| at(k)) {
-                        keys |= 1u128 << k.pitch;
+                self.keys.retain(|k| !at(k));
+                // the notes it plays, whether the press is still there or not
+                self.choke_notes(f, |p| p.source == ev.source && p.channel == ev.channel && release_addresses(note_id, pitch, p.key_id, p.key), out);
+                if !on {
+                    out(f, Out::Pass(ev));
+                }
+            }
+            EventKind::NoteOff { note_id: ANY_NOTE_ID, pitch } => {
+                // every press of the key comes up (a CLAP host's note-off without a note id)
+                for i in (0..self.keys.len()).rev() {
+                    if self.keys[i].held && addressed(&self.keys[i], ev.source, ev.channel, ANY_NOTE_ID, pitch) {
+                        self.key_up(i);
                     }
-                    self.keys.retain(|k| !at(k));
-                    // (a pitch another press still holds plays on)
-                    let still = self.pitches();
-                    self.choke_notes(f, |p| p.source == ev.source && p.channel == ev.channel && keys & (1u128 << p.key) != 0 && still & (1u128 << p.key) == 0, out);
                 }
                 if !on {
                     out(f, Out::Pass(ev));
@@ -786,12 +810,14 @@ impl Arp {
                 if let Some(g) = self.grid.as_mut() {
                     g.next = next;
                 }
-            } else if self.free.is_some() {
-                self.free = Some(Free { anchor: self.last_step.unwrap_or(self.now + i64::from(f)), n: 1, step_frames: self.step_frames(span) });
+            } else if let Some(mut fr) = self.free {
+                let now = Self::free_time(span, &fr, f);
+                fr.next = fr.last.map_or(now + self.step_quarters(), |l| (l + self.step_quarters()).max(now));
+                self.free = Some(fr);
             }
         }
         if s.on && !old.on && !self.keys.is_empty() {
-            self.chord_start(f, span);
+            self.chord_start(span);
         }
     }
 
@@ -840,11 +866,12 @@ impl Arp {
 
     /// The set of keys went from empty to not empty (or the switch found some held): the first
     /// step sounds at this frame, and the next on the grid line after the one nearest to it.
-    fn chord_start(&mut self, f: u32, span: &Span) {
+    fn chord_start(&mut self, span: &Span) {
         self.pos = Position { descending: self.settings.mode.starts_descending(), ..Position::default() };
         self.chord_start_now = true;
         if span.segment.is_none() {
-            self.free = Some(Free { anchor: self.now + i64::from(f), n: 0, step_frames: self.step_frames(span) });
+            // (the step sounds now: `step` counts from here)
+            self.free.get_or_insert(Free { pos: 0.0, next: 0.0, last: None });
         }
     }
 
@@ -878,15 +905,17 @@ impl Arp {
             }
             _ => {
                 let Some(mut fr) = self.free else { return };
-                if fr.anchor + ((fr.n as f64 * fr.step_frames).round() as i64) < c {
-                    // the free clock fell behind (a tempo or rate change): count from here
-                    fr.anchor = c;
-                    fr.n = 0;
-                }
-                fr.n += 1;
+                let now = Self::free_time(span, &fr, f);
+                // on time, the step counts from where it was due (each rounded once, nothing adds
+                // up); a chord's first, or one the clock fell behind (a rate change), from now
+                let frame_q = Self::free_clock(span, &fr).tempo_after(f64::from(f - span.start)) / (60.0 * span.sample_rate);
+                let base = if self.chord_start_now || (now - fr.next).abs() > frame_q { now } else { fr.next };
+                fr.last = Some(base);
+                fr.next = base + self.step_quarters();
                 self.free = Some(fr);
+                let next = span.frame(&Self::free_clock(span, &fr), fr.next * PPQ as f64);
                 // to the next step's frame, rounded as that step is (a full gate ends on it)
-                (fr.anchor + (fr.n as f64 * fr.step_frames).round() as i64 - c).max(1)
+                next.map_or(self.step_frames_at(span, f) as i64, |x| x - i64::from(f)).max(1)
             }
         };
         let gate = ((f64::from(self.settings.gate) * length as f64).round() as i64).max(1);
@@ -1026,7 +1055,7 @@ impl Arp {
         self.next_id = self.next_id.wrapping_add(1) & !PITCH_NOTE_ID;
         out(f, Out::Start { channel: p.channel, id, pitch: value, velocity: p.velocity });
         if let Some(slot) = self.pending.iter_mut().find(|s| s.is_none()) {
-            *slot = Some(Pending { at: self.now + i64::from(f) + gate, source: p.source, channel: p.channel, id, pitch: value, key: p.pitch });
+            *slot = Some(Pending { at: self.now + i64::from(f) + gate, source: p.source, channel: p.channel, id, pitch: value, key: p.pitch, key_id: p.note_id });
             self.n_pending += 1;
         }
     }
