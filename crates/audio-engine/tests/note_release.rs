@@ -698,3 +698,51 @@ fn a_timed_panic_of_one_rack_ends_only_what_sounds_at_its_frame_and_only_while_i
         }
     }
 }
+
+#[test]
+fn a_replaced_instrument_gets_no_release_of_a_note_it_never_started() {
+    // review 6365105478 (1): a long sequenced C4 sounds on a rack whose instrument is then
+    // replaced (or rebuilt); a live C4 is held on the same MIDI channel. The sequenced note's
+    // release belonged to the instrument that got its attack, which is gone: none reaches the
+    // new one, which (a plugin that takes only MIDI) would take it for the live C4. The live C4
+    // ends at its own key-up, once. A reordered rack keeps its instrument and its releases
+    // (`a_moved_rack_gets_its_own_note_offs_and_a_removed_ones_go_to_no_other`)
+    for rebuild in [false, true] {
+        let what = if rebuild { "rebuilt" } else { "replaced" };
+        let mut p = project(&[(0, 3000, 60)]);
+        let ch = p.channels[0].id;
+        let mut rig = Rig::new(&p, 256);
+        rig.send(EngineCommand::Play);
+        rig.run_to(10_000, &mut || 256);
+        assert_eq!(rig.ons(0), [(0, 60)], "{what}: the sequenced C4 sounds");
+        if rebuild {
+            // the same instrument with another stored state: built afresh, nothing carried
+            p.channels[0].instrument.state = serde_json::to_value(rawdawg_synthesizer::Patch { name: "rebuilt".into(), ..Default::default() }).unwrap();
+        } else {
+            let instance = Instance::native(rawdawg_types::ids::native_types::SYNTH, serde_json::json!({}));
+            History::new().apply(&mut p, Command::SetInstrument { channel_id: ch, instance }).unwrap();
+        }
+        rig.install(&p);
+        rig.run_to(10_240, &mut || 256);
+        let swapped = rig.left.len() as u64;
+        let key = |rig: &mut Rig, at: u64, e: TimedEvent| rig.send(EngineCommand::LiveAt { channel: ch, event: e, stream_frame: at });
+        let dev = EventSource::MidiDevice(0);
+        key(&mut rig, 20_000, TimedEvent::note_on(0, dev, 0, 9, 60, 0.8));
+        key(&mut rig, 90_000, TimedEvent::note_off(0, dev, 0, 9, 60));
+        // (the pattern's bar loops at 96 000)
+        rig.run_to(95_000, &mut || 256);
+        // what the new instrument got for C4 on MIDI channel 0, as a plugin that takes only MIDI
+        // sees it: by key and channel, whoever sent it
+        let c4: Vec<(u64, &str)> = rig
+            .events(0)
+            .into_iter()
+            .filter(|(t, e)| *t >= swapped && e.channel == 0)
+            .filter_map(|(t, e)| match e.kind {
+                EventKind::NoteOn { pitch: 60, .. } => Some((t, "on")),
+                EventKind::NoteOff { pitch: 60, .. } => Some((t, "off")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(c4, [(20_000, "on"), (90_000, "off")], "{what}: the live C4 plays to its own key-up, and nothing else ends it");
+    }
+}

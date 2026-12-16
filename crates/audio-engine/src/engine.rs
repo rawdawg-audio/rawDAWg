@@ -787,11 +787,10 @@ pub struct Engine {
     releasing: Vec<ScheduledNote>,
     /// Attacks made so far, modulo 2^24: the next attack's id ([`Self::attack_id`]).
     attack_serial: u32,
-    /// What a channel's note stage gives its instrument, and its sort's scratch: one pair for
-    /// every channel (they render one after another), each with room for the stage's delivery
-    /// bound ([`crate::note_stage::NoteStage::delivery_bound`]). Preallocated.
+    /// What a channel's note stage gives its instrument: one for every channel (they render one
+    /// after another), with room for the stage's delivery bound
+    /// ([`crate::note_stage::NoteStage::delivery_bound`]). Preallocated.
     note_out: Vec<TimedEvent>,
-    note_scratch: Vec<TimedEvent>,
     cursor: usize,
     param_cursor: usize,
     /// Next recorded controller of the schedule to play.
@@ -1022,7 +1021,6 @@ impl Engine {
             releasing: Vec::with_capacity(2 * MAX_ACTIVE_SCHEDULED),
             attack_serial: 0,
             note_out: Vec::with_capacity(NoteStage::delivery_bound(limits.max_scheduled_events_per_block as usize)),
-            note_scratch: Vec::with_capacity(NoteStage::delivery_bound(limits.max_scheduled_events_per_block as usize)),
             cursor: 0,
             param_cursor: 0,
             ctrl_cursor: 0,
@@ -1115,7 +1113,7 @@ impl Engine {
         // (review 6199423390: it replaced this one at the next block)
         self.deferred_plan = None;
         plan.migrate_from(&mut self.plan);
-        move_scheduled(&plan, &mut self.plan, &mut self.active, &mut self.releasing);
+        move_scheduled(&self.plan, &mut self.active, &mut self.releasing);
         let old = std::mem::replace(&mut self.plan, plan);
         self.on_plan_changed();
         old
@@ -1128,8 +1126,8 @@ impl Engine {
         self.publish_tempo();
         // Keep playing and keep the list of sounding scheduled notes (moved to their channel's
         // new index by `move_scheduled`): carried-over processors still hold those voices and
-        // need their note-offs. Channels that were rebuilt start silent and simply ignore the
-        // eventual note-off.
+        // need their note-offs. A rebuilt or replaced instrument starts silent, with an empty
+        // note stage: its channel's notes were retired with the instrument that played them.
         // a restore a Play, seek or loop wrap left pending goes on writing the pedal; otherwise
         // this swap's restore leaves it
         let musical_pending = self.ctrl_chase && self.chase_keep_pedal.iter().all(|w| *w == 0);
@@ -2718,7 +2716,7 @@ impl Engine {
         // 0. a plan installed directly while the last block was prepared (see `install_plan`)
         if let Some(mut plan) = self.deferred_plan.take() {
             plan.migrate_from(&mut self.plan);
-            move_scheduled(&plan, &mut self.plan, &mut self.active, &mut self.releasing);
+            move_scheduled(&self.plan, &mut self.active, &mut self.releasing);
             self.replaced_plan = Some(std::mem::replace(&mut self.plan, plan));
             self.on_plan_changed();
         }
@@ -2726,7 +2724,7 @@ impl Engine {
         let (active, releasing) = (&mut self.active, &mut self.releasing);
         if self.plans.try_swap_with(&mut self.plan, |new, old| {
             new.migrate_from(old);
-            move_scheduled(new, old, active, releasing);
+            move_scheduled(old, active, releasing);
         }) {
             self.on_plan_changed();
         }
@@ -2895,7 +2893,7 @@ impl Engine {
             sample_rate: plan.sample_rate.as_f64(),
         };
         let mut voices = 0u64;
-        let (note_out, note_scratch) = (&mut self.note_out, &mut self.note_scratch);
+        let note_out = &mut self.note_out;
         for (ci, ch) in plan.channels.iter_mut().enumerate() {
             let stage = &mut self.stage;
             if let Some(v) = stage.events.get_mut(ci) {
@@ -2907,7 +2905,7 @@ impl Engine {
                 // the instrument gets its events from the channel's note stage, which owns every
                 // release (an instrument that takes a sender's All Notes Off is passed it: it
                 // releases those notes together; another gets their note-offs, review 6359260330)
-                ch.notes.run_into(input, ch.processor.takes_sender_all_notes_off(), note_out, note_scratch);
+                ch.notes.run_into(input, ch.processor.takes_sender_all_notes_off(), note_out);
                 let events: &[TimedEvent] = note_out;
                 let mut outs: [&mut [f32]; 2] = [sl, sr];
                 let mut ctx = ProcessContext { audio: AudioBlock::output_only(frames, &mut outs), events, transport: &transport };
@@ -3159,16 +3157,15 @@ impl Engine {
     }
 }
 
-/// RT-safe, bounded, no allocation: at a plan swap, point the sounding scheduled notes and the
-/// releases kept for the next block at their channel's index in `new`. A reorder moves a channel
-/// to another row: its note-offs (a panic's included) must reach that channel's note stage and
-/// instrument, which carry over by channel and instance id, not whatever now has the old row
-/// (review 6317460712). A note of a channel `new` does not have is retired: its instrument and
-/// note stage went with the channel. A channel whose instrument was rebuilt keeps its notes:
-/// its note stage still holds their keys, and the new instrument ignores a note-off it never
-/// started.
-fn move_scheduled(new: &Plan, old: &mut Plan, active: &mut Vec<ScheduledNote>, releasing: &mut Vec<ScheduledNote>) {
-    new.record_moves(old);
+/// RT-safe, bounded, no allocation: at a plan swap (after `new.migrate_from(old)`), point the
+/// sounding scheduled notes and the releases kept for the next block at their channel's index in
+/// `new`. A reorder moves a channel to another row: its note-offs (a panic's included) must reach
+/// that channel's note stage and instrument, which carry over by channel and instance id, not
+/// whatever now has the old row (review 6317460712). A note whose instrument does not go on in
+/// `new` (its channel removed, its instrument rebuilt or replaced) is retired with it, active and
+/// deferred release alike: the instrument that got its attack is gone, and its release would
+/// reach one that never got it (review 6365105478).
+fn move_scheduled(old: &Plan, active: &mut Vec<ScheduledNote>, releasing: &mut Vec<ScheduledNote>) {
     let to = |ci: u16| old.channels.get(ci as usize).map_or(u16::MAX, |c| c.moved_to);
     for list in [active, releasing] {
         list.retain_mut(|n| {

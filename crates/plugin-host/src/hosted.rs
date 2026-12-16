@@ -8,11 +8,17 @@ use rawdawg_types::events::{EventKind, TimedEvent};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-/// The frame of the last panic (an all-notes-off of every source, or a reset) in a block's
-/// events, sorted by frame: where the adapters split the block and reset the plugin.
-pub(crate) fn panic_frame(events: &[TimedEvent], frames: usize) -> Option<usize> {
-    let panic = events.iter().rev().find(|e| matches!(e.kind, EventKind::AllNotesOff { source: None } | EventKind::Reset))?;
-    Some((panic.frame as usize).min(frames.saturating_sub(1)))
+/// The next panic (an all-notes-off of every source, or a reset) in a block's events, sorted by
+/// frame: the frame of the first one at a frame after `after` (any frame when `None`), and the
+/// index to look from next. `from` is where the last call left off, so a block's panics are found
+/// in one pass. The adapters split the block and reset the plugin at each one (ADR 0019: several
+/// panics in a block each stop what sounds at their own frame, review 6365105478).
+pub(crate) fn next_panic(events: &[TimedEvent], from: usize, after: Option<usize>, frames: usize) -> Option<(usize, usize)> {
+    let last = frames.saturating_sub(1);
+    events.iter().enumerate().skip(from).find_map(|(i, e)| {
+        let at = (e.frame as usize).min(last);
+        (matches!(e.kind, EventKind::AllNotesOff { source: None } | EventKind::Reset) && after.is_none_or(|a| at > a)).then_some((at, i + 1))
+    })
 }
 
 /// The events of frames `start..end` of a block, sorted by frame.

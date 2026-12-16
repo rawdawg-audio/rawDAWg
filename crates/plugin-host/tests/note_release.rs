@@ -116,6 +116,21 @@ fn mono_all_notes_off_scenario(pedal: bool, first: u8, second: u8) -> Timeline {
     input
 }
 
+/// Review 6365105478 (3): C4 held on MIDI channel 0, then, at one frame, its sender presses the
+/// sustain pedal and sends CC 123, in that order or the other; the pedal lifts in block 60 and
+/// the key comes up in block 150. Pedal first: the pedal holds C4 until its lift. Pedal after:
+/// C4 ends at the CC 123, before the pedal goes down.
+fn pedal_and_all_notes_off_scenario(pedal_first: bool) -> Timeline {
+    let a = EventSource::MidiDevice(0);
+    let down = (10, TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: 1.0 }));
+    let all_off = (10, TimedEvent::new(0, a, 0, EventKind::Control { cc: 123, value: 0.0 }));
+    let mut input = vec![(0, TimedEvent::note_on(0, a, 0, 1, 60, 0.8))];
+    input.extend(if pedal_first { [down, all_off] } else { [all_off, down] });
+    input.push((60, TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: 0.0 })));
+    input.push((150, TimedEvent::note_off(0, a, 0, 1, 60)));
+    input
+}
+
 /// Review 6322210675 (1): a live key held on MIDI channel 1, then a panic
 /// (on channel 0, as the engine's) with no note-off of its own for that key: the panic must
 /// end it on every channel.
@@ -187,17 +202,15 @@ fn pedal_handover_scenario() -> Timeline {
 struct Stage {
     stage: NoteStage,
     out: Vec<TimedEvent>,
-    scratch: Vec<TimedEvent>,
 }
 
 impl Stage {
     fn new() -> Self {
-        let bound = NoteStage::delivery_bound(4096);
-        Self { stage: NoteStage::new(), out: Vec::with_capacity(bound), scratch: Vec::with_capacity(bound) }
+        Self { stage: NoteStage::new(), out: Vec::with_capacity(NoteStage::delivery_bound(4096)) }
     }
     /// What an instrument gets that takes a sender's All Notes Off itself, or not.
     fn run(&mut self, input: &[TimedEvent], takes_cc_123: bool) -> &[TimedEvent] {
-        self.stage.run_into(input, takes_cc_123, &mut self.out, &mut self.scratch);
+        self.stage.run_into(input, takes_cc_123, &mut self.out);
         &self.out
     }
 }
@@ -305,6 +318,21 @@ fn check(format: &str, hosted: &mut dyn Processor) {
         let n = got.len() / 2;
         assert!(got[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "{what}: nothing hangs");
     }
+    // a pedal pressed at the frame of a sender's CC 123: before it, it holds the note, after it,
+    // it does not, as in the native synth: the note-offs the CC 123 becomes take its place among
+    // the frame's events, in the note stage and in the plugin (a VST3 plugin gets no pedal)
+    if format != "VST3" {
+        for pedal_first in [true, false] {
+            let what = format!("{format}, pedal {}", if pedal_first { "before the CC 123" } else { "after the CC 123" });
+            hosted.reset();
+            let got = render_scenario(hosted, pedal_and_all_notes_off_scenario(pedal_first));
+            let reference = render_scenario(native().as_mut(), pedal_and_all_notes_off_scenario(pedal_first));
+            let held = reference[40 * BLOCK..55 * BLOCK].iter().any(|s| s.abs() > 0.01);
+            assert_eq!(held, pedal_first, "{what}: the native synth holds C4 to the lift only with the pedal down first");
+            let d = max_diff(&got, &reference);
+            assert!(d < 1e-5, "{what}: as in the native synth (max diff {d})");
+        }
+    }
     // a panic inside a block resets the plugin at its frame: silent from there (a note-off alone
     // leaves the release sounding), and a key pressed later in the block plays. This is what ends
     // a plugin's own latch or sequencer, which no note-off reaches
@@ -325,6 +353,24 @@ fn check(format: &str, hosted: &mut dyn Processor) {
     assert!(got[30 * BLOCK..40 * BLOCK].iter().any(|s| s.abs() > 0.01), "{format}: G4, pressed after the panic, plays");
     let n = got.len() / 2;
     assert!(got[n - 4096..n].iter().all(|s| s.abs() < 1e-6), "{format}: and ends at its key-up");
+    // review 6365105478 (2): two panics in one block, a key pressed between them. Each resets the
+    // plugin at its own frame: silent from the first (C4's release tail, which a note-off alone
+    // leaves, cut there), the key between them plays, and stops at the second
+    hosted.reset();
+    let got = render_scenario(
+        hosted,
+        vec![
+            (0, TimedEvent::note_on(0, a, 0, 1, 60, 0.8)),
+            (20, TimedEvent::new(16, t, 0, EventKind::AllNotesOff { source: None })),
+            (20, TimedEvent::note_on(32, a, 0, 2, 67, 0.8)),
+            (20, TimedEvent::new(240, t, 0, EventKind::AllNotesOff { source: None })),
+        ],
+    );
+    let b = 20 * BLOCK;
+    assert!(got[b - 100..b + 16].iter().any(|s| s.abs() > 0.01), "{format}: C4 sounds up to the first panic");
+    assert!(got[b + 16..b + 32].iter().all(|s| *s == 0.0), "{format}: silent from the first panic's frame");
+    assert!(got[b + 32..b + 240].iter().any(|s| s.abs() > 0.001), "{format}: G4, pressed between the panics, plays");
+    assert!(got[b + 240..].iter().take(4 * BLOCK).all(|s| *s == 0.0), "{format}: silent from the second panic's frame");
 }
 
 #[test]

@@ -1834,14 +1834,18 @@ impl Processor for Vst3Processor {
             ctx.audio.copy_input_to_output();
             return;
         }
-        let mut start = 0;
-        if let Some(at) = crate::hosted::panic_frame(ctx.events, frames).filter(|_| self.layout.event_input) {
-            // a panic stops everything the plugin plays, what its own latch or sequencer holds
-            // included, which note-offs do not end. VST3's reset is processing switched off and
-            // on: allowed on the processing thread, where a plugin clears its buffers and voices
-            // and may not allocate. At the panic's frame, so what comes after it plays
-            if at > 0 {
-                self.process_span(ctx, 0, at);
+        let (mut start, mut from, mut last) = (0, 0, None);
+        while self.layout.event_input
+            && let Some((at, next)) = crate::hosted::next_panic(ctx.events, from, last, frames)
+        {
+            // a panic: every note rawDAWg sent has its note-off (the note stage's, and this
+            // adapter's at the panic), and processing is switched off and on, at each panic's own
+            // frame. VST3 defines no reset a host can call while processing: the SDK allows
+            // `setProcessing` on the processing thread and lets a plugin clear its buffers there,
+            // but does not require it, so a plugin's own latch or sequencer may play on (best
+            // effort, ADR 0019, review 6365105478; CLAP's `reset` is specified)
+            if at > start {
+                self.process_span(ctx, start, at);
             }
             if let Some(p) = self.processor.as_ref() {
                 // SAFETY: the component is active and this thread is the one processing it; the
@@ -1851,7 +1855,7 @@ impl Processor for Vst3Processor {
                     p.setProcessing(1);
                 }
             }
-            start = at;
+            (start, from, last) = (at, next, Some(at));
         }
         self.process_span(ctx, start, frames);
     }

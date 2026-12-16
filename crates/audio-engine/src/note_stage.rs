@@ -5,20 +5,35 @@
 //!   cannot own is refused and counted, never sent.
 //! - **N2, one release each.** Every attack sent gets exactly one release: at its key-up, or when
 //!   the stage gives the key up (its sender's CC 120/123 on its MIDI channel, its source's
-//!   cancellation, a panic). Keys given up together go oldest press first. A pedal it passed down
-//!   it lifts itself at its source's cancellation and at a panic.
+//!   cancellation, a panic). Keys given up together go oldest press first, where the event that
+//!   gave them up stands among the events of its frame. A hold pedal it passed down (sustain,
+//!   sostenuto, hold 2) it lifts itself at its source's cancellation and at a panic.
 //! - **N3, no foreign release.** A key-up with no key in the ledger (refused, or already ended)
 //!   never reaches the instrument: in a plugin that addresses notes by key it could end another.
-//! - **N4, otherwise as they come.** Every other event passes unchanged and in order.
+//! - **N4, otherwise as they come.** Every other event passes unchanged and in order: the stage
+//!   never reorders, so a release it sends takes the place of what caused it (review 6365105478:
+//!   a pedal pressed before a CC 123 of the same frame holds its notes, one pressed after does
+//!   not, for a hosted plugin as for a native instrument).
 //! - **N5, bounded.** A block of `I` input events gives at most [`NoteStage::delivery_bound`].
 //! - **N6, carried.** A plan swap carries the stage by channel id.
 //!
 //! Real-time: [`NoteStage::run_into`] allocates nothing, takes no lock and does bounded work.
 
-use rawdawg_types::events::{EventKind, EventSource, PITCH_NOTE_ID, TimedEvent, sort_delivery_with};
+use rawdawg_types::events::{EventKind, EventSource, PITCH_NOTE_ID, TimedEvent};
 
 /// The channel's admission limit: keys sounding at once, every source and MIDI channel together.
 pub const LEDGER_KEYS: usize = 512;
+
+/// The hold pedals a note stage keeps track of, by MIDI controller: sustain (64), sostenuto (66)
+/// and hold 2 (69). Each holds a released note on in an instrument that takes it, a hosted plugin
+/// that takes MIDI included, so the stage lifts the ones it passed down when their presser goes
+/// (review 6365105478).
+pub const HOLD_PEDALS: [u8; 3] = [64, 66, 69];
+
+/// The hold pedals Reset All Controllers (CC 121) lifts in an instrument (MIDI RP-015: sustain
+/// and sostenuto, not hold 2). A pedal it may have left down stays in the stage's books: a lift
+/// too many is harmless, one too few leaves a note sounding.
+const RESET_PEDALS: [u8; 2] = [64, 66];
 
 /// A key the instrument got the attack of, and the stage owes one release.
 #[derive(Clone, Copy, Debug)]
@@ -35,8 +50,9 @@ pub struct NoteStage {
     /// The release ledger: at most [`LEDGER_KEYS`], dense, preallocated.
     keys: Vec<Key>,
     order: u64,
-    /// Who pressed the instrument's sustain pedal on each MIDI channel, while down.
-    pedal: [Option<EventSource>; 16],
+    /// Who pressed each of the instrument's hold pedals ([`HOLD_PEDALS`]) on each MIDI channel,
+    /// while down.
+    pedal: [[Option<EventSource>; 16]; HOLD_PEDALS.len()],
     /// The keys a group of releases gives up, by press (preallocated, [`LEDGER_KEYS`]).
     group: Vec<(u64, u16)>,
     refused: u64,
@@ -52,14 +68,15 @@ impl Default for NoteStage {
 impl NoteStage {
     /// A stage with its ledger (non-RT: allocates).
     pub fn new() -> Self {
-        Self { keys: Vec::with_capacity(LEDGER_KEYS), order: 0, pedal: [None; 16], group: Vec::with_capacity(LEDGER_KEYS), refused: 0, reported: 0 }
+        Self { keys: Vec::with_capacity(LEDGER_KEYS), order: 0, pedal: [[None; 16]; HOLD_PEDALS.len()], group: Vec::with_capacity(LEDGER_KEYS), refused: 0, reported: 0 }
     }
 
     /// The most events [`Self::run_into`] sends for `input` events: each once; one more for each
     /// attack (the release of a key given up) or pedal press (its lift), each of which is an input
-    /// event itself; and the releases and lifts of what was carried in.
+    /// event itself; and the releases and lifts of what was carried in (every key, every hold
+    /// pedal on every MIDI channel).
     pub const fn delivery_bound(input: usize) -> usize {
-        2 * input + LEDGER_KEYS + 16
+        2 * input + LEDGER_KEYS + 16 * HOLD_PEDALS.len()
     }
 
     /// Attacks refused: the ledger was full.
@@ -84,17 +101,18 @@ impl NoteStage {
         LEDGER_KEYS * (std::mem::size_of::<Key>() + std::mem::size_of::<(u64, u16)>())
     }
 
-    /// Run one block: `input` is the channel's staged events, sorted. What the instrument gets is
-    /// left in `out`, in delivery order (by frame and kind, then as the stage sent them), with
-    /// `scratch` for the sort: buffers the caller lends, each with room for
-    /// [`Self::delivery_bound`]. `sender_all_notes_off` is what the instrument takes
+    /// Run one block: `input` is the channel's staged events, sorted (by frame, then as the
+    /// engine orders them). What the instrument gets is left in `out`, a buffer the caller lends
+    /// with room for [`Self::delivery_bound`]: the input's order, unchanged, with each release or
+    /// lift the stage sends itself in the place of the event that caused it, at its frame (N4).
+    /// `sender_all_notes_off` is what the instrument takes
     /// (`Processor::takes_sender_all_notes_off`).
-    pub fn run_into(&mut self, input: &[TimedEvent], sender_all_notes_off: bool, out: &mut Vec<TimedEvent>, scratch: &mut Vec<TimedEvent>) {
+    pub fn run_into(&mut self, input: &[TimedEvent], sender_all_notes_off: bool, out: &mut Vec<TimedEvent>) {
+        debug_assert!(input.windows(2).all(|w| w[0].frame <= w[1].frame), "a note stage's input is sorted by frame");
         out.clear();
         for ev in input {
             self.take(*ev, sender_all_notes_off, out);
         }
-        sort_delivery_with(out, scratch);
     }
 
     fn take(&mut self, ev: TimedEvent, sender_all_notes_off: bool, out: &mut Vec<TimedEvent>) {
@@ -115,13 +133,19 @@ impl NoteStage {
                     emit(out, ev);
                 }
             }
-            EventKind::Control { cc: 64, value } => {
-                self.pedal[usize::from(ch)] = (value >= 0.5).then_some(ev.source);
+            EventKind::Control { cc: cc @ (64 | 66 | 69), value } => {
+                if let Some(p) = HOLD_PEDALS.iter().position(|&h| h == cc) {
+                    self.pedal[p][usize::from(ch)] = (value >= 0.5).then_some(ev.source);
+                }
                 emit(out, ev);
             }
             EventKind::Control { cc: 121, .. } => {
-                // Reset All Controllers lifts the instrument's pedal too
-                self.pedal[usize::from(ch)] = None;
+                // Reset All Controllers lifts the instrument's sustain and sostenuto pedals too
+                for (p, &h) in HOLD_PEDALS.iter().enumerate() {
+                    if RESET_PEDALS.contains(&h) {
+                        self.pedal[p][usize::from(ch)] = None;
+                    }
+                }
                 emit(out, ev);
             }
             EventKind::Control { cc: cc @ (120 | 123), .. } => {
@@ -146,14 +170,15 @@ impl NoteStage {
             EventKind::AllNotesOff { source: Some(s) } => {
                 // CLAP and VST3 cannot be told one source's all-notes-off, so the adapters drop
                 // it: its keys end with their own note-offs, and its pedals with their own lifts
-                // (a note released under one would sound on, review 6337249090)
-                self.give_up(ev.frame, |k| k.source == s, out);
+                // (a note released under one would sound on, review 6337249090). The
+                // all-notes-off first, its releases and lifts right after it
                 emit(out, ev);
+                self.give_up(ev.frame, |k| k.source == s, out);
                 self.lift(ev.frame, |p| p == s, out);
             }
             EventKind::AllNotesOff { source: None } | EventKind::Reset => {
-                self.give_up(ev.frame, |_| true, out);
                 emit(out, ev);
+                self.give_up(ev.frame, |_| true, out);
                 self.lift(ev.frame, |_| true, out);
             }
             _ => emit(out, ev),
@@ -184,13 +209,15 @@ impl NoteStage {
         self.keys.retain(|k| !which(k));
     }
 
-    /// Lift every pedal the stage passed down whose presser `which` selects.
+    /// Lift every hold pedal the stage passed down whose presser `which` selects.
     fn lift(&mut self, frame: u32, which: impl Fn(EventSource) -> bool, out: &mut Vec<TimedEvent>) {
-        for ch in 0..16u8 {
-            let p = &mut self.pedal[usize::from(ch)];
-            if let Some(s) = p.filter(|s| which(*s)) {
-                *p = None;
-                emit(out, TimedEvent::new(frame, s, ch, EventKind::Control { cc: 64, value: 0.0 }));
+        for (pedal, &cc) in self.pedal.iter_mut().zip(&HOLD_PEDALS) {
+            for ch in 0..16u8 {
+                let p = &mut pedal[usize::from(ch)];
+                if let Some(s) = p.filter(|s| which(*s)) {
+                    *p = None;
+                    emit(out, TimedEvent::new(frame, s, ch, EventKind::Control { cc, value: 0.0 }));
+                }
             }
         }
     }

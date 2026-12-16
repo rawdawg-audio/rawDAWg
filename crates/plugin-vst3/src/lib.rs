@@ -363,8 +363,8 @@ impl Component {
                 }
             }
         }
-        // in time, keeping the host's order within a frame (by kind: note-offs before
-        // note-ons): a mono patch lets the notes of a frame go in the order they come, not by key
+        // in time, keeping the host's order within a frame (parameter values first): a mono
+        // patch lets the notes of a frame go in the order they come, not by key
         sort_delivery_with(&mut st.events, &mut st.sort_scratch);
         if over {
             // its own room past `MAX_EVENTS`: always taken, and last, after every event of the

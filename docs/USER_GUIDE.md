@@ -72,7 +72,7 @@ The window opens with a playable **rawDAWg Synth** channel. Hold keys on the **t
 Z X C V B N M , . /     ← white keys: C D E F G A B C D E
 ```
 
-`Octave −/+` shifts the base octave (default C4), `Velocity` sets note velocity. Keys are ignored while a text field has focus or when Ctrl/Alt is held; releasing focus releases the notes. **Panic** (Escape) stops every note at once, on every channel and in hosted plugins too, including what a plugin plays by itself (a latched arpeggio, a running sequence). While typing keys are on, S plays C# everywhere (it does not split playlist clips; use **Split at playhead** or the clip's menu).
+`Octave −/+` shifts the base octave (default C4), `Velocity` sets note velocity. Keys are ignored while a text field has focus or when Ctrl/Alt is held; releasing focus releases the notes. **Panic** (Escape) stops every note at once, on every channel and in hosted plugins too. In a CLAP plugin it also stops what the plugin plays by itself (a latched arpeggio, a running sequence); a VST3 plugin is asked to reset, which some ignore: if one plays on by itself, switch its latch or sequencer off in its own window. While typing keys are on, S plays C# everywhere (it does not split playlist clips; use **Split at playhead** or the clip's menu).
 
 The toolbar shows the keys you are holding, by name (middle C is C4), and the chord they form, for example `C4 Eb4 G4 · Cm` or `C4 G4 · C power` (typing keys, a MIDI keyboard or the on-screen piano). The playhead's bar and beat show there too, also with audio off; when audio starts it starts from that position. The same keys light up on the piano roll's keyboard (with their rows) and on the on-screen piano.
 

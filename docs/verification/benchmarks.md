@@ -158,6 +158,12 @@ Memory: 20 616 B a channel, and one pair of output and sort buffers an engine (4
 shared event capacity `MAX_BLOCK_EVENTS` grew from 4096 to 8720 events, and the hosting adapters'
 and exported plugins' event lists with it.
 
+Review 6365105478 (2026-12-16): the stage no longer sorts its output and keeps three hold pedals.
+Memory, from the same command: 20 744 B a channel, one output buffer an engine (210 048 B);
+`MAX_BLOCK_EVENTS` is 8752. Timings not re-measured: the run on 2026-12-16 shared the machine
+with another build (load average 20–29 on 16 cores; 108 reference blocks over their deadline),
+so its figures are not evidence. The stage figures above stand until a run on an idle machine.
+
 ## Not measured yet
 
 - UI frame times, dense-playlist frame rate, waveform mouse-to-audible latency (need a display

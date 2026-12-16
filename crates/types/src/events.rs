@@ -222,13 +222,16 @@ impl TimedEvent {
             .then_with(|| self.secondary_key().cmp(&other.secondary_key()))
     }
 
-    /// Delivery order: by frame, then kind (a reset, all-notes-off, note-offs, controllers and
-    /// parameters, note-ons), and nothing else: with a stable sort, events of one frame and kind
-    /// keep the order they were sent in. A note stage sends in causal order (a cancellation's
-    /// pedal lift, then a press that comes after it): sorting by source as well could deliver
-    /// them the other way round (review 6346498604).
+    /// Delivery order, what an exported plugin plays a host's events in: by frame, parameter
+    /// values first (VST3 hands them over apart from the events, so their place among a frame's
+    /// notes is unknown: a note of that frame starts with the value), and nothing else. With a
+    /// stable sort every other event keeps the host's order: a host sends in causal order (a
+    /// pedal pressed before an All Notes Off holds its notes, one pressed after does not, review
+    /// 6365105478; a pedal lift, then a press, review 6346498604), and sorting by kind or source
+    /// could deliver them the other way round.
     pub fn delivery_cmp(&self, other: &Self) -> Ordering {
-        self.frame.cmp(&other.frame).then_with(|| self.kind.rank().cmp(&other.kind.rank()))
+        let value_first = |e: &Self| !matches!(e.kind, EventKind::Param { .. } | EventKind::ParamMod { .. });
+        self.frame.cmp(&other.frame).then_with(|| value_first(self).cmp(&value_first(other)))
     }
 
     fn secondary_key(&self) -> u64 {
@@ -264,8 +267,8 @@ pub fn sort_events_with(events: &mut [TimedEvent], scratch: &mut Vec<TimedEvent>
     sort_events_by_with(events, scratch, TimedEvent::schedule_cmp);
 }
 
-/// [`sort_events_with`] in delivery order ([`TimedEvent::delivery_cmp`]): by frame and kind,
-/// events equal in both keeping the order they came in (what a stage sent first, first).
+/// [`sort_events_with`] in delivery order ([`TimedEvent::delivery_cmp`]): by frame, parameter
+/// values first, every other event of a frame in the order it came in.
 pub fn sort_delivery_with(events: &mut [TimedEvent], scratch: &mut Vec<TimedEvent>) {
     sort_events_by_with(events, scratch, TimedEvent::delivery_cmp);
 }

@@ -1086,18 +1086,19 @@ impl Processor for ClapProcessor {
             return;
         }
         let takes_notes = self.layout.accepts_clap_notes || self.layout.accepts_midi;
-        let mut start = 0;
-        if let Some(at) = crate::hosted::panic_frame(ctx.events, frames).filter(|_| takes_notes) {
+        let (mut start, mut from, mut last) = (0, 0, None);
+        while takes_notes && let Some((at, next)) = crate::hosted::next_panic(ctx.events, from, last, frames) {
             // a panic stops everything the plugin plays, what its own latch or sequencer holds
             // included, which note-offs do not end: CLAP's reset (audio thread) kills every
-            // voice and keeps the parameters. At the panic's frame, so what comes after it plays
-            if at > 0 {
-                self.process_span(ctx, 0, at);
+            // voice and keeps the parameters. At each panic's own frame, so what comes between
+            // two panics plays, and stops at the second
+            if at > start {
+                self.process_span(ctx, start, at);
             }
             if let Some(a) = self.audio.as_mut() {
                 a.reset();
             }
-            start = at;
+            (start, from, last) = (at, next, Some(at));
         }
         self.process_span(ctx, start, frames);
     }

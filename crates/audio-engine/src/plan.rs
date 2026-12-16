@@ -56,11 +56,14 @@ pub struct ChannelNode {
     pub latency: u32,
     pub comp_frames: usize,
     pub comp: [DelayLine; 2],
-    /// The note stage between the channel's events and its instrument (CORE-09). It belongs to
-    /// the channel: a plan swap carries it by channel id, whatever happened to the instrument.
+    /// The note stage between the channel's events and its instrument (CORE-09). Its ledger is
+    /// the running instrument's: a plan swap carries it with the instrument that got the attacks
+    /// (same channel, same instance, carried over), and a rebuilt or replaced instrument starts
+    /// with an empty one (review 6365105478).
     pub notes: NoteStage,
-    /// Scratch of a plan swap: this channel's index in the plan replacing this one (`u16::MAX`:
-    /// that plan has no such channel). Written by [`Plan::record_moves`].
+    /// Scratch of a plan swap: this channel's index in the plan replacing this one, when its
+    /// running instrument (and note stage) goes on there; `u16::MAX` otherwise (no such channel,
+    /// or its instrument rebuilt or replaced). Written by [`Plan::migrate_from`].
     pub moved_to: u16,
 }
 
@@ -922,15 +925,6 @@ impl Plan {
         self.channels.iter().position(|c| c.id == id)
     }
 
-    /// RT-safe, bounded (`old`'s channels times this plan's, once a swap): record in each of
-    /// `old`'s channels its index in this plan ([`ChannelNode::moved_to`]), for the engine to
-    /// move what it keeps by channel index (a reorder moves a channel to another row).
-    pub fn record_moves(&self, old: &mut Plan) {
-        for c in old.channels.iter_mut() {
-            c.moved_to = self.channel_index(c.id).map_or(u16::MAX, |i| i as u16);
-        }
-    }
-
     /// RT-safe, bounded linear scan: processor slot of an instance.
     pub fn slot_of(&self, id: InstanceId) -> Option<usize> {
         self.slot_instances.iter().position(|x| *x == id)
@@ -958,29 +952,37 @@ impl Plan {
     ///   this plan was compiled with: an edited volume glides to the new value, an unchanged
     ///   one stays where it is.
     /// - The master limiter keeps its envelope and lookahead.
-    /// - Every channel's note stage continues, matched by channel.
+    /// - A channel's note stage goes on with the instrument that got its attacks: only when the
+    ///   instrument carries over on the same channel. In `old`, [`ChannelNode::moved_to`] then
+    ///   names the channel's index here (`u16::MAX` for every other), so the engine keeps the
+    ///   scheduled releases of that instrument only (review 6365105478).
     ///
     /// Only pointer swaps and smoother hand-overs; `old` ends up holding the fresh state and is
     /// retired off the audio thread.
     pub fn migrate_from(&mut self, old: &mut Plan) {
+        for prev in old.channels.iter_mut() {
+            prev.moved_to = u16::MAX;
+        }
         if old.sample_rate != self.sample_rate || old.max_frames != self.max_frames {
             return;
         }
-        for node in self.channels.iter_mut() {
+        for (ni, node) in self.channels.iter_mut().enumerate() {
             let Some(prev) = old.channels.iter_mut().find(|o| o.instance_id == node.instance_id) else { continue };
             if node.carry_over {
                 carry_processor(&mut node.processor, &mut prev.processor);
                 node.built_at = prev.built_at;
+                // the ledger is the instrument's that got the attacks: it goes on with it. A
+                // rebuilt or replaced instrument starts with an empty one, so no release of a
+                // note it never got reaches it (a plugin that takes only MIDI would end its own
+                // note on that key and channel)
+                if prev.id == node.id {
+                    node.notes.migrate_from(&mut prev.notes);
+                    prev.moved_to = ni as u16;
+                }
             }
             node.gain.continue_from(&prev.gain);
             if node.comp_frames == prev.comp_frames {
                 std::mem::swap(&mut node.comp, &mut prev.comp);
-            }
-        }
-        // the note stage belongs to the channel, whatever happened to its instrument
-        for node in self.channels.iter_mut() {
-            if let Some(prev) = old.channels.iter_mut().find(|o| o.id == node.id) {
-                node.notes.migrate_from(&mut prev.notes);
             }
         }
         for mi in 0..self.mixer.len() {
