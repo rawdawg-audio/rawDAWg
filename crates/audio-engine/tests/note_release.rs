@@ -1216,3 +1216,120 @@ fn a_recorded_all_notes_off_frees_the_transports_places_for_the_schedule() {
         }
     }
 }
+
+#[test]
+fn a_recorded_all_notes_off_is_never_lost_for_room_or_budget() {
+    // review 6381624428 (1): a long sequenced C4, then All Notes Off (CC 123) recorded on its MIDI
+    // channel at tick 100 (frame 2 500), after other recorded controllers at that tick. It is the
+    // transport's release of its notes there, an action no restore brings back: it plays at its
+    // frame and ends C4 there, once (C4 sounded to its end, tick 3000):
+    // - "quota": a 16-event stage, four pedal switches first taking the recorded controllers'
+    //   quarter of it;
+    // - "full": the same, the stage full besides (16 live controllers in that block): it is owed
+    //   to the rack, first in the next block;
+    // - "budget": 300 pedal switches first, past the block's controller budget (256).
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    for case in ["quota", "full", "budget"] {
+        let limits = if case == "budget" { EngineLimits::DEFAULT } else { EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT } };
+        let mut p = project(&[(0, 3000, 60)]);
+        let ctl = |cc: u8, value: f32| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(100), channel: 0, kind: ControllerKind::Cc { cc, value } };
+        let switches = if case == "budget" { 300 } else { 4 };
+        p.patterns[0].lanes[0].controllers = (0..switches).map(|k| ctl(64, if k % 2 == 0 { 1.0 } else { 0.0 })).chain([ctl(123, 0.0)]).collect();
+        rawdawg_project::validate(&p).unwrap();
+        let ch = p.channels[0].id;
+        let mut rig = Rig::with_limits(&p, 256, limits);
+        rig.send(EngineCommand::Play);
+        rig.run_to(2_304, &mut || 256);
+        if case == "full" {
+            for k in 0..16 {
+                rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::new(0, EventSource::MidiDevice(1), 1, EventKind::Control { cc: 1, value: k as f32 / 16.0 }) });
+            }
+        }
+        rig.run_to(80_000, &mut || 256);
+        let expected = if case == "full" { 2_560 } else { 2_500 };
+        let c4: Vec<u64> = rig.events(0).iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { pitch: 60, .. })).map(|(t, _)| *t).collect();
+        assert_eq!(c4, [expected], "{case}: the CC 123 ends the sequenced C4 at its frame, once");
+    }
+}
+
+#[test]
+fn an_owed_recorded_release_goes_only_to_the_instrument_it_was_for() {
+    // review 6381624428 (2): a long sequenced C4; All Sound Off (CC 120) recorded at tick 100
+    // (frame 2 500) meets a full 16-event stage (16 live controllers in its block) and is owed to
+    // the rack, for the next block. Before that block the rack's instrument is replaced, with no
+    // command in between: the debt was the old instrument's, which took its notes along; the new
+    // one gets no CC 120 (it got the old one's: the command count it was owed at is the one the
+    // replacement was built at). An instrument that carries over gets it, first in the next block
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    for replaced in [false, true] {
+        let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+        let mut p = project(&[(0, 3000, 60)]);
+        p.patterns[0].lanes[0].controllers =
+            vec![ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(100), channel: 0, kind: ControllerKind::Cc { cc: 120, value: 0.0 } }];
+        rawdawg_project::validate(&p).unwrap();
+        let ch = p.channels[0].id;
+        let mut rig = Rig::with_limits(&p, 256, limits);
+        rig.send(EngineCommand::Play);
+        rig.run_to(2_304, &mut || 256);
+        for k in 0..16 {
+            rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::new(0, EventSource::MidiDevice(1), 1, EventKind::Control { cc: 1, value: k as f32 / 16.0 }) });
+        }
+        rig.run_to(2_560, &mut || 256);
+        assert_eq!(sound_offs(&rig), [0u64; 0], "replaced {replaced}: the CC 120 is owed, not played in its block");
+        if replaced {
+            let instance = Instance::native(rawdawg_types::ids::native_types::SYNTH, serde_json::json!({}));
+            History::new().apply(&mut p, Command::SetInstrument { channel_id: ch, instance }).unwrap();
+        }
+        rig.install(&p);
+        rig.run_to(4_096, &mut || 256);
+        let expected: &[u64] = if replaced { &[] } else { &[2_560] };
+        assert_eq!(sound_offs(&rig), expected, "replaced {replaced}: the owed CC 120 reaches only the instrument it was owed to");
+    }
+}
+
+#[test]
+fn a_release_after_a_loop_wrap_frees_places_for_a_later_attack_in_its_block() {
+    // review 6381624428 (3): the schedule's admission indexes the block's releases once, when an
+    // attack first finds the pool full; a release the schedule stages after that, in the same
+    // block, joins the index. Four racks fill the pool at every pass of the one-bar loop (2048
+    // notes from tick 0 to the loop's end, 32 of them on rack A's MIDI channel 0; 32 more on a
+    // sixth rack from tick 200). In the 352-frame block from 95 744 the loop wraps at 96 000:
+    // before the wrap a device's All Sound Off (CC 120) to an empty rack, then the fifth rack's
+    // attack at tick 3835, refused (the pool is full); after it a recorded CC 120 on rack A's MIDI
+    // channel 0 at tick 2, after the pass's 2048 attacks at tick 0, then the fifth rack's attack
+    // at tick 3. The CC 120 ends 32 of them before it: the attack finds a place, in that block
+    // (the index lacked the release staged after it was made, and the attack was refused)
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    let mut p = racks_after(0);
+    for _ in 0..2 {
+        let c = rawdawg_project::Channel {
+            id: rawdawg_types::ChannelId::new(),
+            name: "more".into(),
+            instrument: Instance::native(rawdawg_types::ids::native_types::SYNTH, serde_json::json!({})),
+            ..p.channels[0].clone()
+        };
+        p.patterns[0].lanes.push(rawdawg_project::Lane { channel_id: c.id, notes: vec![], controllers: vec![] });
+        p.channels.push(c);
+    }
+    let note = |tick: i64, dur: i64, pitch: u8, channel: u8| Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(dur), pitch, velocity: 0.8, channel };
+    for lane in &mut p.patterns[0].lanes[..4] {
+        for n in &mut lane.notes {
+            n.tick = Tick(0);
+            n.duration_ticks = Tick(3840);
+        }
+    }
+    p.patterns[0].lanes[4].notes = vec![note(3835, 5, 72, 0), note(3, 100, 74, 0)];
+    p.patterns[0].lanes[5].notes = (0..32).map(|k| note(200, 3640, k as u8, 1)).collect();
+    p.patterns[0].lanes[0].controllers =
+        vec![ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(2), channel: 0, kind: ControllerKind::Cc { cc: 120, value: 0.0 } }];
+    rawdawg_project::validate(&p).unwrap();
+    let empty = p.channels[6].id;
+    let mut rig = Rig::new(&p, 512);
+    rig.send(EngineCommand::Play);
+    rig.send(EngineCommand::LiveAt { channel: empty, event: TimedEvent::new(0, EventSource::MidiDevice(1), 0, EventKind::Control { cc: 120, value: 0.0 }), stream_frame: 95_760 });
+    rig.run_to(96_448, &mut || 352);
+    let fifth = rig.ons(4);
+    assert!(fifth.contains(&(75, 74)), "the first pass's attack at tick 3 plays: {fifth:?}");
+    assert!(!fifth.iter().any(|&(_, k)| k == 72), "the attack at tick 3835 is refused, the pool full: {fifth:?}");
+    assert!(fifth.contains(&(96_075, 74)), "after the wrap, the attack at tick 3 finds a place in its block: {fifth:?}");
+}

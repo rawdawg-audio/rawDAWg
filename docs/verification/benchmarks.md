@@ -165,6 +165,26 @@ the whole graph; one output buffer an engine of 8754 events, 210 096 B). Timings
 with another build (load average 20–29 on 16 cores; 108 reference blocks over their deadline),
 so its figures are not evidence. The stage figures above stand until a run on an idle machine.
 
+### Release saturation (review 6382076486, 2026-12-16)
+
+The schedule's release bookkeeping at its worst in one callback: 69 racks, 2048 long notes filling
+every place of the scheduler on four of them; in one 2048-frame block, recorded All Sound Off (CC
+120) on 64 racks with no notes at its first tick and on one of them at each of the next 63 ticks,
+and an attack on a fifth rack after each of those 64 release frames, refused (the pool stays
+full). `cargo run --release -p xtask -- bench-audio --units-only`, "release saturation": that block
+timed alone, 40 runs, a new engine each, against the same block with no release. The whole block
+is timed: the synth voices of 2048 notes are most of it.
+
+| One 2048-frame block (deadline 42.7 ms) | before the fix (`b0d60bb`) mean / p99 | after mean / p99 |
+|---|---|---|
+| No release | 12.9 ms / 15.3 ms | 12.9 ms / 16.5 ms |
+| 127 CC 120 at 64 frames on 64 racks | 19.4 ms / 26.2 ms | 13.1 ms / 14.5 ms |
+
+The releases cost 6.5 ms of that block before (each refused attack walked the pool once per rack:
+64 × 64 × 2048 notes) and 0.2 ms after (the block's releases indexed once, the pool walked once per
+release frame). Same machine; not an idle one (load average 6–10 on 16 cores during the runs), so
+the figures show the difference, not reference times.
+
 ## Not measured yet
 
 - UI frame times, dense-playlist frame rate, waveform mouse-to-audible latency (need a display

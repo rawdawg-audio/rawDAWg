@@ -75,10 +75,14 @@ impl ScheduledController {
         }
     }
 
-    /// All Sound Off (CC 120): a release of every source's notes on its MIDI channel, staged
-    /// whatever the recorded controllers' room (`Engine::stage_scheduled_sound_off`).
-    pub fn ends_every_sources_notes(&self) -> bool {
-        matches!(self.kind, rawdawg_project::ControllerKind::Cc { cc: 120, .. })
+    /// An action that releases notes: All Sound Off (CC 120, every source's notes on its MIDI
+    /// channel) or All Notes Off (CC 123, the transport's own there). Staged whatever the
+    /// recorded controllers' room and the block's controller budget
+    /// (`Engine::stage_scheduled_release`), and never left to a restore, which brings back no
+    /// action (review 6381624428: a recorded CC 123 refused for room was lost, its notes
+    /// sounding to their ends).
+    pub fn is_release_action(&self) -> bool {
+        matches!(self.kind, rawdawg_project::ControllerKind::Cc { cc: 120 | 123, .. })
     }
 
     /// A reset of all controllers (CC 121).
@@ -153,9 +157,10 @@ fn sort_controllers(controllers: &mut Vec<ScheduledController>) {
 /// are left out.
 type ControllerIndex = (Vec<(u16, u8, u8)>, Vec<Vec<u32>>, usize);
 
-/// The indices of the All Sound Off (CC 120) events in `controllers` ([`Schedule::sound_offs`]).
-fn index_sound_offs(controllers: &[ScheduledController]) -> Vec<u32> {
-    controllers.iter().enumerate().filter(|(_, c)| matches!(c.kind, rawdawg_project::ControllerKind::Cc { cc: 120, .. })).map(|(i, _)| i as u32).collect()
+/// The indices of the release actions (CC 120, CC 123) in `controllers`
+/// ([`Schedule::release_actions`]).
+fn index_release_actions(controllers: &[ScheduledController]) -> Vec<u32> {
+    controllers.iter().enumerate().filter(|(_, c)| c.is_release_action()).map(|(i, _)| i as u32).collect()
 }
 
 fn index_controllers(controllers: &[ScheduledController]) -> ControllerIndex {
@@ -202,10 +207,11 @@ pub struct Schedule {
     pub controller_chase_keys: Vec<(u16, u8, u8)>,
     /// Controller keys past [`MAX_CHASED_CONTROLLERS`]: played, not restored at a seek.
     pub unchased_controllers: usize,
-    /// The indices in `controllers` of the All Sound Off (CC 120) events, ascending: a block
-    /// that skips its controllers past its budget still plays these (they end every source's
-    /// notes on their MIDI channel, and no restore brings an action back; review 6378680775).
-    pub sound_offs: Vec<u32>,
+    /// The indices in `controllers` of the release actions (All Sound Off, CC 120; All Notes
+    /// Off, CC 123), ascending: a block that skips its controllers past its budget still plays
+    /// these (they end notes on their MIDI channel, and no restore brings an action back;
+    /// reviews 6378680775, 6381624428).
+    pub release_actions: Vec<u32>,
     /// Automation events sorted by frame (song automation clips; pattern automation in both modes).
     pub params: Vec<ScheduledParam>,
     /// Loop region in frames (pattern length in pattern mode; loop range or song end in song mode).
@@ -246,7 +252,7 @@ impl Schedule {
         finish(&mut notes);
         sort_controllers(&mut controllers);
         let (controller_chase_keys, controller_chase, unchased_controllers) = index_controllers(&controllers);
-        let sound_offs = index_sound_offs(&controllers);
+        let release_actions = index_release_actions(&controllers);
         // the pattern's own automation, looping with it
         let mut params: Vec<ScheduledParam> = Vec::new();
         let slots = crate::plan::slot_layout(project);
@@ -263,7 +269,7 @@ impl Schedule {
             controller_chase,
             controller_chase_keys,
             unchased_controllers,
-            sound_offs,
+            release_actions,
             params,
             loop_start_frame: 0,
             loop_end_frame: constant.tick_to_frame(pat.length_ticks, rate).max(1),
@@ -409,7 +415,7 @@ impl Schedule {
         let mut controllers: Vec<ScheduledController> = tagged.into_iter().map(|(_, c)| c).collect();
         sort_controllers(&mut controllers);
         let (controller_chase_keys, controller_chase, unchased_controllers) = index_controllers(&controllers);
-        let sound_offs = index_sound_offs(&controllers);
+        let release_actions = index_release_actions(&controllers);
         // automation clips → parameter events (curves in Off mode are skipped)
         let mut params: Vec<ScheduledParam> = Vec::new();
         let slots = crate::plan::slot_layout(project);
@@ -453,7 +459,7 @@ impl Schedule {
             controller_chase,
             controller_chase_keys,
             unchased_controllers,
-            sound_offs,
+            release_actions,
             params,
             loop_start_frame: ls,
             loop_end_frame: le.max(ls + 1),

@@ -54,7 +54,12 @@ attack of (512 a channel, every source and MIDI channel together).
   Recorded in a take, it is no controller a restore brings back (an action), so it is never left
   to one (review 6378680775): it takes any room in its rack's stage, past the recorded
   controllers' quarter and past the block's controller budget, and with none it is owed to the
-  rack. A live CC 120 or a rack's all-notes-off that a full queue of commands waiting for a plan
+  rack. So is a recorded All Notes Off (CC 123), the transport's release of its own notes on its
+  MIDI channel (review 6381624428: refused for the quarter or skipped past the budget, it was
+  lost, its notes sounding to their ends). A release the schedule owes goes with the instrument it
+  was for: a plan that replaces that instrument drops it, as it drops the scheduled notes (review
+  6381624428: stamped with the command count, it reached a replacement built at that count). A
+  live CC 120 or a rack's all-notes-off that a full queue of commands waiting for a plan
   refuses is owed to its rack for that plan (it waits for it), and the keys queued for the plan
   before it that it ends never start: those due by the block it plays in, decided when it plays
   (review 6381624428: a key timed for after that was dropped by its place in the queue alone).
@@ -116,7 +121,12 @@ block is looked at once (`retire_panicked_through`); past 64 of them a release f
 from the next block on. The racks with such a release are remembered for every rack the stage
 holds (`EventStage::note_release`, preallocated): at the end of the block each one's notes are
 let go (review 6381333743: a list of 64 racks left the 65th rack's notes holding their places to
-their ends).
+their ends). Bounded work (review 6381624428: each look walked the whole pool once per rack, up to
+64 racks × 2048 notes × 64 frames in one callback): the admission indexes the block's releases of
+the transport's notes once, when an attack first finds the pool full (nothing purges the stage
+while the schedule plays), at most 1024 of them (`BLOCK_RELEASE_CUTS`; one staged after joins the
+index); each look fills a table per rack and MIDI channel from the index and walks the pool once.
+The end of the block reads the stage itself, every release, and walks the pool once.
 
 **A panic of the whole graph has a place of its own** in every rack's stage
 (`GLOBAL_PANIC_RESERVE`), which nothing else takes: whatever fills a stage (the schedule's
@@ -195,8 +205,10 @@ Accepted:
   frame never start. So does a recorded CC 120 that meets a full stage, and it then also ends what started
   after its frame in its block. A CC 120 refused by a full queue of commands waiting for a plan
   plays at the start of the block that installs that plan.
-- More than 64 recorded CC 120 events skipped past one block's controller budget: a panic of the
-  whole graph is owed instead of the rest (bounded work).
+- More than 64 recorded CC 120 or CC 123 events skipped past one block's controller budget: a
+  panic of the whole graph is owed instead of the rest (bounded work).
+- More than 1024 releases of the transport's notes in one block: those past them free their
+  notes' places at the end of the block, not for an attack later in it.
 - More than 512 attacks known only by their pitch sounding at once in one hosted plugin: the
   extra ones are refused (counted). MIDI devices beyond 121 share a host id tag.
 
@@ -260,7 +272,14 @@ block, recorded at one frame and live
 before it due before and after its frame (`all_sound_off_that_meets_a_full_hold_is_owed_to_its_rack`);
 a key timed for after the plan is in, queued with the fenced CC 120 (the fence test); a recorded
 CC 123 on a full pool, and a device's CC 123 freeing nothing
-(`a_recorded_all_notes_off_frees_the_transports_places_for_the_schedule`).
+(`a_recorded_all_notes_off_frees_the_transports_places_for_the_schedule`). Review 6382076486: a
+recorded CC 123 past the recorded controllers' quarter, on a full
+stage and past the block's controller budget (`a_recorded_all_notes_off_is_never_lost_for_room_or_budget`);
+an owed recorded CC 120 and a replaced or carried instrument
+(`an_owed_recorded_release_goes_only_to_the_instrument_it_was_for`); a release staged after the
+admission's index, past a loop wrap (`a_release_after_a_loop_wrap_frees_places_for_a_later_attack_in_its_block`);
+the callback cost of 64 release frames on 64 racks with a full pool
+(`bench-audio`, "release saturation", `docs/verification/benchmarks.md`).
 Cost: `docs/verification/benchmarks.md`. Open: an independent third-party instrument (PL-05),
 including a VST3 plugin whose latch outlives `setProcessing` (not available here: our exported
 VST3 resets in it; what such a plugin gets is the note-off of every note, checked by
