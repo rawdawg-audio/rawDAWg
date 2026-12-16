@@ -110,13 +110,14 @@ pub struct RawPlugin;
 ///   audio thread is applied after that value, so it wins on both sides;
 /// - a state loaded while active goes to the audio thread whole (processor and wrapper values)
 ///   in a mailbox ([`Shared::load_state`]), which it installs at its next block. A state with
-///   another latency waits for the host to restart the plugin, and takes back a state still in
-///   the mailbox: the latency of an activation never changes, and a replaced state never plays.
+///   another latency waits for the host to restart the plugin: only its generation goes, in
+///   place of a state still in the mailbox. The latency of an activation never changes, a
+///   replaced state never plays, and every load reaches the audio thread, in order.
 pub struct Core {
     /// The state a host saves and reads, and the editor shows ([`Self::main`]).
     main: Mutex<MainState>,
-    /// Loads so far: the generation of `main`. Changed only with `main` locked, and after the
-    /// load is in the mailbox, so a block that sees the new generation also finds its state.
+    /// Loads so far: the generation of `main`. Changed only with `main` locked (main thread
+    /// only). The audio thread learns of each from the mailbox ([`Handoff`]).
     generation: AtomicU16,
     is_synth: bool,
     has_mix: bool,
@@ -183,7 +184,7 @@ impl Core {
         let Some(mut main) = self.main() else { return };
         main.set(id, value);
         let Some(i) = self.edits.slot(id) else { return };
-        main.edit_seq[i] = main.edit_seq[i].wrapping_add(1);
+        main.edit_seq[i] = gui::next_seq(main.edit_seq[i]);
         self.edits.push_value(i, value, gui::Tag { generation: self.generation.load(Ordering::Relaxed), seq: main.edit_seq[i] });
     }
 }
@@ -203,8 +204,17 @@ pub struct Shared<'a> {
 
 /// The main thread's end of the handoff to the active audio processor.
 struct Loader {
-    mailbox: MailboxSender<Loaded>,
+    mailbox: MailboxSender<Handoff>,
     spec: PrepareSpec,
+}
+
+/// A load, for the audio thread.
+enum Handoff {
+    /// A state to play from the next block.
+    Play(Loaded),
+    /// Load `generation` waits for the restart: the activation plays on, and the changes made
+    /// from now on belong to that load.
+    Restart { generation: u16 },
 }
 
 /// A state loaded while active, prepared for the audio thread.
@@ -303,18 +313,18 @@ impl<'a> Shared<'a> {
         let generation = self.generation.load(Ordering::Relaxed).wrapping_add(1);
         let outcome = match (loader.as_mut(), prepared) {
             (Some(l), Some(processor)) if processor.latency_frames() == self.latency.load(Ordering::Relaxed) => {
-                l.mailbox.send(Loaded { processor, bypass: main.bypass, mix: main.mix, generation });
+                l.mailbox.send(Handoff::Play(Loaded { processor, bypass: main.bypass, mix: main.mix, generation }));
                 LoadOutcome::Playing
             }
             (Some(l), Some(_)) => {
-                // a state sent before plays no more than this one before the restart
-                l.mailbox.withdraw();
+                // in place of a state sent before: it plays no more than this one before the
+                // restart, and the changes made for it are replaced on both sides
+                l.mailbox.send(Handoff::Restart { generation });
                 LoadOutcome::AtRestart
             }
             _ => LoadOutcome::Inactive,
         };
-        // after the mailbox (see `generation`)
-        self.generation.store(generation, Ordering::Release);
+        self.generation.store(generation, Ordering::Relaxed);
         Ok(outcome)
     }
     /// A processor for the audio thread with the processor state `state`.
@@ -340,32 +350,38 @@ impl<'a> Shared<'a> {
 
 /// The audio thread's end of the state handoff ([`Core`]).
 struct AudioLink {
-    loads: MailboxReceiver<Loaded>,
-    /// The generation of the state the audio thread plays.
+    loads: MailboxReceiver<Handoff>,
+    /// The generation of the last load the audio thread took: of the state it plays, or of a
+    /// load that waits for the restart.
     installed: u16,
     /// The count of the last editor edit applied, per slot of [`Core::edits`].
     applied: Vec<u16>,
 }
 
 impl AudioLink {
-    /// At the start of a block or an active flush: go on with the state last loaded while
-    /// active, from silence, as a plugin activated with it would (allocates and frees nothing).
-    /// Returns the generation the block's parameter changes belong to: the main thread's at the
-    /// start, or the installed state's if that is later.
-    fn begin(&mut self, core: &Core, processor: &mut Box<dyn Processor>, wrapper: Option<&mut EffectWrapper>) -> u16 {
-        // before the mailbox (see `Core::generation`)
-        let seen = core.generation.load(Ordering::Acquire);
+    /// At the start of a block or an active flush: take the last load made while active and go
+    /// on with its state, from silence, as a plugin activated with it would (allocates and frees
+    /// nothing); or, for a load that waits for the restart, on with the state that plays.
+    /// Returns the generation the block's parameter changes belong to: the last load's.
+    ///
+    /// Every load sends ([`Shared::load_state`]), the latest in place of those not taken yet, so
+    /// a block knows of every load before the edits made after it, and plays none of the edits
+    /// a later load replaced.
+    fn begin(&mut self, processor: &mut Box<dyn Processor>, wrapper: Option<&mut EffectWrapper>) -> u16 {
         let installed = &mut self.installed;
-        self.loads.receive(|loaded| {
-            std::mem::swap(processor, &mut loaded.processor);
-            if let Some(w) = wrapper {
-                // a fresh activation's: no audio from before the load, the mix at once
-                w.bypass = loaded.bypass;
-                w.reset(loaded.mix);
+        self.loads.receive(|handoff| match handoff {
+            Handoff::Play(loaded) => {
+                std::mem::swap(processor, &mut loaded.processor);
+                if let Some(w) = wrapper {
+                    // a fresh activation's: no audio from before the load, the mix at once
+                    w.bypass = loaded.bypass;
+                    w.reset(loaded.mix);
+                }
+                *installed = loaded.generation;
             }
-            *installed = loaded.generation;
+            Handoff::Restart { generation } => *installed = *generation,
         });
-        if gui::later(self.installed, seen) { self.installed } else { seen }
+        self.installed
     }
 
     /// Take the editor's edits for a block of generation `block`: `apply(id, value)` for each
@@ -710,7 +726,7 @@ impl<'a> AudioProcessor<'a> {
     /// Start a block or an active flush ([`AudioLink::begin`]): returns its generation.
     fn begin(&mut self) -> u16 {
         let wrapper = (!self.is_synth).then_some(&mut self.wrapper);
-        self.link.begin(self.shared, &mut self.processor, wrapper)
+        self.link.begin(&mut self.processor, wrapper)
     }
 
     /// Copy frames `start..start + frames` of the host's input port `index` into `(l, r)`;
@@ -1160,8 +1176,8 @@ mod tests {
             Self { processor, link, block: 0 }
         }
         /// A block starts.
-        fn begin(&mut self, shared: &Shared) {
-            self.block = self.link.begin(shared, &mut self.processor, None);
+        fn begin(&mut self) {
+            self.block = self.link.begin(&mut self.processor, None);
         }
         /// It takes the editor's edits and applies them at its start.
         fn take_edits(&mut self, shared: &Shared) {
@@ -1182,7 +1198,7 @@ mod tests {
         }
         /// A whole block with no host change.
         fn block(&mut self, shared: &Shared) {
-            self.begin(shared);
+            self.begin();
             self.take_edits(shared);
         }
     }
@@ -1224,7 +1240,7 @@ mod tests {
         let exported = synth();
         let shared = Shared::new(&exported).unwrap();
         let mut audio = Audio::new(&shared);
-        audio.begin(&shared);
+        audio.begin();
         let before = audio.processor.param(ParamId(RES));
         // while the block runs: a load, then an edit
         shared.load_state(&state_with(&exported, 0.25)).unwrap();
@@ -1241,7 +1257,7 @@ mod tests {
         let exported = synth();
         let shared = Shared::new(&exported).unwrap();
         let mut audio = Audio::new(&shared);
-        audio.begin(&shared);
+        audio.begin();
         shared.edit(RES, 0.25);
         audio.take_edits(&shared);
         audio.host(&shared, 0.9);
@@ -1254,7 +1270,7 @@ mod tests {
         let shared = Shared::new(&exported).unwrap();
         let mut audio = Audio::new(&shared);
         // the block took no edit, then the editor edits, then the block plays the host's change
-        audio.begin(&shared);
+        audio.begin();
         audio.take_edits(&shared);
         shared.edit(RES, 0.25);
         audio.host(&shared, 0.9);
@@ -1263,12 +1279,71 @@ mod tests {
         audio.block(&shared);
         assert_eq!(resonance(&shared, audio.processor.as_ref()), [0.25; 3]);
         // also when the main thread reads only once the next block has taken the edit
-        audio.begin(&shared);
+        audio.begin();
         audio.take_edits(&shared);
         shared.edit(RES, 0.5);
         audio.host(&shared, 0.9);
         audio.block(&shared);
         assert_eq!(resonance(&shared, audio.processor.as_ref()), [0.5; 3]);
+    }
+
+    #[test]
+    fn an_edit_the_editor_makes_while_the_audio_thread_takes_the_one_before_plays_once() {
+        // review 6366749667: edit 2 is written just after the block took edit 1, and the block
+        // then plays a host change
+        let exported = synth();
+        let shared = Shared::new(&exported).unwrap();
+        let mut audio = Audio::new(&shared);
+        audio.block(&shared);
+        shared.edit(RES, 0.5);
+        let core = shared.core.clone();
+        gui::tests::after_next_take(shared.edits.slot(RES).unwrap(), move || core.edit(RES, 0.25));
+        audio.begin();
+        audio.take_edits(&shared);
+        assert_eq!(audio.processor.param(ParamId(RES)), Some(0.5), "the block plays the edit it took");
+        audio.host(&shared, 0.9);
+        // edit 2 reached the audio thread after the host's change: it plays from the next block,
+        // once, and both sides end on it
+        assert_eq!(shared.value(RES), Some(0.25));
+        audio.block(&shared);
+        assert_eq!(resonance(&shared, audio.processor.as_ref()), [0.25; 3]);
+        audio.host(&shared, 0.9);
+        audio.block(&shared);
+        assert_eq!(resonance(&shared, audio.processor.as_ref()), [0.9; 3], "edit 2 does not play again");
+    }
+
+    #[test]
+    fn an_edit_made_for_a_state_that_a_load_waiting_for_the_restart_replaced_never_plays() {
+        // review 6366749667: A (same latency), a bypass edit for A, then B (another latency, not
+        // bypassed), before any block takes A
+        use rawdawg_effects::dynamics::limiter::{P_LOOKAHEAD, TYPE_ID};
+        let exported = exported_plugins().into_iter().find(|e| e.native_type_id == TYPE_ID).unwrap();
+        let shared = Shared::new(&exported).unwrap();
+        let (Loaded { mut processor, .. }, mut link) = shared.link(spec()).unwrap();
+        let mut wrapper = EffectWrapper::new(exported.has_mix);
+        link.begin(&mut processor, Some(&mut wrapper));
+        let envelope = |p: &dyn Processor| save_envelope(TYPE_ID, &p.save_state(), false, 1.0).unwrap();
+        assert_eq!(shared.load_state(&envelope(exported.make().unwrap().as_ref())).unwrap(), LoadOutcome::Playing);
+        shared.edit(WRAP_BYPASS, 1.0);
+        let mut b = exported.make().unwrap();
+        b.set_param(ParamId(P_LOOKAHEAD), 1.0);
+        assert_eq!(shared.load_state(&envelope(b.as_ref())).unwrap(), LoadOutcome::AtRestart);
+        for _ in 0..2 {
+            let block = link.begin(&mut processor, Some(&mut wrapper));
+            link.take_edits(
+                &shared,
+                block,
+                |id, n| {
+                    if !wrapper.apply_param(id, n) {
+                        processor.set_param(ParamId(id), n);
+                    }
+                },
+                |_, _, _| {},
+            );
+        }
+        assert!(!wrapper.bypass, "the edit for A does not play on the activation's state");
+        assert!(!shared.edits.pending(), "nor waits for a load that never comes");
+        assert_eq!(parse_state(TYPE_ID, &shared.save_state().unwrap()).unwrap().bypass, Some(false), "the host has B");
     }
 
     #[test]
@@ -1278,7 +1353,7 @@ mod tests {
         let shared = Shared::new(&exported).unwrap();
         let (Loaded { mut processor, .. }, mut link) = shared.link(spec()).unwrap();
         let mut wrapper = EffectWrapper::new(exported.has_mix);
-        link.begin(&shared, &mut processor, Some(&mut wrapper));
+        link.begin(&mut processor, Some(&mut wrapper));
         let latency = processor.latency_frames();
         // a state of the same latency, bypassed, then one with more lookahead before any block:
         // neither plays before the restart
@@ -1288,14 +1363,14 @@ mod tests {
         longer.set_param(ParamId(P_LOOKAHEAD), 1.0);
         let envelope = save_envelope(TYPE_ID, &longer.save_state(), true, 1.0).unwrap();
         assert_eq!(shared.load_state(&envelope).unwrap(), LoadOutcome::AtRestart);
-        let block = link.begin(&shared, &mut processor, Some(&mut wrapper));
+        let block = link.begin(&mut processor, Some(&mut wrapper));
         assert_eq!(processor.latency_frames(), latency, "the activation's state plays on");
         assert!(!wrapper.bypass, "with its wrapper values");
         // the host and the editor go on: played now, and in the state the restart plays
         link.note_played(&shared, block, P_CEILING, 0.5);
         processor.set_param(ParamId(P_CEILING), 0.5);
         shared.edit(P_RELEASE, 0.25);
-        let block = link.begin(&shared, &mut processor, Some(&mut wrapper));
+        let block = link.begin(&mut processor, Some(&mut wrapper));
         link.take_edits(
             &shared,
             block,

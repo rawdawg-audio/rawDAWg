@@ -91,6 +91,12 @@ impl Rig {
         self.instance.deactivate(audio.stop_processing());
         self.activate();
     }
+    /// What a host does on a seek, for one: clear the plugin's processing state.
+    fn reset(&mut self) {
+        let audio = self.audio.as_mut().unwrap();
+        let ((), n) = measure_rt(|| audio.reset());
+        self.allocs += n;
+    }
     fn latency(&mut self) -> u32 {
         let h = self.instance.plugin_handle();
         h.get_extension::<PluginLatency>().unwrap().get(&h)
@@ -282,6 +288,14 @@ fn a_state_with_another_latency_waits_for_the_restart_and_the_activation_keeps_i
         assert_eq!(at, short as usize);
         assert!(peak < 0.95, "not bypassed yet: {peak}");
     }
+    // ... also when the host moves the lookahead and then resets the plugin (review 6366749667):
+    // the activation's lookahead is its latency, and only an activation changes it
+    rig.run(1, 0.0, |e| param(e, 0, limiter::P_LOOKAHEAD, 10.0));
+    rig.reset();
+    assert_eq!(rig.latency(), short);
+    let (at, peak) = impulse_response(&mut rig);
+    assert_eq!(at, short as usize, "the wet path keeps the activation's delay through a reset");
+    assert!(peak < 0.95, "not bypassed yet: {peak}");
     // ... while the host sees and saves the state it loaded
     assert_ne!(rig.cached(limiter::P_LOOKAHEAD), lookahead);
     assert_eq!(rig.cached(WRAP_BYPASS), 1.0);

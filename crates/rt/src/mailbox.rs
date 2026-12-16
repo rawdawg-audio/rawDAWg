@@ -9,8 +9,7 @@
 //! Invariants:
 //! - The receiver neither allocates nor frees: the sender boxes what it sends, and frees what it
 //!   takes back and what the receiver retired.
-//! - Every object sent is either installed by the receiver or taken back by a later send or
-//!   by `withdraw`.
+//! - Every object sent is either installed by the receiver or taken back by a later send.
 //! - The receiver always finds a free retirement slot. The sender collects every slot before it
 //!   publishes, so a retirement still waiting comes from an object the receiver retired after
 //!   the last collection began. The receiver takes and retires one object at a time, and between
@@ -75,12 +74,6 @@ impl<T> MailboxSender<T> {
         for slot in &self.inner.retired {
             drop(take(slot));
         }
-    }
-
-    /// Take back the object sent that the receiver has not taken yet, if any: it is never
-    /// installed. One the receiver took before this call stays installed.
-    pub fn withdraw(&mut self) {
-        drop(take(&self.inner.pending));
     }
 
     /// Whether an object sent waits for the receiver.
@@ -186,23 +179,6 @@ mod tests {
         drop((tx, rx));
         assert_eq!(drops.load(Ordering::SeqCst), 4);
         drop(current);
-    }
-
-    #[test]
-    fn a_withdrawn_object_is_never_installed() {
-        let drops = Arc::new(AtomicUsize::new(0));
-        let (mut tx, mut rx) = Mailbox::create::<Plan>();
-        let mut current = plan(0, &drops);
-        tx.send(plan(1, &drops));
-        tx.withdraw();
-        assert_eq!(drops.load(Ordering::SeqCst), 1, "freed by the sender");
-        assert!(!install(&mut rx, &mut current));
-        assert_eq!(current.id, 0);
-        // one already taken stays
-        tx.send(plan(2, &drops));
-        assert!(install(&mut rx, &mut current));
-        tx.withdraw();
-        assert_eq!(current.id, 2);
     }
 
     #[test]

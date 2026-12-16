@@ -1,7 +1,7 @@
 # ADR 0021 — State and parameter changes in an active exported CLAP plugin
 
-Status: accepted · Date: 2026-12-16 · Issue #84 · Amended after reviews 6365106387 and
-6365868331 on PR #86 · Requirement PLUG-01 · Refines PLUGIN_API.md §2 (CLAP)
+Status: accepted · Date: 2026-12-16 · Issue #84 · Amended after reviews 6365106387,
+6365868331 and 6366749667 on PR #86 · Requirement PLUG-01 · Refines PLUGIN_API.md §2 (CLAP)
 
 ## Context
 
@@ -35,23 +35,43 @@ Review 6365868331 found three more where those paths meet in one block:
 7. Installing a loaded state swapped the processor but kept the wrapper's dry delay (audio from
    before the load, heard through bypass) and only retargeted the mix smoother.
 
+Review 6366749667 found three races that stepping through whole edits and whole block starts
+hid:
+
+8. A pending edit's mark (`VALUE`) and its value were two atomics. If the editor wrote edit 2
+   between the audio thread clearing edit 1's mark and reading the value, the block played edit
+   2 and left its mark raised. A host change later in the block was passed on as including edit
+   2, and the next block played edit 2 again: the audio went back to the edit while the host
+   read and saved its own change.
+9. A block read the generation, then the mailbox. A restart-bound load B between the two
+   withdrew a state A the block had read the generation of, so the block found an empty mailbox
+   and played A's editor edits on the activation's state, where nothing undid them.
+10. The limiter's `reset` recomputed its lookahead from its parameters. After a host moved the
+    lookahead (legal while a load waits for the restart), a host `reset` changed the delay of
+    the wet path while the reported latency and the bypass delay stayed at the activation's.
+    The behaviour predates this change; it breaks the fixed-latency invariant. The distortion's
+    `reset` did the same with its oversampling factor.
+
 ## Decision
 
 **Load generations.** The plugin counts the states loaded (`Core::generation`, the generation of
 the main copy). Every parameter change that crosses between the threads carries a generation:
 
-- The audio thread starts each block (and each active `params.flush`) at a generation: the main
-  copy's generation as it was at the start, or the generation of the state it installs, if that
-  is later (`AudioLink::begin`). The host's changes it plays go to the main copy tagged with that
-  generation. The main copy takes on only those of its own generation: a change played in a block
+- The audio thread starts each block (and each active `params.flush`) at the generation of the
+  last load it took from the mailbox (`AudioLink::begin`). Every load made while active sends
+  something (below), so a block always knows of the loads made before the edits it takes. The
+  host's changes it plays go to the main copy tagged with that generation. The main copy takes on only those of its own generation: a change played in a block
   that began before a load is replaced by the load, as the load replaced it on the audio thread.
 - An editor edit is in the main copy at once and goes to the audio thread tagged with the
   generation it was made in. The audio thread plays it in a block of that generation. An edit of
   an earlier generation was replaced by a load: its value is neither played nor reported to the
   host, though its gesture begin/end still are. An edit of a later generation was made after a
   load the block has not installed yet: it waits for the next block.
-- The value and its tag are one atomic word, so a reader never pairs a value with another
-  value's tag.
+- The value, its tag and its "not taken yet" mark are one atomic word (`PendingEdits`). The
+  reader takes a value and clears its mark in one operation (`fetch_and`), so a value is taken
+  at most once and a value written after the take waits, marked, for the next one. A value held
+  back for a later load is given back only if no newer one was written meanwhile
+  (`compare_exchange`). Gestures (begin/end) are their own flags and do not depend on the take.
 
 **One order for competing writes.** The audio thread's order of application decides, and the
 main copy follows it. In each block and active `params.flush` the audio thread applies the
@@ -62,8 +82,8 @@ one included (`AudioLink::applied`). It tags each host change it passes to the m
 that count. The main copy takes a host change only if it includes the main copy's latest edit
 of that parameter. A change played before the latest edit reached the audio thread is dropped,
 because the audio thread applies that edit after it. A change played after the edit is taken,
-because it overrides the edit on the audio thread too. The tag is the generation (16 bits)
-and the count (16 bits) beside the value's 32.
+because it overrides the edit on the audio thread too. The word is the generation (16 bits),
+the mark (1 bit) and the count (15 bits) beside the value's 32.
 
 **One mailbox, latest wins.** A state loaded while active goes to the audio thread whole: a
 prepared processor with the wrapper's bypass and mix and the generation, in a
@@ -81,26 +101,35 @@ before a collection and retired after it. An independent review of this change f
 
 **The order of a load** (main thread, the main copy locked): prepare the audio thread's copy
 first (a state it cannot take changes nothing); load the main copy; send to the mailbox; then
-publish the new generation. The audio thread reads the generation before the mailbox, so a block
-that sees the new generation also finds its state.
+count the new generation. The audio thread learns generations from the mailbox only: an edit
+made after the load carries its generation, and a block that has not taken the load yet holds
+the edit back.
 
 **A state with another latency waits for the restart.** When the prepared copy's latency differs
-from the activation's, nothing is sent, and a state still in the mailbox is taken back
-(`MailboxSender::withdraw`): it was replaced, so it must not start playing now. A state the audio
-thread took before this load stays, as it played before the load. The plugin asks the host to
-restart, and the activation plays on as it was, wrapper values included, with the latency it
-reports. The main copy has the
+from the activation's, the load sends only its generation (`Handoff::Restart`), in place of a
+state still in the mailbox: that state was replaced, so it never plays. A state the audio thread
+took before this load stays, as it played before the load. The block that takes the marker plays
+on with the activation's state, wrapper values included, at the marker's generation: the edits
+made for a replaced state are replaced, and the changes made from then on are shared. The plugin
+asks the host to restart, and the activation keeps the latency it reports. The main copy has the
 loaded state, so the host saves and reads what it loaded, and the restart plays it. The host's
 changes and editor edits made meanwhile are played on the activation's state and kept in the
-main copy: the block's generation is the main copy's.
+main copy.
+
+**The latency is set by preparation only.** `reset` clears a processor's buffers and keeps what
+sets its delay: the limiter keeps its lookahead, the distortion its oversampling factor. A lookahead or oversampling change takes effect at the next `prepare`, which a
+plugin's next activation does.
 
 **The host reads the values again.** After every successful load, active or not, the plugin calls
 `clap_host_params.rescan(CLAP_PARAM_RESCAN_VALUES)` on the main thread, with the locks released.
 
 ## Scope
 
-Changes the exported CLAP plugin (`crates/plugin-clap`) and adds `rawdawg_rt::Mailbox`. The VST3
-export, the app's engine and plugin hosting are unchanged. The audio thread no longer reads the
+Changes the exported CLAP plugin (`crates/plugin-clap`), adds `rawdawg_rt::Mailbox`, and makes
+the limiter's and the distortion's `reset` keep their latency (this applies wherever they run:
+the CLAP and VST3 exports, and the app's engine, which resets a processor after a block of
+non-finite samples). The VST3 export's state handling, the app's engine otherwise and plugin
+hosting are unchanged. The audio thread no longer reads the
 main copy's bypass and mix (a `reset` keeps the wrapper's own mix).
 
 ## Invariants
@@ -108,7 +137,8 @@ main copy's bypass and mix (a `reset` keeps the wrapper's own mix).
 1. A load that returns success is played from the audio thread's next block (`Playing`), or from
    the restart it asks for (`AtRestart`), with no other call needed.
 2. The latency the plugin reports and the delay it applies (processor and bypass path) do not
-   change between activation and deactivation.
+   change between activation and deactivation, whatever parameter changes, loads and resets
+   come between.
 3. After the audio thread has started a block following a load, the state it plays, the values
    `get_value` returns and the state `state.save` writes agree, for every change made before or
    after the load, from the host or the editor. When both write a parameter, both sides settle
@@ -116,6 +146,8 @@ main copy's bypass and mix (a `reset` keeps the wrapper's own mix).
    holds the loaded state with the changes made since; the audio thread plays the activation's
    state with the same changes.
 4. The audio thread neither allocates, frees, locks nor blocks for any of this.
+5. Each editor edit is applied by the audio thread at most once, and only to the state of the
+   generation it was made in.
 
 ## Failure model
 
@@ -124,7 +156,9 @@ main copy's bypass and mix (a `reset` keeps the wrapper's own mix).
 - A host that delays `request_restart` indefinitely.
 - A host change or editor edit on either side of a load, including in a block that straddles it.
 - A host change and an editor edit of the same parameter in one block, with the edit made at
-  any point of that block.
+  any point of that block, including between two instructions of the audio thread's take.
+- A load made at any point of a block, including between two instructions of its start.
+- A host `reset` at any time while active, after any host change (the lookahead included).
 - Loads of the same and of another latency in any order, with or without blocks between them.
 - A state the audio thread's copy rejects (malformed, another plugin's, failing `prepare`):
   refused, nothing changed.
@@ -139,10 +173,14 @@ main copy's bypass and mix (a `reset` keeps the wrapper's own mix).
   reports says.
 - While an editor edit is on its way to the audio thread, the main copy shows it and the audio
   thread plays the host's value until its next block.
-- `MAX_STATE_BYTES` and the parameter set are unchanged. Generations and edit counts are 16 bits
-  and wrap. Generations are compared by wrapping difference and counts by equality, so they
-  could only be confused across 32768 loads, or 65536 edits of one parameter, between two
-  readings.
+- `MAX_STATE_BYTES` and the parameter set are unchanged. Generations are 16 bits and edit
+  counts 15, and both wrap. Generations are compared by wrapping difference and counts by
+  equality, so they could only be confused across 32768 loads, or 32768 edits of one parameter,
+  between two readings.
+- A parameter that sets a processor's latency (the limiter's lookahead, the distortion's
+  oversampling) changes what plays only from the next activation. The distortion's Bitcrush mode
+  and the delay's reverse mode still change the latency a processor reports while it plays:
+  issue #88 (pre-existing, outside this change).
 
 ## Alternatives
 
@@ -159,8 +197,13 @@ main copy's bypass and mix (a `reset` keeps the wrapper's own mix).
   block.** The audio thread is where the order is decided, and CLAP gives host changes sample
   positions. Ordering the editor after the host's later events would move a gesture off the
   block's start and still leave the main copy to guess.
-- **Send a "hold" object through the mailbox for a load that waits.** Withdrawing the pending
-  state does the same with nothing more for the audio thread to read.
+- **Withdraw the pending state for a load that waits** (the version before review 6366749667).
+  The block then had to learn the generation apart from the mailbox, and a load between the two
+  readings left it at a generation whose state it never took. A marker through the mailbox
+  keeps one source of truth for the audio thread.
+- **Suppress a second application of the same edit** (compare its count with the last one
+  applied) instead of taking value and mark together. An edit pending at an activation already
+  has the count the audio thread starts with: it would no longer be reported to the host.
 - **Keep a latency-changing state out of the main copy until the restart.** The host would save
   the old state if it saved before restarting, and lose the preset it loaded.
 
@@ -193,7 +236,19 @@ not caught up with).
   edit; a host change after a load that replaced an edit still reaches the main copy; a same-
   latency load then a restart-bound one, before any block, leaves the activation's wrapper as
   it was. Mutations: no edit-count check, replaced edits not counted, no withdraw: each fails a
-  test.
+  test. Review 6366749667's cases: the editor writes edit 2 right after the block took edit 1
+  (a test hook runs it at that instant), then the block plays a host change: edit 2 plays from
+  the next block, once, and the played, read and saved values agree, also after a later host
+  change; a same-latency load A, a bypass edit for A, then a restart-bound load B, before any
+  block: the edit never plays, is not held back, and the host has B's bypass. Mutations: taking
+  the mark and the value in two steps; not giving back a held value; a restart-bound load
+  sending nothing; the marker not changing the block's generation: each fails a test.
+- `crates/plugin-clap/src/gui.rs` tests: a value written during a take comes at the next take,
+  once; a held-back value replaced while held comes once, as the newer one; counts wrap in
+  their 15 bits.
+- `crates/effects/tests/dynamics.rs` and `distortion.rs`: a lookahead (oversampling) change sent
+  as an event, then `reset`: the latency reported and heard is unchanged and nothing is
+  allocated; the next `prepare` takes the change. Mutation: `reset` reconfiguring fails both.
 - `crates/plugin-clap/tests/state_while_active.rs`, through a CLAP host: a limiter impulse with
   a load of 10 ms lookahead and bypass while the host delays its restart is still heard 48 frames
   late, limited, with 48 reported. After the restart it is heard 480 frames late, bypassed, with
@@ -204,4 +259,6 @@ not caught up with).
   restart delayed, never plays (the impulse stays limited at 48 frames), and the restart plays
   the 10 ms one. An impulse at the end of a block, then a bypassed load of the same latency,
   then silence: nothing from before the load is heard, and the next impulse comes back 48
-  frames late, unchanged. Mutations: no withdraw, and keeping the dry delay, each fail one.
+  frames late, unchanged. Mutations: no withdraw, and keeping the dry delay, each fail one. While
+  the 10 ms load waits for the restart, a host Lookahead change to 10 ms and a host `reset`
+  leave the impulse 48 frames late (mutation: the limiter's `reset` reconfiguring: 480).

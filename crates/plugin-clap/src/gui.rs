@@ -33,6 +33,17 @@ pub(crate) const END: u8 = 4;
 /// In place of `VALUE` when [`PendingEdits::drain`] drops a value a load replaced.
 pub(crate) const REPLACED: u8 = 8;
 
+/// The values an edit count takes ([`Tag::seq`]): 15 bits, so a pending value's mark fits in
+/// the same word as the value and its tag.
+pub(crate) const SEQ_MASK: u16 = 0x7FFF;
+/// The mark of a value not taken yet, in [`PendingEdits`]' word for a slot.
+const UNTAKEN: u64 = 1 << 47;
+
+/// The edit count after `seq`.
+pub(crate) fn next_seq(seq: u16) -> u16 {
+    seq.wrapping_add(1) & SEQ_MASK
+}
+
 /// Editor repaint / input rate (ms between host timer ticks).
 const TICK_MS: u32 = 16;
 
@@ -43,7 +54,8 @@ pub(crate) fn later(a: u16, b: u16) -> bool {
 
 /// What a value carries across the threads ([`crate::Core`]): the load generation it belongs
 /// to, and the parameter's editor-edit count it includes (an edit's own number; for a value the
-/// audio thread played, the number of the last edit of that parameter it had applied).
+/// audio thread played, the number of the last edit of that parameter it had applied). The
+/// count wraps at [`SEQ_MASK`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Tag {
     pub generation: u16,
@@ -53,12 +65,15 @@ pub(crate) struct Tag {
 /// Latest value per parameter, lock-free, with its [`Tag`]. One thread writes: the editor's
 /// main thread for [`crate::Core::edits`], the audio thread for what it played. One thread
 /// takes them (for the editor's, the audio thread or, while inactive, the main thread: CLAP
-/// never runs both flushes at once).
+/// never runs both flushes at once). A value is taken once: the taker takes it and its mark in
+/// one step, so a value written meanwhile stays for the next take.
 pub(crate) struct PendingEdits {
     ids: Vec<u32>,
-    /// The tag (high half) and the value's bits (low half), stored at once so a reader never
-    /// pairs a value with another value's tag.
+    /// The tag (generation in bits 48–63, the edit count in bits 32–46), the [`UNTAKEN`] mark
+    /// (bit 47) and the value's bits (low half), in one word: a reader never pairs a value with
+    /// another value's tag, and taking a value clears its mark at once.
     values: Vec<AtomicU64>,
+    /// The gestures (`BEGIN`, `END`) not taken yet.
     flags: Vec<AtomicU8>,
     any: AtomicBool,
 }
@@ -78,9 +93,9 @@ impl PendingEdits {
 
     /// Record a new value in slot `i`.
     pub(crate) fn push_value(&self, i: usize, value: f32, tag: Tag) {
-        let tag = u64::from(tag.generation) << 48 | u64::from(tag.seq) << 32;
-        self.values[i].store(tag | u64::from(value.to_bits()), Ordering::Release);
-        self.raise(i, VALUE);
+        let tag = u64::from(tag.generation) << 48 | u64::from(tag.seq & SEQ_MASK) << 32;
+        self.values[i].store(tag | UNTAKEN | u64::from(value.to_bits()), Ordering::Release);
+        self.any.store(true, Ordering::Release);
     }
 
     /// Record the start (`BEGIN`) or end (`END`) of a gesture on `id`.
@@ -94,28 +109,44 @@ impl PendingEdits {
         self.any.store(true, Ordering::Release);
     }
 
+    /// Take slot `i`'s value if it was not taken yet: the word, and whether it was untaken.
+    fn take(&self, i: usize) -> (u64, bool) {
+        let packed = self.values[i].fetch_and(!UNTAKEN, Ordering::AcqRel);
+        #[cfg(test)]
+        tests::after_take(i);
+        (packed & !UNTAKEN, packed & UNTAKEN != 0)
+    }
+
+    /// Give back slot `i`'s value `packed`, unless a later one came meanwhile.
+    fn untake(&self, i: usize, packed: u64) {
+        let _ = self.values[i].compare_exchange(packed, packed | UNTAKEN, Ordering::AcqRel, Ordering::Relaxed);
+    }
+
     pub(crate) fn pending(&self) -> bool {
         self.any.load(Ordering::Acquire)
     }
 
     /// Take the pending values for generation `current`: `f(slot, id, flags, latest value, its
-    /// tag)`. Allocation-free. A value of an earlier generation was replaced by a load: it comes
-    /// as `REPLACED` instead of `VALUE` (its gestures still go). A value of a later generation
-    /// was made after a load that `current` does not have yet: it stays, for a later call.
+    /// tag)`, each value once. Allocation-free. A value of an earlier generation was replaced by
+    /// a load: it comes as `REPLACED` instead of `VALUE` (its gestures still go). A value of a
+    /// later generation was made after a load that `current` does not have yet: it stays, with
+    /// its gestures, for a later call.
     pub(crate) fn drain(&self, current: u16, mut f: impl FnMut(usize, u32, u8, f32, Tag)) {
         if !self.any.swap(false, Ordering::AcqRel) {
             return;
         }
         let mut kept = false;
         for (i, id) in self.ids.iter().enumerate() {
-            let mut flags = self.flags[i].swap(0, Ordering::AcqRel);
+            let gestures = self.flags[i].swap(0, Ordering::AcqRel);
+            let (packed, untaken) = self.take(i);
+            let mut flags = gestures | if untaken { VALUE } else { 0 };
             if flags == 0 {
                 continue;
             }
-            let packed = self.values[i].load(Ordering::Acquire);
-            let tag = Tag { generation: (packed >> 48) as u16, seq: (packed >> 32) as u16 };
-            if flags & VALUE != 0 && later(tag.generation, current) {
-                self.flags[i].fetch_or(flags, Ordering::AcqRel);
+            let tag = Tag { generation: (packed >> 48) as u16, seq: (packed >> 32) as u16 & SEQ_MASK };
+            if untaken && later(tag.generation, current) {
+                self.untake(i, packed);
+                self.flags[i].fetch_or(gestures, Ordering::AcqRel);
                 kept = true;
                 continue;
             }
@@ -355,8 +386,30 @@ impl PluginTimerImpl for MainThread<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    type Hook = Option<(usize, Box<dyn FnOnce()>)>;
+    thread_local! {
+        static AFTER_TAKE: RefCell<Hook> = const { RefCell::new(None) };
+    }
+
+    /// Run `f` once, on this thread, right after the next take of slot `slot`'s value: what
+    /// another thread does between the take and what follows it.
+    pub(crate) fn after_next_take(slot: usize, f: impl FnOnce() + 'static) {
+        AFTER_TAKE.with(|h| *h.borrow_mut() = Some((slot, Box::new(f))));
+    }
+
+    pub(super) fn after_take(slot: usize) {
+        let hook = AFTER_TAKE.with(|h| {
+            let mut h = h.borrow_mut();
+            if h.as_ref().is_some_and(|(s, _)| *s == slot) { h.take() } else { None }
+        });
+        if let Some((_, f)) = hook {
+            f();
+        }
+    }
 
     fn tag(generation: u16, seq: u16) -> Tag {
         Tag { generation, seq }
@@ -386,6 +439,30 @@ mod tests {
         assert_eq!(seen, vec![(three, 3, BEGIN | VALUE | END, 0.75, tag(0, 2)), (nine, 9, VALUE, 1.0, tag(0, 1))]);
         assert!(!e.pending());
         assert!(drained(&e, 0).is_empty(), "drained once");
+    }
+
+    #[test]
+    fn a_value_is_taken_once_and_one_written_during_a_take_waits_for_the_next() {
+        let e = Arc::new(PendingEdits::new([1u32].into_iter()));
+        e.push_value(0, 0.5, tag(0, 1));
+        let writer = e.clone();
+        after_next_take(0, move || writer.push_value(0, 0.25, tag(0, 2)));
+        assert_eq!(drained(&e, 0), vec![(1, VALUE, 0.5)]);
+        assert_eq!(drained(&e, 0), vec![(1, VALUE, 0.25)]);
+        assert!(drained(&e, 0).is_empty() && !e.pending());
+        // held back for a later load, and replaced while held: the latest value comes, once
+        e.push_value(0, 0.7, tag(1, 3));
+        let writer = e.clone();
+        after_next_take(0, move || writer.push_value(0, 0.8, tag(1, 4)));
+        assert!(drained(&e, 0).is_empty());
+        assert_eq!(drained(&e, 1), vec![(1, VALUE, 0.8)]);
+        assert!(drained(&e, 1).is_empty());
+        // edit counts wrap within their bits
+        assert_eq!(next_seq(SEQ_MASK), 0);
+        e.push_value(0, 0.1, tag(2, SEQ_MASK));
+        let mut tags = Vec::new();
+        e.drain(2, |_, _, _, _, t| tags.push(t));
+        assert_eq!(tags, vec![tag(2, SEQ_MASK)]);
     }
 
     #[test]
