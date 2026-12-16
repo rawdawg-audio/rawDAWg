@@ -1,15 +1,21 @@
 //! Issue #84: what a host changes and loads while the exported plugin is active. A parameter the
 //! host moves is in the state it saves and the value it asks for; a state it loads is heard from
-//! the next block, without a restart and without allocating on the audio thread.
+//! the next block, without a restart and without allocating on the audio thread, and a host that
+//! keeps parameter values is told to read them again. A state with another latency waits for the
+//! host's restart.
 
-use clack_extensions::params::PluginParams;
+use clack_extensions::latency::PluginLatency;
+use clack_extensions::params::{HostParams, HostParamsImplMainThread, HostParamsImplShared, ParamClearFlags, ParamRescanFlags, PluginParams};
 use clack_extensions::state::PluginState;
 use clack_host::events::event_types::*;
 use clack_host::prelude::*;
-use rawdawg_clap::{RawdawgEntry, SYNTH_CLAP_ID, WRAP_MIX};
+use rawdawg_clap::{RawdawgEntry, SYNTH_CLAP_ID, WRAP_BYPASS, WRAP_MIX};
 use rawdawg_dsp::analysis::dominant_frequency;
+use rawdawg_effects::dynamics::limiter;
 use rawdawg_rt::alloc_guard::{GuardAllocator, measure_rt};
 use rawdawg_synthesizer::{Patch, params};
+use rawdawg_types::ParamId;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -24,11 +30,28 @@ impl<'a> SharedHandler<'a> for Shared {
     fn request_process(&self) {}
     fn request_callback(&self) {}
 }
+impl HostParamsImplShared for Shared {
+    fn request_flush(&self) {}
+}
+/// Counts the plugin's requests to read the parameter values again.
+struct MainThread(Arc<AtomicU32>);
+impl<'a> MainThreadHandler<'a> for MainThread {}
+impl HostParamsImplMainThread for MainThread {
+    fn rescan(&self, flags: ParamRescanFlags) {
+        if flags.contains(ParamRescanFlags::VALUES) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    fn clear(&self, _: ClapId, _: ParamClearFlags) {}
+}
 struct Host;
 impl HostHandlers for Host {
     type Shared<'a> = Shared;
-    type MainThread<'a> = ();
+    type MainThread<'a> = MainThread;
     type AudioProcessor<'a> = ();
+    fn declare_extensions(builder: &mut HostExtensions<Self>, _: &Self::Shared<'_>) {
+        builder.register::<HostParams>();
+    }
 }
 
 const SR: f64 = 48_000.0;
@@ -38,6 +61,11 @@ struct Rig {
     instance: PluginInstance<Host>,
     audio: Option<StartedPluginAudioProcessor<Host>>,
     restarts: Arc<AtomicU32>,
+    rescans: Arc<AtomicU32>,
+    /// Parameter values as a host that keeps them has them: read once, then again only when the
+    /// plugin asks for a rescan.
+    cache: HashMap<u32, f64>,
+    cached_at: u32,
     allocs: u64,
 }
 
@@ -45,23 +73,41 @@ impl Rig {
     fn new(id: &str) -> Self {
         let entry = PluginEntry::load_from_clack::<RawdawgEntry>(c"/test").unwrap();
         let info = HostInfo::new("test", "rawDAWg", "https://github.com/rawdawg-audio/rawDAWg", "0.1.0").unwrap();
-        let restarts = Arc::new(AtomicU32::new(0));
-        let r = restarts.clone();
+        let (restarts, rescans) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let (r, v) = (restarts.clone(), rescans.clone());
         let id = std::ffi::CString::new(id).unwrap();
-        let mut instance = PluginInstance::<Host>::new(|_| Shared(r), |_| (), &entry, &id, &info).unwrap();
+        let instance = PluginInstance::<Host>::new(|_| Shared(r), |_| MainThread(v), &entry, &id, &info).unwrap();
+        let mut rig = Self { instance, audio: None, restarts, rescans, cache: HashMap::new(), cached_at: 0, allocs: 0 };
+        rig.activate();
+        rig
+    }
+    fn activate(&mut self) {
         let config = PluginAudioConfiguration { sample_rate: SR, min_frames_count: 1, max_frames_count: BLOCK as u32 };
-        let audio = Some(instance.activate(|_, _| (), config).unwrap().start_processing().unwrap());
-        Self { instance, audio, restarts, allocs: 0 }
+        self.audio = Some(self.instance.activate(|_, _| (), config).unwrap().start_processing().unwrap());
+    }
+    /// What a host does when it honours `request_restart`.
+    fn restart(&mut self) {
+        let audio = self.audio.take().unwrap();
+        self.instance.deactivate(audio.stop_processing());
+        self.activate();
+    }
+    fn latency(&mut self) -> u32 {
+        let h = self.instance.plugin_handle();
+        h.get_extension::<PluginLatency>().unwrap().get(&h)
     }
     /// Blocks of `input` (both channels), the events in the first; the left output.
     fn run(&mut self, blocks: usize, input: f32, fill: impl FnOnce(&mut EventBuffer)) -> Vec<f32> {
+        self.render(&vec![input; blocks * BLOCK], fill)
+    }
+    /// `input` (both channels; whole blocks), the events in the first block; the left output.
+    fn render(&mut self, input: &[f32], fill: impl FnOnce(&mut EventBuffer)) -> Vec<f32> {
         let mut events = EventBuffer::new();
         fill(&mut events);
         let none = EventBuffer::new();
         let mut sent = EventBuffer::with_capacity(64);
         let mut out = Vec::new();
-        for b in 0..blocks {
-            let (mut il, mut ir) = (vec![input; BLOCK], vec![input; BLOCK]);
+        for (b, block) in input.chunks(BLOCK).enumerate() {
+            let (mut il, mut ir) = (block.to_vec(), block.to_vec());
             let (mut ol, mut or) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
             let (mut in_ports, mut out_ports) = (AudioPorts::with_capacity(2, 1), AudioPorts::with_capacity(2, 1));
             let ins = in_ports.with_input_buffers([AudioPortBuffer {
@@ -83,6 +129,20 @@ impl Rig {
     fn value(&mut self, id: u32) -> f64 {
         let h = self.instance.plugin_handle();
         h.get_extension::<PluginParams>().unwrap().get_value(&h, ClapId::new(id)).unwrap()
+    }
+    /// The value as a caching host shows it.
+    fn cached(&mut self, id: u32) -> f64 {
+        let rescans = self.rescans.load(Ordering::Relaxed);
+        if rescans != self.cached_at {
+            self.cached_at = rescans;
+            self.cache.clear();
+        }
+        if let Some(v) = self.cache.get(&id) {
+            return *v;
+        }
+        let v = self.value(id);
+        self.cache.insert(id, v);
+        v
     }
     fn save(&mut self) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -156,18 +216,85 @@ fn a_state_loaded_while_active_is_heard_from_the_next_block_without_a_restart() 
     rig.load(&up.to_json());
     assert!((heard(&mut rig, 2) - 880.0).abs() < 2.0);
     assert_eq!(Patch::from_json(&rig.save()).unwrap(), up);
-    // many loads in a row: the last one plays
-    for semitones in [1, 2, 3, -12] {
+    // many loads in a row, with blocks between some of them or none: the last one plays, at the
+    // next block, with no further load and no restart
+    for (i, semitones) in [1, 2, 3, 4, 5, 6, 7, 8, 9, -12].into_iter().enumerate() {
         let mut p = Patch::default();
         p.tuning.transpose_semitones = semitones;
         rig.load(&p.to_json());
+        if i % 3 == 0 {
+            rig.run(1, 0.0, |_| {});
+        }
     }
     assert!((heard(&mut rig, 3) - 220.0).abs() < 1.0);
     assert_eq!(rig.restarts.load(Ordering::Relaxed), 0);
     assert_eq!(rig.allocs, 0, "the audio thread allocated and freed nothing");
-    // more than wait for an audio thread that does not come round: the host is asked to restart
-    for _ in 0..6 {
-        rig.load(&up.to_json());
+}
+
+#[test]
+fn a_host_that_keeps_parameter_values_shows_the_state_it_loads() {
+    let mut rig = Rig::new(SYNTH_CLAP_ID);
+    let before = rig.cached(params::FILTER_RESONANCE);
+    let mut p = Patch::default();
+    p.filter.resonance = 0.8;
+    rig.load(&p.to_json());
+    let shown = rig.cached(params::FILTER_RESONANCE);
+    assert_ne!(shown, before);
+    assert_eq!(shown, rig.value(params::FILTER_RESONANCE));
+    // inactive too
+    let audio = rig.audio.take().unwrap();
+    rig.instance.deactivate(audio.stop_processing());
+    rig.load(&Patch::default().to_json());
+    assert_eq!(rig.cached(params::FILTER_RESONANCE), before);
+    rig.activate();
+}
+
+/// Where the loudest output sample of a unit impulse at frame 0 is, and its level.
+fn impulse_response(rig: &mut Rig) -> (usize, f32) {
+    let mut input = vec![0.0f32; BLOCK * 4];
+    input[0] = 1.0;
+    let out = rig.render(&input, |_| {});
+    let (at, peak) = out.iter().enumerate().fold((0, 0.0f32), |best, (i, s)| if s.abs() > best.1 { (i, s.abs()) } else { best });
+    // let the impulse leave the lookahead before the next measurement
+    rig.run(4, 0.0, |_| {});
+    (at, peak)
+}
+
+#[test]
+fn a_state_with_another_latency_waits_for_the_restart_and_the_activation_keeps_its_own() {
+    let mut rig = Rig::new("rawdawg.fx.limiter");
+    let short = rig.latency();
+    assert_eq!(short, 48, "1 ms at 48 kHz");
+    let (at, peak) = impulse_response(&mut rig);
+    assert_eq!(at, short as usize);
+    assert!(peak < 0.95, "limited to the ceiling: {peak}");
+    // 10 ms of lookahead, bypassed
+    let mut p = rawdawg_effects::make_effect(limiter::TYPE_ID, None).unwrap();
+    p.set_param(ParamId(limiter::P_LOOKAHEAD), 1.0);
+    let lookahead = rig.value(limiter::P_LOOKAHEAD);
+    rig.load(&rawdawg_plugin_api::wrap::save_envelope(limiter::TYPE_ID, &p.save_state(), true, 1.0).unwrap());
+    assert_eq!(rig.restarts.load(Ordering::Relaxed), 1, "the host is asked to restart");
+    // the host has not restarted yet: the activation plays on as it was, latency and wrapper
+    // values included, and its reported latency is still what is heard ...
+    for _ in 0..3 {
+        assert_eq!(rig.latency(), short);
+        let (at, peak) = impulse_response(&mut rig);
+        assert_eq!(at, short as usize);
+        assert!(peak < 0.95, "not bypassed yet: {peak}");
     }
-    assert!(rig.restarts.load(Ordering::Relaxed) > 0);
+    // ... while the host sees and saves the state it loaded
+    assert_ne!(rig.cached(limiter::P_LOOKAHEAD), lookahead);
+    assert_eq!(rig.cached(WRAP_BYPASS), 1.0);
+    let saved = rawdawg_plugin_api::wrap::parse_state(limiter::TYPE_ID, &rig.save()).unwrap();
+    let mut restored = rawdawg_effects::make_effect(limiter::TYPE_ID, None).unwrap();
+    restored.load_state(&saved.processor).unwrap();
+    assert_eq!((restored.param(ParamId(limiter::P_LOOKAHEAD)), saved.bypass), (Some(1.0), Some(true)));
+    // the restart plays it
+    rig.restart();
+    let long = rig.latency();
+    assert_eq!(long, 480, "10 ms at 48 kHz");
+    let (at, peak) = impulse_response(&mut rig);
+    assert_eq!(at, long as usize, "bypassed: the dry signal delayed by the new latency");
+    assert!((peak - 1.0).abs() < 1e-6, "bypassed: {peak}");
+    assert_eq!(rig.allocs, 0);
 }

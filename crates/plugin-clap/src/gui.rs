@@ -10,7 +10,8 @@
 //! Edits made in the editor update the main-thread state at once, and are queued in
 //! [`PendingEdits`] for the audio thread to apply (as sample-accurate parameter events) and to
 //! report to the host as CLAP output events with gestures, so the host records automation.
-//! While the plugin is inactive, the main-thread `params.flush` reports them instead.
+//! While the plugin is inactive, the main-thread `params.flush` reports them instead. A state
+//! the host loads replaces the edits made before it: they are neither applied nor reported.
 
 use crate::{Core, MainThread};
 use clack_extensions::gui::{AspectRatioStrategy, GuiApiType, GuiConfiguration, GuiResizeHints, GuiSize, PluginGuiImpl, Window};
@@ -24,7 +25,7 @@ use rawdawg_ui::{Editor, Tick};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 pub(crate) const BEGIN: u8 = 1;
 pub(crate) const VALUE: u8 = 2;
@@ -33,11 +34,20 @@ pub(crate) const END: u8 = 4;
 /// Editor repaint / input rate (ms between host timer ticks).
 const TICK_MS: u32 = 16;
 
-/// Latest editor edit per parameter, lock-free: written on the main thread, taken on the
-/// audio thread (or the main thread while inactive; CLAP never runs both flushes at once).
+/// Whether load generation `a` came after `b` (they count loads and wrap).
+pub(crate) fn later(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) > 0
+}
+
+/// Latest edit per parameter, lock-free, with the load generation ([`crate::Core`]) its value
+/// belongs to. One thread writes: the editor's main thread for [`crate::Core::edits`], the
+/// audio thread for the host's changes it played. One thread takes them (for the editor's, the
+/// audio thread or, while inactive, the main thread: CLAP never runs both flushes at once).
 pub(crate) struct PendingEdits {
     ids: Vec<u32>,
-    values: Vec<AtomicU32>,
+    /// The generation (high half) and the value's bits (low half), stored at once so a reader
+    /// never pairs a value with another value's generation.
+    values: Vec<AtomicU64>,
     flags: Vec<AtomicU8>,
     any: AtomicBool,
 }
@@ -47,15 +57,23 @@ impl PendingEdits {
         let mut ids: Vec<u32> = ids.collect();
         ids.sort_unstable();
         ids.dedup();
-        Self { values: ids.iter().map(|_| AtomicU32::new(0)).collect(), flags: ids.iter().map(|_| AtomicU8::new(0)).collect(), ids, any: AtomicBool::new(false) }
+        Self { values: ids.iter().map(|_| AtomicU64::new(0)).collect(), flags: ids.iter().map(|_| AtomicU8::new(0)).collect(), ids, any: AtomicBool::new(false) }
     }
 
-    /// Record an edit (`BEGIN`, `VALUE` or `END`) of `id`.
-    pub(crate) fn push(&self, id: u32, flag: u8, value: f32) {
+    /// Record a new value of `id`, made in load generation `generation`.
+    pub(crate) fn push_value(&self, id: u32, value: f32, generation: u32) {
         let Ok(i) = self.ids.binary_search(&id) else { return };
-        if flag & VALUE != 0 {
-            self.values[i].store(value.to_bits(), Ordering::Release);
-        }
+        self.values[i].store(u64::from(generation) << 32 | u64::from(value.to_bits()), Ordering::Release);
+        self.raise(i, VALUE);
+    }
+
+    /// Record the start (`BEGIN`) or end (`END`) of a gesture on `id`.
+    pub(crate) fn push_gesture(&self, id: u32, flag: u8) {
+        let Ok(i) = self.ids.binary_search(&id) else { return };
+        self.raise(i, flag & (BEGIN | END));
+    }
+
+    fn raise(&self, i: usize, flag: u8) {
         self.flags[i].fetch_or(flag, Ordering::AcqRel);
         self.any.store(true, Ordering::Release);
     }
@@ -64,16 +82,36 @@ impl PendingEdits {
         self.any.load(Ordering::Acquire)
     }
 
-    /// Take every pending edit: `f(id, flags, latest value)`. Allocation-free.
-    pub(crate) fn drain(&self, mut f: impl FnMut(u32, u8, f32)) {
+    /// Take the pending edits for generation `current`: `f(id, flags, latest value)`.
+    /// Allocation-free. A value of an earlier generation was replaced by a load: it is dropped
+    /// (its gestures still go). A value of a later generation was made after a load that
+    /// `current` does not have yet: the edit stays, for a later call.
+    pub(crate) fn drain(&self, current: u32, mut f: impl FnMut(u32, u8, f32)) {
         if !self.any.swap(false, Ordering::AcqRel) {
             return;
         }
+        let mut kept = false;
         for (i, id) in self.ids.iter().enumerate() {
-            let flags = self.flags[i].swap(0, Ordering::AcqRel);
-            if flags != 0 {
-                f(*id, flags, f32::from_bits(self.values[i].load(Ordering::Acquire)));
+            let mut flags = self.flags[i].swap(0, Ordering::AcqRel);
+            if flags == 0 {
+                continue;
             }
+            let packed = self.values[i].load(Ordering::Acquire);
+            let (generation, value) = ((packed >> 32) as u32, f32::from_bits(packed as u32));
+            if flags & VALUE != 0 && later(generation, current) {
+                self.flags[i].fetch_or(flags, Ordering::AcqRel);
+                kept = true;
+                continue;
+            }
+            if generation != current {
+                flags &= !VALUE;
+            }
+            if flags != 0 {
+                f(*id, flags, value);
+            }
+        }
+        if kept {
+            self.any.store(true, Ordering::Release);
         }
     }
 }
@@ -92,19 +130,13 @@ impl ParamPort for ClapPort {
         self.core.value(id.0)
     }
     fn begin_edit(&self, id: ParamId) {
-        self.core.edits.push(id.0, BEGIN, 0.0);
+        self.core.edits.push_gesture(id.0, BEGIN);
     }
     fn edit(&self, id: ParamId, normalized: f32) {
-        let n = normalized.clamp(0.0, 1.0);
-        if !self.core.set_wrapper_param(id.0, n)
-            && let Some(mut main) = self.core.main()
-        {
-            main.set_param(id, n);
-        }
-        self.core.edits.push(id.0, VALUE, n);
+        self.core.edit(id.0, normalized.clamp(0.0, 1.0));
     }
     fn end_edit(&self, id: ParamId) {
-        self.core.edits.push(id.0, END, 0.0);
+        self.core.edits.push_gesture(id.0, END);
     }
 }
 
@@ -248,7 +280,7 @@ impl PluginGuiImpl for MainThread<'_> {
         let wrapper = rawdawg_plugin_api::wrap::wrapper_descriptors(self.shared.is_synth, self.shared.has_mix);
         let descriptors: Vec<ParamDescriptor> = {
             let main = self.shared.main().ok_or(PluginError::Message("state lock poisoned"))?;
-            main.descriptors().iter().filter(|d| !d.flags.hidden).chain(wrapper.iter()).copied().collect()
+            main.processor.descriptors().iter().filter(|d| !d.flags.hidden).chain(wrapper.iter()).copied().collect()
         };
         let port = ClapPort { core: self.shared.core.clone(), descriptors };
         let ui = PluginEditorUi::new(self.shared.exported.name.clone(), port).with_visual(rawdawg_plugin_api::visuals::visual_for(&self.shared.exported.clap_id));
@@ -316,19 +348,39 @@ mod tests {
     fn pending_edits_keep_the_latest_value_and_every_gesture_flag() {
         let e = PendingEdits::new([7u32, 3, 9, 3].into_iter());
         assert!(!e.pending());
-        e.push(3, BEGIN, 0.0);
-        e.push(3, VALUE, 0.25);
-        e.push(3, VALUE, 0.75);
-        e.push(3, END, 0.0);
-        e.push(9, VALUE, 1.0);
-        e.push(42, VALUE, 1.0); // unknown ids are ignored
+        e.push_gesture(3, BEGIN);
+        e.push_value(3, 0.25, 0);
+        e.push_value(3, 0.75, 0);
+        e.push_gesture(3, END);
+        e.push_value(9, 1.0, 0);
+        e.push_value(42, 1.0, 0); // unknown ids are ignored
         assert!(e.pending());
         let mut seen = Vec::new();
-        e.drain(|id, flags, v| seen.push((id, flags, v)));
+        e.drain(0, |id, flags, v| seen.push((id, flags, v)));
         assert_eq!(seen, vec![(3, BEGIN | VALUE | END, 0.75), (9, VALUE, 1.0)]);
         assert!(!e.pending());
         let mut again = 0;
-        e.drain(|_, _, _| again += 1);
+        e.drain(0, |_, _, _| again += 1);
         assert_eq!(again, 0, "drained once");
+    }
+
+    #[test]
+    fn a_load_drops_the_values_made_before_it_and_holds_back_the_values_made_after_it() {
+        let e = PendingEdits::new([1u32, 2, 3].into_iter());
+        e.push_gesture(1, BEGIN);
+        e.push_value(1, 0.9, 4); // before load 5: replaced by it
+        e.push_value(2, 0.5, 4);
+        e.push_value(2, 0.6, 5); // the latest value of 2 is after the load
+        e.push_value(3, 0.7, 6); // after a load the taker does not have yet
+        let mut seen = Vec::new();
+        e.drain(5, |id, flags, v| seen.push((id, flags, v)));
+        assert_eq!(seen, vec![(1, BEGIN, 0.9), (2, VALUE, 0.6)], "the gesture still goes, without the replaced value");
+        assert!(e.pending(), "3 waits");
+        seen.clear();
+        e.drain(6, |id, flags, v| seen.push((id, flags, v)));
+        assert_eq!(seen, vec![(3, VALUE, 0.7)]);
+        assert!(!e.pending());
+        // generations wrap
+        assert!(later(0, u32::MAX) && !later(u32::MAX, 0) && !later(3, 3));
     }
 }

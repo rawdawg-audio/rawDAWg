@@ -18,7 +18,9 @@ mod gui;
 use clack_extensions::audio_ports::{AudioPortFlags, AudioPortInfo, AudioPortInfoWriter, AudioPortType, PluginAudioPorts, PluginAudioPortsImpl};
 use clack_extensions::latency::{PluginLatency, PluginLatencyImpl};
 use clack_extensions::note_ports::{NoteDialect, NoteDialects, NotePortInfo, NotePortInfoWriter, PluginNotePorts, PluginNotePortsImpl};
-use clack_extensions::params::{ParamDisplayWriter, ParamInfo, ParamInfoFlags, ParamInfoWriter, PluginAudioProcessorParams, PluginMainThreadParams, PluginParams};
+use clack_extensions::params::{
+    HostParams, ParamDisplayWriter, ParamInfo, ParamInfoFlags, ParamInfoWriter, ParamRescanFlags, PluginAudioProcessorParams, PluginMainThreadParams, PluginParams,
+};
 use clack_extensions::state::{PluginState, PluginStateImpl};
 use clack_extensions::tail::{PluginTail, PluginTailImpl, TailLength};
 use clack_plugin::entry::prelude::*;
@@ -27,12 +29,12 @@ use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, TransportVi
 use rawdawg_dsp::{AudioBlock, BusLayout};
 use rawdawg_plugin_api::ExportedPlugin;
 use rawdawg_plugin_api::wrap::{EffectWrapper, parse_state, save_envelope, wrapper_descriptors};
-use rawdawg_rt::handoff::{Handoff, HandoffConsumer, HandoffProducer};
+use rawdawg_rt::mailbox::{Mailbox, MailboxReceiver, MailboxSender};
 use rawdawg_types::events::{EventKind, EventSource, TimedEvent, sort_events};
 use rawdawg_types::{ParamDescriptor, ParamId, ParamMapping};
 use std::ffi::{CStr, CString};
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub use rawdawg_plugin_api::exported::{FX_CLAP_ID_PREFIX, SYNTH_CLAP_ID, URL, VENDOR, clap_id_for_native, native_type_id_for_clap};
@@ -40,9 +42,6 @@ pub use rawdawg_plugin_api::wrap::{WRAP_BYPASS, WRAP_MIX};
 
 /// Maximum events translated per process call (bounded, preallocated).
 const MAX_EVENTS: usize = 4096;
-/// States loaded while active that wait for the audio thread; past them the host is asked to
-/// restart the plugin, which starts with the last one.
-const PENDING_LOADS: usize = 4;
 /// Maximum frames per process call we prepare for; larger host blocks are split.
 const MAX_FRAMES: usize = 8192;
 /// Hard cap for host-provided state blobs.
@@ -93,64 +92,92 @@ pub struct RawPlugin;
 
 /// State the main thread, the audio thread and the editor share. Behind an `Arc` so the
 /// editor (which outlives no plugin call but must be `'static`) can hold it.
+///
+/// The main thread and the audio thread each have the plugin's state: `main` is what a host
+/// saves and reads and the editor shows, the audio thread's processor and wrapper are what
+/// plays. Changes cross between them tagged with a load generation, the number of states loaded
+/// so far, so a state the host loads replaces the changes made before it on both sides:
+/// - the host's parameter changes reach the audio thread alone; it plays them and passes them
+///   to `main` in [`Self::played`], tagged with the generation of its block
+///   ([`AudioLink::begin`]); `main` takes on those of its own generation;
+/// - an edit made in the editor is in `main` at once and goes to the audio thread in
+///   [`Self::edits`], tagged with the generation it was made in; the audio thread plays it in
+///   a block of that generation;
+/// - a state loaded while active goes to the audio thread whole (processor and wrapper values)
+///   in a mailbox ([`Shared::load_state`]), which it installs at its next block. A state with
+///   another latency waits for the host to restart the plugin: the latency of an activation
+///   never changes.
 pub struct Core {
-    /// Main-thread copy of the processor used for descriptors, state and param queries.
-    main: Mutex<Box<dyn Processor>>,
-    bypass: AtomicBool,
-    /// Wet/dry as f32 bits.
-    mix_bits: AtomicU32,
+    /// The state a host saves and reads, and the editor shows ([`Self::main`]).
+    main: Mutex<MainState>,
+    /// Loads so far: the generation of `main`. Changed only with `main` locked, and after the
+    /// load is in the mailbox, so a block that sees the new generation also finds its state.
+    generation: AtomicU32,
     is_synth: bool,
     has_mix: bool,
     /// Parameter edits made in the editor, for the audio thread (or an inactive flush) to
     /// apply and report to the host.
     edits: gui::PendingEdits,
-    /// The host's parameter changes the audio thread played, for `main` to take on
-    /// ([`Self::main`]): CLAP gives them to the audio thread alone, and the saved state, the
-    /// values a host asks for and the editor read `main`.
+    /// The host's parameter changes the audio thread played, for `main` to take on.
     played: gui::PendingEdits,
 }
 
-impl Core {
-    /// The main-thread copy, with every change the host made while the plugin was active (main
-    /// thread only).
-    fn main(&self) -> Option<std::sync::MutexGuard<'_, Box<dyn Processor>>> {
-        let mut main = self.main.lock().ok()?;
-        self.played.drain(|id, _, n| {
-            main.set_param(ParamId(id), n);
-        });
-        Some(main)
-    }
+/// The main thread's copy of the plugin's state.
+struct MainState {
+    processor: Box<dyn Processor>,
+    bypass: bool,
+    /// Wet/dry, 0..=1.
+    mix: f32,
+    is_synth: bool,
+    has_mix: bool,
+}
 
-    /// Note a parameter change the host sent while active (audio thread: lock-free).
-    fn note_played(&self, id: u32, value: f32) {
-        if !self.set_wrapper_param(id, value) {
-            self.played.push(id, gui::VALUE, value);
-        }
-    }
-
-    fn mix(&self) -> f32 {
-        f32::from_bits(self.mix_bits.load(Ordering::Relaxed))
-    }
-    fn set_wrapper_param(&self, id: u32, value: f32) -> bool {
+impl MainState {
+    /// Set a visible parameter, the wrapper's or the processor's.
+    fn set(&mut self, id: u32, value: f32) {
         match id {
-            WRAP_BYPASS if !self.is_synth => {
-                self.bypass.store(value >= 0.5, Ordering::Relaxed);
-                true
+            WRAP_BYPASS if !self.is_synth => self.bypass = value >= 0.5,
+            WRAP_MIX if self.has_mix => self.mix = value.clamp(0.0, 1.0),
+            id => {
+                self.processor.set_param(ParamId(id), value);
             }
-            WRAP_MIX if self.has_mix => {
-                self.mix_bits.store(value.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
-                true
-            }
-            _ => false,
         }
     }
     /// Current normalized value of a visible parameter (wrapper or processor).
     fn value(&self, id: u32) -> Option<f32> {
         match id {
-            WRAP_BYPASS if !self.is_synth => Some(if self.bypass.load(Ordering::Relaxed) { 1.0 } else { 0.0 }),
-            WRAP_MIX if self.has_mix => Some(self.mix()),
-            id => self.main()?.param(ParamId(id)),
+            WRAP_BYPASS if !self.is_synth => Some(if self.bypass { 1.0 } else { 0.0 }),
+            WRAP_MIX if self.has_mix => Some(self.mix),
+            id => self.processor.param(ParamId(id)),
         }
+    }
+}
+
+impl Core {
+    /// The main-thread state, with every change the host made while the plugin was active since
+    /// the last load (main thread only).
+    fn main(&self) -> Option<std::sync::MutexGuard<'_, MainState>> {
+        let mut main = self.main.lock().ok()?;
+        self.played.drain(self.generation.load(Ordering::Relaxed), |id, _, n| main.set(id, n));
+        Some(main)
+    }
+
+    /// Current normalized value of a visible parameter (wrapper or processor).
+    fn value(&self, id: u32) -> Option<f32> {
+        self.main()?.value(id)
+    }
+
+    /// An edit made in the editor: in the main-thread state now, and queued for the audio thread.
+    fn edit(&self, id: u32, value: f32) {
+        let Some(mut main) = self.main() else { return };
+        main.set(id, value);
+        self.edits.push_value(id, value, self.generation.load(Ordering::Relaxed));
+    }
+
+    /// A parameter change of the host's, played by the audio thread in a block of generation
+    /// `block` (audio thread: lock-free).
+    fn note_played(&self, block: u32, id: u32, value: f32) {
+        self.played.push_value(id, value, block);
     }
 }
 
@@ -160,17 +187,36 @@ impl Core {
 pub struct Shared<'a> {
     exported: &'a Exported,
     core: Arc<Core>,
-    /// Latency of the active (or default-prepared) processor, for the latency extension.
+    /// Latency of the active (or default-prepared) processor, for the latency extension: fixed
+    /// from one activation to its deactivation.
     latency: AtomicU32,
-    /// Gives the audio thread a processor with a state loaded while active (`None` while
-    /// inactive).
+    /// While active: the main thread's end of the mailbox to the audio thread.
     loader: Mutex<Option<Loader>>,
 }
 
 /// The main thread's end of the handoff to the active audio processor.
 struct Loader {
-    handoff: HandoffProducer<Box<dyn Processor>>,
+    mailbox: MailboxSender<Loaded>,
     spec: PrepareSpec,
+}
+
+/// A state loaded while active, prepared for the audio thread.
+struct Loaded {
+    processor: Box<dyn Processor>,
+    bypass: bool,
+    mix: f32,
+    generation: u32,
+}
+
+/// What became of a state the host loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoadOutcome {
+    /// Inactive: the next activation plays it.
+    Inactive,
+    /// The audio thread plays it from its next block.
+    Playing,
+    /// It has another latency: the host's restart plays it.
+    AtRestart,
 }
 
 impl std::ops::Deref for Shared<'_> {
@@ -189,18 +235,15 @@ impl<'a> Shared<'a> {
         let _ = main.prepare(&PrepareSpec::new(48_000.0, 512, BusLayout::Stereo));
         let latency = main.latency_frames();
         let wrapper = wrapper_descriptors(exported.is_synth(), exported.has_mix);
-        let ids = main.descriptors().iter().filter(|d| !d.flags.hidden).chain(wrapper.iter()).map(|d| d.id.0);
-        let ids: Vec<u32> = ids.collect();
-        let edits = gui::PendingEdits::new(ids.iter().copied());
-        let played = gui::PendingEdits::new(ids.into_iter());
+        let ids: Vec<u32> = main.descriptors().iter().filter(|d| !d.flags.hidden).chain(wrapper.iter()).map(|d| d.id.0).collect();
+        let (is_synth, has_mix) = (exported.is_synth(), exported.has_mix);
         let core = Core {
-            main: Mutex::new(main),
-            bypass: AtomicBool::new(false),
-            mix_bits: AtomicU32::new(1.0f32.to_bits()),
-            is_synth: exported.is_synth(),
-            has_mix: exported.has_mix,
-            edits,
-            played,
+            main: Mutex::new(MainState { processor: main, bypass: false, mix: 1.0, is_synth, has_mix }),
+            generation: AtomicU32::new(0),
+            is_synth,
+            has_mix,
+            edits: gui::PendingEdits::new(ids.iter().copied()),
+            played: gui::PendingEdits::new(ids.into_iter()),
         };
         Ok(Self { exported, core: Arc::new(core), latency: AtomicU32::new(latency), loader: Mutex::new(None) })
     }
@@ -208,7 +251,7 @@ impl<'a> Shared<'a> {
         wrapper_descriptors(self.exported.is_synth(), self.exported.has_mix)
     }
     fn native_descriptors(&self) -> &'static [ParamDescriptor] {
-        self.main.lock().map(|m| m.descriptors()).unwrap_or(&[])
+        self.main.lock().map(|m| m.processor.descriptors()).unwrap_or(&[])
     }
     /// Only non-hidden descriptors are exposed to hosts; wrapper params come last.
     fn visible(&self) -> impl Iterator<Item = &'static ParamDescriptor> {
@@ -219,44 +262,95 @@ impl<'a> Shared<'a> {
     }
     /// Serialized state: raw processor state for the synth; the shared envelope for effects.
     fn save_state(&self) -> Result<Vec<u8>, PluginError> {
-        let bytes = self.main().ok_or(PluginError::Message("state lock poisoned"))?.save_state();
+        let main = self.main().ok_or(PluginError::Message("state lock poisoned"))?;
+        let bytes = main.processor.save_state();
         if self.exported.is_synth() {
             return Ok(bytes);
         }
-        save_envelope(self.exported.native_type_id, &bytes, self.bypass.load(Ordering::Relaxed), self.mix()).map_err(|_| PluginError::Message("state serialization failed"))
+        save_envelope(self.exported.native_type_id, &bytes, main.bypass, main.mix).map_err(|_| PluginError::Message("state serialization failed"))
     }
-    /// Accepts both the envelope and a bare processor state (app preset). While active, the audio
-    /// thread takes the new state on at its next block: it gets a processor prepared here, and
-    /// hands the old one back. Returns whether only a restart by the host can finish the load
-    /// (the latency changed, or the audio thread has not taken earlier loads yet).
-    fn load_state(&self, bytes: &[u8]) -> Result<bool, PluginError> {
+    /// Accepts both the envelope and a bare processor state (app preset). A state the audio
+    /// thread could not take changes nothing. While active, the audio thread plays the state
+    /// from its next block, unless its latency differs from the activation's: then it waits for
+    /// the host's restart, and the audio thread goes on with what it plays.
+    fn load_state(&self, bytes: &[u8]) -> Result<LoadOutcome, PluginError> {
         let parsed = if self.exported.is_synth() {
             rawdawg_plugin_api::wrap::ParsedState { processor: bytes.to_vec(), bypass: None, mix: None }
         } else {
             parse_state(self.exported.native_type_id, bytes).map_err(|_| PluginError::Message("state belongs to a different rawDAWg plugin or is malformed"))?
         };
-        // (with what the host changed before: those changes are not the new state's)
-        let mut s = self.main().ok_or(PluginError::Message("state lock poisoned"))?;
-        s.load_state(&parsed.processor).map_err(|_| PluginError::Message("invalid state rejected; current state kept"))?;
+        let poisoned = || PluginError::Message("state lock poisoned");
+        let mut main = self.main().ok_or_else(poisoned)?;
+        let mut loader = self.loader.lock().map_err(|_| poisoned())?;
+        let prepared = match loader.as_ref() {
+            Some(l) => Some(self.prepared(&parsed.processor, &l.spec)?),
+            None => None,
+        };
+        main.processor.load_state(&parsed.processor).map_err(|_| PluginError::Message("invalid state rejected; current state kept"))?;
         if let Some(b) = parsed.bypass {
-            self.bypass.store(b, Ordering::Relaxed);
+            main.bypass = b;
         }
         if let Some(m) = parsed.mix {
-            self.mix_bits.store(m.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+            main.mix = m.clamp(0.0, 1.0);
         }
-        let mut loader = self.loader.lock().map_err(|_| PluginError::Message("state lock poisoned"))?;
-        let Some(loader) = loader.as_mut() else { return Ok(false) };
-        let next = self.prepared_copy(s.as_ref(), &loader.spec)?;
-        let same_latency = next.latency_frames() == self.latency.load(Ordering::Relaxed);
-        drop(loader.handoff.collect_retired());
-        Ok(loader.handoff.publish(next).is_err() || !same_latency)
+        let generation = self.generation.load(Ordering::Relaxed).wrapping_add(1);
+        let outcome = match (loader.as_mut(), prepared) {
+            (Some(l), Some(processor)) if processor.latency_frames() == self.latency.load(Ordering::Relaxed) => {
+                l.mailbox.send(Loaded { processor, bypass: main.bypass, mix: main.mix, generation });
+                LoadOutcome::Playing
+            }
+            (Some(_), Some(_)) => LoadOutcome::AtRestart,
+            _ => LoadOutcome::Inactive,
+        };
+        // after the mailbox (see `generation`)
+        self.generation.store(generation, Ordering::Release);
+        Ok(outcome)
     }
-    /// A processor for the audio thread with the state of `main`.
-    fn prepared_copy(&self, main: &dyn Processor, spec: &PrepareSpec) -> Result<Box<dyn Processor>, PluginError> {
+    /// A processor for the audio thread with the processor state `state`.
+    fn prepared(&self, state: &[u8], spec: &PrepareSpec) -> Result<Box<dyn Processor>, PluginError> {
         let mut p = self.exported.make().map_err(|_| PluginError::Message("processor construction failed"))?;
-        p.load_state(&main.save_state()).map_err(|_| PluginError::Message("invalid processor state"))?;
+        p.load_state(state).map_err(|_| PluginError::Message("invalid state rejected; current state kept"))?;
         p.prepare(spec).map_err(|_| PluginError::Message("prepare failed"))?;
         Ok(p)
+    }
+    /// Start an activation: the audio thread's state, the main thread's prepared for it, and its
+    /// end of the mailbox.
+    fn link(&self, spec: PrepareSpec) -> Result<(Loaded, AudioLink), PluginError> {
+        let poisoned = || PluginError::Message("state lock poisoned");
+        let main = self.main().ok_or_else(poisoned)?;
+        let processor = self.prepared(&main.processor.save_state(), &spec)?;
+        let (mailbox, loads) = Mailbox::create();
+        *self.loader.lock().map_err(|_| poisoned())? = Some(Loader { mailbox, spec });
+        let generation = self.generation.load(Ordering::Relaxed);
+        Ok((Loaded { processor, bypass: main.bypass, mix: main.mix, generation }, AudioLink { loads, installed: generation }))
+    }
+}
+
+/// The audio thread's end of the state handoff ([`Core`]).
+struct AudioLink {
+    loads: MailboxReceiver<Loaded>,
+    /// The generation of the state the audio thread plays.
+    installed: u32,
+}
+
+impl AudioLink {
+    /// At the start of a block or an active flush: go on with the state last loaded while
+    /// active, from silence, as a plugin activated with it would (allocates and frees nothing).
+    /// Returns the generation the block's parameter changes belong to: the main thread's at the
+    /// start, or the installed state's if that is later.
+    fn begin(&mut self, core: &Core, processor: &mut Box<dyn Processor>, wrapper: Option<&mut EffectWrapper>) -> u32 {
+        // before the mailbox (see `Core::generation`)
+        let seen = core.generation.load(Ordering::Acquire);
+        let installed = &mut self.installed;
+        self.loads.receive(|loaded| {
+            std::mem::swap(processor, &mut loaded.processor);
+            if let Some(w) = wrapper {
+                w.bypass = loaded.bypass;
+                w.set_mix(loaded.mix);
+            }
+            *installed = loaded.generation;
+        });
+        if gui::later(self.installed, seen) { self.installed } else { seen }
     }
 }
 
@@ -337,8 +431,8 @@ clack_export_entry!(RawdawgEntry);
 
 pub struct AudioProcessor<'a> {
     processor: Box<dyn Processor>,
-    /// Processors with a state loaded while active, in order ([`Shared::load_state`]).
-    loaded: HandoffConsumer<Box<dyn Processor>>,
+    /// States loaded while active ([`Shared::load_state`]).
+    link: AudioLink,
     events: Vec<TimedEvent>,
     /// Scratch copies of the host inputs (handles in-place and mono hosts uniformly).
     in_l: Vec<f32>,
@@ -574,13 +668,10 @@ fn transport_view(process: &Process, sample_rate: f64) -> TransportView {
 }
 
 impl<'a> AudioProcessor<'a> {
-    /// Go on with the state last loaded while active, from silence, as a plugin activated with it
-    /// would (allocates and frees nothing here).
-    fn take_loaded(&mut self) {
-        if self.loaded.drain_to_latest(&mut self.processor) > 0 && !self.is_synth {
-            self.wrapper.bypass = self.shared.bypass.load(Ordering::Relaxed);
-            self.wrapper.set_mix(self.shared.mix());
-        }
+    /// Start a block or an active flush ([`AudioLink::begin`]): returns its generation.
+    fn begin(&mut self) -> u32 {
+        let wrapper = (!self.is_synth).then_some(&mut self.wrapper);
+        self.link.begin(self.shared, &mut self.processor, wrapper)
     }
 
     /// Copy frames `start..start + frames` of the host's input port `index` into `(l, r)`;
@@ -629,9 +720,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
         // Copy the authoritative main-thread state into a fresh processor instance.
         let max_frames = (config.max_frames_count as usize).clamp(1, MAX_FRAMES);
         let spec = PrepareSpec::new(config.sample_rate, max_frames, BusLayout::Stereo);
-        let processor = shared.prepared_copy(shared.main().ok_or(PluginError::Message("state lock poisoned"))?.as_ref(), &spec)?;
-        let (handoff, loaded) = Handoff::create(PENDING_LOADS);
-        *shared.loader.lock().map_err(|_| PluginError::Message("state lock poisoned"))? = Some(Loader { handoff, spec });
+        let (Loaded { processor, bypass, mix, .. }, link) = shared.link(spec)?;
         let latency = processor.latency_frames();
         shared.latency.store(latency, Ordering::Relaxed);
         let is_synth = shared.exported.is_synth();
@@ -639,13 +728,13 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
         let fx_len = if is_synth { 0 } else { max_frames };
         let mut wrapper = EffectWrapper::new(shared.exported.has_mix);
         if !is_synth {
-            wrapper.prepare(latency, config.sample_rate, shared.mix());
-            wrapper.bypass = shared.bypass.load(Ordering::Relaxed);
+            wrapper.prepare(latency, config.sample_rate, mix);
+            wrapper.bypass = bypass;
         }
         let discrete = integer_table(processor.descriptors());
         Ok(Self {
             processor,
-            loaded,
+            link,
             events: Vec::with_capacity(MAX_EVENTS),
             in_l: scratch(fx_len),
             in_r: scratch(fx_len),
@@ -669,19 +758,19 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
     }
 
     fn process(&mut self, process: Process, mut audio: Audio, events: Events) -> Result<ProcessStatus, PluginError> {
-        self.take_loaded();
+        let block = self.begin();
         let frames = audio.frames_count();
         let total = frames as usize;
         translate_events(events.input, &mut self.events, frames, &self.discrete);
         for e in &self.events {
             if let EventKind::Param { id, value } = e.kind {
-                self.shared.note_played(id.0, value);
+                self.shared.note_played(block, id.0, value);
             }
         }
         // edits made in the editor (`main` has them): applied at the start of this block, reported
         // to the host
         let (discrete, evs) = (&self.discrete, &mut self.events);
-        self.shared.edits.drain(|id, flags, n| {
+        self.shared.edits.drain(block, |id, flags, n| {
             if flags & gui::VALUE != 0 && evs.len() < evs.capacity() {
                 evs.insert(0, TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(id), value: n }));
             }
@@ -767,7 +856,8 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
 
     fn reset(&mut self) {
         self.processor.reset();
-        self.wrapper.reset(self.shared.mix());
+        let mix = self.wrapper.mix_target();
+        self.wrapper.reset(mix);
     }
 }
 
@@ -887,13 +977,13 @@ impl PluginMainThreadParams for MainThread<'_> {
     }
 
     fn get_value(&self, param_id: ClapId) -> Option<f64> {
+        let s = self.shared.main()?;
         match param_id.get() {
-            WRAP_BYPASS if !self.shared.exported.is_synth() => Some(if self.shared.bypass.load(Ordering::Relaxed) { 1.0 } else { 0.0 }),
-            WRAP_MIX if self.shared.exported.has_mix => Some(f64::from(self.shared.mix())),
+            // the wrapper's are plain 0..=1
+            id @ (WRAP_BYPASS | WRAP_MIX) if (id == WRAP_BYPASS && !s.is_synth) || (id == WRAP_MIX && s.has_mix) => s.value(id).map(f64::from),
             id => {
-                let s = self.shared.main()?;
-                let d = s.descriptors().iter().find(|d| d.id.0 == id)?;
-                s.param(ParamId(id)).map(|n| to_plain(d, n))
+                let d = s.processor.descriptors().iter().find(|d| d.id.0 == id)?;
+                s.processor.param(ParamId(id)).map(|n| to_plain(d, n))
             }
         }
     }
@@ -911,18 +1001,17 @@ impl PluginMainThreadParams for MainThread<'_> {
     }
 
     fn flush(&self, input: &InputEvents, output: &mut OutputEvents) {
-        // Inactive flush: editor edits (already in the main-thread state) go to the host ...
-        let discrete = self.shared.main().map(|m| integer_table(m.descriptors())).unwrap_or_default();
-        self.shared.edits.drain(|id, flags, n| report_edits(output, id, flags, to_plain_rt(&discrete, id, n)));
-        // ... and parameter events from the host apply to the main-thread state.
         let Some(mut s) = self.shared.main() else { return };
+        // Inactive flush: editor edits (already in the main-thread state) go to the host ...
+        let discrete = integer_table(s.processor.descriptors());
+        self.shared.edits.drain(self.shared.generation.load(Ordering::Relaxed), |id, flags, n| report_edits(output, id, flags, to_plain_rt(&discrete, id, n)));
+        // ... and parameter events from the host apply to the main-thread state.
         for ev in input.iter() {
             if let Some(p) = ev.as_event::<clack_plugin::events::event_types::ParamValueEvent>()
                 && let Some(id) = p.param_id()
-                && let Some(v) = from_plain(s.descriptors().iter().find(|d| d.id.0 == id.get()), p.value())
-                && !self.shared.set_wrapper_param(id.get(), v)
+                && let Some(v) = from_plain(s.processor.descriptors().iter().find(|d| d.id.0 == id.get()), p.value())
             {
-                s.set_param(ParamId(id.get()), v);
+                s.set(id.get(), v);
             }
         }
     }
@@ -940,10 +1029,10 @@ fn module_of(key: &str) -> &'static [u8] {
 
 impl PluginAudioProcessorParams for AudioProcessor<'_> {
     fn flush(&mut self, input: &InputEvents, output: &mut OutputEvents) {
-        self.take_loaded();
+        let block = self.begin();
         // editor edits while active but not processing: apply and report them
         let (discrete, processor, wrapper, is_synth) = (&self.discrete, &mut self.processor, &mut self.wrapper, self.is_synth);
-        self.shared.edits.drain(|id, flags, n| {
+        self.shared.edits.drain(block, |id, flags, n| {
             if flags & gui::VALUE != 0 && (is_synth || !wrapper.apply_param(id, n)) {
                 processor.set_param(ParamId(id), n);
             }
@@ -954,7 +1043,7 @@ impl PluginAudioProcessorParams for AudioProcessor<'_> {
                 && let Some(id) = p.param_id()
                 && let Some(v) = from_plain_rt(&self.discrete, id.get(), p.value())
             {
-                self.shared.note_played(id.get(), v);
+                self.shared.note_played(block, id.get(), v);
                 if self.is_synth || !self.wrapper.apply_param(id.get(), v) {
                     self.processor.set_param(ParamId(id.get()), v);
                 }
@@ -973,9 +1062,136 @@ impl PluginStateImpl for MainThread<'_> {
     fn load(&self, input: &mut clack_plugin::stream::InputStream) -> Result<(), PluginError> {
         let mut bytes = Vec::new();
         input.take(MAX_STATE_BYTES).read_to_end(&mut bytes).map_err(|_| PluginError::Message("state read failed"))?;
-        if self.shared.load_state(&bytes)? {
+        let outcome = self.shared.load_state(&bytes)?;
+        // hosts that keep the values read them again (CLAP params: a preset load is a values rescan)
+        if let Some(params) = self.host.get_extension::<HostParams>() {
+            params.rescan(&self.host, ParamRescanFlags::VALUES);
+        }
+        if outcome == LoadOutcome::AtRestart {
             self.host.shared().request_restart();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The orderings between a state the host loads and parameter changes made around it, driven
+    //! step by step: what the audio thread plays, what the host reads and what it saves agree.
+    use super::*;
+    use rawdawg_synthesizer::params::FILTER_RESONANCE as RES;
+
+    fn spec() -> PrepareSpec {
+        PrepareSpec::new(48_000.0, 512, BusLayout::Stereo)
+    }
+
+    fn synth() -> Exported {
+        exported_plugins().into_iter().find(|e| e.clap_id == SYNTH_CLAP_ID).unwrap()
+    }
+
+    /// A synth state with resonance `value`.
+    fn state_with(exported: &Exported, value: f32) -> Vec<u8> {
+        let mut p = exported.make().unwrap();
+        p.set_param(ParamId(RES), value);
+        p.save_state()
+    }
+
+    /// Played (by the audio processor), read (by the host) and saved resonance.
+    fn resonance(shared: &Shared, playing: &dyn Processor) -> [f32; 3] {
+        let mut saved = shared.exported.make().unwrap();
+        saved.load_state(&shared.save_state().unwrap()).unwrap();
+        [playing.param(ParamId(RES)).unwrap(), shared.value(RES).unwrap(), saved.param(ParamId(RES)).unwrap()]
+    }
+
+    /// An audio block's editor edits, applied as `process` applies them.
+    fn play_edits(shared: &Shared, block: u32, processor: &mut dyn Processor) {
+        shared.edits.drain(block, |id, flags, n| {
+            if flags & gui::VALUE != 0 {
+                processor.set_param(ParamId(id), n);
+            }
+        });
+    }
+
+    #[test]
+    fn a_host_change_in_a_block_that_began_before_a_load_is_replaced_by_it() {
+        let exported = synth();
+        let shared = Shared::new(&exported).unwrap();
+        let (Loaded { mut processor, .. }, mut link) = shared.link(spec()).unwrap();
+        let block = link.begin(&shared, &mut processor, None);
+        // the main thread loads a state while that block runs ...
+        assert_eq!(shared.load_state(&state_with(&exported, 0.25)).unwrap(), LoadOutcome::Playing);
+        // ... and the block plays a host change
+        processor.set_param(ParamId(RES), 0.9);
+        shared.note_played(block, RES, 0.9);
+        let block = link.begin(&shared, &mut processor, None);
+        assert_eq!(resonance(&shared, processor.as_ref()), [0.25; 3]);
+        // the host's changes after the load count
+        processor.set_param(ParamId(RES), 0.75);
+        shared.note_played(block, RES, 0.75);
+        assert_eq!(resonance(&shared, processor.as_ref()), [0.75; 3]);
+    }
+
+    #[test]
+    fn an_editor_edit_made_before_a_load_is_not_played_after_it() {
+        let exported = synth();
+        let shared = Shared::new(&exported).unwrap();
+        let (Loaded { mut processor, .. }, mut link) = shared.link(spec()).unwrap();
+        link.begin(&shared, &mut processor, None);
+        shared.edit(RES, 0.9);
+        shared.load_state(&state_with(&exported, 0.25)).unwrap();
+        let block = link.begin(&shared, &mut processor, None);
+        play_edits(&shared, block, processor.as_mut());
+        assert_eq!(resonance(&shared, processor.as_ref()), [0.25; 3]);
+        assert!(!shared.edits.pending());
+    }
+
+    #[test]
+    fn an_editor_edit_made_after_a_load_waits_for_the_block_that_plays_the_load() {
+        let exported = synth();
+        let shared = Shared::new(&exported).unwrap();
+        let (Loaded { mut processor, .. }, mut link) = shared.link(spec()).unwrap();
+        let block = link.begin(&shared, &mut processor, None);
+        let before = processor.param(ParamId(RES));
+        // while the block runs: a load, then an edit
+        shared.load_state(&state_with(&exported, 0.25)).unwrap();
+        shared.edit(RES, 0.9);
+        play_edits(&shared, block, processor.as_mut());
+        assert_eq!(processor.param(ParamId(RES)), before, "not played on the state the load replaces");
+        let block = link.begin(&shared, &mut processor, None);
+        play_edits(&shared, block, processor.as_mut());
+        assert_eq!(resonance(&shared, processor.as_ref()), [0.9; 3]);
+    }
+
+    #[test]
+    fn while_a_load_waits_for_the_restart_the_activation_plays_on_and_changes_count_for_both() {
+        use rawdawg_effects::dynamics::limiter::{P_CEILING, P_LOOKAHEAD, P_RELEASE, TYPE_ID};
+        let exported = exported_plugins().into_iter().find(|e| e.native_type_id == TYPE_ID).unwrap();
+        let shared = Shared::new(&exported).unwrap();
+        let (Loaded { mut processor, .. }, mut link) = shared.link(spec()).unwrap();
+        let mut wrapper = EffectWrapper::new(exported.has_mix);
+        link.begin(&shared, &mut processor, Some(&mut wrapper));
+        let latency = processor.latency_frames();
+        let mut longer = exported.make().unwrap();
+        longer.set_param(ParamId(P_LOOKAHEAD), 1.0);
+        let envelope = save_envelope(TYPE_ID, &longer.save_state(), true, 1.0).unwrap();
+        assert_eq!(shared.load_state(&envelope).unwrap(), LoadOutcome::AtRestart);
+        let block = link.begin(&shared, &mut processor, Some(&mut wrapper));
+        assert_eq!(processor.latency_frames(), latency, "the activation's state plays on");
+        assert!(!wrapper.bypass, "with its wrapper values");
+        // the host and the editor go on: played now, and in the state the restart plays
+        processor.set_param(ParamId(P_CEILING), 0.5);
+        shared.note_played(block, P_CEILING, 0.5);
+        shared.edit(P_RELEASE, 0.25);
+        let block = link.begin(&shared, &mut processor, Some(&mut wrapper));
+        play_edits(&shared, block, processor.as_mut());
+        assert_eq!(processor.param(ParamId(P_RELEASE)), Some(0.25));
+        assert!(!shared.edits.pending());
+        let saved = parse_state(TYPE_ID, &shared.save_state().unwrap()).unwrap();
+        assert_eq!(saved.bypass, Some(true));
+        let mut restarted = exported.make().unwrap();
+        restarted.load_state(&saved.processor).unwrap();
+        for (id, value) in [(P_LOOKAHEAD, 1.0), (P_CEILING, 0.5), (P_RELEASE, 0.25)] {
+            assert_eq!(restarted.param(ParamId(id)), Some(value), "parameter {id}");
+        }
     }
 }
