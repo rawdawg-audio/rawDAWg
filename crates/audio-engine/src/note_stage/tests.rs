@@ -411,3 +411,21 @@ fn a_senders_all_notes_off_is_one_release_where_the_instrument_takes_it_and_each
         }
     }
 }
+
+#[test]
+fn a_key_known_only_by_its_pitch_is_released_on_its_own_midi_channel() {
+    // review 6365021479 (1): C4 on MIDI channel 1, then C4 on channel 2, both without a note id,
+    // from one sender; channel 2's comes up first. It ends channel 2's key, and channel 1's All
+    // Notes Off then ends channel 1's (an instrument that takes no CC 123 gets its note-off)
+    let c4 = |at: i64, ch: u8, on: bool| {
+        let id = rawdawg_types::events::pitch_note_id(60);
+        (at, if on { TimedEvent::note_on(0, DEV, ch, id, 60, 0.8) } else { TimedEvent::note_off(0, DEV, ch, id, 60) })
+    };
+    let mut all_off = cc(3000, DEV, 123, 0.0);
+    all_off.1.channel = 1;
+    let mut stage = NoteStage::new();
+    let out = render(&mut stage, &[c4(0, 1, true), c4(100, 2, true), c4(2000, 2, false), all_off], false, 4000, 512);
+    let offs: Vec<(i64, u8)> = out.iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. })).map(|(t, e)| (*t, e.channel)).collect();
+    assert_eq!(offs, [(2000, 2), (3000, 1)]);
+    assert_eq!(stage.keys_held(), 0);
+}

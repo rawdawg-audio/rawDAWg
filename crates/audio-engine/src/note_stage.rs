@@ -110,7 +110,7 @@ impl NoteStage {
                 emit(out, ev);
             }
             EventKind::NoteOff { note_id, pitch } => {
-                if let Some(i) = self.find(ev.source, note_id, pitch) {
+                if let Some(i) = self.find(ev.source, ch, note_id, pitch) {
                     self.keys.swap_remove(i);
                     emit(out, ev);
                 }
@@ -160,11 +160,12 @@ impl NoteStage {
         }
     }
 
-    /// The earliest key a note-off of `source` addresses (by note id, or by pitch for a note
-    /// known only by its pitch).
-    fn find(&self, source: EventSource, note_id: u32, pitch: u8) -> Option<usize> {
+    /// The earliest key a note-off of `source` on MIDI `channel` addresses: by its note id, or by
+    /// its pitch for a note known only by its pitch. A note is its channel's, as the instrument
+    /// that plays it has it: C4 released on channel 2 never ends channel 1's (review 6365021479).
+    fn find(&self, source: EventSource, channel: u8, note_id: u32, pitch: u8) -> Option<usize> {
         let by_pitch = note_id & PITCH_NOTE_ID != 0;
-        let addressed = |k: &Key| k.source == source && if by_pitch { k.pitch == pitch } else { k.note_id == note_id };
+        let addressed = |k: &Key| k.source == source && k.channel == channel && if by_pitch { k.pitch == pitch } else { k.note_id == note_id };
         self.keys.iter().enumerate().filter(|(_, k)| addressed(k)).min_by_key(|(_, k)| k.order).map(|(i, _)| i)
     }
 
