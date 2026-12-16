@@ -1694,6 +1694,9 @@ impl Vst3Processor {
                         list.push(ev);
                     }
                     self.sounding.clear();
+                    // (one lifetime: the ids of the attacks known by their pitch end with them,
+                    // review 6381333743)
+                    self.pitch_ids.clear();
                 }
                 EventKind::NotePressure { note_id, value } | EventKind::NoteExpression { note_id, expression: NoteExpression::Pressure, value } if self.layout.event_input => {
                     if list.len() - expanded >= MAX_EVENTS {

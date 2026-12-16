@@ -584,8 +584,14 @@ fn a_senders_all_notes_off_reaches_an_instrument_that_takes_it_and_becomes_note_
 /// the k-th on MIDI channel `(k / 128) % 16`: every place the scheduler has. A fifth rack has a
 /// note at tick 1000 (frame 25 000) for 500 ticks, which finds a place only once some are freed.
 fn five_racks() -> Project {
+    racks_after(0)
+}
+
+/// [`five_racks`] after `empty` racks with no notes: rack A is rack `empty`, the fifth rack is
+/// rack `empty + 4`.
+fn racks_after(empty: usize) -> Project {
     let mut p = project(&[]);
-    for _ in 0..4 {
+    for _ in 0..4 + empty {
         let c = rawdawg_project::Channel {
             id: rawdawg_types::ChannelId::new(),
             name: "more".into(),
@@ -597,10 +603,10 @@ fn five_racks() -> Project {
     }
     for k in 0..2048usize {
         let note = Note { id: NoteId::new(), tick: Tick(12), duration_ticks: Tick(3000), pitch: (k % 128) as u8, velocity: 0.8, channel: ((k / 128) % 16) as u8 };
-        p.patterns[0].lanes[k % 4].notes.push(note);
+        p.patterns[0].lanes[empty + k % 4].notes.push(note);
     }
     // the fifth rack's note: tick 1000 (frame 25 000) for 500 ticks, over several blocks
-    p.patterns[0].lanes[4].notes.push(Note { id: NoteId::new(), tick: Tick(1000), duration_ticks: Tick(500), pitch: 72, velocity: 0.8, channel: 0 });
+    p.patterns[0].lanes[empty + 4].notes.push(Note { id: NoteId::new(), tick: Tick(1000), duration_ticks: Tick(500), pitch: 72, velocity: 0.8, channel: 0 });
     rawdawg_project::validate(&p).unwrap();
     p
 }
@@ -1085,6 +1091,65 @@ fn all_sound_off_frees_places_for_a_later_attack_in_its_own_block() {
         rig.run_to(100_000, &mut || 256);
         for c in 0..5 {
             as_vst3(&rig, c).assert_clean(&format!("CC 120 at {at}, split {split}, rack {c}"));
+        }
+    }
+}
+
+#[test]
+fn all_sound_off_on_more_racks_than_a_block_remembered_frees_every_racks_places() {
+    // review 6381333743 (3): 64 racks with no notes, then the four racks whose 2048 long notes
+    // fill the scheduler's places, then the fifth rack with its later note. All Sound Off (CC
+    // 120) on MIDI channel 0 reaches the 64 empty racks and rack A in one block: recorded at tick
+    // 500, all at frame 12 500, or sent live by one device, one frame after another from 10 240
+    // (its events keep their order). A is the 65th rack with a release in that block, and the
+    // schedule lets go of its 32 notes on MIDI channel 0 too, so the fifth rack's note, blocks
+    // later, finds a place and plays (a block remembered 64 racks: A's notes kept their places to
+    // their ends, and the note was skipped)
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    for recorded in [false, true] {
+        let mut p = racks_after(64);
+        if recorded {
+            for lane in &mut p.patterns[0].lanes[..=64] {
+                lane.controllers.push(ControllerEvent {
+                    id: rawdawg_types::ControllerEventId::new(),
+                    tick: Tick(500),
+                    channel: 0,
+                    kind: ControllerKind::Cc { cc: 120, value: 0.0 },
+                });
+            }
+            rawdawg_project::validate(&p).unwrap();
+        }
+        let racks: Vec<rawdawg_types::ChannelId> = p.channels.iter().map(|c| c.id).collect();
+        let mut rig = Rig::new(&p, 256);
+        rig.send(EngineCommand::Play);
+        rig.run_to(10_240, &mut || 256);
+        assert_eq!((64..68).map(|c| rig.ons(c).len()).sum::<usize>(), 2048, "recorded {recorded}: every place taken");
+        if !recorded {
+            for &rack in &racks[..=64] {
+                rig.send(EngineCommand::Live { channel: rack, event: TimedEvent::new(0, EventSource::MidiDevice(1), 0, EventKind::Control { cc: 120, value: 0.0 }) });
+            }
+        }
+        rig.run_to(60_000, &mut || 256);
+        let sound_off = |rack: usize| -> Vec<u64> { rig.events(rack).iter().filter(|(_, e)| matches!(e.kind, EventKind::Control { cc: 120, .. })).map(|(t, _)| *t).collect() };
+        let at = sound_off(64);
+        assert!(at.len() == 1 && if recorded { at[0] == 12_500 } else { (10_240..10_496).contains(&at[0]) }, "recorded {recorded}: the CC 120 reaches rack A: {at:?}");
+        let at = at[0];
+        for rack in 0..64 {
+            let offs = sound_off(rack);
+            assert!(offs.len() == 1 && offs[0] <= at && offs[0] / 256 == at / 256, "recorded {recorded}: rack {rack}'s CC 120, in A's block, not after A's: {offs:?}");
+        }
+        let fifth = rig.ons(68);
+        assert!(fifth.len() == 1 && (25_000..25_256).contains(&fifth[0].0), "recorded {recorded}: the fifth rack's note finds a place at its time: {fifth:?}");
+        rig.run_to(100_000, &mut || 256);
+        let ch0: Vec<u64> = rig.events(64).iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. }) && e.channel == 0).map(|(t, _)| *t).collect();
+        assert!(
+            ch0.len() == 32 && ch0.iter().all(|t| *t == at),
+            "recorded {recorded}: A's notes on MIDI channel 0 end at the CC 120, once: {} {:?}",
+            ch0.len(),
+            &ch0[..ch0.len().min(4)]
+        );
+        for c in 64..69 {
+            as_vst3(&rig, c).assert_clean(&format!("recorded {recorded}, rack {c}"));
         }
     }
 }

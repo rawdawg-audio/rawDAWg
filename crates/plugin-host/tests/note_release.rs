@@ -985,3 +985,92 @@ fn vst3_a_key_up_known_by_its_pitch_releases_the_key_it_matched() {
         vst3.delivered_notes().into_iter().map(|n| (n.0 == on, n.2, n.3)).collect()
     });
 }
+
+/// Review 6381333743 (1): device A's C4 known only by its pitch, then a panic, then C4 again
+/// and its key-up. The panic ends the first C4, and its id with it: the second C4 gets an id of
+/// its own, and its key-up goes out under that id and ends it (the adapter kept the first C4's
+/// id, and the key-up went out under it: the VST3 adapter found no note under it and the second C4
+/// sounded on; CLAP's plugin got a release for a note gone). The same after 520 such attacks, each
+/// ended by a panic, more than the table holds: none of them keeps a place there (the table was
+/// held full, and the next C4 refused). Panics with no note-offs before them (a processor driven
+/// directly), and through a note stage, which sends each attack its release at the panic.
+fn a_panic_takes_the_ids_of_the_notes_known_by_their_pitch(format: &str, rt: &mut dyn Processor, delivered: &mut Delivered) {
+    let transport = TransportView::stopped(SR);
+    let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+    let mut run = |rt: &mut dyn Processor, stage: Option<&mut Stage>, input: &[TimedEvent]| {
+        let events = match stage {
+            Some(stage) => stage.run(input, false).to_vec(),
+            None => input.to_vec(),
+        };
+        let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+        rt.process(&mut ProcessContext { audio: AudioBlock::output_only(BLOCK, &mut outs), events: &events, transport: &transport });
+        l.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+    };
+    let a = EventSource::MidiDevice(0);
+    let c4 = rawdawg_types::events::pitch_note_id(60);
+    let panic = TimedEvent::new(1, EventSource::Transport, 0, EventKind::AllNotesOff { source: None });
+    for through_stage in [false, true] {
+        let mut stage = through_stage.then(Stage::new);
+        for rounds in [1usize, 520] {
+            let what = format!("{format}, through a note stage {through_stage}, {rounds} attacks each ended by a panic");
+            for _ in 0..rounds {
+                run(rt, stage.as_mut(), &[TimedEvent::note_on(0, a, 0, c4, 60, 0.8), panic]);
+            }
+            for _ in 0..60 {
+                run(rt, stage.as_mut(), &[]);
+            }
+            run(rt, stage.as_mut(), &[TimedEvent::note_on(0, a, 0, c4, 60, 0.8)]);
+            let Some(id) = delivered(rt).iter().find(|n| n.0 && n.1 == 60).map(|n| n.2) else {
+                panic!("{what}: C4 after them reaches the plugin");
+            };
+            let mut heard = 0.0f32;
+            for _ in 0..10 {
+                heard = heard.max(run(rt, stage.as_mut(), &[]));
+            }
+            assert!(heard > 0.01, "{what}: C4 sounds");
+            run(rt, stage.as_mut(), &[TimedEvent::note_off(0, a, 0, c4, 60)]);
+            let offs: Vec<(i16, i32)> = delivered(rt).iter().filter(|n| !n.0).map(|n| (n.1, n.2)).collect();
+            assert_eq!(offs, [(60, id)], "{what}: its key-up, by its own id");
+            for _ in 0..80 {
+                heard = run(rt, stage.as_mut(), &[]);
+            }
+            assert!(heard < 1e-4, "{what}: and it ends: {heard}");
+        }
+    }
+}
+
+#[test]
+fn clap_a_panic_takes_the_ids_of_the_notes_known_by_their_pitch() {
+    let module = built_module("rawdawg-plugin-clap", "rawdawg_clap");
+    // SAFETY: our own freshly built module.
+    let library = unsafe { rawdawg_plugin_host::describe::describe_clap_library(&module) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.plugin_id == "rawdawg.synth").expect("synth").clone();
+    let mut cache = ModuleCache::default();
+    // SAFETY: the module passed the description above.
+    let loaded = unsafe { cache.load(&library.path) }.expect("load");
+    let mut synth = ClapInstance::new(loaded, &desc).expect("instantiate");
+    assert!(synth.use_clap_dialect_only());
+    let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+    a_panic_takes_the_ids_of_the_notes_known_by_their_pitch("CLAP", &mut rt, &mut |p| {
+        let clap = p.as_any_mut().downcast_mut::<rawdawg_plugin_host::clap::ClapProcessor>().expect("CLAP");
+        clap.delivered_notes().into_iter().map(|n| (n.0 == "on", n.2, n.3)).collect()
+    });
+}
+
+#[test]
+fn vst3_a_panic_takes_the_ids_of_the_notes_known_by_their_pitch() {
+    let bundle = vst3_bundle();
+    // SAFETY: our own freshly built module.
+    let library = unsafe { describe_vst3_module(&bundle) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.name == "rawDAWg Synth").expect("synth").clone();
+    let mut cache = Vst3ModuleCache::default();
+    // SAFETY: the module was described above.
+    let loaded = unsafe { cache.load(&library.path) }.expect("load");
+    let mut synth = Vst3Instance::new(loaded, &desc).expect("instantiate");
+    let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+    a_panic_takes_the_ids_of_the_notes_known_by_their_pitch("VST3", &mut rt, &mut |p| {
+        let vst3 = p.as_any_mut().downcast_mut::<rawdawg_plugin_host::vst3::Vst3Processor>().expect("VST3");
+        let on = vst3::Steinberg::Vst::Event_::EventTypes_::kNoteOnEvent as u16;
+        vst3.delivered_notes().into_iter().map(|n| (n.0 == on, n.2, n.3)).collect()
+    });
+}

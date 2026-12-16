@@ -54,10 +54,12 @@ attack of (512 a channel, every source and MIDI channel together).
   refuses is owed to its rack for that plan (it waits for it), and the keys queued for the plan
   that it ends never start (only those attacks: the controllers, releases and parameter changes
   queued with them stay, in order; review 6379441534: a queued Reset All Controllers was dropped
-  with them, leaving a pedal down). When the stage passes it, the scheduler lets go of its notes
-  on that rack and MIDI channel attacked before it (their places free at once, for a later
-  attack in the same block too); its notes on the rack's other MIDI channels keep their
-  releases.
+  with them, leaving a pedal down). Owed, not dropped, it does not cancel its sender: what the
+  sender queued before it waits for the plan as it was (review 6381333743: the cancellation
+  dropped the sender's own queued reset, and lifted only its own pedals). When the stage passes
+  it, the scheduler lets go of its notes on that rack and MIDI channel attacked before it (their
+  places free at once, for a later attack in the same block too, on every rack it reaches in a
+  block); its notes on the rack's other MIDI channels keep their releases.
 - **N3, no foreign release.** A key-up with no key in the ledger reaches nothing. One that matches
   a key reaches the instrument as that key's release, by the key's own id (review 6378680775: a
   key-up known only by its pitch went on as it came, which CLAP takes as a wildcard for every
@@ -67,7 +69,10 @@ attack of (512 a channel, every source and MIDI channel together).
   its source's cancellation, ended another sender's note on that key): the adapters give it one
   under a source tag no sender has (`PITCH_HOST_TAG`), keep it with the attack's source, MIDI
   channel and key (`hosted::PitchIds`, 512 at most, carried with the plugin), and send its
-  release under it; the oldest attack of that address goes first, as in the ledger.
+  release under it; the oldest attack of that address goes first, as in the ledger. A panic
+  ends them all, and their ids with them, whether or not note-offs come before it (review
+  6381333743: the ids outlived a panic, so a retrigger's key-up went out under the ended
+  note's id, and panics alone could fill the table).
 - **N4, otherwise as they come.** Every other event passes unchanged and in order. The stage never
   reorders: what it sends itself goes where the event that caused it stands among the events of
   its frame (an all-notes-off first, then its releases and lifts; a CC 123's note-offs in the CC's
@@ -98,7 +103,10 @@ CC 120 staged in a block frees the places of the notes it ends for an attack at 
 frame in that block, not one before it (review 6379441534: freed only once the block's events were
 final, they let an attack later in the same block find the pool full). Each release frame of a
 block is looked at once (`retire_panicked_through`); past 64 of them a release frees its places
-from the next block on.
+from the next block on. The racks with such a release are remembered for every rack the stage
+holds (`EventStage::note_release`, preallocated): at the end of the block each one's notes are
+let go (review 6381333743: a list of 64 racks left the 65th rack's notes holding their places to
+their ends).
 
 **A panic of the whole graph has a place of its own** in every rack's stage
 (`GLOBAL_PANIC_RESERVE`), which nothing else takes: whatever fills a stage (the schedule's
@@ -230,7 +238,13 @@ known only by its pitch beside one with an id, ended by its key-up or its source
 CLAP and VST3 (the same `…_key_up_known_by_its_pitch_…` tests); a sustain pedal and a Reset All
 Controllers queued with the fenced CC 120 (the fence test); a CC 120 earlier in a block than an
 attack it frees a place for, in one block and split, and one after it
-(`all_sound_off_frees_places_for_a_later_attack_in_its_own_block`).
+(`all_sound_off_frees_places_for_a_later_attack_in_its_own_block`). Review 6381333743: a panic
+with no note-offs before it, and through a note stage, then a retrigger known by its pitch and
+its key-up, and 520 attacks each ended by a panic, CLAP and VST3
+(`clap_`/`vst3_a_panic_takes_the_ids_of_the_notes_known_by_their_pitch`); the fenced CC 120's
+sender's own Reset All Controllers (the fence test, both senders); CC 120 on 65 racks in one
+block, recorded at one frame and live
+(`all_sound_off_on_more_racks_than_a_block_remembered_frees_every_racks_places`).
 Cost: `docs/verification/benchmarks.md`. Open: an independent third-party instrument (PL-05),
 including a VST3 plugin whose latch outlives `setProcessing` (not available here: our exported
 VST3 resets in it; what such a plugin gets is the note-off of every note, checked by

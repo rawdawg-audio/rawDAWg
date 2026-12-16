@@ -67,6 +67,13 @@ impl PitchIds {
         // (in order: the oldest stays first)
         Some(self.keys.remove(i).3)
     }
+
+    /// A panic ended every note the plugin holds: their ids go with them, so a release after it
+    /// finds none (a retrigger gets an id of its own, its key-up that id), and the table is never
+    /// held full by notes no longer sounding (review 6381333743).
+    pub(crate) fn clear(&mut self) {
+        self.keys.clear();
+    }
 }
 
 /// The events of frames `start..end` of a block, sorted by frame.

@@ -1130,6 +1130,8 @@ impl Processor for ClapProcessor {
             if let Some(a) = self.audio.as_mut() {
                 a.reset();
             }
+            // the notes the reset ended take their pitch ids with them (review 6381333743)
+            self.pitch_ids.clear();
             (start, from, last) = (at, next, Some(at));
         }
         self.process_span(ctx, start, frames);
