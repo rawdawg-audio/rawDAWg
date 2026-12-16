@@ -1479,6 +1479,12 @@ pub struct Vst3Processor {
 unsafe impl Send for Vst3Processor {}
 
 impl Vst3Processor {
+    /// Pass the plugin no events from now on, as to an instrument with no event input: for
+    /// tests, where a note it was given before plays on as a plugin's own sequencer would.
+    pub fn ignore_note_input(&mut self) {
+        self.layout.event_input = false;
+    }
+
     fn new(inst: &Vst3Instance, spec: &PrepareSpec, processor: Option<ComPtr<IAudioProcessor>>) -> Self {
         let n = spec.max_frames;
         let mk = |layout: &[u32]| -> (Vec<Vec<f32>>, Vec<Vec<*mut f32>>) {
@@ -1835,15 +1841,14 @@ impl Processor for Vst3Processor {
             return;
         }
         let (mut start, mut from, mut last) = (0, 0, None);
-        while self.layout.event_input
-            && let Some((at, next)) = crate::hosted::next_panic(ctx.events, from, last, frames)
-        {
+        while let Some((at, next)) = crate::hosted::next_panic(ctx.events, from, last, frames) {
             // a panic: every note rawDAWg sent has its note-off (the note stage's, and this
             // adapter's at the panic), and processing is switched off and on, at each panic's own
             // frame. VST3 defines no reset a host can call while processing: the SDK allows
             // `setProcessing` on the processing thread and lets a plugin clear its buffers there,
             // but does not require it, so a plugin's own latch or sequencer may play on (best
-            // effort, ADR 0019, review 6365105478; CLAP's `reset` is specified)
+            // effort, ADR 0019, review 6365105478; CLAP's `reset` is specified). Whatever its
+            // event input: an instrument with none can still play by itself (review 6365889652)
             if at > start {
                 self.process_span(ctx, start, at);
             }

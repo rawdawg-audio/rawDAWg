@@ -31,12 +31,17 @@ attack of (512 a channel, every source and MIDI channel together).
 - **N1, admission.** An attack is sent only with a place in the ledger. Otherwise it is refused and
   counted, never sent.
 - **N2, one release each.** Every attack sent gets exactly one release: at its key-up, or when the
-  stage gives the key up (its sender's CC 120 or 123 on its MIDI channel, its source's
-  cancellation, a panic). Keys given up together go oldest press first, where a mono instrument
+  stage gives the key up (CC 120 on its MIDI channel from any sender, its sender's CC 123 there,
+  its source's cancellation, a panic). All Sound Off ends every source's notes on its channel in
+  the instruments that take it, so the ledger lets them all go there: a key-up of one of them
+  later would end another note on that key in a plugin that addresses notes by key (review
+  6365889652). Keys given up together go oldest press first, where a mono instrument
   ends as one release of them all leaves it. The stage lifts the hold pedals it passed down
   (sustain CC 64, sostenuto CC 66, hold 2 CC 69: each holds a released note in an instrument that
   takes it, a plugin taking MIDI included) at their presser's cancellation and at a panic. Reset
-  All Controllers lifts sustain and sostenuto in the instrument (RP-015), not hold 2.
+  All Controllers lifts sustain and sostenuto in the instrument (RP-015), not hold 2. The engine
+  treats a lift of any hold pedal as a release (`note_stage::lifts_hold_pedal`): one that meets a
+  full stage is owed to the next block, and a cancellation keeps it, never dropped.
 - **N3, no foreign release.** A key-up with no key in the ledger reaches nothing.
 - **N4, otherwise as they come.** Every other event passes unchanged and in order. The stage never
   reorders: what it sends itself goes where the event that caused it stands among the events of
@@ -45,7 +50,8 @@ attack of (512 a channel, every source and MIDI channel together).
   hosted plugin as for a native instrument (review 6365105478). CC 123 is its sender's release: an instrument that takes it so (`Processor::takes_sender_all_notes_off`, the
   native ones) is passed it instead of the note-offs; another gets only the note-offs, since a
   plugin would end every source's notes on the channel.
-- **N5, bounded and partition-free.** `I` input events give at most `2I + 512 + 48`: each event
+- **N5, bounded and partition-free.** `I` input events give at most `2I + 512 + 48` (a rack's
+  stage gives at most its capacity and the place a panic keeps, `I` = 4097 by default): each event
   once, one more for each attack or pedal press (each an input event itself), and what was carried
   in (512 keys, 3 hold pedals on 16 MIDI channels). Nothing is refused for room, so the output
   does not depend on how blocks are cut.
@@ -61,13 +67,21 @@ attack of (512 a channel, every source and MIDI channel together).
 release, gives each attack an id of its own for as long as it sounds, moves its sounding notes
 with their channel and instrument at a plan swap (and retires them with an instrument that does
 not go on), and at a panic lets them go to the stage, which releases them.
+
+**A panic of the whole graph has a place of its own** in every rack's stage
+(`GLOBAL_PANIC_RESERVE`), which nothing else takes: whatever fills a stage (the schedule's
+releases, the parameter changes and releases a cancellation keeps), the panic reaches every rack
+in its own block, and the scheduler lets go of its notes once it is staged (review 6365889652).
 A panic of one rack frees those notes' places at once, counted from the events that really stay in
 the block.
 
 **Panic resets a hosted instrument where its format can.** Note-offs end the notes rawDAWg sent, not
 what a plugin plays by itself (a latch, a sequencer). At a panic the adapters also reset the
 plugin, at the panic's frame: they split the block at each panic of the block, so what sounds
-between two panics plays and stops at the second (review 6365105478).
+between two panics plays and stops at the second (review 6365105478). They reset every
+instrument a panic reaches, whatever its note ports: one with no note input can still play by
+itself (review 6365889652). Panics reach rack instruments only, never effects, so an effect's
+tail is never cut.
 
 - CLAP: `clap_plugin.reset()`, specified for the audio thread: it kills all voices and resets the
   processing state, and parameters keep their values. A CLAP plugin that follows its format stops
@@ -82,7 +96,7 @@ between two panics plays and stops at the second (review 6365105478).
   the main thread; not done.
 
 **The adapters and our plugins take what the stage sends** (`rawdawg_types::limits::MAX_BLOCK_EVENTS`,
-8752). The exported plugins give releases an allowance of their own, sort without allocating, keep
+8754). The exported plugins give releases an allowance of their own, sort without allocating, keep
 the host's order within a frame (parameter values first: VST3 hands them over apart from the
 events), and look at a bounded number of host events; past it, the block ends every note.
 
@@ -95,9 +109,10 @@ stage), live routing, the instruments' own voice handling.
 Withstands: more keys than the ledger or the scheduler holds, repeated pitches and ids across
 sources, edits, rack moves and removals while notes sound, an instrument rebuilt or replaced
 while notes sound (it gets no release of a note it never started, N6), a source cancelled with
-any hold pedal down, a pedal and CC 120/121/123 at one frame in either order, panics at any frame
-and several in a block (each resets a hosted plugin at its own frame), and a full event block
-beside any of them.
+any hold pedal down or its lift meeting a full stage, a pedal and CC 120/121/123 at one frame in
+either order, CC 120 from another sender than a key's, panics at any frame and several in a block
+(each resets a hosted plugin at its own frame, whatever its note ports), and a full event block
+beside any of them, a panic's included.
 
 Accepted:
 
@@ -134,7 +149,12 @@ instrument replaced or rebuilt while a sequenced note sounds, a live key held on
 a key between them, CLAP and VST3 (`check`); a pedal and a CC 123 at one frame in both orders, as
 in the native synth (`check`, CLAP with MIDI; the note stage alone in
 `the_releases_a_controller_gives_take_its_place_among_its_frames_events`); every hold pedal lifted
-at a cancellation and a panic (`a_cancellation_or_a_panic_lifts_every_hold_pedal_its_presser_left_down`).
+at a cancellation and a panic (`a_cancellation_or_a_panic_lifts_every_hold_pedal_its_presser_left_down`). Review 6365889652: a Panic through the engine with a rack's stage full
+(`a_panic_reaches_a_full_rack_in_its_own_block`); a hold pedal's lift meeting a full stage
+(`a_hold_pedals_lift_that_meets_a_full_stage_is_owed_not_dropped`); CC 120 from another sender
+(`all_sound_off_from_one_sender_retires_every_key_of_its_channel`, and the random performances'
+model, which now counts a release after CC 120 as stray); a panic resetting a hosted instrument
+given no notes (`clap_`/`vst3_a_panic_resets_an_instrument_that_takes_no_notes`).
 Cost: `docs/verification/benchmarks.md`. Open: an independent third-party instrument (PL-05),
 including a VST3 plugin whose latch outlives `setProcessing` (not available here: our exported
 VST3 resets in it; what such a plugin gets is the note-off of every note, checked by

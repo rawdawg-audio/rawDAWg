@@ -4,8 +4,8 @@
 //! - **N1, admission.** An attack is sent only with its release owned: a key in the ledger. One it
 //!   cannot own is refused and counted, never sent.
 //! - **N2, one release each.** Every attack sent gets exactly one release: at its key-up, or when
-//!   the stage gives the key up (its sender's CC 120/123 on its MIDI channel, its source's
-//!   cancellation, a panic). Keys given up together go oldest press first, where the event that
+//!   the stage gives the key up (CC 120 on its MIDI channel, from any sender; its sender's CC 123
+//!   there; its source's cancellation; a panic). Keys given up together go oldest press first, where the event that
 //!   gave them up stands among the events of its frame. A hold pedal it passed down (sustain,
 //!   sostenuto, hold 2) it lifts itself at its source's cancellation and at a panic.
 //! - **N3, no foreign release.** A key-up with no key in the ledger (refused, or already ended)
@@ -34,6 +34,12 @@ pub const HOLD_PEDALS: [u8; 3] = [64, 66, 69];
 /// and sostenuto, not hold 2). A pedal it may have left down stays in the stage's books: a lift
 /// too many is harmless, one too few leaves a note sounding.
 const RESET_PEDALS: [u8; 2] = [64, 66];
+
+/// Whether `kind` lifts a hold pedal ([`HOLD_PEDALS`]): a release, which a full stage must owe,
+/// never drop, and a cancellation must keep (review 6365889652).
+pub fn lifts_hold_pedal(kind: &EventKind) -> bool {
+    matches!(kind, EventKind::Control { cc, value } if HOLD_PEDALS.contains(cc) && *value < 0.5)
+}
 
 /// A key the instrument got the attack of, and the stage owes one release.
 #[derive(Clone, Copy, Debug)]
@@ -160,11 +166,17 @@ impl NoteStage {
                 // otherwise each key ends with its own note-off (a hosted VST3 plugin takes no
                 // controller; a CLAP plugin would take CC 123 for every source's notes on the
                 // channel, review 6355865288). All Sound Off silences the channel, every source's
-                // voices, in the native instruments as in a plugin: it passes. All Notes Off is
-                // the sender's, and those releases are all of it: it stays here
-                self.give_up(ev.frame, mine, out);
+                // voices, in the native instruments as in a plugin that takes MIDI: every key of
+                // the channel leaves the ledger with its own note-off (an instrument that takes
+                // no controller ends them so), and the controller passes. A key-up of one of them
+                // later reaches nothing, where it would end another note on that key (review
+                // 6365889652). All Notes Off is the sender's, and those releases are all of it:
+                // it stays here
                 if cc == 120 {
+                    self.give_up(ev.frame, |k| k.channel == ch, out);
                     emit(out, ev);
+                } else {
+                    self.give_up(ev.frame, mine, out);
                 }
             }
             EventKind::AllNotesOff { source: Some(s) } => {

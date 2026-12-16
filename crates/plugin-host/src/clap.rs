@@ -842,6 +842,13 @@ fn expression_target(ch: u16, source: rawdawg_types::events::EventSource, note_i
 }
 
 impl ClapProcessor {
+    /// Pass the plugin no notes from now on, as to an instrument with no note input: for tests,
+    /// where a note it was given before plays on as a plugin's own sequencer would.
+    pub fn ignore_note_input(&mut self) {
+        self.layout.accepts_clap_notes = false;
+        self.layout.accepts_midi = false;
+    }
+
     /// The note events the plugin got in the last block, in order: ("on" or "off", MIDI channel,
     /// key, note id; -1 for "any", as CLAP writes a wildcard), from CLAP note events and MIDI
     /// note messages alike. What the adapter delivered, for tests of its release rule.
@@ -1085,13 +1092,14 @@ impl Processor for ClapProcessor {
             ctx.audio.copy_input_to_output();
             return;
         }
-        let takes_notes = self.layout.accepts_clap_notes || self.layout.accepts_midi;
         let (mut start, mut from, mut last) = (0, 0, None);
-        while takes_notes && let Some((at, next)) = crate::hosted::next_panic(ctx.events, from, last, frames) {
+        while let Some((at, next)) = crate::hosted::next_panic(ctx.events, from, last, frames) {
             // a panic stops everything the plugin plays, what its own latch or sequencer holds
             // included, which note-offs do not end: CLAP's reset (audio thread) kills every
             // voice and keeps the parameters. At each panic's own frame, so what comes between
-            // two panics plays, and stops at the second
+            // two panics plays, and stops at the second. Whatever its note ports: an instrument
+            // with none can still play by itself (review 6365889652). Panics reach rack
+            // instruments only, so an effect's tail is never cut
             if at > start {
                 self.process_span(ctx, start, at);
             }

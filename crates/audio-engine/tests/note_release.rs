@@ -130,12 +130,17 @@ struct Rig {
     revision: u64,
     max_frames: usize,
     left: Vec<f32>,
+    limits: EngineLimits,
 }
 
 impl Rig {
     fn new(p: &Project, max_frames: usize) -> Self {
-        let (engine, handle) = Engine::new(SR, max_frames, &EngineLimits::DEFAULT);
-        let mut rig = Rig { engine, handle, log: Arc::default(), at: Arc::default(), live: HashMap::new(), revision: 0, max_frames, left: Vec::new() };
+        Self::with_limits(p, max_frames, EngineLimits::DEFAULT)
+    }
+
+    fn with_limits(p: &Project, max_frames: usize, limits: EngineLimits) -> Self {
+        let (engine, handle) = Engine::new(SR, max_frames, &limits);
+        let mut rig = Rig { engine, handle, log: Arc::default(), at: Arc::default(), live: HashMap::new(), revision: 0, max_frames, left: Vec::new(), limits };
         rig.install(p);
         rig
     }
@@ -143,7 +148,7 @@ impl Rig {
     /// Compile `p` against what plays and swap it in at the next block, as the app does.
     fn install(&mut self, p: &Project) {
         self.revision += 1;
-        let out = compile(p, self.revision, self.max_frames, &EngineLimits::DEFAULT, &self.live, &rawdawg_audio_engine::NoAssets).unwrap();
+        let out = compile(p, self.revision, self.max_frames, &self.limits, &self.live, &rawdawg_audio_engine::NoAssets).unwrap();
         self.live = out.fingerprints.clone();
         drop(self.engine.install_plan(out.plan));
         for (ci, ch) in self.engine.plan_mut().channels.iter_mut().enumerate() {
@@ -744,5 +749,76 @@ fn a_replaced_instrument_gets_no_release_of_a_note_it_never_started() {
             })
             .collect();
         assert_eq!(c4, [(20_000, "on"), (90_000, "off")], "{what}: the live C4 plays to its own key-up, and nothing else ends it");
+    }
+}
+
+/// A synth parameter to stage changes of (voice mode, at its default: poly).
+fn voice_mode(value: f32) -> TimedEvent {
+    TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Param { id: ParamId(rawdawg_synthesizer::params::VOICE_MODE), value })
+}
+
+#[test]
+fn a_panic_reaches_a_full_rack_in_its_own_block() {
+    // review 6365889652 (1): a rack whose stage takes 16 events a block plays 16 long sequenced
+    // notes and a live key; in one block 16 parameter changes fill its stage (a cancellation
+    // keeps them), then Panic. The panic has a place of its own: it reaches the rack in that
+    // block, and the rack's note stage releases every note there, the live key's included. The
+    // schedule's own releases would have filled the stage before it, putting it off a block
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let p = project(&(0..16u8).map(|k| (0, 3000, 48 + k)).collect::<Vec<_>>());
+    let ch = p.channels[0].id;
+    let mut rig = Rig::with_limits(&p, 256, limits);
+    rig.send(EngineCommand::Play);
+    rig.run_to(2_048, &mut || 256);
+    assert_eq!(rig.ons(0).len(), 16, "the 16 sequenced notes sound");
+    rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 72, 0.8) });
+    rig.run_to(4_096, &mut || 256);
+    let panic = rig.left.len() as u64;
+    for _ in 0..16 {
+        rig.send(EngineCommand::Live { channel: ch, event: voice_mode(0.0) });
+    }
+    rig.send(EngineCommand::Panic { source: None });
+    rig.run_to(panic + 256, &mut || 256);
+    let events = rig.events(0);
+    assert!(events.iter().any(|(t, e)| *t == panic && matches!(e.kind, EventKind::AllNotesOff { source: None })), "the panic reaches the rack in its own block");
+    let ended: Vec<u8> = events
+        .iter()
+        .filter(|(t, _)| *t == panic)
+        .filter_map(|(_, e)| match e.kind {
+            EventKind::NoteOff { pitch, .. } => Some(pitch),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ended.len(), 17, "every note ends at the panic, the live key's included: {ended:?}");
+    assert!(ended.contains(&72));
+    rig.run_to(panic + 96_000, &mut || 256);
+    as_vst3(&rig, 0).assert_clean("the rack");
+}
+
+#[test]
+fn a_hold_pedals_lift_that_meets_a_full_stage_is_owed_not_dropped() {
+    // review 6365889652 (3): a device holds sostenuto (CC 66, or hold 2, CC 69) over a released
+    // C4; in one block 16 controllers of its fill the rack's stage, then it lifts the pedal. The
+    // lift is a release: owed to the next block, never dropped, so a plugin that takes the
+    // pedal lets C4 go
+    for cc in [64u8, 66, 69] {
+        let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+        let p = project(&[]);
+        let ch = p.channels[0].id;
+        let mut rig = Rig::with_limits(&p, 256, limits);
+        let dev = EventSource::MidiDevice(0);
+        let live = |rig: &mut Rig, e: TimedEvent| rig.send(EngineCommand::Live { channel: ch, event: e });
+        live(&mut rig, TimedEvent::new(0, dev, 0, EventKind::Control { cc, value: 1.0 }));
+        live(&mut rig, TimedEvent::note_on(0, dev, 0, 1, 60, 0.8));
+        rig.run_to(1_024, &mut || 256);
+        live(&mut rig, TimedEvent::note_off(0, dev, 0, 1, 60));
+        rig.run_to(2_048, &mut || 256);
+        for k in 0..16 {
+            live(&mut rig, TimedEvent::new(0, dev, 0, EventKind::Control { cc: 1, value: k as f32 / 16.0 }));
+        }
+        live(&mut rig, TimedEvent::new(0, dev, 0, EventKind::Control { cc, value: 0.0 }));
+        rig.run_to(4_096, &mut || 256);
+        let lifts = rig.events(0).iter().filter(|(_, e)| matches!(e.kind, EventKind::Control { cc: c, value } if c == cc && value < 0.5)).count();
+        assert_eq!(lifts, 1, "CC {cc}: the lift reaches the instrument");
     }
 }

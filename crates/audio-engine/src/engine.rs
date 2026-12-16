@@ -513,14 +513,20 @@ fn survives_cancel(ev: &TimedEvent, source: Option<EventSource>) -> bool {
     if let EventKind::AllNotesOff { source: ends } = ev.kind {
         return source.is_some() && ends != source;
     }
-    source.is_some_and(|s| ev.source != s)
-        || matches!(ev.kind, EventKind::NoteOff { .. } | EventKind::Param { .. })
-        || matches!(ev.kind, EventKind::Control { cc: 64, value } if value < 0.5)
+    source.is_some_and(|s| ev.source != s) || matches!(ev.kind, EventKind::NoteOff { .. } | EventKind::Param { .. }) || crate::note_stage::lifts_hold_pedal(&ev.kind)
 }
+
+/// Places a rack channel's stage keeps beyond its capacity, for a panic of the whole graph
+/// alone ([`EventStage::push_panic`]): whatever filled the stage (the schedule's releases, the
+/// parameter changes and releases a cancellation keeps), the panic reaches every rack in its own
+/// block (review 6365889652). An input of a channel's note stage is therefore at most
+/// `max_scheduled_events_per_block + GLOBAL_PANIC_RESERVE` events.
+pub const GLOBAL_PANIC_RESERVE: usize = 1;
 
 /// Bounded per-channel event staging.
 struct EventStage {
-    events: Vec<Vec<TimedEvent>>, // one preallocated Vec per channel (capacity fixed)
+    events: Vec<Vec<TimedEvent>>, // one preallocated Vec per channel (capacity fixed, plus the panic's place)
+    /// The events a channel takes in a block, a panic of the whole graph aside.
     capacity: usize,
     /// Recorded controllers staged this block per channel, restored and played: each kind has a
     /// quarter of the channel's room, so a restore never takes the room of the controllers due
@@ -534,17 +540,17 @@ struct EventStage {
 impl EventStage {
     fn new(channels: usize, capacity: usize) -> Self {
         Self {
-            events: (0..channels).map(|_| Vec::with_capacity(capacity)).collect(),
+            events: (0..channels).map(|_| Vec::with_capacity(capacity + GLOBAL_PANIC_RESERVE)).collect(),
             capacity,
             restored: vec![0; channels],
             played: vec![0; channels],
-            scratch: Vec::with_capacity(capacity),
+            scratch: Vec::with_capacity(capacity + GLOBAL_PANIC_RESERVE),
         }
     }
     fn ensure_channels(&mut self, channels: usize) {
         // Called off-RT (on plan compile); RT path only uses existing Vecs.
         while self.events.len() < channels {
-            self.events.push(Vec::with_capacity(self.capacity));
+            self.events.push(Vec::with_capacity(self.capacity + GLOBAL_PANIC_RESERVE));
         }
         self.restored.resize(self.events.len(), 0);
         self.played.resize(self.events.len(), 0);
@@ -571,20 +577,32 @@ impl EventStage {
     }
     /// Whether `channel`'s stage has room for one more event.
     fn has_room(&self, channel: usize) -> bool {
-        self.events.get(channel).is_some_and(|v| v.len() < v.capacity())
+        self.events.get(channel).is_some_and(|v| v.len() < self.capacity)
     }
     /// How many more events `channel`'s stage takes this block.
     fn free(&self, channel: usize) -> usize {
-        self.events.get(channel).map_or(0, |v| v.capacity() - v.len())
+        self.events.get(channel).map_or(0, |v| self.capacity.saturating_sub(v.len()))
     }
     /// Whether `channel`'s stage has room for one more event once [`Self::purge_channel`] of
     /// `source` dropped what it drops (bounded by the stage's capacity).
     fn has_room_after_purge(&self, channel: usize, source: Option<EventSource>) -> bool {
-        self.events.get(channel).is_some_and(|v| v.iter().filter(|ev| survives_cancel(ev, source)).count() < v.capacity())
+        self.events.get(channel).is_some_and(|v| v.iter().filter(|ev| survives_cancel(ev, source)).count() < self.capacity)
     }
     /// Push without growing; returns false when full.
     #[inline]
     fn push(&mut self, channel: usize, ev: TimedEvent) -> bool {
+        match self.events.get_mut(channel) {
+            Some(v) if v.len() < self.capacity => {
+                v.push(ev);
+                true
+            }
+            _ => false,
+        }
+    }
+    /// Push a panic of the whole graph: it may take the place kept for it
+    /// ([`GLOBAL_PANIC_RESERVE`]), which nothing else takes. A cancellation of every source
+    /// purges an earlier one first, so the place is free for it.
+    fn push_panic(&mut self, channel: usize, ev: TimedEvent) -> bool {
         match self.events.get_mut(channel) {
             Some(v) if v.len() < v.capacity() => {
                 v.push(ev);
@@ -601,7 +619,7 @@ impl EventStage {
         let quarter = (self.capacity / 4).max(1);
         let count = if restored { self.restored.get_mut(channel) } else { self.played.get_mut(channel) };
         match (self.events.get_mut(channel), count) {
-            (Some(v), Some(n)) if *n < quarter && v.len() < v.capacity() => {
+            (Some(v), Some(n)) if *n < quarter && v.len() < self.capacity => {
                 v.push(ev);
                 *n += 1;
                 true
@@ -1020,7 +1038,7 @@ impl Engine {
             active: Vec::with_capacity(MAX_ACTIVE_SCHEDULED),
             releasing: Vec::with_capacity(2 * MAX_ACTIVE_SCHEDULED),
             attack_serial: 0,
-            note_out: Vec::with_capacity(NoteStage::delivery_bound(limits.max_scheduled_events_per_block as usize)),
+            note_out: Vec::with_capacity(NoteStage::delivery_bound(limits.max_scheduled_events_per_block as usize + GLOBAL_PANIC_RESERVE)),
             cursor: 0,
             param_cursor: 0,
             ctrl_cursor: 0,
@@ -1485,21 +1503,27 @@ impl Engine {
         }
         self.owed_pedal_lifts.retain(|(_, e, _)| survives_cancel(e, source));
         self.echo.retain(|(_, e)| survives_cancel(e, source));
-        if source.is_none() {
-            // the schedule lets go of every note it plays: each channel's note stage sends each
-            // attack it passed its own release at the panic (review 6355865288), and these
-            // note-offs, after it, find no key there (N3). Releases with no room now stay owed
-            // (`releasing`), first in the next block
+        // a panic of the whole graph first, in its own place on every rack (review 6365889652:
+        // the schedule's releases could fill a stage before it, putting it off a block)
+        if self.release(source) && source.is_none() {
+            // the schedule lets go of every note it plays: each rack's note stage gives each
+            // attack it passed its own release at the panic (N2, review 6355865288), and a
+            // note-off of the schedule's after it would find no key there (N3)
+            self.active.clear();
+            self.releasing.clear();
+        } else if source.is_none() {
+            // (not staged on every rack: the notes keep their own releases)
             self.release_all_scheduled();
         }
-        self.release(source);
     }
 
     /// Stage the release of `source`'s notes (all when `None`) at the start of this block on
     /// every channel, and echo it to the recorder. When a channel's stage is full the release
     /// is owed instead: staged first in the next block (whose stage is still empty then), with
     /// the source's later events waiting in the hold behind it (`place_live`). Never dropped.
-    fn release(&mut self, source: Option<EventSource>) {
+    /// A panic of every source takes its own place ([`EventStage::push_panic`]). Returns whether
+    /// it was staged on every channel.
+    fn release(&mut self, source: Option<EventSource>) -> bool {
         let ev = TimedEvent::new(0, source.unwrap_or(EventSource::Transport), 0, EventKind::AllNotesOff { source });
         let mut staged = true;
         // the channels the stage has room for: one beyond it is staged nothing at all (counted
@@ -1507,16 +1531,18 @@ impl Engine {
         // "full" owed the release again every block, for good, cutting every other channel's
         // notes each block (independent review of 6180048666; more racks than the stage)
         for ci in 0..self.plan.channels.len().min(self.stage.events.len()) {
-            staged &= self.stage.push(ci, ev);
+            staged &= if source.is_none() { self.stage.push_panic(ci, ev) } else { self.stage.push(ci, ev) };
         }
         if !staged {
-            return self.owe_release(source);
+            self.owe_release(source);
+            return false;
         }
         match source {
             None => self.owed_releases.clear(),
             Some(_) => self.owed_releases.retain(|o| *o != source),
         }
         self.echo_event(ECHO_ALL_CHANNELS, ev);
+        true
     }
 
     /// Owe the release of `source` (every source when `None`). Never more than
@@ -1616,7 +1642,12 @@ impl Engine {
         owed[..n].copy_from_slice(&self.owed_releases);
         self.owed_releases.clear();
         for source in owed.into_iter().take(n) {
-            self.release(source);
+            // (a panic of every source staged here leaves the schedule's notes to the note
+            // stages, as at the command)
+            if self.release(source) && source.is_none() {
+                self.active.clear();
+                self.releasing.clear();
+            }
         }
     }
 
@@ -1850,9 +1881,10 @@ impl Engine {
         // (CC 123) is a release too, a note off for each note of its channel (MIDI 1.0)
         match ev.kind {
             EventKind::NoteOff { .. } | EventKind::Control { cc: 123, .. } => self.owe_release(Some(ev.source)),
-            // a pedal lift that does not fit must not leave the pedal holding its notes: owed to
-            // its channel, first in the next block (review 6163823108)
-            EventKind::Control { cc: 64, value } if value < 0.5 => self.owe_pedal_lift(channel, ev, sent.seq),
+            // a hold pedal's lift (sustain, sostenuto, hold 2: the note stage's `HOLD_PEDALS`)
+            // that does not fit must not leave the pedal holding its notes: owed to its channel,
+            // first in the next block (reviews 6163823108, 6365889652)
+            kind if crate::note_stage::lifts_hold_pedal(&kind) => self.owe_pedal_lift(channel, ev, sent.seq),
             EventKind::Control { cc: 121, .. } => self.owe_pedal_lift(channel, ev, sent.seq),
             // an all-notes-off ends its channel's notes: owed to that channel (review 6186630301)
             EventKind::AllNotesOff { .. } => self.owe_pedal_lift(channel, ev, sent.seq),

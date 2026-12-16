@@ -590,7 +590,7 @@ fn note_stage_costs(seconds: f64) -> Vec<UnitCost> {
     };
     // (name, block, keys held throughout, keys pressed and released each block)
     let cases = [("idle", 256, 0, 0), ("128 keys held, 32 key events a block", 256, 128, 16), ("ledger full (512 keys), 4096 key events a block", 8192, LEDGER_KEYS as u32, 2048)];
-    let bound = NoteStage::delivery_bound(4096);
+    let bound = NoteStage::delivery_bound(4096 + 1);
     let mut out = Vec::with_capacity(bound);
     cases
         .into_iter()
@@ -687,7 +687,7 @@ pub fn run(root: &Path, seconds: f64, units_only: bool) -> anyhow::Result<()> {
         println!("  {:<62} mean {:>7.1} µs  p99 {:>7.1} µs  ({:.1}% of its block's deadline)", c.name, c.mean_us, c.p99_us, c.percent_of_deadline_p99);
     }
     use rawdawg_audio_engine::note_stage::NoteStage;
-    let shared = NoteStage::delivery_bound(4096) * std::mem::size_of::<rawdawg_types::events::TimedEvent>();
+    let shared = NoteStage::delivery_bound(4096 + 1) * std::mem::size_of::<rawdawg_types::events::TimedEvent>();
     println!("  memory: {} B per channel; {} B per engine (shared output buffer)", std::mem::size_of::<NoteStage>() + NoteStage::ledger_bytes(), shared);
     let report = serde_json::json!({ "machine": machine(), "workload_256": w256, "workload_128": w128, "effects": fx, "synth_voices": voices, "convolution": conv, "morph": morph, "note_stage": stage });
     std::fs::write(out.join("bench-audio.json"), serde_json::to_vec_pretty(&report)?)?;
