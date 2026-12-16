@@ -429,3 +429,13 @@ fn a_key_known_only_by_its_pitch_is_released_on_its_own_midi_channel() {
     assert_eq!(offs, [(2000, 2), (3000, 1)]);
     assert_eq!(stage.keys_held(), 0);
 }
+
+#[test]
+fn a_choke_ends_its_key_as_a_note_off_does_and_one_of_no_key_goes_nowhere() {
+    let choke = |at: i64, pitch: u8| (at, TimedEvent::new(0, KB, 0, EventKind::NoteChoke { note_id: u32::from(pitch), pitch }));
+    let mut stage = NoteStage::new();
+    let out = render(&mut stage, &[key(0, KB, 60), choke(100, 60), key_up(200, KB, 60), choke(300, 62)], true, 1000, 512);
+    let ends: Vec<(i64, EventKind)> = out.iter().filter(|(_, e)| !e.kind.is_note_on()).map(|(t, e)| (*t, e.kind)).collect();
+    assert_eq!(ends, [(100, EventKind::NoteChoke { note_id: 60, pitch: 60 })]);
+    assert_eq!(stage.keys_held(), 0);
+}

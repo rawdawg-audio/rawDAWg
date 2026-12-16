@@ -30,6 +30,17 @@ pub struct NoteKey {
     pub pitch: u8,
 }
 
+impl NoteKey {
+    /// Whether a release (or choke) `by` ends this note: one of its source on its MIDI channel,
+    /// with its note id, or (`by` known only by its pitch: a MIDI note-off, a host without note
+    /// ids) with its key. A host may give an id and no key (CLAP's `key = -1`).
+    pub fn ended_by(&self, by: &NoteKey) -> bool {
+        self.source == by.source
+            && self.channel == by.channel
+            && if by.note_id & rawdawg_types::events::PITCH_NOTE_ID != 0 { self.pitch == by.pitch } else { self.note_id == by.note_id }
+    }
+}
+
 /// The sustain pedal of each MIDI channel (ADR 0012): one per channel, as a MIDI instrument
 /// has, whichever input presses it; the last to press or lift it decides. It remembers who
 /// pressed it, so the cancellation of that source lifts it.
@@ -113,6 +124,18 @@ impl HeldNotes {
         }
         self.keys[self.len] = Some((key, velocity));
         self.len += 1;
+    }
+    /// Remove every key a release `by` ends ([`NoteKey::ended_by`]).
+    pub fn remove_ended_by(&mut self, by: NoteKey) {
+        let mut i = 0;
+        while i < self.len {
+            if self.keys[i].is_some_and(|(k, _)| k.ended_by(&by)) {
+                self.keys.copy_within(i + 1..self.len, i);
+                self.len -= 1;
+                continue;
+            }
+            i += 1;
+        }
     }
     pub fn remove(&mut self, key: NoteKey) -> bool {
         let mut i = 0;

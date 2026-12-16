@@ -24,11 +24,13 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   notes only, which have a note key no input can have. There is one implementation: the app, the
   export and the CLAP and VST3 synth all run this one.
 - **A clock all of them can fill.** `TransportView::segments` lists the stretches of a block over
-  which the song position moves at a constant tempo: frame, position, tempo. The engine starts one
-  at each loop wrap and tempo change; the CLAP export at the block's start and at each transport
-  event; the VST3 export at the block's start, the only one VST3 tells. A block split into several
-  `process` calls gives each part its own. No segment means the position stands still or is not
-  known, and steps run on a free clock at the current tempo. It describes transport only.
+  which the song position moves, or stands still, at one tempo or one tempo ramp: frame, whether it
+  moves, position, tempo, and the tempo's change a frame. The engine starts one at each loop wrap
+  and tempo change; the CLAP export at the block's start and at each transport event, a stop, a
+  start and a ramp (`tempo_inc`) included (review 6365021479); the VST3 export at the block's start,
+  the only one VST3 tells. A block split into several `process` calls gives each part its own. No
+  segment, or one that stands still, means the steps run on a free clock at its tempo. It
+  describes transport only.
 - **A line is stepped once.** In a run of blocks the arpeggiator counts grid lines, and converts each
   to a frame once, rounded as the tempo map rounds it. A position up to half a tick off the expected
   one goes on with the run (hosts report it a little off); anything more is a jump, and the next
@@ -36,6 +38,12 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
 - **Keys are the player's, not the sound's.** Another preset or a structural edit rebuilds the synth
   from silence. `Processor::keep_playing_from` hands the new one the keys held or latched, and they
   play on with the new patch's arpeggiator. The plugins do the same for a state loaded while active.
+- **A note is ended as the host addresses it** (review 6365021479). A release or a choke from a
+  sender ends its notes on its MIDI channel, by note id or, without one, by key, in the arpeggiator
+  and the synth alike. The CLAP export keeps a host's wildcards: one on every channel is one on each;
+  one with neither key nor id ends every note of the channel (All Notes Off for a release, All Sound
+  Off for a choke). A choke (`EventKind::NoteChoke`) drops its key whatever holds it and cuts the
+  sounding notes of it with no release.
 - **It asks to go on.** While on, the synth's tail is infinite, so a host does not put the plugin to
   sleep between two steps.
 - **The morph rack.** Each renderer plays its own patch's arpeggiator, every block, also without

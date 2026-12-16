@@ -518,6 +518,39 @@ fn is_release(ev: &clack_plugin::events::UnknownEvent) -> bool {
     })
 }
 
+/// How many events a release becomes: a note-off or a choke on every channel (`channel = -1`)
+/// one for each of the 16.
+fn release_weight(ev: &clack_plugin::events::UnknownEvent) -> usize {
+    use clack_plugin::events::event_types::{NoteChokeEvent, NoteOffEvent};
+    let channel = ev.as_event::<NoteOffEvent>().map(|n| n.as_raw().channel).or_else(|| ev.as_event::<NoteChokeEvent>().map(|n| n.as_raw().channel));
+    if channel.is_some_and(|c| c < 0) { 16 } else { 1 }
+}
+
+/// A host's note-off (`choke`: a choke) as the notes it addresses (CLAP's wildcards, -1, match
+/// every channel, key or note id): on its channel or on each of the 16; by its note id, or by its
+/// key when it gives no id. One that gives neither ends every note of the host on the channel:
+/// All Notes Off for a release (the pedal holds them, as it holds a note-off), All Sound Off for a
+/// choke. Review 6365021479.
+fn note_end(out: &mut Vec<TimedEvent>, time: u32, channel: i16, key: i16, note_id: i32, choke: bool) {
+    let channels = if channel < 0 {
+        0..16u8
+    } else {
+        let c = channel.min(15) as u8;
+        c..c + 1
+    };
+    for ch in channels {
+        let kind = if key < 0 && note_id < 0 {
+            EventKind::Control { cc: if choke { 120 } else { 123 }, value: 0.0 }
+        } else {
+            // (an id and no key: the id addresses it, the pitch is not looked at)
+            let pitch = key.clamp(0, 127) as u8;
+            let note_id = note_id_of(note_id, pitch);
+            if choke { EventKind::NoteChoke { note_id, pitch } } else { EventKind::NoteOff { note_id, pitch } }
+        };
+        out.push(TimedEvent::new(time, EventSource::Host, ch, kind));
+    }
+}
+
 fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, scratch: &mut Vec<TimedEvent>, frames: u32, discrete: &[(u32, f64, f64)]) {
     use clack_plugin::events::Match;
     use clack_plugin::events::event_types::{MidiEvent, NoteChokeEvent, NoteExpressionEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent};
@@ -531,12 +564,14 @@ fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, scratch:
     let (mut others, mut releases) = (0usize, 0usize);
     for ev in input.iter().take(rawdawg_types::limits::MAX_INSPECTED_EVENTS) {
         if is_release(ev) {
-            if releases >= rawdawg_types::limits::RELEASE_ALLOWANCE {
+            // (a release on every channel is one on each)
+            let n = release_weight(ev);
+            if releases + n > rawdawg_types::limits::RELEASE_ALLOWANCE {
                 // a release with no room: the block ends every note instead
                 over = true;
                 continue;
             }
-            releases += 1;
+            releases += n;
         } else {
             if others >= rawdawg_types::limits::MAX_BLOCK_EVENTS {
                 continue;
@@ -546,6 +581,10 @@ fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, scratch:
         let time = ev.header().time().min(frames.saturating_sub(1));
         if let Some(n) = ev.as_event::<NoteOnEvent>() {
             let raw = n.as_raw();
+            if raw.key < 0 || raw.channel < 0 {
+                // (a note-on has one key on one channel: a wildcard there addresses nothing)
+                continue;
+            }
             let pitch = raw.key.clamp(0, 127) as u8;
             let velocity = (raw.velocity as f32).clamp(0.0, 1.0);
             let channel = raw.channel.clamp(0, 15) as u8;
@@ -557,12 +596,10 @@ fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, scratch:
             }
         } else if let Some(n) = ev.as_event::<NoteOffEvent>() {
             let raw = n.as_raw();
-            let pitch = raw.key.clamp(0, 127) as u8;
-            out.push(TimedEvent::note_off(time, EventSource::Host, raw.channel.clamp(0, 15) as u8, note_id_of(raw.note_id, pitch), pitch));
+            note_end(out, time, raw.channel, raw.key, raw.note_id, false);
         } else if let Some(n) = ev.as_event::<NoteChokeEvent>() {
             let raw = n.as_raw();
-            let pitch = raw.key.clamp(0, 127) as u8;
-            out.push(TimedEvent::note_off(time, EventSource::Host, raw.channel.clamp(0, 15) as u8, note_id_of(raw.note_id, pitch), pitch));
+            note_end(out, time, raw.channel, raw.key, raw.note_id, true);
         } else if let Some(x) = ev.as_event::<NoteExpressionEvent>() {
             // a note by its id, or (no id) by its key on its channel; whole-channel wildcards are ignored
             let channel = match x.channel() {
@@ -605,26 +642,30 @@ fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, scratch:
     }
 }
 
-/// Where a transport event leaves the song position from `offset` on, if it moves and is known.
-fn segment_of(tr: &clack_plugin::events::event_types::TransportEvent, offset: u32, last_tempo: f64) -> Option<TransportSegment> {
+/// Where a transport event leaves the song from `offset` on: moving from its position (playing,
+/// with a position), or standing still (stopped, or no position), at its tempo and tempo ramp.
+fn segment_of(tr: &clack_plugin::events::event_types::TransportEvent, offset: u32, last_tempo: f64) -> TransportSegment {
     use clack_plugin::events::event_types::TransportFlags as F;
     let position_quarters = tr.song_pos_beats.to_float();
     let moves = tr.flags.contains(F::IS_PLAYING | F::HAS_BEATS_TIMELINE) && position_quarters.is_finite();
-    let tempo_bpm = if tr.flags.contains(F::HAS_TEMPO) && tr.tempo.is_finite() && tr.tempo > 0.0 { tr.tempo.clamp(1.0, 999.0) } else { last_tempo };
-    moves.then_some(TransportSegment { offset, position_quarters, tempo_bpm })
+    let has_tempo = tr.flags.contains(F::HAS_TEMPO) && tr.tempo.is_finite() && tr.tempo > 0.0;
+    let tempo_bpm = if has_tempo { tr.tempo.clamp(1.0, 999.0) } else { last_tempo };
+    let tempo_ramp = if has_tempo && tr.tempo_inc.is_finite() { tr.tempo_inc } else { 0.0 };
+    let s = if moves { TransportSegment::moving(offset, position_quarters, tempo_bpm) } else { TransportSegment::still(offset, tempo_bpm) };
+    TransportSegment { tempo_ramp, ..s }
 }
 
-/// The block's transport segments into `out`: the host's position at its start, then every
-/// transport event inside it (a loop wrap, a tempo change), as many as `out` has room for. One
-/// that stops the transport inside a block counts from the next block on.
+/// The block's transport segments into `out`: the host's transport at its start, then every
+/// transport event inside it (a loop wrap, a tempo change or ramp, a stop or a start), at its
+/// sample offset, as many as `out` has room for.
 fn transport_segments(process: &Process, input: &InputEvents<'_>, out: &mut Vec<TransportSegment>) {
     out.clear();
-    out.extend(process.transport.and_then(|tr| segment_of(tr, 0, 120.0)));
+    out.extend(process.transport.map(|tr| segment_of(tr, 0, 120.0)));
     for ev in input.iter().take(rawdawg_types::limits::MAX_INSPECTED_EVENTS) {
         let last = out.last().copied();
         if out.len() < out.capacity()
             && let Some(tr) = ev.as_event::<clack_plugin::events::event_types::TransportEvent>()
-            && let Some(s) = segment_of(tr, ev.header().time(), last.map_or(120.0, |s| s.tempo_bpm))
+            && let s = segment_of(tr, ev.header().time(), last.map_or(120.0, |s| s.tempo_after(f64::from(ev.header().time().saturating_sub(s.offset)))))
             && last.is_none_or(|l| l.offset <= s.offset)
         {
             out.push(s);

@@ -394,7 +394,7 @@ impl Component {
             if s & F::kProjectTimeMusicValid as u32 != 0 && ctx.projectTimeMusic.is_finite() {
                 t.position_quarters = ctx.projectTimeMusic.max(0.0);
                 // (negative in a pre-roll: the position itself, not clamped)
-                segment = t.playing.then_some(TransportSegment { offset: 0, position_quarters: ctx.projectTimeMusic, tempo_bpm: t.tempo_bpm });
+                segment = t.playing.then_some(TransportSegment::moving(0, ctx.projectTimeMusic, t.tempo_bpm));
             }
             if s & F::kTimeSigValid as u32 != 0 && ctx.timeSigNumerator > 0 && ctx.timeSigDenominator > 0 {
                 t.meter_numerator = ctx.timeSigNumerator.min(32) as u8;

@@ -102,7 +102,7 @@ fn play(p: &mut dyn Processor, blocks: &[Block]) -> Vec<f32> {
     let (mut l, mut r) = (vec![0.0f32; MAX], vec![0.0f32; MAX]);
     let mut out = Vec::new();
     for b in blocks {
-        let segments = [TransportSegment { offset: 0, position_quarters: b.position.unwrap_or(0.0), tempo_bpm: b.bpm }];
+        let segments = [TransportSegment::moving(0, b.position.unwrap_or(0.0), b.bpm)];
         let transport = TransportView {
             playing: b.position.is_some(),
             position_quarters: b.position.unwrap_or(0.0),

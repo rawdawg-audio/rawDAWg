@@ -363,22 +363,34 @@ impl Synth {
     }
 
     fn handle_note_off(&mut self, key: NoteKey) {
-        let pedal = self.sustain.is_down(key.channel);
+        self.end_note(key, false);
+    }
+
+    /// The notes `key` addresses end ([`NoteKey::ended_by`]): released (the pedal of their channel
+    /// may hold them), or, `choke`, cut at once with no release, pedal or not.
+    fn end_note(&mut self, key: NoteKey, choke: bool) {
+        let pedal = !choke && self.sustain.is_down(key.channel);
+        let end = |v: &mut Voice| {
+            if choke {
+                v.steal();
+            } else if pedal {
+                v.sustained = true;
+            } else {
+                v.note_off();
+            }
+        };
         match self.patch.voice_mode {
             VoiceMode::Poly => {
                 for v in self.voices.iter_mut() {
-                    if v.key == Some(key) && !v.released {
-                        if pedal {
-                            v.sustained = true;
-                        } else {
-                            v.note_off();
-                        }
+                    // (a choke also cuts a release or a pedal's hold)
+                    if v.key.is_some_and(|k| k.ended_by(&key)) && (!v.released || choke) {
+                        end(v);
                     }
                 }
             }
             _ => {
-                self.held.remove(key);
-                if self.mono_active == Some(key) {
+                self.held.remove_ended_by(key);
+                if self.mono_active.is_some_and(|k| k.ended_by(&key)) {
                     if let Some((prev, vel)) = self.held.top() {
                         let age = self.age;
                         let target = self.target_pitch(prev.pitch);
@@ -386,11 +398,11 @@ impl Synth {
                         let layers = &self.layers;
                         self.voices[0].note_on(prev, vel, age, target, self.patch.portamento_s, !legato, layers);
                         self.mono_active = Some(prev);
-                    } else if pedal {
-                        self.voices[0].sustained = true;
                     } else {
-                        self.voices[0].note_off();
-                        self.mono_active = None;
+                        end(&mut self.voices[0]);
+                        if !self.voices[0].sustained {
+                            self.mono_active = None;
+                        }
                     }
                 }
             }
@@ -594,6 +606,7 @@ impl Synth {
             Out::EndDirect => self.all_notes_off(None),
             Out::Start { channel, id, pitch, velocity } => self.handle_note_on(key(channel, id, pitch), velocity),
             Out::End { channel, id, pitch } => self.handle_note_off(key(channel, id, pitch)),
+            Out::Choke { channel, id, pitch } => self.end_note(key(channel, id, pitch), true),
         }
     }
 
@@ -611,6 +624,7 @@ impl Synth {
             EventKind::NoteOff { note_id, pitch } => {
                 self.handle_note_off(NoteKey { source, channel: ev.channel, note_id, pitch });
             }
+            EventKind::NoteChoke { note_id, pitch } => self.end_note(NoteKey { source, channel: ev.channel, note_id, pitch }, true),
             EventKind::Control { cc, value } => match cc {
                 CC_MOD_WHEEL => {
                     self.mod_wheel[ch] = value;

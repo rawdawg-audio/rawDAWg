@@ -3,6 +3,7 @@
 //! and stray notes. Through the synth: `crates/synthesizer/tests/arpeggiator.rs`.
 
 use super::*;
+use rawdawg_dsp::processor::{TransportSegment, TransportView};
 use rawdawg_transport::{TempoEntry, TempoMap};
 use rawdawg_types::ParamId;
 use rawdawg_types::events::sort_events;
@@ -126,7 +127,7 @@ fn render_with(
                 let left = i64::from(n - offset);
                 let len = looped.map_or(left, |(_, end)| (end - position).min(left));
                 tempo.for_each_segment(position, len as u32, offset, rig.rate, |offset, position_quarters, tempo_bpm| {
-                    segments.push(TransportSegment { offset, position_quarters, tempo_bpm })
+                    segments.push(TransportSegment::moving(offset, position_quarters, tempo_bpm))
                 });
                 offset += len as u32;
                 position += len;
@@ -153,6 +154,7 @@ fn render_with(
                 Out::EndDirect => TimedEvent::new(0, OWN, 0, EventKind::AllNotesOff { source: Some(OWN) }),
                 Out::Start { channel, id, pitch, velocity } => TimedEvent::note_on(0, OWN, channel, id, pitch, velocity),
                 Out::End { channel, id, pitch } => TimedEvent::note_off(0, OWN, channel, id, pitch),
+                Out::Choke { channel, id, pitch } => TimedEvent::new(0, OWN, channel, EventKind::NoteChoke { note_id: id, pitch }),
             };
             out.push((at + i64::from(f), TimedEvent { frame: 0, ..e }));
         });
@@ -674,7 +676,7 @@ fn a_position_a_little_off_in_every_block_steps_each_grid_line_once() {
         while at < end {
             let n = (1 + f.below(700) as i64).min(end - at) as u32;
             let jitter = (f.below(1801) as f64 - 900.0) / 1000.0;
-            let segments = [TransportSegment { offset: 0, position_quarters: (at as f64 + jitter) / 24_000.0, tempo_bpm: 120.0 }];
+            let segments = [TransportSegment::moving(0, (at as f64 + jitter) / 24_000.0, 120.0)];
             let view = TransportView { segments: &segments, ..TransportView::stopped(48_000.0) };
             let events = if at == 0 { vec![TimedEvent::note_on(0, KB, 0, 1, 60, 0.8)] } else { Vec::new() };
             arp.run(&events, settings, n, &view, 48_000.0, &mut |f, o| {
@@ -846,4 +848,112 @@ fn parameters_map_onto_the_settings_and_read_as_musicians_say_them() {
     Rate::ALL.iter().for_each(|&rate| check(P_RATE, ArpSettings { rate, ..d }));
     Mode::ALL.iter().for_each(|&mode| check(P_MODE, ArpSettings { mode, ..d }));
     (1..=MAX_OCTAVES).for_each(|octaves| check(P_OCTAVES, ArpSettings { octaves, ..d }));
+}
+
+// ---- review 6365021479 ----
+
+/// What the voices get from `arp` over `blocks` (each its length and transport segments), with
+/// `events` at absolute frames: the frames its own notes start at, with their channel.
+fn starts(arp: &mut Arp, blocks: &[(u32, Vec<TransportSegment>)], events: &[Abs], tempo_bpm: f64) -> Vec<(i64, u8)> {
+    let settings = arp.settings;
+    let (mut at, mut got) = (0i64, Vec::new());
+    for (n, segments) in blocks {
+        let mut evs: Vec<TimedEvent> = events.iter().filter(|(t, _)| (at..at + i64::from(*n)).contains(t)).map(|(t, e)| TimedEvent { frame: (t - at) as u32, ..*e }).collect();
+        sort_events(&mut evs);
+        let view = TransportView { tempo_bpm, segments, ..TransportView::stopped(48_000.0) };
+        arp.run(&evs, settings, *n, &view, 48_000.0, &mut |f, o| {
+            if let Out::Start { channel, .. } = o {
+                got.push((at + i64::from(f), channel));
+            }
+        });
+        at += i64::from(*n);
+    }
+    got
+}
+
+/// `total` frames from beat 0 in blocks of `block`, at `bpm` rising by `ramp` a frame (the
+/// segment each block starts with, as a host reports it there).
+fn ramp_blocks(total: u32, block: u32, bpm: f64, ramp: f64) -> Vec<(u32, Vec<TransportSegment>)> {
+    let whole = TransportSegment { tempo_ramp: ramp, ..TransportSegment::moving(0, 0.0, bpm) };
+    (0..total.div_ceil(block))
+        .map(|b| {
+            let mut part = Vec::with_capacity(1);
+            TransportSegment::part(&[whole], b * block, ((b + 1) * block).min(total), 48_000.0, &mut part);
+            (block.min(total - b * block), part)
+        })
+        .collect()
+}
+
+#[test]
+fn a_key_known_only_by_its_pitch_comes_up_on_its_own_midi_channel() {
+    // C4 on MIDI channel 1, then C4 on channel 2, from one sender without note ids; channel 2's
+    // comes up first: channel 1's key plays the next step, and channel 1's All Notes Off ends it
+    let c4 = |at: i64, ch: u8, on: bool| {
+        let id = rawdawg_types::events::pitch_note_id(60);
+        (at, if on { TimedEvent::note_on(0, DEV, ch, id, 60, 0.8) } else { TimedEvent::note_off(0, DEV, ch, id, 60) })
+    };
+    let mut all_off = cc(13_000, DEV, 123, 0.0);
+    all_off.1.channel = 1;
+    let input = [c4(0, 1, true), c4(10, 2, true), c4(7000, 2, false), all_off];
+    let out = render(&mut arp_with(on_with(Mode::Up), SR), &bpm120(), playing(), &input, 4 * STEP, 512);
+    let steps: Vec<(i64, u8)> = out.iter().filter(|(_, e)| e.kind.is_note_on()).map(|(t, e)| (*t, e.channel)).collect();
+    assert_eq!(steps, [(0, 1), (6000, 2), (12_000, 1)], "channel 2's press plays the second step; once it is up, channel 1's plays");
+    assert!(Voices::play(&out).silent(), "and channel 1's All Notes Off leaves nothing");
+}
+
+#[test]
+fn a_choke_drops_its_key_whatever_holds_it_and_cuts_the_notes_of_it() {
+    let choke = |at: i64, pitch: u8| (at, TimedEvent::new(0, KB, 0, EventKind::NoteChoke { note_id: u32::from(pitch) + 1, pitch }));
+    for latch in [false, true] {
+        let input = [key(0, KB, 60), key(0, KB, 64), cc(0, KB, 64, 1.0), choke(1000, 60), key_up(5000, KB, 64), cc(8000, KB, 64, 0.0)];
+        let out = render(&mut arp_with(ArpSettings { latch, ..on_with(Mode::Up) }, SR), &bpm120(), playing(), &input, 5 * STEP, 512);
+        let cut: Vec<(i64, u8)> =
+            out.iter().filter_map(|(t, e)| if let EventKind::NoteChoke { pitch, .. } = e.kind { (e.source == OWN).then_some((*t, pitch)) } else { None }).collect();
+        assert_eq!(cut, [(1000, 60)], "latch {latch}: the sounding C4 is cut at the choke");
+        let after: Vec<u8> = ons(&out).into_iter().filter(|(t, _)| *t > 1000).map(|(_, p)| p).collect();
+        assert!(!after.is_empty() && after.iter().all(|p| *p == 64), "latch {latch}: E4 alone after it: {after:?}");
+    }
+    // a host's choke of every key on the channel is All Sound Off: the latched chord goes
+    let input = [key(0, KB, 60), key_up(1000, KB, 60), cc(7000, KB, 120, 0.0)];
+    let out = render(&mut arp_with(ArpSettings { latch: true, ..on_with(Mode::Up) }, SR), &bpm120(), playing(), &input, 5 * STEP, 512);
+    assert_eq!(ons(&out), [(0, 60), (6000, 60)]);
+}
+
+#[test]
+fn a_stop_inside_a_block_moves_the_clock_at_its_frame() {
+    // a sixteenth arpeggio from beat 0 at 120 BPM; at frame 1000 the host stops, at 240 BPM: the
+    // free clock goes on from the last step at the new tempo, a step at 3000, in one block or two
+    let stop = TransportSegment::still(1000, 240.0);
+    let one = starts(&mut Arp::new(on_with(Mode::Up)), &[(8000, vec![TransportSegment::moving(0, 0.0, 120.0), stop])], &[key(0, KB, 60)], 120.0);
+    let two = starts(
+        &mut Arp::new(on_with(Mode::Up)),
+        &[(1000, vec![TransportSegment::moving(0, 0.0, 120.0)]), (7000, vec![TransportSegment::still(0, 240.0)])],
+        &[key(0, KB, 60)],
+        240.0,
+    );
+    assert_eq!(one, [(0, 0), (3000, 0), (6000, 0)]);
+    assert_eq!(two, one);
+}
+
+#[test]
+fn a_tempo_ramp_moves_the_grid_as_the_song_moves_however_blocks_are_cut() {
+    // 120 BPM rising by 0.01 BPM a frame from beat 0: the first sixteenth's line is where the
+    // song has moved a quarter of a beat, 120·d + 0.005·d² = 720 000, near frame 4971
+    let run = |block: u32| starts(&mut Arp::new(on_with(Mode::Up)), &ramp_blocks(20_000, block, 120.0, 0.01), &[key(0, KB, 60)], 120.0);
+    let steps = run(20_000);
+    assert_eq!(steps[1].0, 4971, "{steps:?}");
+    // each later line where the song has moved one more sixteenth
+    for (k, (at, _)) in steps.iter().enumerate() {
+        let d = *at as f64;
+        let quarters = (120.0 * d + 0.005 * d * d) / (60.0 * 48_000.0);
+        assert!((quarters * 4.0 - k as f64).abs() * 48_000.0 * 60.0 / (4.0 * (120.0 + 0.01 * d)) <= 0.5 + 1e-6, "step {k} at {at}");
+    }
+    for block in [1, 333, 4096] {
+        assert_eq!(run(block), steps, "blocks of {block}");
+    }
+    // a ramp down that never reaches the next line: no step, and the note still ends
+    let mut a = Arp::new(on_with(Mode::Up));
+    let down = starts(&mut a, &ramp_blocks(48_000, 1000, 120.0, -0.05), &[key(0, KB, 60)], 120.0);
+    assert_eq!(down, [(0, 0)]);
+    assert_eq!(a.n_pending, 0, "its gate ended");
 }

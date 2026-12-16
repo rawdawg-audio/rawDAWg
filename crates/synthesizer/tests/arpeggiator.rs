@@ -64,7 +64,7 @@ fn render(s: &mut Synth, from: usize, to: usize, block: usize, playing: bool, ev
         let n = block.min(to - at);
         let mut evs: Vec<TimedEvent> = events.iter().filter(|(t, _)| (at..at + n).contains(t)).map(|(t, e)| TimedEvent { frame: (t - at) as u32, ..*e }).collect();
         sort_events(&mut evs);
-        let segments = [TransportSegment { offset: 0, position_quarters: at as f64 / 24_000.0, tempo_bpm: 120.0 }];
+        let segments = [TransportSegment::moving(0, at as f64 / 24_000.0, 120.0)];
         let view = TransportView { playing, segments: if playing { &segments } else { &[] }, ..TransportView::stopped(SR) };
         let mut outs: [&mut [f32]; 2] = [&mut l[..n], &mut r[..n]];
         s.process(&mut ProcessContext { audio: AudioBlock::output_only(n, &mut outs), events: &evs, transport: &view });
@@ -288,7 +288,7 @@ fn the_worst_block_allocates_nothing() {
         .enumerate()
         .map(|(i, e)| TimedEvent { frame: 2 * i as u32, ..e })
         .collect();
-    let segments = [TransportSegment { offset: 0, position_quarters: 1.0, tempo_bpm: 400.0 }, TransportSegment { offset: 5000, position_quarters: 0.0, tempo_bpm: 999.0 }];
+    let segments = [TransportSegment::moving(0, 1.0, 400.0), TransportSegment::moving(5000, 0.0, 999.0)];
     let view = TransportView { playing: true, segments: &segments, ..TransportView::stopped(SR) };
     let (mut l, mut r) = (vec![0.0f32; 8192], vec![0.0f32; 8192]);
     let ((), allocs) = measure_rt(|| {

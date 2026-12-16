@@ -109,7 +109,8 @@ impl NoteStage {
                 self.keys.push(Key { source: ev.source, note_id, pitch: pitch & 127, channel: ch, order: self.order });
                 emit(out, ev);
             }
-            EventKind::NoteOff { note_id, pitch } => {
+            // (a choke ends the key as a note-off does, at once)
+            EventKind::NoteOff { note_id, pitch } | EventKind::NoteChoke { note_id, pitch } => {
                 if let Some(i) = self.find(ev.source, ch, note_id, pitch) {
                     self.keys.swap_remove(i);
                     emit(out, ev);

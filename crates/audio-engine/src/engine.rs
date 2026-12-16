@@ -2895,7 +2895,7 @@ impl Engine {
         loop {
             tempo.for_each_segment(span_start, len as u32, offset as u32, self.sample_rate, |offset, position_quarters, tempo_bpm| {
                 if segments.len() < segments.capacity() {
-                    segments.push(TransportSegment { offset, position_quarters, tempo_bpm });
+                    segments.push(TransportSegment::moving(offset, position_quarters, tempo_bpm));
                 }
             });
             offset += len;

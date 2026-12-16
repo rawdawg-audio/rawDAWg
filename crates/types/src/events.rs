@@ -38,6 +38,12 @@ pub enum EventKind {
         note_id: u32,
         pitch: u8,
     },
+    /// The note ends at once, with no release (a CLAP host's `NOTE_CHOKE`): addressed as a
+    /// note-off is, by its note id or (a pitch id) by its key on its channel.
+    NoteChoke {
+        note_id: u32,
+        pitch: u8,
+    },
     /// Controller change, value normalized to [0,1] (MIDI 0..127 maps linearly).
     Control {
         cc: u8,
@@ -146,7 +152,7 @@ impl EventKind {
         match self {
             EventKind::Reset => 0,
             EventKind::AllNotesOff { .. } => 1,
-            EventKind::NoteOff { .. } => 2,
+            EventKind::NoteOff { .. } | EventKind::NoteChoke { .. } => 2,
             EventKind::Control { .. }
             | EventKind::PitchBend { .. }
             | EventKind::ChannelPressure { .. }
@@ -171,7 +177,7 @@ impl EventKind {
         }
         match self {
             EventKind::Reset | EventKind::AllNotesOff { .. } => true,
-            EventKind::NoteOff { pitch, .. } => *pitch <= 127,
+            EventKind::NoteOff { pitch, .. } | EventKind::NoteChoke { pitch, .. } => *pitch <= 127,
             EventKind::NoteOn { pitch, velocity, .. } => *pitch <= 127 && velocity.is_finite() && *velocity > 0.0 && *velocity <= 1.0,
             EventKind::Control { cc, value } => *cc <= 127 && unit(*value),
             EventKind::PitchBend { value } => value.is_finite() && (-1.0..=1.0).contains(value),
@@ -233,7 +239,9 @@ impl TimedEvent {
 
     fn secondary_key(&self) -> u64 {
         match self.kind {
-            EventKind::NoteOn { note_id, pitch, .. } | EventKind::NoteOff { note_id, pitch } => (u64::from(pitch) << 32) | u64::from(note_id),
+            EventKind::NoteOn { note_id, pitch, .. } | EventKind::NoteOff { note_id, pitch } | EventKind::NoteChoke { note_id, pitch } => {
+                (u64::from(pitch) << 32) | u64::from(note_id)
+            }
             EventKind::NotePressure { note_id, .. } | EventKind::NoteExpression { note_id, .. } => u64::from(note_id),
             EventKind::Param { id, .. } | EventKind::ParamMod { id, .. } => u64::from(id.0),
             _ => 0,

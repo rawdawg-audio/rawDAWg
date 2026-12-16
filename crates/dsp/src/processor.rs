@@ -38,22 +38,66 @@ pub enum PrepareError {
     InvalidState(String),
 }
 
-/// A stretch of one block over which the song position moves at a constant tempo. A loop wrap, a
-/// jump or a tempo change starts another.
+/// A stretch of one block over which the song position moves, or stands still, at one tempo or
+/// one tempo ramp. A loop wrap, a jump, a stop or a start, and a tempo change each start another.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransportSegment {
     /// The block frame it starts at; it lasts to the next segment or the block's end.
     pub offset: u32,
+    /// Whether the song position moves (playing, its position known). While it stands still,
+    /// `position_quarters` means nothing.
+    pub moving: bool,
     /// Song position at `offset`, in quarter notes (negative in a host's pre-roll).
     pub position_quarters: f64,
+    /// Tempo at `offset`.
     pub tempo_bpm: f64,
+    /// How much the tempo changes each frame, in BPM (a CLAP host's `tempo_inc`); 0 for a steady
+    /// tempo.
+    pub tempo_ramp: f64,
 }
 
 impl TransportSegment {
+    /// The song moving from `position_quarters` at a steady tempo.
+    pub fn moving(offset: u32, position_quarters: f64, tempo_bpm: f64) -> Self {
+        Self { offset, moving: true, position_quarters, tempo_bpm, tempo_ramp: 0.0 }
+    }
+
+    /// The song standing still, at `tempo_bpm`.
+    pub fn still(offset: u32, tempo_bpm: f64) -> Self {
+        Self { offset, moving: false, position_quarters: 0.0, tempo_bpm, tempo_ramp: 0.0 }
+    }
+
+    /// The tempo `frames` after `offset`.
+    pub fn tempo_after(&self, frames: f64) -> f64 {
+        self.tempo_bpm + self.tempo_ramp * frames
+    }
+
+    /// Quarter notes the song moves in the `frames` after `offset` (the tempo's integral).
+    pub fn quarters_after(&self, frames: f64, sample_rate: f64) -> f64 {
+        if !self.moving {
+            return 0.0;
+        }
+        (self.tempo_bpm * frames + 0.5 * self.tempo_ramp * frames * frames) / (60.0 * sample_rate)
+    }
+
+    /// Frames after `offset` at which the song has moved `quarters` (negative: before it);
+    /// `None` when it never gets there (standing still, or a tempo ramping down first).
+    pub fn frames_to(&self, quarters: f64, sample_rate: f64) -> Option<f64> {
+        if !self.moving {
+            return None;
+        }
+        // the root of ramp/2·d² + tempo·d − 60·rate·quarters, in the form that stays exact for
+        // a ramp of zero
+        let k = 60.0 * sample_rate * quarters;
+        let disc = self.tempo_bpm * self.tempo_bpm + 2.0 * self.tempo_ramp * k;
+        let denom = self.tempo_bpm + disc.max(0.0).sqrt();
+        (disc >= 0.0 && denom > 0.0).then(|| 2.0 * k / denom)
+    }
+
     /// The stretch as seen from block frame `frame`, where it is already under way.
     fn from(&self, frame: u32, sample_rate: f64) -> Self {
         let frames = f64::from(frame) - f64::from(self.offset);
-        Self { offset: frame, position_quarters: self.position_quarters + frames * self.tempo_bpm / (60.0 * sample_rate), ..*self }
+        Self { offset: frame, position_quarters: self.position_quarters + self.quarters_after(frames, sample_rate), tempo_bpm: self.tempo_after(frames), ..*self }
     }
 
     /// The part `start..end` of a block's `segments`, with offsets from `start`, into `out` (what
@@ -84,8 +128,9 @@ pub struct TransportView<'a> {
     pub meter_denominator: u8,
     pub sample_rate: f64,
     /// Where the song position goes during the block, in order of offset. Empty while it stands
-    /// still (stopped, counting in) and where a host reports none; a block whose first segment
-    /// starts later stands still until then.
+    /// still (stopped, counting in) and where a host reports nothing; a block whose first segment
+    /// starts later stands still until then, at `tempo_bpm`. A host that stops inside a block
+    /// gives a segment that stands still from there.
     pub segments: &'a [TransportSegment],
 }
 
@@ -96,7 +141,7 @@ impl TransportView<'_> {
         let mut t = TransportView { segments: &[], ..*self };
         if self.playing && self.sample_rate > 0.0 {
             t.block_start_frame += frames as i64;
-            let here = TransportSegment { offset: 0, position_quarters: self.position_quarters, tempo_bpm: self.tempo_bpm };
+            let here = TransportSegment::moving(0, self.position_quarters, self.tempo_bpm);
             let under_way = self.segments.iter().rev().find(|s| s.offset as usize <= frames).unwrap_or(&here);
             let now = under_way.from(frames as u32, self.sample_rate);
             (t.position_quarters, t.tempo_bpm) = (now.position_quarters, now.tempo_bpm);
