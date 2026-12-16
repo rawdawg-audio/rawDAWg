@@ -822,3 +822,149 @@ fn a_hold_pedals_lift_that_meets_a_full_stage_is_owed_not_dropped() {
         assert_eq!(lifts, 1, "CC {cc}: the lift reaches the instrument");
     }
 }
+
+#[test]
+fn a_panic_of_the_whole_graph_stands_through_a_racks_own_panic_later_in_its_block() {
+    // review 6366759220 (1): a sequenced C4 and a device's live C5 sound; in one block a panic
+    // of the whole graph and a rack panic timed 64 frames into it, in either order. The panic
+    // of the whole graph ends both at the block's first frame: the rack panic later in the
+    // block does not take it away (it did, and both played on to frame 64), and one sent before
+    // it is covered by it
+    for graph_first in [true, false] {
+        let what = if graph_first { "graph panic first" } else { "rack panic first" };
+        let p = project(&[(0, 3000, 60)]);
+        let ch = p.channels[0].id;
+        let mut rig = Rig::new(&p, 256);
+        rig.send(EngineCommand::Play);
+        rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 72, 0.8) });
+        rig.run_to(4_096, &mut || 256);
+        let panic = rig.left.len() as u64;
+        let rack = EngineCommand::LiveAt { channel: ch, event: TimedEvent::new(0, EventSource::Mouse, 0, EventKind::AllNotesOff { source: None }), stream_frame: panic + 64 };
+        if graph_first {
+            rig.send(EngineCommand::Panic { source: None });
+            rig.send(rack);
+        } else {
+            rig.send(rack);
+            rig.send(EngineCommand::Panic { source: None });
+        }
+        rig.run_to(panic + 256, &mut || 256);
+        let events = rig.events(0);
+        assert!(events.iter().any(|(t, e)| *t == panic && matches!(e.kind, EventKind::AllNotesOff { source: None })), "{what}: the panic reaches the rack at its frame");
+        let mut ended: Vec<(u64, u8)> = events
+            .iter()
+            .filter_map(|(t, e)| match e.kind {
+                EventKind::NoteOff { pitch, .. } => Some((*t, pitch)),
+                _ => None,
+            })
+            .collect();
+        ended.sort();
+        assert_eq!(ended, [(panic, 60), (panic, 72)], "{what}: both notes end at the panic, once");
+        rig.run_to(panic + 96_000, &mut || 256);
+        as_vst3(&rig, 0).assert_clean(what);
+    }
+}
+
+/// The frames the rack's instrument got All Sound Off (CC 120) at.
+fn sound_offs(rig: &Rig) -> Vec<u64> {
+    rig.events(0).iter().filter(|(_, e)| matches!(e.kind, EventKind::Control { cc: 120, .. })).map(|(t, _)| *t).collect()
+}
+
+/// The frames the rack's instrument got a note-on of `pitch` at.
+fn attacks(rig: &Rig, pitch: u8) -> Vec<u64> {
+    rig.ons(0).into_iter().filter(|(_, k)| *k == pitch).map(|(t, _)| t).collect()
+}
+
+#[test]
+fn all_sound_off_that_meets_a_full_stage_is_owed_to_its_rack() {
+    // review 6366759220 (2): device A holds C4; in one block 16 controllers of device B fill
+    // the rack's stage, then B sends All Sound Off (CC 120) and A presses E4. The CC 120 ends
+    // every sender's notes on its MIDI channel, A's C4 included: it is owed to the rack, first
+    // in the next block, never dropped (it was). A's E4, sent after it, waits behind it (it
+    // was dropped, the stage being full) and plays
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let p = project(&[]);
+    let ch = p.channels[0].id;
+    let mut rig = Rig::with_limits(&p, 256, limits);
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    let live = |rig: &mut Rig, e: TimedEvent| rig.send(EngineCommand::Live { channel: ch, event: e });
+    live(&mut rig, TimedEvent::note_on(0, a, 0, 1, 60, 0.8));
+    rig.run_to(2_048, &mut || 256);
+    for k in 0..16 {
+        live(&mut rig, TimedEvent::new(0, b, 0, EventKind::Control { cc: 1, value: k as f32 / 16.0 }));
+    }
+    live(&mut rig, TimedEvent::new(0, b, 0, EventKind::Control { cc: 120, value: 0.0 }));
+    live(&mut rig, TimedEvent::note_on(0, a, 0, 2, 64, 0.8));
+    rig.run_to(4_096, &mut || 256);
+    assert_eq!(sound_offs(&rig), [2_304], "the CC 120 reaches the rack, first in the next block");
+    assert_eq!(attacks(&rig, 64), [2_304], "A's E4 waits behind it and plays");
+    let e4 = rig.events(0).iter().position(|(_, e)| matches!(e.kind, EventKind::NoteOn { pitch: 64, .. })).unwrap();
+    let off = rig.events(0).iter().position(|(_, e)| matches!(e.kind, EventKind::Control { cc: 120, .. })).unwrap();
+    assert!(off < e4, "after the CC 120, which does not end it");
+    assert!(rig.left[3_840..].iter().any(|s| s.abs() > 0.001), "E4 sounds");
+    // the ledger gave A's C4 up at the CC 120, with its own note-off there: its key-up later
+    // reaches no one, E4's does
+    live(&mut rig, TimedEvent::note_off(0, a, 0, 1, 60));
+    live(&mut rig, TimedEvent::note_off(0, a, 0, 2, 64));
+    rig.run_to(5_120, &mut || 256);
+    let offs: Vec<(u64, u8)> = rig
+        .events(0)
+        .iter()
+        .filter_map(|(t, e)| match e.kind {
+            EventKind::NoteOff { pitch, .. } => Some((*t, pitch)),
+            _ => None,
+        })
+        .collect();
+    assert!(offs.len() == 2 && offs[0] == (2_304, 60) && offs[1].0 >= 4_096 && offs[1].1 == 64, "C4 ends at the CC 120, E4 at its key-up: {offs:?}");
+}
+
+#[test]
+fn all_sound_off_stays_when_its_sender_goes_away_before_it_plays() {
+    // review 6366759220 (2): device A holds C4; device B sends All Sound Off (CC 120) timed 128
+    // frames into this block (or 1 024: a later block), then B goes away (a cancellation of B),
+    // then B (back) presses D4. The cancellation ends B's notes only; the CC 120 ends A's C4
+    // too: it stays (it was purged with B's input, leaving C4 sounding). D4, sent after the
+    // cancellation, waits for the CC 120 it kept, so it is not ended by it
+    for later in [128u64, 1_024] {
+        let p = project(&[]);
+        let ch = p.channels[0].id;
+        let mut rig = Rig::new(&p, 256);
+        let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+        rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, a, 0, 1, 60, 0.8) });
+        rig.run_to(4_096, &mut || 256);
+        let at = rig.left.len() as u64 + later;
+        rig.send(EngineCommand::LiveAt { channel: ch, event: TimedEvent::new(0, b, 0, EventKind::Control { cc: 120, value: 0.0 }), stream_frame: at });
+        rig.send(EngineCommand::Panic { source: Some(b) });
+        rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, b, 0, 2, 62, 0.8) });
+        rig.run_to(8_192, &mut || 256);
+        assert_eq!(sound_offs(&rig), [at], "+{later}: the CC 120 plays at its frame");
+        let d4 = attacks(&rig, 62);
+        assert!(d4.len() == 1 && d4[0] >= at, "+{later}: D4 plays once, from the CC 120 on: {d4:?}");
+        let e = rig.events(0);
+        let off = e.iter().position(|(_, e)| matches!(e.kind, EventKind::Control { cc: 120, .. })).unwrap();
+        let on = e.iter().position(|(_, e)| matches!(e.kind, EventKind::NoteOn { pitch: 62, .. })).unwrap();
+        assert!(off < on, "+{later}: after the CC 120");
+        assert!(rig.left[7_936..].iter().any(|s| s.abs() > 0.001), "+{later}: D4 sounds");
+    }
+}
+
+#[test]
+fn all_sound_off_that_meets_a_full_hold_is_owed_to_its_rack() {
+    // review 6366759220 (2): device A holds C4; device B fills the engine's hold of timed input
+    // with controllers due later, then sends All Sound Off (CC 120) due later too. The full
+    // hold cancels B, which ends B's notes only: the CC 120 is owed to its rack instead of
+    // dropped, and ends A's C4 in the next block
+    let p = project(&[]);
+    let ch = p.channels[0].id;
+    let mut rig = Rig::new(&p, 256);
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, a, 0, 1, 60, 0.8) });
+    rig.run_to(1_024, &mut || 256);
+    for k in 0..rawdawg_audio_engine::engine::MAX_PENDING_LIVE {
+        rig.send(EngineCommand::LiveAt { channel: ch, event: TimedEvent::new(0, b, 0, EventKind::Control { cc: 1, value: 0.5 }), stream_frame: 50_000 + k as u64 });
+    }
+    rig.send(EngineCommand::LiveAt { channel: ch, event: TimedEvent::new(0, b, 0, EventKind::Control { cc: 120, value: 0.0 }), stream_frame: 2_000 });
+    rig.run_to(4_096, &mut || 256);
+    assert_eq!(sound_offs(&rig), [1_280], "the CC 120 reaches the rack, first in the next block");
+    let c4: Vec<u64> = rig.events(0).iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { pitch: 60, .. })).map(|(t, _)| *t).collect();
+    assert_eq!(c4, [1_280], "A's C4 ends there");
+}

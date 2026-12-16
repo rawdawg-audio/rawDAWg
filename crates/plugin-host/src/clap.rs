@@ -885,20 +885,21 @@ impl ClapProcessor {
             let t = e.frame - start as u32;
             let ch = u16::from(e.channel & 0x0F);
             match e.kind {
-                EventKind::NoteOn { note_id, pitch, velocity } => {
-                    if self.layout.accepts_clap_notes || !self.layout.accepts_midi {
-                        self.events_in.push(&NoteOnEvent::new(t, note_target(ch, pitch, e.source, note_id), f64::from(velocity)));
-                    } else {
-                        self.events_in.push(&MidiEvent::new(t, 0, [0x90 | ch as u8, pitch & 0x7F, (velocity * 127.0).round().clamp(1.0, 127.0) as u8]));
-                    }
+                EventKind::NoteOn { note_id, pitch, velocity } if self.layout.accepts_clap_notes => {
+                    self.events_in.push(&NoteOnEvent::new(t, note_target(ch, pitch, e.source, note_id), f64::from(velocity)));
                 }
-                EventKind::NoteOff { note_id, pitch } => {
-                    if self.layout.accepts_clap_notes || !self.layout.accepts_midi {
-                        self.events_in.push(&NoteOffEvent::new(t, note_target(ch, pitch, e.source, note_id), 0.0));
-                    } else {
-                        self.events_in.push(&MidiEvent::new(t, 0, [0x80 | ch as u8, pitch & 0x7F, 0]));
-                    }
+                EventKind::NoteOn { pitch, velocity, .. } if self.layout.accepts_midi => {
+                    self.events_in.push(&MidiEvent::new(t, 0, [0x90 | ch as u8, pitch & 0x7F, (velocity * 127.0).round().clamp(1.0, 127.0) as u8]));
                 }
+                EventKind::NoteOff { note_id, pitch } if self.layout.accepts_clap_notes => {
+                    self.events_in.push(&NoteOffEvent::new(t, note_target(ch, pitch, e.source, note_id), 0.0));
+                }
+                EventKind::NoteOff { pitch, .. } if self.layout.accepts_midi => {
+                    self.events_in.push(&MidiEvent::new(t, 0, [0x80 | ch as u8, pitch & 0x7F, 0]));
+                }
+                // a plugin whose note input takes neither dialect we speak (or that has none)
+                // gets no note: none is addressed to a port it never declared (review 6366759220)
+                EventKind::NoteOn { .. } | EventKind::NoteOff { .. } => {}
                 // one source's all-notes-off (a MIDI device ended) cannot be told to a plugin:
                 // CLAP addresses notes by channel and key, not by who played them, so passing
                 // it on would also cut the other devices' notes. The device's own note-offs

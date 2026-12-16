@@ -825,8 +825,15 @@ fn random_performances_through_hosted_instruments_leave_nothing_sounding() {
 /// Review 6365889652 (4): a hosted instrument that rawDAWg passes no notes (an instrument with
 /// no note input, which can still play by itself: its own sequencer, started from its editor).
 /// Here a note given before the adapter stopped passing notes stands in for that sequencer: no
-/// note-off reaches it. A panic resets the plugin all the same, at its frame.
-fn a_panic_resets_an_instrument_that_takes_no_notes(format: &str, rt: &mut dyn Processor, ignore_note_input: &mut dyn FnMut(&mut dyn Processor)) {
+/// note-off reaches it (review 6366759220: the CLAP adapter still sent it to port 0, which an
+/// instrument with no note input never declared). A panic resets the plugin all the same, at
+/// its frame. `delivered` counts the note events the plugin got in the last block.
+fn a_panic_resets_an_instrument_that_takes_no_notes(
+    format: &str,
+    rt: &mut dyn Processor,
+    ignore_note_input: &mut dyn FnMut(&mut dyn Processor),
+    delivered: &mut dyn FnMut(&mut dyn Processor) -> usize,
+) {
     let transport = TransportView::stopped(SR);
     let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
     let mut run = |rt: &mut dyn Processor, events: &[TimedEvent]| {
@@ -843,6 +850,7 @@ fn a_panic_resets_an_instrument_that_takes_no_notes(format: &str, rt: &mut dyn P
     }
     assert!(before > 0.01, "{format}: the plugin plays by itself");
     let panic = run(rt, &[TimedEvent::note_off(64, a, 0, 1, 60), TimedEvent::new(64, EventSource::Transport, 0, EventKind::AllNotesOff { source: None })]);
+    assert_eq!(delivered(rt), 0, "{format}: the plugin gets no note event");
     assert!(panic[..64].iter().any(|s| s.abs() > 0.01), "{format}: it plays up to the panic");
     assert!(panic[64..].iter().all(|s| *s == 0.0), "{format}: silent from the panic's frame");
     for _ in 0..4 {
@@ -861,9 +869,14 @@ fn clap_a_panic_resets_an_instrument_that_takes_no_notes() {
     let loaded = unsafe { cache.load(&library.path) }.expect("load");
     let mut synth = ClapInstance::new(loaded, &desc).expect("instantiate");
     let mut rt = synth.activate_for_rt(&spec()).expect("activate");
-    a_panic_resets_an_instrument_that_takes_no_notes("CLAP", &mut rt, &mut |p| {
-        p.as_any_mut().downcast_mut::<rawdawg_plugin_host::clap::ClapProcessor>().expect("CLAP").ignore_note_input();
-    });
+    a_panic_resets_an_instrument_that_takes_no_notes(
+        "CLAP",
+        &mut rt,
+        &mut |p| {
+            p.as_any_mut().downcast_mut::<rawdawg_plugin_host::clap::ClapProcessor>().expect("CLAP").ignore_note_input();
+        },
+        &mut |p| p.as_any_mut().downcast_mut::<rawdawg_plugin_host::clap::ClapProcessor>().expect("CLAP").delivered_notes().len(),
+    );
 }
 
 #[test]
@@ -877,7 +890,12 @@ fn vst3_a_panic_resets_an_instrument_that_takes_no_notes() {
     let loaded = unsafe { cache.load(&library.path) }.expect("load");
     let mut synth = Vst3Instance::new(loaded, &desc).expect("instantiate");
     let mut rt = synth.activate_for_rt(&spec()).expect("activate");
-    a_panic_resets_an_instrument_that_takes_no_notes("VST3", &mut rt, &mut |p| {
-        p.as_any_mut().downcast_mut::<rawdawg_plugin_host::vst3::Vst3Processor>().expect("VST3").ignore_note_input();
-    });
+    a_panic_resets_an_instrument_that_takes_no_notes(
+        "VST3",
+        &mut rt,
+        &mut |p| {
+            p.as_any_mut().downcast_mut::<rawdawg_plugin_host::vst3::Vst3Processor>().expect("VST3").ignore_note_input();
+        },
+        &mut |p| p.as_any_mut().downcast_mut::<rawdawg_plugin_host::vst3::Vst3Processor>().expect("VST3").delivered_notes().len(),
+    );
 }

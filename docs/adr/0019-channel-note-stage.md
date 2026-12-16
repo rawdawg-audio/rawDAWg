@@ -41,7 +41,12 @@ attack of (512 a channel, every source and MIDI channel together).
   takes it, a plugin taking MIDI included) at their presser's cancellation and at a panic. Reset
   All Controllers lifts sustain and sostenuto in the instrument (RP-015), not hold 2. The engine
   treats a lift of any hold pedal as a release (`note_stage::lifts_hold_pedal`): one that meets a
-  full stage is owed to the next block, and a cancellation keeps it, never dropped.
+  full stage is owed to the next block, and a cancellation keeps it, never dropped. It treats CC
+  120 as a release of every source on its rack (review 6366759220): one that meets a full stage or
+  a full hold is owed to its rack, first in the next block, and every source's input to that rack
+  waits behind it; a cancellation of one source, its sender's included, keeps it (it ends more
+  notes than the cancellation), and that source's input sent after the cancellation waits for it,
+  as for a kept all-notes-off of every source (ADR 0011). A panic of the whole graph drops it.
 - **N3, no foreign release.** A key-up with no key in the ledger reaches nothing.
 - **N4, otherwise as they come.** Every other event passes unchanged and in order. The stage never
   reorders: what it sends itself goes where the event that caused it stands among the events of
@@ -72,6 +77,10 @@ not go on), and at a panic lets them go to the stage, which releases them.
 (`GLOBAL_PANIC_RESERVE`), which nothing else takes: whatever fills a stage (the schedule's
 releases, the parameter changes and releases a cancellation keeps), the panic reaches every rack
 in its own block, and the scheduler lets go of its notes once it is staged (review 6365889652).
+It stands through the block: a rack's own all-notes-off later in the block drops that rack's
+earlier events but keeps the panic (review 6366759220: dropped, the rack played on to the later
+one, a hosted latch included, while the scheduler had let go of its notes). A panic of the whole
+graph later in the block replaces it.
 A panic of one rack frees those notes' places at once, counted from the events that really stay in
 the block.
 
@@ -82,6 +91,11 @@ between two panics plays and stops at the second (review 6365105478). They reset
 instrument a panic reaches, whatever its note ports: one with no note input can still play by
 itself (review 6365889652). Panics reach rack instruments only, never effects, so an effect's
 tail is never cut.
+
+**A hosted plugin gets notes only through a note input it declared.** CLAP: as CLAP note events
+when its first note port takes the CLAP dialect, as MIDI when it takes MIDI only, otherwise none
+(review 6366759220: an instrument with no note port, or one taking neither dialect, got CLAP notes
+on port 0, which it never declared). VST3: only with an event input bus.
 
 - CLAP: `clap_plugin.reset()`, specified for the audio thread: it kills all voices and resets the
   processing state, and parameters keep their values. A CLAP plugin that follows its format stops
@@ -112,7 +126,9 @@ while notes sound (it gets no release of a note it never started, N6), a source 
 any hold pedal down or its lift meeting a full stage, a pedal and CC 120/121/123 at one frame in
 either order, CC 120 from another sender than a key's, panics at any frame and several in a block
 (each resets a hosted plugin at its own frame, whatever its note ports), and a full event block
-beside any of them, a panic's included.
+beside any of them, a panic's included, a rack's own panic later in the block than a panic of the
+whole graph, in either order, and CC 120 meeting a full stage or hold or its sender's
+cancellation.
 
 Accepted:
 
@@ -123,6 +139,11 @@ Accepted:
 - A note sounding in an instrument that is rebuilt or replaced ends with that instrument (it is
   dropped), not with a release.
 - More than 512 keys at once on a channel: the extra ones do not sound (counted).
+- CC 120 owed to its rack holds every source's input there, every MIDI channel's, until it plays
+  (the next block). One owed beyond the engine's 64 owed pedal lifts and channel releases in a
+  block becomes a panic of the whole graph, as a rack's own all-notes-off does there.
+- CC 120 that meets a full hold of timed input plays at the start of the next block, not at its
+  own frame.
 
 ## Alternatives
 
@@ -154,7 +175,13 @@ at a cancellation and a panic (`a_cancellation_or_a_panic_lifts_every_hold_pedal
 (`a_hold_pedals_lift_that_meets_a_full_stage_is_owed_not_dropped`); CC 120 from another sender
 (`all_sound_off_from_one_sender_retires_every_key_of_its_channel`, and the random performances'
 model, which now counts a release after CC 120 as stray); a panic resetting a hosted instrument
-given no notes (`clap_`/`vst3_a_panic_resets_an_instrument_that_takes_no_notes`).
+given no notes (`clap_`/`vst3_a_panic_resets_an_instrument_that_takes_no_notes`). Review
+6366759220: a panic of the whole graph and a rack's own panic 64 frames into the same block, both
+orders (`a_panic_of_the_whole_graph_stands_through_a_racks_own_panic_later_in_its_block`); CC 120
+meeting a full stage (`all_sound_off_that_meets_a_full_stage_is_owed_to_its_rack`) or a full hold
+(`all_sound_off_that_meets_a_full_hold_is_owed_to_its_rack`), and its sender cancelled before it
+plays, in the block and later (`all_sound_off_stays_when_its_sender_goes_away_before_it_plays`);
+the instrument given no notes gets no note event (the same `…_takes_no_notes` tests).
 Cost: `docs/verification/benchmarks.md`. Open: an independent third-party instrument (PL-05),
 including a VST3 plugin whose latch outlives `setProcessing` (not available here: our exported
 VST3 resets in it; what such a plugin gets is the note-off of every note, checked by

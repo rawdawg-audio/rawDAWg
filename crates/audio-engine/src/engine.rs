@@ -509,11 +509,40 @@ fn sort_echo(echo: &mut [(usize, TimedEvent)], scratch: &mut Vec<(usize, TimedEv
 /// more (every source's on its channel: review 6187303019). One the cancellation covers goes,
 /// or it would end notes played after it (review 6194723090: kept through a panic of every
 /// source, a held all-notes-off cut a note started after the panic).
+///
+/// All Sound Off (CC 120) ends every source's notes on its MIDI channel, so it is kept as an
+/// all-notes-off of every source is: a cancellation of one source (its own sender's included)
+/// ends fewer notes, and it stays (review 6366759220: a sender's CC 120 purged when the sender
+/// went away left the other senders' notes there sounding); a cancellation of every source
+/// covers it.
 fn survives_cancel(ev: &TimedEvent, source: Option<EventSource>) -> bool {
     if let EventKind::AllNotesOff { source: ends } = ev.kind {
         return source.is_some() && ends != source;
     }
+    if ends_every_sources_notes(&ev.kind) {
+        return source.is_some();
+    }
     source.is_some_and(|s| ev.source != s) || matches!(ev.kind, EventKind::NoteOff { .. } | EventKind::Param { .. }) || crate::note_stage::lifts_hold_pedal(&ev.kind)
+}
+
+/// Whether an event ends the notes of every source on its rack: an all-notes-off of every
+/// source, or All Sound Off (CC 120, on its MIDI channel there). The input a cancellation of a
+/// source keeps one of waits for it ([`Engine::fence_held_releases`]), and one owed to a rack
+/// holds every source's input there ([`Engine::owes_release`]).
+fn ends_every_sources_notes(kind: &EventKind) -> bool {
+    matches!(kind, EventKind::AllNotesOff { source: None } | EventKind::Control { cc: 120, .. })
+}
+
+/// The event a panic of the whole graph stages on every rack ([`Engine::release`] of `None`).
+fn graph_panic() -> TimedEvent {
+    TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None })
+}
+
+/// Whether `ev` is the event of a panic of the whole graph ([`graph_panic`]). A rack's own
+/// all-notes-off at the block's first frame from the transport would look the same and act the
+/// same.
+fn is_graph_panic(ev: &TimedEvent) -> bool {
+    *ev == graph_panic()
 }
 
 /// Places a rack channel's stage keeps beyond its capacity, for a panic of the whole graph
@@ -535,6 +564,10 @@ struct EventStage {
     played: Vec<usize>,
     /// Merge space for sorting one channel's events without allocating (capacity fixed).
     scratch: Vec<TimedEvent>,
+    /// Per channel, whether a panic of the whole graph is staged there this block
+    /// ([`Self::push_panic`]): a rack's own all-notes-off later in the block keeps it
+    /// ([`Self::purge_channel`]; review 6366759220).
+    panicked: Vec<bool>,
 }
 
 impl EventStage {
@@ -545,6 +578,7 @@ impl EventStage {
             restored: vec![0; channels],
             played: vec![0; channels],
             scratch: Vec::with_capacity(capacity + GLOBAL_PANIC_RESERVE),
+            panicked: vec![false; channels],
         }
     }
     fn ensure_channels(&mut self, channels: usize) {
@@ -554,6 +588,7 @@ impl EventStage {
         }
         self.restored.resize(self.events.len(), 0);
         self.played.resize(self.events.len(), 0);
+        self.panicked.resize(self.events.len(), false);
     }
     fn clear(&mut self) {
         for e in &mut self.events {
@@ -561,6 +596,7 @@ impl EventStage {
         }
         self.restored.fill(0);
         self.played.fill(0);
+        self.panicked.fill(false);
     }
     /// Drop the staged events of `source` (all when `None`) on every channel, its note-offs
     /// excepted ([`survives_cancel`]). In place.
@@ -568,11 +604,20 @@ impl EventStage {
         for e in &mut self.events {
             e.retain(|ev| survives_cancel(ev, source));
         }
+        // (a cancellation of every source takes the panic of the whole graph staged before
+        // with the rest: the one it stages next replaces it)
+        if source.is_none() {
+            self.panicked.fill(false);
+        }
     }
-    /// [`Self::purge`] on one channel.
+    /// [`Self::purge`] on one channel, for a channel's own all-notes-off later in the block: a
+    /// panic of the whole graph staged there stays (review 6366759220: taken away, the rack
+    /// played on to the channel's later release, the latch of a hosted plugin included, while
+    /// the schedule had let go of its notes on the strength of the panic).
     fn purge_channel(&mut self, channel: usize, source: Option<EventSource>) {
+        let panicked = self.panicked.get(channel).copied().unwrap_or(false);
         if let Some(e) = self.events.get_mut(channel) {
-            e.retain(|ev| survives_cancel(ev, source));
+            e.retain(|ev| survives_cancel(ev, source) || (panicked && is_graph_panic(ev)));
         }
     }
     /// Whether `channel`'s stage has room for one more event.
@@ -586,7 +631,8 @@ impl EventStage {
     /// Whether `channel`'s stage has room for one more event once [`Self::purge_channel`] of
     /// `source` dropped what it drops (bounded by the stage's capacity).
     fn has_room_after_purge(&self, channel: usize, source: Option<EventSource>) -> bool {
-        self.events.get(channel).is_some_and(|v| v.iter().filter(|ev| survives_cancel(ev, source)).count() < self.capacity)
+        let panicked = self.panicked.get(channel).copied().unwrap_or(false);
+        self.events.get(channel).is_some_and(|v| v.iter().filter(|ev| survives_cancel(ev, source) || (panicked && is_graph_panic(ev))).count() < self.capacity)
     }
     /// Push without growing; returns false when full.
     #[inline]
@@ -603,9 +649,11 @@ impl EventStage {
     /// ([`GLOBAL_PANIC_RESERVE`]), which nothing else takes. A cancellation of every source
     /// purges an earlier one first, so the place is free for it.
     fn push_panic(&mut self, channel: usize, ev: TimedEvent) -> bool {
-        match self.events.get_mut(channel) {
-            Some(v) if v.len() < v.capacity() => {
+        debug_assert!(is_graph_panic(&ev));
+        match (self.events.get_mut(channel), self.panicked.get_mut(channel)) {
+            (Some(v), Some(panicked)) if v.len() < v.capacity() => {
                 v.push(ev);
+                *panicked = true;
                 true
             }
             _ => false,
@@ -1250,13 +1298,13 @@ impl Engine {
         // channel and source)
         for i in 0..self.pending_live.len() {
             let (channel, ev, ..) = self.pending_live[i];
-            if matches!(ev.kind, EventKind::AllNotesOff { source: None }) {
+            if ends_every_sources_notes(&ev.kind) {
                 self.add_fence(channel, source, after_cmd, after_arrival);
             }
         }
         for i in 0..self.fenced.len() {
             let channel = match &self.fenced[i].0 {
-                EngineCommand::Live { channel, event } | EngineCommand::LiveAt { channel, event, .. } if matches!(event.kind, EventKind::AllNotesOff { source: None }) => *channel,
+                EngineCommand::Live { channel, event } | EngineCommand::LiveAt { channel, event, .. } if ends_every_sources_notes(&event.kind) => *channel,
                 _ => continue,
             };
             self.add_fence(channel, source, after_cmd, after_arrival);
@@ -1365,7 +1413,7 @@ impl Engine {
             }
         }
         for h in &self.pending_live {
-            if counts(h.0) && matches!(h.1.kind, EventKind::AllNotesOff { source: None }) && f.older(h.4, h.3) {
+            if counts(h.0) && ends_every_sources_notes(&h.1.kind) && f.older(h.4, h.3) {
                 due = due.max(Some(h.2));
             }
         }
@@ -1375,7 +1423,7 @@ impl Engine {
                 EngineCommand::LiveAt { channel, event, stream_frame } => (*channel, *event, *stream_frame),
                 _ => continue,
             };
-            if counts(channel) && matches!(event.kind, EventKind::AllNotesOff { source: None }) && sent.seq < f.older_cmd {
+            if counts(channel) && ends_every_sources_notes(&event.kind) && sent.seq < f.older_cmd {
                 due = due.max(Some(frame));
             }
         }
@@ -1524,7 +1572,10 @@ impl Engine {
     /// A panic of every source takes its own place ([`EventStage::push_panic`]). Returns whether
     /// it was staged on every channel.
     fn release(&mut self, source: Option<EventSource>) -> bool {
-        let ev = TimedEvent::new(0, source.unwrap_or(EventSource::Transport), 0, EventKind::AllNotesOff { source });
+        let ev = match source {
+            None => graph_panic(),
+            Some(s) => TimedEvent::new(0, s, 0, EventKind::AllNotesOff { source }),
+        };
         let mut staged = true;
         // the channels the stage has room for: one beyond it is staged nothing at all (counted
         // where its events are refused; issue #60), this release included, and counting it as
@@ -1578,13 +1629,12 @@ impl Engine {
     }
 
     /// Whether an event of `source` for `channel` waits for a release owed before it: its
-    /// source's, or an all-notes-off owed to its channel that ends its notes.
+    /// source's, or an all-notes-off or All Sound Off owed to its channel that ends its notes.
     fn owes_release(&self, source: EventSource, channel: rawdawg_types::ChannelId) -> bool {
         self.owed_releases.iter().any(|o| o.is_none_or(|s| s == source))
-            || self
-                .owed_pedal_lifts
-                .iter()
-                .any(|(c, e, _)| e.source == source || (*c == channel && matches!(e.kind, EventKind::AllNotesOff { source: s } if s.is_none_or(|s| s == source))))
+            || self.owed_pedal_lifts.iter().any(|(c, e, _)| {
+                e.source == source || (*c == channel && (ends_every_sources_notes(&e.kind) || matches!(e.kind, EventKind::AllNotesOff { source: Some(s) } if s == source)))
+            })
     }
 
     /// Owe a pedal lift (a sustain pedal-up or a Reset All Controllers), or a channel's
@@ -1598,6 +1648,9 @@ impl Engine {
             self.owed_pedal_lifts.push((channel, ev, seq));
         } else if let EventKind::AllNotesOff { source } = ev.kind {
             self.owe_release(source);
+        } else if ends_every_sources_notes(&ev.kind) {
+            // (All Sound Off ends every source's notes: a panic of the whole graph ends them)
+            self.owe_release(None);
         } else {
             self.owe_release(Some(ev.source));
         }
@@ -1771,6 +1824,11 @@ impl Engine {
             self.status.dropped_events.incr();
             self.report(sent.report_for(&event), false);
             self.cancel(Some(event.source));
+            // the cancellation ends its source's notes only: All Sound Off, which ends every
+            // source's on its MIDI channel, is owed to its channel instead (review 6366759220)
+            if matches!(event.kind, EventKind::Control { cc: 120, .. }) {
+                self.owe_pedal_lift(channel, event, sent.seq);
+            }
         }
     }
 
@@ -1866,7 +1924,7 @@ impl Engine {
                 self.note_panic(ci, source);
             }
             // (kept for this block: a cancellation in it, and the fences, look it up)
-            if matches!(ev.kind, EventKind::AllNotesOff { source: None }) {
+            if ends_every_sources_notes(&ev.kind) {
                 if self.staged_releases.len() < self.staged_releases.capacity() {
                     self.staged_releases.push((channel, sent, seq));
                 } else {
@@ -1886,8 +1944,10 @@ impl Engine {
             // first in the next block (reviews 6163823108, 6365889652)
             kind if crate::note_stage::lifts_hold_pedal(&kind) => self.owe_pedal_lift(channel, ev, sent.seq),
             EventKind::Control { cc: 121, .. } => self.owe_pedal_lift(channel, ev, sent.seq),
-            // an all-notes-off ends its channel's notes: owed to that channel (review 6186630301)
-            EventKind::AllNotesOff { .. } => self.owe_pedal_lift(channel, ev, sent.seq),
+            // an all-notes-off ends its channel's notes: owed to that channel (review
+            // 6186630301); All Sound Off too, every source's on its MIDI channel there (review
+            // 6366759220: it was dropped)
+            EventKind::AllNotesOff { .. } | EventKind::Control { cc: 120, .. } => self.owe_pedal_lift(channel, ev, sent.seq),
             _ => {}
         }
     }
