@@ -27,7 +27,7 @@ use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, TransportVi
 use rawdawg_dsp::{AudioBlock, BusLayout};
 use rawdawg_plugin_api::ExportedPlugin;
 use rawdawg_plugin_api::wrap::{EffectWrapper, parse_state, save_envelope, wrapper_descriptors};
-use rawdawg_types::events::{EventKind, EventSource, TimedEvent, sort_events};
+use rawdawg_types::events::{EventKind, EventSource, TimedEvent, sort_events_with};
 use rawdawg_types::{ParamDescriptor, ParamId, ParamMapping};
 use std::ffi::{CStr, CString};
 use std::io::{Read, Write};
@@ -285,6 +285,8 @@ clack_export_entry!(RawdawgEntry);
 pub struct AudioProcessor<'a> {
     processor: Box<dyn Processor>,
     events: Vec<TimedEvent>,
+    /// Room for sorting `events` without allocating ([`sort_events_with`]).
+    sort_scratch: Vec<TimedEvent>,
     /// Scratch copies of the host inputs (handles in-place and mono hosts uniformly).
     in_l: Vec<f32>,
     in_r: Vec<f32>,
@@ -432,7 +434,7 @@ fn note_expression_of(t: clack_plugin::events::event_types::NoteExpressionType) 
     })
 }
 
-fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, frames: u32, discrete: &[(u32, f64, f64)]) {
+fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, scratch: &mut Vec<TimedEvent>, frames: u32, discrete: &[(u32, f64, f64)]) {
     use clack_plugin::events::Match;
     use clack_plugin::events::event_types::{MidiEvent, NoteChokeEvent, NoteExpressionEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent};
     out.clear();
@@ -492,7 +494,7 @@ fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, frames: 
             }
         }
     }
-    sort_events(out);
+    sort_events_with(out, scratch);
 }
 
 fn transport_view(process: &Process, sample_rate: f64) -> TransportView {
@@ -582,6 +584,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
         Ok(Self {
             processor,
             events: Vec::with_capacity(MAX_EVENTS),
+            sort_scratch: Vec::with_capacity(MAX_EVENTS),
             in_l: scratch(fx_len),
             in_r: scratch(fx_len),
             sc_l: scratch(fx_len),
@@ -600,7 +603,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
     fn process(&mut self, process: Process, mut audio: Audio, events: Events) -> Result<ProcessStatus, PluginError> {
         let frames = audio.frames_count();
         let total = frames as usize;
-        translate_events(events.input, &mut self.events, frames, &self.discrete);
+        translate_events(events.input, &mut self.events, &mut self.sort_scratch, frames, &self.discrete);
         // edits made in the editor: applied at the start of this block, reported to the host
         let (discrete, evs) = (&self.discrete, &mut self.events);
         self.shared.edits.drain(|id, flags, n| {

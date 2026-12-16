@@ -8,6 +8,14 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - **Environment used:** Ubuntu 22.04 (WSL2, WSLg), Rust 1.99.0, 16 cores. Audio output available through WSLg's PulseAudio bridge via ALSA (`Default Audio Device`), which is *not* a real Ubuntu desktop/hardware device. No Windows machine, no display screenshots captured, no MIDI hardware, no independent plugin hosts or validators installed.
 - **Build label:** pre-release (version 0.1.0 in `Cargo.toml`; releases are versioned by tag through `.github/workflows/release.yml`).
 
+### Exported plugins sort a block's events without allocating (2026-12-16, QUAL-01, branch `fix/rt-event-sort` from `main` at `eb4f6d1`)
+
+- Defect: the CLAP (`translate_events`) and VST3 (`collect_events`) adapters sorted each block's events on the audio thread with `sort_events` (`slice::sort_by`, stable), which heap-allocates its scratch once a block holds more events than its stack buffer. Reproduced before the fix: 2 allocations in one `process` call with 2000 events, in both formats. Noticed while reworking PR #86.
+- Fix: both sort with `sort_events_with` through a scratch buffer of `MAX_EVENTS` (4096, the per-block cap) allocated off the audio thread. The engine already did; its other sorts (`schedule.rs`, `plan.rs`) compile off-thread.
+- Tests: `crates/plugin-clap/tests/large_event_block.rs`; `crates/plugin-vst3/tests/factory_roundtrip.rs` `a_block_of_thousands_of_events_is_sorted_and_played_without_allocating` (its `run` now measures every `process` call). Both failed with `sort_events` and pass with the fix.
+- Commands, all exit 0: `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`, also for the Windows target; `cargo test --workspace --locked`; `cargo xtask verify --suite headless` and `--suite plugins` (PL-03, PL-04, PL-05 BLOCKED as before; E2E-08's clean-machine install BLOCKED, needs root).
+- Next action: the owner's review.
+
 ### Repository transferred to `rawdawg-audio` (2026-12-11, on `main` at `ca709fd`)
 
 - The owner transferred the repository from the personal account `leo-aa88` to the organization `rawdawg-audio`: `gh repo view` reports `rawdawg-audio/rawDAWg`. GitHub redirects the old URLs.
