@@ -42,6 +42,52 @@ pub fn lifts_hold_pedal(kind: &EventKind) -> bool {
     matches!(kind, EventKind::Control { cc, value } if HOLD_PEDALS.contains(cc) && *value < 0.5)
 }
 
+/// The keys an event releases all of in a channel's ledger: the stage's give-up and the
+/// scheduler's retirement of the notes it ends read this one definition (review 6381624428: the
+/// scheduler kept the notes a recorded All Notes Off ended).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Released {
+    /// Every key: a panic of every source, a reset.
+    Every,
+    /// Every key of one source: its all-notes-off (a cancellation, a device gone).
+    Source(EventSource),
+    /// Every key of one MIDI channel, every source's: All Sound Off (CC 120).
+    Channel(u8),
+    /// The keys of one source on one MIDI channel: its All Notes Off (CC 123).
+    SourceChannel(EventSource, u8),
+}
+
+impl Released {
+    /// The keys `ev` releases all of, if any.
+    pub fn by(ev: &TimedEvent) -> Option<Self> {
+        match ev.kind {
+            EventKind::AllNotesOff { source: None } | EventKind::Reset => Some(Self::Every),
+            EventKind::AllNotesOff { source: Some(s) } => Some(Self::Source(s)),
+            EventKind::Control { cc: 120, .. } => Some(Self::Channel(ev.channel & 15)),
+            EventKind::Control { cc: 123, .. } => Some(Self::SourceChannel(ev.source, ev.channel & 15)),
+            _ => None,
+        }
+    }
+
+    /// Whether it releases a key of `source` on MIDI `channel`.
+    pub fn contains(self, source: EventSource, channel: u8) -> bool {
+        match self {
+            Self::Every => true,
+            Self::Source(s) => s == source,
+            Self::Channel(c) => c == channel & 15,
+            Self::SourceChannel(s, c) => s == source && c == channel & 15,
+        }
+    }
+
+    /// The MIDI channel it is limited to, if any.
+    pub fn midi_channel(self) -> Option<u8> {
+        match self {
+            Self::Every | Self::Source(_) => None,
+            Self::Channel(c) | Self::SourceChannel(_, c) => Some(c),
+        }
+    }
+}
+
 /// A key the instrument got the attack of, and the stage owes one release.
 #[derive(Clone, Copy, Debug)]
 struct Key {
@@ -161,7 +207,8 @@ impl NoteStage {
                 emit(out, ev);
             }
             EventKind::Control { cc: cc @ (120 | 123), .. } => {
-                let mine = |k: &Key| k.source == ev.source && k.channel == ch;
+                let Some(released) = Released::by(&ev) else { return };
+                let mine = |k: &Key| released.contains(k.source, k.channel);
                 if cc == 123 && sender_all_notes_off {
                     // the instrument lets them go together, as one release (a mono patch keeps
                     // the pitch it would, review 6359260330): the controller is their release
@@ -178,11 +225,9 @@ impl NoteStage {
                 // later reaches nothing, where it would end another note on that key (review
                 // 6365889652). All Notes Off is the sender's, and those releases are all of it:
                 // it stays here
+                self.give_up(ev.frame, mine, out);
                 if cc == 120 {
-                    self.give_up(ev.frame, |k| k.channel == ch, out);
                     emit(out, ev);
-                } else {
-                    self.give_up(ev.frame, mine, out);
                 }
             }
             EventKind::AllNotesOff { source: Some(s) } => {
@@ -191,7 +236,8 @@ impl NoteStage {
                 // (a note released under one would sound on, review 6337249090). The
                 // all-notes-off first, its releases and lifts right after it
                 emit(out, ev);
-                self.give_up(ev.frame, |k| k.source == s, out);
+                let released = Released::Source(s);
+                self.give_up(ev.frame, |k| released.contains(k.source, k.channel), out);
                 self.lift(ev.frame, |p| p == s, out);
             }
             EventKind::AllNotesOff { source: None } | EventKind::Reset => {

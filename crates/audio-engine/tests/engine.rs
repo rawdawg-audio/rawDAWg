@@ -5157,6 +5157,9 @@ fn a_panic_keeps_the_releases_waiting_for_their_plan() {
 /// swap sustained past its key-up). Review 6381333743 (2): the same with the reset sent by B, the
 /// sender of the CC 120: the CC 120 is owed, not dropped, so B is not cancelled, and its reset stays
 /// queued too (the cancellation of B dropped it, and lifted only B's pedals: A's held on).
+/// Review 6381624428 (2): A's F4, queued for the plan before the CC 120 but timed for stream frame
+/// 130 000, long after the plan is in and the CC 120 has played, is not one it ends: it plays at
+/// its time (it was dropped with E4 for its place in the queue).
 #[test]
 fn all_sound_off_refused_by_a_full_plan_fence_ends_its_channels_notes_with_that_plan() {
     use rawdawg_types::events::EventKind;
@@ -5169,19 +5172,23 @@ fn all_sound_off_refused_by_a_full_plan_fence_ends_its_channels_notes_with_that_
         let a_on = EngineCommand::Live { channel: key, event: TimedEvent::note_on(0, a, 0, 1, 60, 0.9) };
         let (mut engine, mut handle, _) = engine_with_a_waiting_plan_that_adds_a_channel(&p, vec![a_pedal, a_on]);
         let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        // (the helper rendered five blocks)
+        let rendered = std::cell::Cell::new(5 * 256u64);
         let mut block = |engine: &mut Engine| {
             l.fill(0.0);
             r.fill(0.0);
             engine.render_block(&mut l, &mut r);
+            rendered.set(rendered.get() + 256);
             rms(&l)
         };
         // the queue of commands waiting for the plan, filled (parameter changes: they end no note)
         let fence = EngineLimits::DEFAULT.max_control_messages_per_queue as usize;
         let change = TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Param { id: rawdawg_types::ParamId(rawdawg_synthesizer::params::VOICE_MODE), value: 0.0 });
         assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::note_on(0, EventSource::MidiDevice(2), 0, 1, 64, 0.9) }).is_ok());
+        assert!(handle.send(EngineCommand::LiveAt { channel: key, event: TimedEvent::note_on(0, a, 0, 3, 65, 0.9), stream_frame: 130_000 }).is_ok());
         assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::new(0, reset_by, 0, EventKind::Control { cc: 121, value: 0.0 }) }).is_ok());
         for i in 0..fence / 1024 {
-            for _ in 0..1024 - 2 * usize::from(i == 0) {
+            for _ in 0..1024 - 3 * usize::from(i == 0) {
                 assert!(handle.send(EngineCommand::Live { channel: key, event: change }).is_ok());
             }
             block(&mut engine);
@@ -5202,6 +5209,12 @@ fn all_sound_off_refused_by_a_full_plan_fence_ends_its_channels_notes_with_that_
         assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::note_off(0, a, 0, 2, 62) }).is_ok());
         let after: Vec<f32> = (0..400).map(|_| block(&mut engine)).collect();
         assert!(after[380..].iter().all(|&x| x < 1e-4), "{what}: D4 ends after its key-up, no pedal holding it: {:?}", &after[380..]);
+        assert!(rendered.get() < 129_000, "{what}: (F4 is still to come: {})", rendered.get());
+        while rendered.get() < 130_048 {
+            block(&mut engine);
+        }
+        let f4: Vec<f32> = (0..20).map(|_| block(&mut engine)).collect();
+        assert!(f4.iter().any(|&x| x > 0.02), "{what}: A's F4, due after the CC 120, plays at its time: {f4:?}");
     }
 }
 

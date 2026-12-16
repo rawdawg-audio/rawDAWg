@@ -44,22 +44,32 @@ attack of (512 a channel, every source and MIDI channel together).
   full stage is owed to the next block, and a cancellation keeps it, never dropped. It treats CC
   120 as a release of every source on its rack (review 6366759220): one that meets a full stage or
   a full hold is owed to its rack, first in the next block, and every source's input to that rack
-  waits behind it; a cancellation of one source, its sender's included, keeps it (it ends more
-  notes than the cancellation), and that source's input sent after the cancellation waits for it,
-  as for a kept all-notes-off of every source (ADR 0011). A panic of the whole graph drops it.
+  waits behind it. Owed, not dropped, it does not cancel its sender, which would end the sender's
+  notes on every rack (review 6381624428); a release of a rack held for a later frame and owed
+  for a full hold also drops the attacks of its scope held before it and due by its frame, which
+  would start after it, and keeps those due later. A cancellation of one source, its sender's
+  included, keeps it (it ends more notes than the cancellation), and that source's input sent
+  after the cancellation waits for it, as for a kept all-notes-off of every source (ADR 0011). A
+  panic of the whole graph drops it.
   Recorded in a take, it is no controller a restore brings back (an action), so it is never left
   to one (review 6378680775): it takes any room in its rack's stage, past the recorded
   controllers' quarter and past the block's controller budget, and with none it is owed to the
   rack. A live CC 120 or a rack's all-notes-off that a full queue of commands waiting for a plan
   refuses is owed to its rack for that plan (it waits for it), and the keys queued for the plan
-  that it ends never start (only those attacks: the controllers, releases and parameter changes
+  before it that it ends never start: those due by the block it plays in, decided when it plays
+  (review 6381624428: a key timed for after that was dropped by its place in the queue alone).
+  Only those attacks go: the controllers, releases and parameter changes
   queued with them stay, in order; review 6379441534: a queued Reset All Controllers was dropped
-  with them, leaving a pedal down). Owed, not dropped, it does not cancel its sender: what the
+  with them, leaving a pedal down. Owed, not dropped, it does not cancel its sender: what the
   sender queued before it waits for the plan as it was (review 6381333743: the cancellation
   dropped the sender's own queued reset, and lifted only its own pedals). When the stage passes
   it, the scheduler lets go of its notes on that rack and MIDI channel attacked before it (their
   places free at once, for a later attack in the same block too, on every rack it reaches in a
-  block); its notes on the rack's other MIDI channels keep their releases.
+  block); its notes on the rack's other MIDI channels keep their releases. The note stage and the
+  scheduler read which keys a release ends from one definition (`note_stage::Released`): the
+  transport's own All Notes Off (CC 123, recorded in a take) has the scheduler let go of the
+  transport's notes on its rack and MIDI channel, as the stage releases them there (review
+  6381624428: they kept their places to their ends).
 - **N3, no foreign release.** A key-up with no key in the ledger reaches nothing. One that matches
   a key reaches the instrument as that key's release, by the key's own id (review 6378680775: a
   key-up known only by its pitch went on as it came, which CLAP takes as a wildcard for every
@@ -180,8 +190,9 @@ Accepted:
 - CC 120 owed to its rack holds every source's input there, every MIDI channel's, until it plays
   (the next block). One owed beyond the engine's 64 owed pedal lifts and channel releases in a
   block becomes a panic of the whole graph, as a rack's own all-notes-off does there.
-- CC 120 that meets a full hold of timed input plays at the start of the next block, not at its
-  own frame. So does a recorded CC 120 that meets a full stage, and it then also ends what started
+- CC 120 (or a rack's all-notes-off) that meets a full hold of timed input plays at the start
+  of the next block, not at its own frame; the attacks of its scope held before it and due by its
+  frame never start. So does a recorded CC 120 that meets a full stage, and it then also ends what started
   after its frame in its block. A CC 120 refused by a full queue of commands waiting for a plan
   plays at the start of the block that installs that plan.
 - More than 64 recorded CC 120 events skipped past one block's controller budget: a panic of the
@@ -244,7 +255,12 @@ its key-up, and 520 attacks each ended by a panic, CLAP and VST3
 (`clap_`/`vst3_a_panic_takes_the_ids_of_the_notes_known_by_their_pitch`); the fenced CC 120's
 sender's own Reset All Controllers (the fence test, both senders); CC 120 on 65 racks in one
 block, recorded at one frame and live
-(`all_sound_off_on_more_racks_than_a_block_remembered_frees_every_racks_places`).
+(`all_sound_off_on_more_racks_than_a_block_remembered_frees_every_racks_places`). Review
+6381624428: a full hold with the CC 120's sender holding a key on another rack, and keys held
+before it due before and after its frame (`all_sound_off_that_meets_a_full_hold_is_owed_to_its_rack`);
+a key timed for after the plan is in, queued with the fenced CC 120 (the fence test); a recorded
+CC 123 on a full pool, and a device's CC 123 freeing nothing
+(`a_recorded_all_notes_off_frees_the_transports_places_for_the_schedule`).
 Cost: `docs/verification/benchmarks.md`. Open: an independent third-party instrument (PL-05),
 including a VST3 plugin whose latch outlives `setProcessing` (not available here: our exported
 VST3 resets in it; what such a plugin gets is the note-off of every note, checked by

@@ -963,24 +963,37 @@ fn all_sound_off_stays_when_its_sender_goes_away_before_it_plays() {
 
 #[test]
 fn all_sound_off_that_meets_a_full_hold_is_owed_to_its_rack() {
-    // review 6366759220 (2): device A holds C4; device B fills the engine's hold of timed input
-    // with controllers due later, then sends All Sound Off (CC 120) due later too. The full
-    // hold cancels B, which ends B's notes only: the CC 120 is owed to its rack instead of
-    // dropped, and ends A's C4 in the next block
-    let p = project(&[]);
-    let ch = p.channels[0].id;
+    // review 6366759220 (2): device A holds C4; the engine's hold of timed input is full with
+    // controllers due later when device B sends All Sound Off (CC 120) due at 2 000. The CC 120 is
+    // owed to its rack instead of dropped, and ends A's C4 in the next block. Review 6381624428
+    // (1): B holds D4 on the other rack, and a third device fills the hold. B is not cancelled for
+    // it (which ended B's notes on every rack): D4 sounds on to B's own key-up. Of A's keys held
+    // for later, E4 due at 1 500, which the CC 120 would have ended at its frame, never starts (it
+    // would start after the CC 120 moved before it, and sound on); G4 due at 2 500, after it,
+    // plays at its time
+    let p = two_racks();
+    let (ch, other) = (p.channels[0].id, p.channels[1].id);
     let mut rig = Rig::new(&p, 256);
-    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    let (a, b, c) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1), EventSource::MidiDevice(2));
     rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, a, 0, 1, 60, 0.8) });
+    rig.send(EngineCommand::Live { channel: other, event: TimedEvent::note_on(0, b, 0, 9, 62, 0.8) });
     rig.run_to(1_024, &mut || 256);
-    for k in 0..rawdawg_audio_engine::engine::MAX_PENDING_LIVE {
-        rig.send(EngineCommand::LiveAt { channel: ch, event: TimedEvent::new(0, b, 0, EventKind::Control { cc: 1, value: 0.5 }), stream_frame: 50_000 + k as u64 });
+    rig.send(EngineCommand::LiveAt { channel: ch, event: TimedEvent::note_on(0, a, 0, 2, 64, 0.8), stream_frame: 1_500 });
+    rig.send(EngineCommand::LiveAt { channel: ch, event: TimedEvent::note_on(0, a, 0, 3, 67, 0.8), stream_frame: 2_500 });
+    for k in 0..rawdawg_audio_engine::engine::MAX_PENDING_LIVE - 2 {
+        rig.send(EngineCommand::LiveAt { channel: ch, event: TimedEvent::new(0, c, 0, EventKind::Control { cc: 1, value: 0.5 }), stream_frame: 50_000 + k as u64 });
     }
     rig.send(EngineCommand::LiveAt { channel: ch, event: TimedEvent::new(0, b, 0, EventKind::Control { cc: 120, value: 0.0 }), stream_frame: 2_000 });
+    rig.run_to(3_072, &mut || 256);
+    rig.send(EngineCommand::Live { channel: other, event: TimedEvent::note_off(0, b, 0, 9, 62) });
     rig.run_to(4_096, &mut || 256);
     assert_eq!(sound_offs(&rig), [1_280], "the CC 120 reaches the rack, first in the next block");
     let c4: Vec<u64> = rig.events(0).iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { pitch: 60, .. })).map(|(t, _)| *t).collect();
     assert_eq!(c4, [1_280], "A's C4 ends there");
+    assert_eq!(attacks(&rig, 64), [0u64; 0], "A's E4, due before the CC 120, never starts");
+    assert_eq!(attacks(&rig, 67), [2_500], "A's G4, due after it, plays at its time");
+    let d4: Vec<u64> = rig.events(1).iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { pitch: 62, .. })).map(|(t, _)| *t).collect();
+    assert_eq!(d4, [3_072], "B's D4 on the other rack ends at B's own key-up only");
 }
 
 #[test]
@@ -1149,6 +1162,56 @@ fn all_sound_off_on_more_racks_than_a_block_remembered_frees_every_racks_places(
             &ch0[..ch0.len().min(4)]
         );
         for c in 64..69 {
+            as_vst3(&rig, c).assert_clean(&format!("recorded {recorded}, rack {c}"));
+        }
+    }
+}
+
+#[test]
+fn a_recorded_all_notes_off_frees_the_transports_places_for_the_schedule() {
+    // review 6381624428 (3): with the pool full (2048 long notes), one All Notes Off (CC 123)
+    // recorded on rack A's MIDI channel 0 at tick 500 (frame 12 500). It is the transport's: rack
+    // A's note stage releases the transport's 32 notes on that MIDI channel there, and the
+    // schedule lets go of the same 32, so the fifth rack's note at tick 1000 finds a place (the
+    // schedule kept them to their ends, and the note was skipped). A device's CC 123 there ends
+    // the device's notes only: the schedule's keep sounding and keep their places
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    for recorded in [true, false] {
+        let mut p = five_racks();
+        if recorded {
+            p.patterns[0].lanes[0].controllers.push(ControllerEvent {
+                id: rawdawg_types::ControllerEventId::new(),
+                tick: Tick(500),
+                channel: 0,
+                kind: ControllerKind::Cc { cc: 123, value: 0.0 },
+            });
+            rawdawg_project::validate(&p).unwrap();
+        }
+        let a = p.channels[0].id;
+        let mut rig = Rig::new(&p, 256);
+        rig.send(EngineCommand::Play);
+        rig.run_to(12_288, &mut || 256);
+        assert_eq!((0..4).map(|c| rig.ons(c).len()).sum::<usize>(), 2048, "recorded {recorded}: every place taken");
+        if !recorded {
+            rig.send(EngineCommand::Live { channel: a, event: TimedEvent::new(0, EventSource::MidiDevice(1), 0, EventKind::Control { cc: 123, value: 0.0 }) });
+        }
+        rig.run_to(60_000, &mut || 256);
+        let fifth = rig.ons(4);
+        rig.run_to(100_000, &mut || 256);
+        let ch0: Vec<u64> = rig.events(0).iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. }) && e.channel == 0).map(|(t, _)| *t).collect();
+        if recorded {
+            assert!(fifth.len() == 1 && (25_000..25_256).contains(&fifth[0].0), "the fifth rack's note finds a place at its time: {fifth:?}");
+            assert!(ch0.len() == 32 && ch0.iter().all(|t| *t == 12_500), "A's notes on MIDI channel 0 end at the CC 123, once: {} {:?}", ch0.len(), &ch0[..ch0.len().min(4)]);
+        } else {
+            assert!(fifth.is_empty(), "a device's CC 123 frees none of the schedule's places: {fifth:?}");
+            assert!(
+                ch0.len() == 32 && ch0.iter().all(|t| (75_000..76_000).contains(t)),
+                "the schedule's notes end at their own ends: {} {:?}",
+                ch0.len(),
+                &ch0[..ch0.len().min(4)]
+            );
+        }
+        for c in 0..5 {
             as_vst3(&rig, c).assert_clean(&format!("recorded {recorded}, rack {c}"));
         }
     }
