@@ -580,13 +580,10 @@ fn a_senders_all_notes_off_reaches_an_instrument_that_takes_it_and_becomes_note_
     }
 }
 
-#[test]
-fn a_panic_of_one_rack_frees_its_notes_places_for_the_schedule_at_once() {
-    // review 6359260330 (3): 2048 long notes over four racks (512 each, from tick 12, frame 300)
-    // fill the scheduler's places; rack A's panic (an all-notes-off sent to it alone) ends its
-    // 512 at once, so a long note on a fifth rack, after the panic but before their scheduled
-    // ends, finds a place and plays (each of A's notes released once, at the panic). The panic
-    // comes later, or timed in the very block that attacks A's notes, after them
+/// Rack A and three more play 2048 long notes from tick 12 (frame 300) to tick 3012, 512 each,
+/// the k-th on MIDI channel `(k / 128) % 16`: every place the scheduler has. A fifth rack has a
+/// note at tick 1000 (frame 25 000) for 500 ticks, which finds a place only once some are freed.
+fn five_racks() -> Project {
     let mut p = project(&[]);
     for _ in 0..4 {
         let c = rawdawg_project::Channel {
@@ -605,6 +602,17 @@ fn a_panic_of_one_rack_frees_its_notes_places_for_the_schedule_at_once() {
     // the fifth rack's note: tick 1000 (frame 25 000) for 500 ticks, over several blocks
     p.patterns[0].lanes[4].notes.push(Note { id: NoteId::new(), tick: Tick(1000), duration_ticks: Tick(500), pitch: 72, velocity: 0.8, channel: 0 });
     rawdawg_project::validate(&p).unwrap();
+    p
+}
+
+#[test]
+fn a_panic_of_one_rack_frees_its_notes_places_for_the_schedule_at_once() {
+    // review 6359260330 (3): 2048 long notes over four racks (512 each, from tick 12, frame 300)
+    // fill the scheduler's places; rack A's panic (an all-notes-off sent to it alone) ends its
+    // 512 at once, so a long note on a fifth rack, after the panic but before their scheduled
+    // ends, finds a place and plays (each of A's notes released once, at the panic). The panic
+    // comes later, or timed in the very block that attacks A's notes, after them
+    let p = five_racks();
     let a = p.channels[0].id;
     let all_notes_off = TimedEvent::new(0, EventSource::Mouse, 0, EventKind::AllNotesOff { source: None });
     for panic in [None, Some(false), Some(true)] {
@@ -967,4 +975,73 @@ fn all_sound_off_that_meets_a_full_hold_is_owed_to_its_rack() {
     assert_eq!(sound_offs(&rig), [1_280], "the CC 120 reaches the rack, first in the next block");
     let c4: Vec<u64> = rig.events(0).iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { pitch: 60, .. })).map(|(t, _)| *t).collect();
     assert_eq!(c4, [1_280], "A's C4 ends there");
+}
+
+#[test]
+fn all_sound_off_frees_its_midi_channels_places_for_the_schedule() {
+    // review 6378680775 (3): 2048 long notes fill the scheduler's places (rack A has 32 of them
+    // on MIDI channel 0); a device sends All Sound Off (CC 120) on MIDI channel 0 to rack A. Its
+    // note stage gives up every key of that MIDI channel, the schedule's included, so the
+    // schedule lets go of those 32 at once: the fifth rack's later note finds a place and plays
+    // (it was skipped, the pool still full). A's notes on the other MIDI channels keep their
+    // releases, at their own ends
+    let p = five_racks();
+    let a = p.channels[0].id;
+    let mut rig = Rig::new(&p, 256);
+    rig.send(EngineCommand::Play);
+    rig.run_to(10_000, &mut || 256);
+    assert_eq!((0..4).map(|c| rig.ons(c).len()).sum::<usize>(), 2048, "every place taken");
+    let at = rig.left.len() as u64;
+    rig.send(EngineCommand::Live { channel: a, event: TimedEvent::new(0, EventSource::MidiDevice(1), 0, EventKind::Control { cc: 120, value: 0.0 }) });
+    rig.run_to(60_000, &mut || 256);
+    let fifth = rig.ons(4);
+    assert!(fifth.len() == 1 && (25_000..25_256).contains(&fifth[0].0), "the fifth rack's note finds a place at its time: {fifth:?}");
+    rig.run_to(100_000, &mut || 256);
+    let offs =
+        |midi: bool| -> Vec<u64> { rig.events(0).iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. }) && (e.channel == 0) == midi).map(|(t, _)| *t).collect() };
+    let ch0 = offs(true);
+    assert!(ch0.len() == 32 && ch0.iter().all(|t| *t == at), "MIDI channel 0's notes end at the CC 120, once: {} {:?}", ch0.len(), &ch0[..ch0.len().min(4)]);
+    let rest = offs(false);
+    assert!(
+        rest.len() == 480 && rest.iter().all(|t| (75_000..76_000).contains(t)),
+        "the other MIDI channels' at their own ends, once: {} {:?}",
+        rest.len(),
+        &rest[..rest.len().min(4)]
+    );
+    for c in 0..5 {
+        as_vst3(&rig, c).assert_clean(&format!("rack {c}"));
+    }
+}
+
+#[test]
+fn a_recorded_all_sound_off_is_never_lost_for_room() {
+    // review 6378680775 (2): a pattern records four sustain switches and then All Sound Off (CC
+    // 120) on MIDI channel 0, all at tick 100 (frame 2 500); a device holds C4 there. With a
+    // 16-event stage the switches take the recorded controllers' quarter of it: the CC 120 still
+    // plays at its frame (it was refused, and no restore brings an action back, so C4 sounded
+    // on). With the stage full (16 live controllers in that block) it is owed to the rack,
+    // first in the next block. Either way C4 ends at it
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    for full in [false, true] {
+        let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+        let mut p = project(&[]);
+        let ctl = |cc: u8, value: f32| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(100), channel: 0, kind: ControllerKind::Cc { cc, value } };
+        p.patterns[0].lanes[0].controllers = vec![ctl(64, 1.0), ctl(64, 0.0), ctl(64, 1.0), ctl(64, 0.0), ctl(120, 0.0)];
+        rawdawg_project::validate(&p).unwrap();
+        let ch = p.channels[0].id;
+        let mut rig = Rig::with_limits(&p, 256, limits);
+        rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 60, 0.8) });
+        rig.send(EngineCommand::Play);
+        rig.run_to(2_304, &mut || 256);
+        if full {
+            for k in 0..16 {
+                rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::new(0, EventSource::MidiDevice(1), 1, EventKind::Control { cc: 1, value: k as f32 / 16.0 }) });
+            }
+        }
+        rig.run_to(4_096, &mut || 256);
+        let expected = if full { 2_560 } else { 2_500 };
+        assert_eq!(sound_offs(&rig), [expected], "full {full}: the CC 120 plays");
+        let c4: Vec<u64> = rig.events(0).iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { pitch: 60, .. })).map(|(t, _)| *t).collect();
+        assert_eq!(c4, [expected], "full {full}: the device's C4 ends at it");
+    }
 }

@@ -3838,7 +3838,11 @@ fn dense_recorded_controllers_leave_room_for_notes_and_bounded_work_per_block() 
     // address its sender's notes alone: it sends their releases instead, review 6355865288)
     let staged = block_of_note.iter().filter(|(_, k)| matches!(k, EventKind::Control { .. })).count() + 2;
     assert!(block_of_note.iter().all(|(_, k)| !matches!(k, EventKind::Control { cc: 123, .. })), "CC 123 stays in the note stage");
-    assert!(staged <= rawdawg_audio_engine::engine::MAX_CONTROLLERS_PER_BLOCK, "{staged} controllers staged in one block");
+    // All Sound Off (CC 120) on every MIDI channel plays all the same, past the budget too: it
+    // ends every source's notes there, and no restore brings an action back (review 6378680775)
+    let sound_offs = block_of_note.iter().filter(|(_, k)| matches!(k, EventKind::Control { cc: 120, .. })).count();
+    assert_eq!(sound_offs, 16, "every CC 120 plays in its block");
+    assert!(staged - sound_offs <= rawdawg_audio_engine::engine::MAX_CONTROLLERS_PER_BLOCK, "{staged} controllers staged in one block");
     assert!(dropped >= (2048 - staged) as u64, "the rest counted: {dropped}");
     // the next block restores the state of the first 256 restorable controllers, one write each,
     // at most 256 writes (the resets of all controllers among them, CC 121 on MIDI channels 0
@@ -5139,6 +5143,47 @@ fn a_panic_keeps_the_releases_waiting_for_their_plan() {
     let off = kinds.iter().position(|k| matches!(k, EventKind::NoteOff { note_id: 1, .. }));
     let panic = kinds.iter().position(|k| matches!(k, EventKind::AllNotesOff { .. }));
     assert!(matches!((panic, off), (Some(a), Some(b)) if a < b), "the panic's release, then the waiting note-off: {kinds:?}");
+}
+
+/// Review 6378680775 (2): device A holds C4 on a rack; a plan is published and cannot be
+/// installed yet, and the commands sent after it fill the queue of commands waiting for it.
+/// Device B then sends All Sound Off (CC 120) on C4's MIDI channel: the full queue refuses it,
+/// which cancels B (its own notes only), and the CC 120 is owed to its rack instead, for the plan
+/// it was sent after. It waits for that plan, then ends A's C4 (it was dropped: C4 sounded on).
+/// Device C's E4, queued for the plan before the CC 120, is one it ends: it never starts.
+#[test]
+fn all_sound_off_refused_by_a_full_plan_fence_ends_its_channels_notes_with_that_plan() {
+    use rawdawg_types::events::EventKind;
+    let p = project_with_notes(&[]);
+    let key = p.channels[0].id;
+    let a_on = EngineCommand::Live { channel: key, event: TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 60, 0.9) };
+    let (mut engine, mut handle, _) = engine_with_a_waiting_plan_that_adds_a_channel(&p, vec![a_on]);
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut block = |engine: &mut Engine| {
+        l.fill(0.0);
+        r.fill(0.0);
+        engine.render_block(&mut l, &mut r);
+        rms(&l)
+    };
+    // the queue of commands waiting for the plan, filled (parameter changes: they end no note)
+    let fence = EngineLimits::DEFAULT.max_control_messages_per_queue as usize;
+    let change = TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Param { id: rawdawg_types::ParamId(rawdawg_synthesizer::params::VOICE_MODE), value: 0.0 });
+    assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::note_on(0, EventSource::MidiDevice(2), 0, 1, 64, 0.9) }).is_ok());
+    for i in 0..fence / 1024 {
+        for _ in 0..1024 - usize::from(i == 0) {
+            assert!(handle.send(EngineCommand::Live { channel: key, event: change }).is_ok());
+        }
+        block(&mut engine);
+    }
+    assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::new(0, EventSource::MidiDevice(1), 0, EventKind::Control { cc: 120, value: 0.0 }) }).is_ok());
+    let dropped = engine.status().dropped_events.get();
+    let waiting: Vec<f32> = (0..8).map(|_| block(&mut engine)).collect();
+    assert_eq!(engine.status().dropped_events.get(), dropped + 1, "the full queue refused the CC 120 (counted)");
+    assert!(waiting.iter().all(|&x| x > 0.02), "it waits for its plan: C4 sounds on until then: {waiting:?}");
+    // the app collects retired plans: the plan goes in, and the CC 120 with it
+    assert!(handle.collect_retired() > 0);
+    let tail: Vec<f32> = (0..20).map(|_| block(&mut engine)).collect();
+    assert!(tail[10..].iter().all(|&x| x < 1e-4), "the CC 120 ended A's C4, and C's E4 never started: {:?}", &tail[10..]);
 }
 
 /// Issue 38, review 6185093348: a live event reaches the graph that was current when it was

@@ -75,6 +75,12 @@ impl ScheduledController {
         }
     }
 
+    /// All Sound Off (CC 120): a release of every source's notes on its MIDI channel, staged
+    /// whatever the recorded controllers' room (`Engine::stage_scheduled_sound_off`).
+    pub fn ends_every_sources_notes(&self) -> bool {
+        matches!(self.kind, rawdawg_project::ControllerKind::Cc { cc: 120, .. })
+    }
+
     /// A reset of all controllers (CC 121).
     pub fn is_controller_reset(&self) -> bool {
         matches!(self.kind, rawdawg_project::ControllerKind::Cc { cc: 121, .. })
@@ -147,6 +153,11 @@ fn sort_controllers(controllers: &mut Vec<ScheduledController>) {
 /// are left out.
 type ControllerIndex = (Vec<(u16, u8, u8)>, Vec<Vec<u32>>, usize);
 
+/// The indices of the All Sound Off (CC 120) events in `controllers` ([`Schedule::sound_offs`]).
+fn index_sound_offs(controllers: &[ScheduledController]) -> Vec<u32> {
+    controllers.iter().enumerate().filter(|(_, c)| matches!(c.kind, rawdawg_project::ControllerKind::Cc { cc: 120, .. })).map(|(i, _)| i as u32).collect()
+}
+
 fn index_controllers(controllers: &[ScheduledController]) -> ControllerIndex {
     let mut by_key: std::collections::BTreeMap<(u16, u8, u8), Vec<u32>> = std::collections::BTreeMap::new();
     for (i, c) in controllers.iter().enumerate().filter(|(_, c)| c.restorable()) {
@@ -191,6 +202,10 @@ pub struct Schedule {
     pub controller_chase_keys: Vec<(u16, u8, u8)>,
     /// Controller keys past [`MAX_CHASED_CONTROLLERS`]: played, not restored at a seek.
     pub unchased_controllers: usize,
+    /// The indices in `controllers` of the All Sound Off (CC 120) events, ascending: a block
+    /// that skips its controllers past its budget still plays these (they end every source's
+    /// notes on their MIDI channel, and no restore brings an action back; review 6378680775).
+    pub sound_offs: Vec<u32>,
     /// Automation events sorted by frame (song automation clips; pattern automation in both modes).
     pub params: Vec<ScheduledParam>,
     /// Loop region in frames (pattern length in pattern mode; loop range or song end in song mode).
@@ -231,6 +246,7 @@ impl Schedule {
         finish(&mut notes);
         sort_controllers(&mut controllers);
         let (controller_chase_keys, controller_chase, unchased_controllers) = index_controllers(&controllers);
+        let sound_offs = index_sound_offs(&controllers);
         // the pattern's own automation, looping with it
         let mut params: Vec<ScheduledParam> = Vec::new();
         let slots = crate::plan::slot_layout(project);
@@ -247,6 +263,7 @@ impl Schedule {
             controller_chase,
             controller_chase_keys,
             unchased_controllers,
+            sound_offs,
             params,
             loop_start_frame: 0,
             loop_end_frame: constant.tick_to_frame(pat.length_ticks, rate).max(1),
@@ -392,6 +409,7 @@ impl Schedule {
         let mut controllers: Vec<ScheduledController> = tagged.into_iter().map(|(_, c)| c).collect();
         sort_controllers(&mut controllers);
         let (controller_chase_keys, controller_chase, unchased_controllers) = index_controllers(&controllers);
+        let sound_offs = index_sound_offs(&controllers);
         // automation clips → parameter events (curves in Off mode are skipped)
         let mut params: Vec<ScheduledParam> = Vec::new();
         let slots = crate::plan::slot_layout(project);
@@ -435,6 +453,7 @@ impl Schedule {
             controller_chase,
             controller_chase_keys,
             unchased_controllers,
+            sound_offs,
             params,
             loop_start_frame: ls,
             loop_end_frame: le.max(ls + 1),

@@ -47,7 +47,19 @@ attack of (512 a channel, every source and MIDI channel together).
   waits behind it; a cancellation of one source, its sender's included, keeps it (it ends more
   notes than the cancellation), and that source's input sent after the cancellation waits for it,
   as for a kept all-notes-off of every source (ADR 0011). A panic of the whole graph drops it.
-- **N3, no foreign release.** A key-up with no key in the ledger reaches nothing.
+  Recorded in a take, it is no controller a restore brings back (an action), so it is never left
+  to one (review 6378680775): it takes any room in its rack's stage, past the recorded
+  controllers' quarter and past the block's controller budget, and with none it is owed to the
+  rack. A live CC 120 or a rack's all-notes-off that a full queue of commands waiting for a plan
+  refuses is owed to its rack for that plan (it waits for it), and the keys queued for the plan
+  that it ends never start. When the stage passes it, the scheduler lets go of its notes on that
+  rack and MIDI channel attacked before it (their places free at once); its notes on the rack's
+  other MIDI channels keep their releases.
+- **N3, no foreign release.** A key-up with no key in the ledger reaches nothing. One that matches
+  a key reaches the instrument as that key's release, by the key's own id (review 6378680775: a
+  key-up known only by its pitch went on as it came, which CLAP takes as a wildcard for every
+  note on that key and channel, another sender's included, and which the VST3 adapter, releasing
+  the ids it attacked, found nothing under).
 - **N4, otherwise as they come.** Every other event passes unchanged and in order. The stage never
   reorders: what it sends itself goes where the event that caused it stands among the events of
   its frame (an all-notes-off first, then its releases and lifts; a CC 123's note-offs in the CC's
@@ -127,8 +139,10 @@ any hold pedal down or its lift meeting a full stage, a pedal and CC 120/121/123
 either order, CC 120 from another sender than a key's, panics at any frame and several in a block
 (each resets a hosted plugin at its own frame, whatever its note ports), and a full event block
 beside any of them, a panic's included, a rack's own panic later in the block than a panic of the
-whole graph, in either order, and CC 120 meeting a full stage or hold or its sender's
-cancellation.
+whole graph, in either order, CC 120 meeting a full stage or hold or its sender's cancellation,
+a recorded CC 120 meeting the recorded controllers' quarter, a full stage or the block's
+controller budget, a CC 120 meeting a full queue of commands waiting for a plan, and a key-up
+known only by its pitch while another sender holds that key.
 
 Accepted:
 
@@ -143,7 +157,11 @@ Accepted:
   (the next block). One owed beyond the engine's 64 owed pedal lifts and channel releases in a
   block becomes a panic of the whole graph, as a rack's own all-notes-off does there.
 - CC 120 that meets a full hold of timed input plays at the start of the next block, not at its
-  own frame.
+  own frame. So does a recorded CC 120 that meets a full stage, and it then also ends what started
+  after its frame in its block. A CC 120 refused by a full queue of commands waiting for a plan
+  plays at the start of the block that installs that plan.
+- More than 64 recorded CC 120 events skipped past one block's controller budget: a panic of the
+  whole graph is owed instead of the rest (bounded work).
 
 ## Alternatives
 
@@ -181,7 +199,15 @@ orders (`a_panic_of_the_whole_graph_stands_through_a_racks_own_panic_later_in_it
 meeting a full stage (`all_sound_off_that_meets_a_full_stage_is_owed_to_its_rack`) or a full hold
 (`all_sound_off_that_meets_a_full_hold_is_owed_to_its_rack`), and its sender cancelled before it
 plays, in the block and later (`all_sound_off_stays_when_its_sender_goes_away_before_it_plays`);
-the instrument given no notes gets no note event (the same `…_takes_no_notes` tests).
+the instrument given no notes gets no note event (the same `…_takes_no_notes` tests). Review
+6378680775: a key-up known only by its pitch while another sender holds that key, through CLAP
+and VST3 (`clap_`/`vst3_a_key_up_known_by_its_pitch_releases_the_key_it_matched`); a recorded CC
+120 meeting the recorded controllers' quarter and a full stage
+(`a_recorded_all_sound_off_is_never_lost_for_room`) and the block's controller budget
+(`dense_recorded_controllers_leave_room_for_notes_and_bounded_work_per_block`); a CC 120 refused
+by a full plan fence (`all_sound_off_refused_by_a_full_plan_fence_ends_its_channels_notes_with_that_plan`);
+the scheduler's places freed by a CC 120 on one MIDI channel of a full pool
+(`all_sound_off_frees_its_midi_channels_places_for_the_schedule`).
 Cost: `docs/verification/benchmarks.md`. Open: an independent third-party instrument (PL-05),
 including a VST3 plugin whose latch outlives `setProcessing` (not available here: our exported
 VST3 resets in it; what such a plugin gets is the note-off of every note, checked by

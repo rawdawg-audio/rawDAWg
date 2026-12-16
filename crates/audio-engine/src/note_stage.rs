@@ -10,6 +10,7 @@
 //!   sostenuto, hold 2) it lifts itself at its source's cancellation and at a panic.
 //! - **N3, no foreign release.** A key-up with no key in the ledger (refused, or already ended)
 //!   never reaches the instrument: in a plugin that addresses notes by key it could end another.
+//!   One that matches a key reaches it as that key's release, by the key's own id.
 //! - **N4, otherwise as they come.** Every other event passes unchanged and in order: the stage
 //!   never reorders, so a release it sends takes the place of what caused it (review 6365105478:
 //!   a pedal pressed before a CC 123 of the same frame holds its notes, one pressed after does
@@ -134,9 +135,14 @@ impl NoteStage {
                 emit(out, ev);
             }
             EventKind::NoteOff { note_id, pitch } => {
+                // the release of the key it matched, by that key's own id: a key-up known only by
+                // its pitch ends the one key the ledger matched, not every note on that key and
+                // channel (CLAP would take its pitch id as a wildcard, ending another sender's
+                // note there; a VST3 adapter, which releases the id it attacked, would find none:
+                // review 6378680775)
                 if let Some(i) = self.find(ev.source, ch, note_id, pitch) {
-                    self.keys.swap_remove(i);
-                    emit(out, ev);
+                    let k = self.keys.swap_remove(i);
+                    emit(out, TimedEvent::note_off(ev.frame, k.source, k.channel, k.note_id, k.pitch));
                 }
             }
             EventKind::Control { cc: cc @ (64 | 66 | 69), value } => {

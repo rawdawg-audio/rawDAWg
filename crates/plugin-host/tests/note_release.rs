@@ -899,3 +899,80 @@ fn vst3_a_panic_resets_an_instrument_that_takes_no_notes() {
         &mut |p| p.as_any_mut().downcast_mut::<rawdawg_plugin_host::vst3::Vst3Processor>().expect("VST3").delivered_notes().len(),
     );
 }
+
+/// The notes a hosted plugin got in the last block: (attack?, key, note id).
+type Delivered = dyn FnMut(&mut dyn Processor) -> Vec<(bool, i16, i32)>;
+
+/// Review 6378680775 (1): devices A and B hold C4 on MIDI channel 0, each by its own note id;
+/// then A's key-up comes known only by its pitch. The note stage matches A's key: the plugin
+/// gets A's release by A's id (CLAP took the pitch id as a wildcard, ending B's C4 too; the
+/// VST3 adapter found no note under it and dropped it, leaving A's sounding), and B's C4 sounds
+/// on to its own key-up. `delivered` gives the last block's notes: (attack?, key, note id).
+fn a_key_up_known_by_its_pitch_releases_the_key_it_matched(format: &str, rt: &mut dyn Processor, delivered: &mut Delivered) {
+    let mut stage = Stage::new();
+    let transport = TransportView::stopped(SR);
+    let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+    let mut run = |rt: &mut dyn Processor, stage: &mut Stage, input: &[TimedEvent]| {
+        let events = stage.run(input, false).to_vec();
+        let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+        rt.process(&mut ProcessContext { audio: AudioBlock::output_only(BLOCK, &mut outs), events: &events, transport: &transport });
+        l.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+    };
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    run(rt, &mut stage, &[TimedEvent::note_on(0, a, 0, 1, 60, 0.8)]);
+    let a_id = delivered(rt).iter().find(|n| n.0 && n.1 == 60).expect("A's C4").2;
+    run(rt, &mut stage, &[TimedEvent::note_on(0, b, 0, 1, 60, 0.8)]);
+    let b_id = delivered(rt).iter().find(|n| n.0 && n.1 == 60).expect("B's C4").2;
+    assert_ne!(a_id, b_id, "{format}: the two C4s have ids of their own");
+    run(rt, &mut stage, &[TimedEvent::note_off(0, a, 0, rawdawg_types::events::pitch_note_id(60), 60)]);
+    let offs: Vec<(i16, i32)> = delivered(rt).iter().filter(|n| !n.0).map(|n| (n.1, n.2)).collect();
+    assert_eq!(offs, [(60, a_id)], "{format}: A's release, by A's id");
+    let mut heard = 0.0f32;
+    for _ in 0..40 {
+        heard = run(rt, &mut stage, &[]);
+    }
+    assert!(heard > 0.01, "{format}: B's C4 sounds on");
+    run(rt, &mut stage, &[TimedEvent::note_off(0, b, 0, 1, 60)]);
+    let offs: Vec<(i16, i32)> = delivered(rt).iter().filter(|n| !n.0).map(|n| (n.1, n.2)).collect();
+    assert_eq!(offs, [(60, b_id)], "{format}: then B's, by B's id");
+    for _ in 0..80 {
+        heard = run(rt, &mut stage, &[]);
+    }
+    assert!(heard < 1e-4, "{format}: and nothing sounds after: {heard}");
+}
+
+#[test]
+fn clap_a_key_up_known_by_its_pitch_releases_the_key_it_matched() {
+    let module = built_module("rawdawg-plugin-clap", "rawdawg_clap");
+    // SAFETY: our own freshly built module.
+    let library = unsafe { rawdawg_plugin_host::describe::describe_clap_library(&module) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.plugin_id == "rawdawg.synth").expect("synth").clone();
+    let mut cache = ModuleCache::default();
+    // SAFETY: the module passed the description above.
+    let loaded = unsafe { cache.load(&library.path) }.expect("load");
+    let mut synth = ClapInstance::new(loaded, &desc).expect("instantiate");
+    assert!(synth.use_clap_dialect_only());
+    let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+    a_key_up_known_by_its_pitch_releases_the_key_it_matched("CLAP", &mut rt, &mut |p| {
+        let clap = p.as_any_mut().downcast_mut::<rawdawg_plugin_host::clap::ClapProcessor>().expect("CLAP");
+        clap.delivered_notes().into_iter().map(|n| (n.0 == "on", n.2, n.3)).collect()
+    });
+}
+
+#[test]
+fn vst3_a_key_up_known_by_its_pitch_releases_the_key_it_matched() {
+    let bundle = vst3_bundle();
+    // SAFETY: our own freshly built module.
+    let library = unsafe { describe_vst3_module(&bundle) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.name == "rawDAWg Synth").expect("synth").clone();
+    let mut cache = Vst3ModuleCache::default();
+    // SAFETY: the module was described above.
+    let loaded = unsafe { cache.load(&library.path) }.expect("load");
+    let mut synth = Vst3Instance::new(loaded, &desc).expect("instantiate");
+    let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+    a_key_up_known_by_its_pitch_releases_the_key_it_matched("VST3", &mut rt, &mut |p| {
+        let vst3 = p.as_any_mut().downcast_mut::<rawdawg_plugin_host::vst3::Vst3Processor>().expect("VST3");
+        let on = vst3::Steinberg::Vst::Event_::EventTypes_::kNoteOnEvent as u16;
+        vst3.delivered_notes().into_iter().map(|n| (n.0 == on, n.2, n.3)).collect()
+    });
+}
