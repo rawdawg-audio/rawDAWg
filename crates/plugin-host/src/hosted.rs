@@ -4,7 +4,7 @@
 use crate::clap::ClapInstance;
 use crate::vst3::Vst3Instance;
 use rawdawg_dsp::processor::{PrepareSpec, Processor};
-use rawdawg_types::events::{EventKind, TimedEvent};
+use rawdawg_types::events::{EventKind, EventSource, PITCH_HOST_TAG, TimedEvent};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -19,6 +19,54 @@ pub(crate) fn next_panic(events: &[TimedEvent], from: usize, after: Option<usize
         let at = (e.frame as usize).min(last);
         (matches!(e.kind, EventKind::AllNotesOff { source: None } | EventKind::Reset) && after.is_none_or(|a| at > a)).then_some((at, i + 1))
     })
+}
+
+/// Attacks known only by their pitch a hosted plugin may hold at once: a channel's note stage
+/// holds at most `LEDGER_KEYS` (512) keys.
+pub(crate) const PITCH_KEYS: usize = 512;
+
+/// The ids an adapter gave the attacks known only by their pitch (a pitch id is a wildcard in a
+/// plugin that addresses notes by id, review 6379441534): each attack gets an id of its own under
+/// [`PITCH_HOST_TAG`], kept with its input address (source, MIDI channel, key) until its release,
+/// which goes out under that id. A release addresses the oldest attack of its address, as the
+/// note stage's ledger does, so the two agree on which attack it ends. Preallocated, bounded
+/// ([`PITCH_KEYS`]), no allocation on the audio thread.
+pub(crate) struct PitchIds {
+    keys: Vec<(EventSource, u8, u8, u32)>,
+    serial: u32,
+}
+
+impl PitchIds {
+    /// Off the audio thread: allocates.
+    pub(crate) fn new() -> Self {
+        Self { keys: Vec::with_capacity(PITCH_KEYS), serial: 0 }
+    }
+
+    /// The id of a new attack of `source` on MIDI `channel` and `pitch`; `None` when the table is
+    /// full (the attack is refused). An id still held is never given again.
+    pub(crate) fn attack(&mut self, source: EventSource, channel: u8, pitch: u8) -> Option<u32> {
+        if self.keys.len() >= PITCH_KEYS.min(self.keys.capacity()) {
+            return None;
+        }
+        // (at most `PITCH_KEYS` ids are held: one of the next `PITCH_KEYS + 1` is free)
+        let id = loop {
+            let id = (PITCH_HOST_TAG << 24) | self.serial;
+            self.serial = (self.serial + 1) & 0x00FF_FFFF;
+            if !self.keys.iter().any(|k| k.3 == id) {
+                break id;
+            }
+        };
+        self.keys.push((source, channel, pitch, id));
+        Some(id)
+    }
+
+    /// The id of the oldest attack of `source` on MIDI `channel` and `pitch`, which the release
+    /// ends (it leaves the table); `None` when there is none.
+    pub(crate) fn release(&mut self, source: EventSource, channel: u8, pitch: u8) -> Option<u32> {
+        let i = self.keys.iter().position(|k| k.0 == source && k.1 == channel && k.2 == pitch)?;
+        // (in order: the oldest stays first)
+        Some(self.keys.remove(i).3)
+    }
 }
 
 /// The events of frames `start..end` of a block, sorted by frame.

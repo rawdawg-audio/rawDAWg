@@ -903,13 +903,15 @@ fn vst3_a_panic_resets_an_instrument_that_takes_no_notes() {
 /// The notes a hosted plugin got in the last block: (attack?, key, note id).
 type Delivered = dyn FnMut(&mut dyn Processor) -> Vec<(bool, i16, i32)>;
 
-/// Review 6378680775 (1): devices A and B hold C4 on MIDI channel 0, each by its own note id;
-/// then A's key-up comes known only by its pitch. The note stage matches A's key: the plugin
-/// gets A's release by A's id (CLAP took the pitch id as a wildcard, ending B's C4 too; the
-/// VST3 adapter found no note under it and dropped it, leaving A's sounding), and B's C4 sounds
-/// on to its own key-up. `delivered` gives the last block's notes: (attack?, key, note id).
+/// Review 6378680775 (1): devices A and B hold C4 on MIDI channel 0, B by its own note id; then A's
+/// key-up comes known only by its pitch. The note stage matches A's key: the plugin gets A's
+/// release by A's id (CLAP took the pitch id as a wildcard, ending B's C4 too; the VST3 adapter
+/// found no note under it and dropped it, leaving A's sounding), and B's C4 sounds on to its own
+/// key-up. Review 6379441534 (1): the same with A's attack known only by its pitch too, released
+/// by its key-up or by A's cancellation: the adapter gives the attack an id of its own (not a
+/// wildcard, CLAP -1), and A's release goes out under it, ending A's C4 alone. `delivered` gives
+/// the last block's notes: (attack?, key, note id).
 fn a_key_up_known_by_its_pitch_releases_the_key_it_matched(format: &str, rt: &mut dyn Processor, delivered: &mut Delivered) {
-    let mut stage = Stage::new();
     let transport = TransportView::stopped(SR);
     let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
     let mut run = |rt: &mut dyn Processor, stage: &mut Stage, input: &[TimedEvent]| {
@@ -919,26 +921,33 @@ fn a_key_up_known_by_its_pitch_releases_the_key_it_matched(format: &str, rt: &mu
         l.iter().fold(0.0f32, |m, s| m.max(s.abs()))
     };
     let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
-    run(rt, &mut stage, &[TimedEvent::note_on(0, a, 0, 1, 60, 0.8)]);
-    let a_id = delivered(rt).iter().find(|n| n.0 && n.1 == 60).expect("A's C4").2;
-    run(rt, &mut stage, &[TimedEvent::note_on(0, b, 0, 1, 60, 0.8)]);
-    let b_id = delivered(rt).iter().find(|n| n.0 && n.1 == 60).expect("B's C4").2;
-    assert_ne!(a_id, b_id, "{format}: the two C4s have ids of their own");
-    run(rt, &mut stage, &[TimedEvent::note_off(0, a, 0, rawdawg_types::events::pitch_note_id(60), 60)]);
-    let offs: Vec<(i16, i32)> = delivered(rt).iter().filter(|n| !n.0).map(|n| (n.1, n.2)).collect();
-    assert_eq!(offs, [(60, a_id)], "{format}: A's release, by A's id");
-    let mut heard = 0.0f32;
-    for _ in 0..40 {
-        heard = run(rt, &mut stage, &[]);
+    let c4 = rawdawg_types::events::pitch_note_id(60);
+    for (a_by_pitch, cancel) in [(false, false), (true, false), (true, true)] {
+        let what = format!("{format}, A's attack by pitch {a_by_pitch}, A cancelled {cancel}");
+        let mut stage = Stage::new();
+        run(rt, &mut stage, &[TimedEvent::note_on(0, a, 0, if a_by_pitch { c4 } else { 1 }, 60, 0.8)]);
+        let a_id = delivered(rt).iter().find(|n| n.0 && n.1 == 60).expect("A's C4").2;
+        assert!(a_id >= 0, "{what}: A's C4 has an id of its own, no wildcard: {a_id}");
+        run(rt, &mut stage, &[TimedEvent::note_on(0, b, 0, 1, 60, 0.8)]);
+        let b_id = delivered(rt).iter().find(|n| n.0 && n.1 == 60).expect("B's C4").2;
+        assert_ne!(a_id, b_id, "{what}: the two C4s have ids of their own");
+        let end_a = if cancel { TimedEvent::new(0, a, 0, EventKind::AllNotesOff { source: Some(a) }) } else { TimedEvent::note_off(0, a, 0, c4, 60) };
+        run(rt, &mut stage, &[end_a]);
+        let offs: Vec<(i16, i32)> = delivered(rt).iter().filter(|n| !n.0).map(|n| (n.1, n.2)).collect();
+        assert_eq!(offs, [(60, a_id)], "{what}: A's release, by A's id");
+        let mut heard = 0.0f32;
+        for _ in 0..40 {
+            heard = run(rt, &mut stage, &[]);
+        }
+        assert!(heard > 0.01, "{what}: B's C4 sounds on");
+        run(rt, &mut stage, &[TimedEvent::note_off(0, b, 0, 1, 60)]);
+        let offs: Vec<(i16, i32)> = delivered(rt).iter().filter(|n| !n.0).map(|n| (n.1, n.2)).collect();
+        assert_eq!(offs, [(60, b_id)], "{what}: then B's, by B's id");
+        for _ in 0..80 {
+            heard = run(rt, &mut stage, &[]);
+        }
+        assert!(heard < 1e-4, "{what}: and nothing sounds after: {heard}");
     }
-    assert!(heard > 0.01, "{format}: B's C4 sounds on");
-    run(rt, &mut stage, &[TimedEvent::note_off(0, b, 0, 1, 60)]);
-    let offs: Vec<(i16, i32)> = delivered(rt).iter().filter(|n| !n.0).map(|n| (n.1, n.2)).collect();
-    assert_eq!(offs, [(60, b_id)], "{format}: then B's, by B's id");
-    for _ in 0..80 {
-        heard = run(rt, &mut stage, &[]);
-    }
-    assert!(heard < 1e-4, "{format}: and nothing sounds after: {heard}");
 }
 
 #[test]

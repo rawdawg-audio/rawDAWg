@@ -123,8 +123,10 @@ pub fn pitch_note_id(pitch: u8) -> u32 {
 /// expressions and its release. A plugin is told no source, and every MIDI device numbers its
 /// notes from 1: two keyboards playing one key would otherwise give the plugin one note, and
 /// ending one keyboard would release the other's. The source takes the top 7 bits (MIDI
-/// devices beyond 122 share a tag), the note id the low 24 (it wraps after 16 million notes of
-/// one source). A pitch id (a note without an id) is kept as it is: it is addressed by its key.
+/// devices beyond 121 share a tag; tag [`PITCH_HOST_TAG`] is kept for the ids hosting adapters
+/// give attacks known only by their pitch), the note id the low 24 (it wraps after 16 million
+/// notes of one source). A pitch id (a note without an id) is kept as it is: it is addressed by
+/// its key.
 pub fn host_note_id(source: EventSource, note_id: u32) -> u32 {
     if note_id & PITCH_NOTE_ID != 0 {
         return note_id;
@@ -135,10 +137,16 @@ pub fn host_note_id(source: EventSource, note_id: u32) -> u32 {
         EventSource::Mouse => 2,
         EventSource::Preview => 3,
         EventSource::Host => 4,
-        EventSource::MidiDevice(n) => 5 + u32::from(n) % 123,
+        EventSource::MidiDevice(n) => 5 + u32::from(n) % 122,
     };
     (tag << 24) | (note_id & 0x00FF_FFFF)
 }
+
+/// The source tag of [`host_note_id`] that no source has: a hosting adapter gives an attack
+/// known only by its pitch an id of its own under it (`(PITCH_HOST_TAG << 24) | serial`), so a
+/// plugin that addresses notes by id ends that note alone at its release (review 6379441534: a
+/// pitch id is a wildcard there, which ended every note on that key, another sender's too).
+pub const PITCH_HOST_TAG: u32 = 127;
 
 impl EventKind {
     /// Rank used for deterministic tie-breaking at equal frame offsets.

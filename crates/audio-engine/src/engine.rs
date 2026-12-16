@@ -921,6 +921,13 @@ pub struct Engine {
     /// ([`Self::retire_panicked`]). Preallocated; one more than it holds keeps its notes'
     /// places until their ends (a place held longer, never a note lost).
     block_panics: Vec<u16>,
+    /// The block frames those panics were staged at, each once (at most [`BLOCK_PANICS`]): the
+    /// schedule's admission frees the places of the notes they end before an attack at or after
+    /// them in the same block ([`Self::retire_panicked_through`]). One beyond them frees its
+    /// places from the next block on.
+    release_frames: Vec<u32>,
+    /// The block frame the schedule's admission has retired the panicked notes through.
+    retired_through: Option<u32>,
     /// Arrival number of the next live event.
     live_seq: u64,
     sample_rate: SampleRate,
@@ -1111,6 +1118,8 @@ impl Engine {
             release_fences: Vec::with_capacity(MAX_RELEASE_FENCES),
             staged_releases: Vec::with_capacity(ECHO_CAPACITY),
             block_panics: Vec::with_capacity(BLOCK_PANICS),
+            release_frames: Vec::with_capacity(BLOCK_PANICS),
+            retired_through: None,
             live_seq: 0,
             live_order: [(EventSource::Transport, 0); LIVE_ORDER_SOURCES],
             live_order_len: 0,
@@ -1482,10 +1491,11 @@ impl Engine {
         }
     }
 
-    /// Drop the input waiting for its plan that `release` (an all-notes-off or All Sound Off for
-    /// `channel`, sent after it) ends: the keys and expression of its scope on that rack (and
-    /// MIDI channel, for All Sound Off). Their note-offs, pedal lifts and parameter changes stay,
-    /// as for [`Self::purge_fenced`].
+    /// Drop the attacks waiting for their plan that `release` (an all-notes-off or All Sound Off
+    /// for `channel`, sent after them) ends: the note-ons of its scope on that rack (and MIDI
+    /// channel, for All Sound Off). Everything else stays, in order: the controllers (a Reset All
+    /// Controllers queued for the plan lifts a pedal the release leaves down, review 6379441534),
+    /// the releases, the parameter changes.
     fn purge_fenced_ended_by(&mut self, channel: rawdawg_types::ChannelId, release: &TimedEvent) {
         let (scope, midi) = match release.kind {
             EventKind::AllNotesOff { source } => (source, None),
@@ -1495,7 +1505,7 @@ impl Engine {
         while i < self.fenced.len() {
             let ended = match &self.fenced[i].0 {
                 EngineCommand::Live { channel: c, event } | EngineCommand::LiveAt { channel: c, event, .. } => {
-                    *c == channel && midi.is_none_or(|m| event.channel & 15 == m) && !survives_cancel(event, scope)
+                    *c == channel && matches!(event.kind, EventKind::NoteOn { .. }) && scope.is_none_or(|s| event.source == s) && midi.is_none_or(|m| event.channel & 15 == m)
                 }
                 _ => false,
             };
@@ -2222,8 +2232,8 @@ impl Engine {
     /// taken until their own ends).
     fn note_staged_release(&mut self, ci: usize, ev: &TimedEvent) {
         match ev.kind {
-            EventKind::AllNotesOff { source } => self.note_panic(ci, source),
-            EventKind::Control { cc: 120, .. } => self.note_panic(ci, None),
+            EventKind::AllNotesOff { source } => self.note_panic(ci, source, ev.frame),
+            EventKind::Control { cc: 120, .. } => self.note_panic(ci, None, ev.frame),
             _ => {}
         }
     }
@@ -2232,9 +2242,15 @@ impl Engine {
     /// it ends the transport's notes, the channel is looked at once the block's events are final
     /// ([`Self::retire_panicked`]). A later purge may still take it away, so nothing is decided
     /// here (review 6360404367).
-    fn note_panic(&mut self, ci: usize, source: Option<EventSource>) {
-        if source.is_none_or(|s| s == EventSource::Transport) && !self.block_panics.contains(&(ci as u16)) && self.block_panics.len() < self.block_panics.capacity() {
+    fn note_panic(&mut self, ci: usize, source: Option<EventSource>, frame: u32) {
+        if source.is_some_and(|s| s != EventSource::Transport) {
+            return;
+        }
+        if !self.block_panics.contains(&(ci as u16)) && self.block_panics.len() < self.block_panics.capacity() {
             self.block_panics.push(ci as u16);
+        }
+        if !self.release_frames.contains(&frame) && self.release_frames.len() < self.release_frames.capacity() {
+            self.release_frames.push(frame);
         }
     }
 
@@ -2252,12 +2268,21 @@ impl Engine {
     /// gives up every key of that MIDI channel at it, the schedule's included, and the notes of the
     /// rack's other MIDI channels keep their releases (review 6378680775).
     fn retire_panicked(&mut self) {
+        self.retire_panicked_through(u32::MAX);
+    }
+
+    /// [`Self::retire_panicked`] for the panics staged at block frames up to `limit`, for the
+    /// schedule's admission of an attack at `limit` (review 6379441534: a panic earlier in the
+    /// block freed its notes' places only from the next block on, so an attack later in it found
+    /// the pool full and was refused). A panic after `limit` frees nothing yet: the notes it ends
+    /// still sound at `limit`.
+    fn retire_panicked_through(&mut self, limit: u32) {
         for i in 0..self.block_panics.len() {
             let ci = usize::from(self.block_panics[i]);
             // the latest such panic of the whole rack, and of each MIDI channel (CC 120)
             let mut rack: Option<u32> = None;
             let mut by_channel = [None::<u32>; 16];
-            for e in self.stage.events.get(ci).map_or(&[][..], |v| v.as_slice()) {
+            for e in self.stage.events.get(ci).map_or(&[][..], |v| v.as_slice()).iter().filter(|e| e.frame <= limit) {
                 match e.kind {
                     EventKind::AllNotesOff { source } if source.is_none_or(|s| s == EventSource::Transport) => rack = rack.max(Some(e.frame)),
                     EventKind::Control { cc: 120, .. } => {
@@ -2533,12 +2558,23 @@ impl Engine {
                 // kept finds room there when its block's stage is full). Otherwise the attack
                 // is refused and counted, never sent without a release
                 let ends_here = n.off_frame < end;
-                let owed = self.active.len() + self.releasing.len();
-                let owned = if ends_here {
-                    self.stage.free(n.channel_index as usize) >= 2 || owed < self.releasing.capacity()
-                } else {
-                    self.active.len() < self.active.capacity() && owed < self.releasing.capacity()
+                let owned = |e: &Self| {
+                    let owed = e.active.len() + e.releasing.len();
+                    if ends_here {
+                        e.stage.free(n.channel_index as usize) >= 2 || owed < e.releasing.capacity()
+                    } else {
+                        e.active.len() < e.active.capacity() && owed < e.releasing.capacity()
+                    }
                 };
+                // no place: the panics staged in this block up to the attack free the places of
+                // the notes they end first (each panic's frame once a block: bounded)
+                let mut owned_now = owned(self);
+                if !owned_now && self.release_frames.iter().any(|&f| f <= on_at && self.retired_through.is_none_or(|r| f > r)) {
+                    self.retire_panicked_through(on_at);
+                    self.retired_through = Some(on_at);
+                    owned_now = owned(self);
+                }
+                let owned = owned_now;
                 // the attack's own id, kept with its release whatever the schedule becomes: a
                 // schedule's ids are its notes' places, which an edit gives to other notes
                 // (review 6318754212)
@@ -2949,6 +2985,8 @@ impl Engine {
         self.stage.clear();
         self.staged_releases.clear();
         self.block_panics.clear();
+        self.release_frames.clear();
+        self.retired_through = None;
         self.block_frames = frames;
         // the stamp timed input is placed with: odd sequence while its three fields change
         self.status.stamp_seq.fetch_add(1, Ordering::AcqRel);

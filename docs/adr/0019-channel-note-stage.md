@@ -52,14 +52,22 @@ attack of (512 a channel, every source and MIDI channel together).
   controllers' quarter and past the block's controller budget, and with none it is owed to the
   rack. A live CC 120 or a rack's all-notes-off that a full queue of commands waiting for a plan
   refuses is owed to its rack for that plan (it waits for it), and the keys queued for the plan
-  that it ends never start. When the stage passes it, the scheduler lets go of its notes on that
-  rack and MIDI channel attacked before it (their places free at once); its notes on the rack's
-  other MIDI channels keep their releases.
+  that it ends never start (only those attacks: the controllers, releases and parameter changes
+  queued with them stay, in order; review 6379441534: a queued Reset All Controllers was dropped
+  with them, leaving a pedal down). When the stage passes it, the scheduler lets go of its notes
+  on that rack and MIDI channel attacked before it (their places free at once, for a later
+  attack in the same block too); its notes on the rack's other MIDI channels keep their
+  releases.
 - **N3, no foreign release.** A key-up with no key in the ledger reaches nothing. One that matches
   a key reaches the instrument as that key's release, by the key's own id (review 6378680775: a
   key-up known only by its pitch went on as it came, which CLAP takes as a wildcard for every
   note on that key and channel, another sender's included, and which the VST3 adapter, releasing
-  the ids it attacked, found nothing under).
+  the ids it attacked, found nothing under). An attack known only by its pitch gets an id of its
+  own in a hosted plugin (review 6379441534: its pitch id is a wildcard there, so its release, or
+  its source's cancellation, ended another sender's note on that key): the adapters give it one
+  under a source tag no sender has (`PITCH_HOST_TAG`), keep it with the attack's source, MIDI
+  channel and key (`hosted::PitchIds`, 512 at most, carried with the plugin), and send its
+  release under it; the oldest attack of that address goes first, as in the ledger.
 - **N4, otherwise as they come.** Every other event passes unchanged and in order. The stage never
   reorders: what it sends itself goes where the event that caused it stands among the events of
   its frame (an all-notes-off first, then its releases and lifts; a CC 123's note-offs in the CC's
@@ -84,6 +92,13 @@ attack of (512 a channel, every source and MIDI channel together).
 release, gives each attack an id of its own for as long as it sounds, moves its sounding notes
 with their channel and instrument at a plan swap (and retires them with an instrument that does
 not go on), and at a panic lets them go to the stage, which releases them.
+
+**The scheduler's admission counts the releases before each attack.** A panic of one rack or a
+CC 120 staged in a block frees the places of the notes it ends for an attack at or after its
+frame in that block, not one before it (review 6379441534: freed only once the block's events were
+final, they let an attack later in the same block find the pool full). Each release frame of a
+block is looked at once (`retire_panicked_through`); past 64 of them a release frees its places
+from the next block on.
 
 **A panic of the whole graph has a place of its own** in every rack's stage
 (`GLOBAL_PANIC_RESERVE`), which nothing else takes: whatever fills a stage (the schedule's
@@ -141,8 +156,9 @@ either order, CC 120 from another sender than a key's, panics at any frame and s
 beside any of them, a panic's included, a rack's own panic later in the block than a panic of the
 whole graph, in either order, CC 120 meeting a full stage or hold or its sender's cancellation,
 a recorded CC 120 meeting the recorded controllers' quarter, a full stage or the block's
-controller budget, a CC 120 meeting a full queue of commands waiting for a plan, and a key-up
-known only by its pitch while another sender holds that key.
+controller budget, a CC 120 meeting a full queue of commands waiting for a plan (a controller reset queued with
+it), a key-up or an attack known only by its pitch while another sender holds that key, and a
+release earlier in a block than an attack that needs the places it frees.
 
 Accepted:
 
@@ -162,6 +178,8 @@ Accepted:
   plays at the start of the block that installs that plan.
 - More than 64 recorded CC 120 events skipped past one block's controller budget: a panic of the
   whole graph is owed instead of the rest (bounded work).
+- More than 512 attacks known only by their pitch sounding at once in one hosted plugin: the
+  extra ones are refused (counted). MIDI devices beyond 121 share a host id tag.
 
 ## Alternatives
 
@@ -207,7 +225,12 @@ and VST3 (`clap_`/`vst3_a_key_up_known_by_its_pitch_releases_the_key_it_matched`
 (`dense_recorded_controllers_leave_room_for_notes_and_bounded_work_per_block`); a CC 120 refused
 by a full plan fence (`all_sound_off_refused_by_a_full_plan_fence_ends_its_channels_notes_with_that_plan`);
 the scheduler's places freed by a CC 120 on one MIDI channel of a full pool
-(`all_sound_off_frees_its_midi_channels_places_for_the_schedule`).
+(`all_sound_off_frees_its_midi_channels_places_for_the_schedule`). Review 6379441534: an attack
+known only by its pitch beside one with an id, ended by its key-up or its source's cancellation,
+CLAP and VST3 (the same `…_key_up_known_by_its_pitch_…` tests); a sustain pedal and a Reset All
+Controllers queued with the fenced CC 120 (the fence test); a CC 120 earlier in a block than an
+attack it frees a place for, in one block and split, and one after it
+(`all_sound_off_frees_places_for_a_later_attack_in_its_own_block`).
 Cost: `docs/verification/benchmarks.md`. Open: an independent third-party instrument (PL-05),
 including a VST3 plugin whose latch outlives `setProcessing` (not available here: our exported
 VST3 resets in it; what such a plugin gets is the note-off of every note, checked by

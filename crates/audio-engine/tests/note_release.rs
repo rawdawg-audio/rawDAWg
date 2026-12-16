@@ -1045,3 +1045,46 @@ fn a_recorded_all_sound_off_is_never_lost_for_room() {
         assert_eq!(c4, [expected], "full {full}: the device's C4 ends at it");
     }
 }
+
+#[test]
+fn all_sound_off_frees_places_for_a_later_attack_in_its_own_block() {
+    // review 6379441534 (3): with the pool full (2048 long notes), All Sound Off (CC 120) on rack
+    // A's MIDI channel 0 at frame 24 960, and the fifth rack's note due at 25 000: the CC 120 ends
+    // 32 of A's notes before the attack, so the attack finds a place, in one block of 24 832 to
+    // 25 088 as when a block boundary at 24 992 parts them (it was refused in the one block: the
+    // places were freed only once the block's events were final). A CC 120 at 25 050, after the
+    // attack, frees nothing for it: those notes still sound at 25 000, also when another CC 120
+    // before the attack (to the fifth rack, which has no note to free yet) has the admission look
+    // at the block's releases
+    let p = five_racks();
+    let a = p.channels[0].id;
+    let fifth_rack = p.channels[4].id;
+    let sound_off = TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Control { cc: 120, value: 0.0 });
+    for (at, split, earlier) in [(24_960u64, false, false), (24_960, true, false), (25_050, false, false), (25_050, false, true)] {
+        let mut rig = Rig::new(&p, 256);
+        rig.send(EngineCommand::Play);
+        rig.run_to(24_832, &mut || 256);
+        rig.send(EngineCommand::LiveAt { channel: a, event: sound_off, stream_frame: at });
+        if earlier {
+            // (from another sender: one sender's events keep their order)
+            let other = TimedEvent { source: EventSource::MidiDevice(5), ..sound_off };
+            rig.send(EngineCommand::LiveAt { channel: fifth_rack, event: other, stream_frame: 24_960 });
+        }
+        if split {
+            rig.run_to(24_992, &mut || 256);
+        }
+        rig.run_to(30_000, &mut || 256);
+        assert_eq!(sound_offs(&rig), [at], "the CC 120 at {at}");
+        let fifth = rig.ons(4);
+        if at < 25_000 {
+            assert_eq!(fifth.len(), 1, "CC 120 at {at}, split {split}: the fifth rack's note finds a place: {fifth:?}");
+            assert!((25_000..25_256).contains(&fifth[0].0), "at its time: {fifth:?}");
+        } else {
+            assert!(fifth.is_empty(), "CC 120 after the attack (one before it elsewhere: {earlier}): no place freed for it yet: {fifth:?}");
+        }
+        rig.run_to(100_000, &mut || 256);
+        for c in 0..5 {
+            as_vst3(&rig, c).assert_clean(&format!("CC 120 at {at}, split {split}, rack {c}"));
+        }
+    }
+}

@@ -1472,6 +1472,9 @@ pub struct Vst3Processor {
     /// The notes passed on and not ended (channel, pitch, note id), at most [`SOUNDING_NOTES`]:
     /// what a global panic ends. Preallocated.
     sounding: Vec<(i16, i16, i32)>,
+    /// The ids given the attacks known only by their pitch ([`crate::hosted::PitchIds`]): a VST3
+    /// note id of -1 leaves the plugin to pick a note on the key, maybe another sender's.
+    pitch_ids: crate::hosted::PitchIds,
 }
 
 // SAFETY: raw channel pointers point into our own scratch vectors (owned by this struct) and
@@ -1531,6 +1534,7 @@ impl Vst3Processor {
             max_frames: n,
             problems: inst.problems.clone(),
             sounding: Vec::with_capacity(SOUNDING_NOTES),
+            pitch_ids: crate::hosted::PitchIds::new(),
         };
         p.rewire(n);
         p
@@ -1623,18 +1627,40 @@ impl Vst3Processor {
                         }
                         continue;
                     }
+                    // an attack known only by its pitch gets an id of its own (review 6379441534),
+                    // or is refused (counted) with none left
+                    let id = if note_id & PITCH_NOTE_ID != 0 {
+                        match self.pitch_ids.attack(e.source, ch as u8, pitch & 0x7F) {
+                            Some(id) => id as i32,
+                            None => {
+                                self.problems.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                continue;
+                            }
+                        }
+                    } else {
+                        vst3_note_id(e.source, note_id)
+                    };
                     // SAFETY: `Event` is a plain C struct with a union of plain C structs (integers,
                     // floats, pointers): all-zero bytes are a valid value, and every field the
                     // event type uses is written before the event is handed to the plugin.
                     let mut ev: Event = unsafe { std::mem::zeroed() };
                     ev.sampleOffset = t;
                     ev.r#type = Event_::EventTypes_::kNoteOnEvent as u16;
-                    let id = vst3_note_id(e.source, note_id);
                     ev.__field0.noteOn = NoteOnEvent { channel: ch, pitch: i16::from(pitch), tuning: 0.0, velocity, length: 0, noteId: id };
                     list.push(ev);
                     self.sounding.push((ch, i16::from(pitch), id));
                 }
                 EventKind::NoteOff { note_id, pitch } if self.layout.event_input => {
+                    // (an attack known only by its pitch: the id it was given, which its release
+                    // takes out of the table whether or not the note-off fits)
+                    let id = if note_id & PITCH_NOTE_ID != 0 {
+                        match self.pitch_ids.release(e.source, ch as u8, pitch & 0x7F) {
+                            Some(id) => id as i32,
+                            None => continue,
+                        }
+                    } else {
+                        vst3_note_id(e.source, note_id)
+                    };
                     if list.len() - expanded >= MAX_EVENTS {
                         continue;
                     }
@@ -1644,7 +1670,6 @@ impl Vst3Processor {
                     let mut ev: Event = unsafe { std::mem::zeroed() };
                     ev.sampleOffset = t;
                     ev.r#type = Event_::EventTypes_::kNoteOffEvent as u16;
-                    let id = vst3_note_id(e.source, note_id);
                     // one release for each attack passed on: a note-off goes only for a note
                     // still sounding here, which it consumes (a panic's note-offs may have ended
                     // it already, review 6337249090; every attack passed on is kept, so none
@@ -1820,6 +1845,7 @@ impl Processor for Vst3Processor {
             self.latency = prev.latency;
             // (both preallocated to the same capacity: no allocation)
             std::mem::swap(&mut self.sounding, &mut prev.sounding);
+            std::mem::swap(&mut self.pitch_ids, &mut prev.pitch_ids);
         }
     }
     fn descriptors(&self) -> &'static [ParamDescriptor] {

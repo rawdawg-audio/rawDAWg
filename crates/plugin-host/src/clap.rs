@@ -611,6 +611,7 @@ impl ClapInstance {
                 max_frames: spec.max_frames,
                 problems: this.problems.clone(),
                 values: this.values.clone(),
+                pitch_ids: crate::hosted::PitchIds::new(),
             }
         };
         if self.active.is_some() {
@@ -820,6 +821,9 @@ pub struct ClapProcessor {
     max_frames: usize,
     problems: Arc<std::sync::atomic::AtomicU32>,
     values: Vec<f32>,
+    /// The ids given the attacks known only by their pitch, sent as CLAP notes
+    /// ([`crate::hosted::PitchIds`]).
+    pitch_ids: crate::hosted::PitchIds,
 }
 
 /// A note on `pitch`: with its id (one per source: `host_note_id`), or (a pitch id: the note
@@ -885,6 +889,22 @@ impl ClapProcessor {
             let t = e.frame - start as u32;
             let ch = u16::from(e.channel & 0x0F);
             match e.kind {
+                // an attack known only by its pitch gets an id of its own, its release that id (a
+                // pitch id would be a wildcard: every note on the key, review 6379441534); with
+                // no id left it is refused (counted)
+                EventKind::NoteOn { note_id, pitch, velocity } if self.layout.accepts_clap_notes && note_id & rawdawg_types::events::PITCH_NOTE_ID != 0 => {
+                    match self.pitch_ids.attack(e.source, ch as u8, pitch & 0x7F) {
+                        Some(id) => self.events_in.push(&NoteOnEvent::new(t, Pckn::new(0u16, ch, u16::from(pitch & 0x7F), id), f64::from(velocity))),
+                        None => {
+                            self.problems.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+                EventKind::NoteOff { note_id, pitch } if self.layout.accepts_clap_notes && note_id & rawdawg_types::events::PITCH_NOTE_ID != 0 => {
+                    if let Some(id) = self.pitch_ids.release(e.source, ch as u8, pitch & 0x7F) {
+                        self.events_in.push(&NoteOffEvent::new(t, Pckn::new(0u16, ch, u16::from(pitch & 0x7F), id), 0.0));
+                    }
+                }
                 EventKind::NoteOn { note_id, pitch, velocity } if self.layout.accepts_clap_notes => {
                     self.events_in.push(&NoteOnEvent::new(t, note_target(ch, pitch, e.source, note_id), f64::from(velocity)));
                 }
@@ -1072,6 +1092,9 @@ impl Processor for ClapProcessor {
             self.audio = prev.audio.take();
             self.steady_time = prev.steady_time;
             self.latency = prev.latency;
+            // (the plugin goes on with the notes it holds: their ids with it; both preallocated
+            // to the same capacity, no allocation)
+            std::mem::swap(&mut self.pitch_ids, &mut prev.pitch_ids);
         }
     }
     fn descriptors(&self) -> &'static [ParamDescriptor] {
