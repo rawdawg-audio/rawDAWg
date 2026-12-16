@@ -298,3 +298,44 @@ fn a_state_with_another_latency_waits_for_the_restart_and_the_activation_keeps_i
     assert!((peak - 1.0).abs() < 1e-6, "bypassed: {peak}");
     assert_eq!(rig.allocs, 0);
 }
+
+#[test]
+fn a_state_queued_before_one_that_waits_for_the_restart_never_plays() {
+    // review 6365868331: A (same latency, bypassed), then B (10 ms, not bypassed), no block between
+    let mut rig = Rig::new("rawdawg.fx.limiter");
+    let limiter = || rawdawg_effects::make_effect(limiter::TYPE_ID, None).unwrap();
+    let envelope = |p: &dyn rawdawg_dsp::processor::Processor, bypass| rawdawg_plugin_api::wrap::save_envelope(limiter::TYPE_ID, &p.save_state(), bypass, 1.0).unwrap();
+    rig.load(&envelope(limiter().as_ref(), true));
+    let mut b = limiter();
+    b.set_param(ParamId(limiter::P_LOOKAHEAD), 1.0);
+    rig.load(&envelope(b.as_ref(), false));
+    assert_eq!(rig.restarts.load(Ordering::Relaxed), 1);
+    // the host delays the restart: the activation plays on as it was, not bypassed
+    for _ in 0..3 {
+        let (at, peak) = impulse_response(&mut rig);
+        assert_eq!(at, 48);
+        assert!(peak < 0.95, "A is not playing: {peak}");
+    }
+    assert_eq!(rig.cached(WRAP_BYPASS), 0.0, "the host sees B");
+    rig.restart();
+    let (at, peak) = impulse_response(&mut rig);
+    assert_eq!((at, peak < 0.95), (480, true), "B after the restart");
+}
+
+#[test]
+fn a_loaded_state_starts_without_the_audio_from_before_the_load() {
+    // review 6365868331: an impulse at the end of a block is still in the dry path's delay when a
+    // bypassed state of the same latency is loaded; a fresh activation's dry path is empty
+    let mut rig = Rig::new("rawdawg.fx.limiter");
+    let mut input = vec![0.0f32; BLOCK];
+    input[BLOCK - 1] = 1.0;
+    rig.render(&input, |_| {});
+    let state = rawdawg_effects::make_effect(limiter::TYPE_ID, None).unwrap().save_state();
+    rig.load(&rawdawg_plugin_api::wrap::save_envelope(limiter::TYPE_ID, &state, true, 1.0).unwrap());
+    let out = rig.run(2, 0.0, |_| {});
+    let loudest = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    assert_eq!(loudest, 0.0, "nothing from before the load");
+    // and the bypass plays from the first block after the load
+    let (at, peak) = impulse_response(&mut rig);
+    assert_eq!((at, peak), (48, 1.0));
+}
