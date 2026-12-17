@@ -1058,6 +1058,58 @@ fn clap_a_panic_takes_the_ids_of_the_notes_known_by_their_pitch() {
 }
 
 #[test]
+fn clap_a_direct_reset_takes_the_ids_of_the_notes_known_by_their_pitch() {
+    // review 6382623717 (2): a C4 known only by its pitch, then the processor's own reset (what
+    // the engine calls when an instrument's output is not finite), then another C4 from the same
+    // source and its key-up. CLAP's reset killed the first C4's voice, and its id goes with it:
+    // the second C4 gets an id of its own, and its key-up goes out under that id and ends it (the
+    // id table kept the first C4's id, the key-up went out under it, and the second C4 sounded on)
+    let module = built_module("rawdawg-plugin-clap", "rawdawg_clap");
+    // SAFETY: our own freshly built module.
+    let library = unsafe { rawdawg_plugin_host::describe::describe_clap_library(&module) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.plugin_id == "rawdawg.synth").expect("synth").clone();
+    let mut cache = ModuleCache::default();
+    // SAFETY: the module passed the description above.
+    let loaded = unsafe { cache.load(&library.path) }.expect("load");
+    let mut synth = ClapInstance::new(loaded, &desc).expect("instantiate");
+    let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+    let transport = TransportView::stopped(SR);
+    let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+    let mut run = |rt: &mut rawdawg_plugin_host::clap::ClapProcessor, events: &[TimedEvent]| {
+        let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+        rt.process(&mut ProcessContext { audio: AudioBlock::output_only(BLOCK, &mut outs), events, transport: &transport });
+        l.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+    };
+    let notes = |rt: &rawdawg_plugin_host::clap::ClapProcessor| -> Vec<(bool, i16, i32)> { rt.delivered_notes().into_iter().map(|n| (n.0 == "on", n.2, n.3)).collect() };
+    let a = EventSource::MidiDevice(0);
+    let c4 = rawdawg_types::events::pitch_note_id(60);
+    run(&mut rt, &[TimedEvent::note_on(0, a, 0, c4, 60, 0.8)]);
+    let first = notes(&rt).iter().find(|n| n.0 && n.1 == 60).map(|n| n.2).expect("the first C4 reaches the plugin");
+    for _ in 0..10 {
+        run(&mut rt, &[]);
+    }
+    rt.reset();
+    for _ in 0..60 {
+        run(&mut rt, &[]);
+    }
+    run(&mut rt, &[TimedEvent::note_on(0, a, 0, c4, 60, 0.8)]);
+    let id = notes(&rt).iter().find(|n| n.0 && n.1 == 60).map(|n| n.2).expect("the second C4 reaches the plugin");
+    assert_ne!(id, first, "the second C4 has an id of its own");
+    let mut heard = 0.0f32;
+    for _ in 0..10 {
+        heard = heard.max(run(&mut rt, &[]));
+    }
+    assert!(heard > 0.01, "the second C4 sounds");
+    run(&mut rt, &[TimedEvent::note_off(0, a, 0, c4, 60)]);
+    let offs: Vec<(i16, i32)> = notes(&rt).iter().filter(|n| !n.0).map(|n| (n.1, n.2)).collect();
+    assert_eq!(offs, [(60, id)], "its key-up, by its own id");
+    for _ in 0..80 {
+        heard = run(&mut rt, &[]);
+    }
+    assert!(heard < 1e-4, "and it ends: {heard}");
+}
+
+#[test]
 fn vst3_a_panic_takes_the_ids_of_the_notes_known_by_their_pitch() {
     let bundle = vst3_bundle();
     // SAFETY: our own freshly built module.

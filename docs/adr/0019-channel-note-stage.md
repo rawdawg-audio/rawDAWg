@@ -87,7 +87,10 @@ attack of (512 a channel, every source and MIDI channel together).
   release under it; the oldest attack of that address goes first, as in the ledger. A panic
   ends them all, and their ids with them, whether or not note-offs come before it (review
   6381333743: the ids outlived a panic, so a retrigger's key-up went out under the ended
-  note's id, and panics alone could fill the table).
+  note's id, and panics alone could fill the table). The same holds for every reset that kills
+  a hosted plugin's voices: CLAP's reset clears the table whether a panic or a direct
+  `Processor::reset` (the engine's, after a non-finite block) calls it (review 6382623717: the
+  direct one kept the ids). A VST3 processor's direct reset ends no voice, and keeps them.
 - **N4, otherwise as they come.** Every other event passes unchanged and in order. The stage never
   reorders: what it sends itself goes where the event that caused it stands among the events of
   its frame (an all-notes-off first, then its releases and lifts; a CC 123's note-offs in the CC's
@@ -137,7 +140,10 @@ past its 512 keys; it remembers the note ids of the transport's attacks it refus
 (`NoteStage::refused_transport_attack`, at most 2048 a block, preallocated), and before its next
 admission the scheduler lets go of those notes, one walk of the pool after a block with such a
 refusal (review 6382386841: a refused note kept its place to its end, so 2048 notes on one rack
-left the whole pool full and other racks' notes were refused).
+left the whole pool full and other racks' notes were refused). It does so first in the next
+block, after the plan migration and before the releases put off are retried or any input is
+staged: a refused note whose release was put off (the stage full) leaves with its release
+(review 6382623717: the release, retried first, took a stage place a later attack needed).
 
 **A panic of the whole graph has a place of its own** in every rack's stage
 (`GLOBAL_PANIC_RESERVE`), which nothing else takes: whatever fills a stage (the schedule's
@@ -296,7 +302,11 @@ the callback cost of 64 release frames on 64 racks with a full pool
 panic of the transport's notes on a full pool (`a_release_of_the_transports_notes_frees_their_places_for_the_schedule`)
 and one owed to the next block (`an_owed_release_of_the_transports_notes_lets_the_schedule_go_of_them`,
 in the engine's unit tests); 2048 notes on one rack and another rack's later note
-(`a_rack_past_its_ledger_leaves_the_pool_to_the_other_racks`).
+(`a_rack_past_its_ledger_leaves_the_pool_to_the_other_racks`). Review 6382623717: a refused
+attack whose release was put off, then an attack that needs the stage's last place in the next
+block (`a_refused_attacks_put_off_release_never_takes_a_later_attacks_place`); a CLAP plugin's
+direct reset and a retrigger known by its pitch
+(`clap_a_direct_reset_takes_the_ids_of_the_notes_known_by_their_pitch`).
 Cost: `docs/verification/benchmarks.md`. Open: an independent third-party instrument (PL-05),
 including a VST3 plugin whose latch outlives `setProcessing` (not available here: our exported
 VST3 resets in it; what such a plugin gets is the note-off of every note, checked by

@@ -1385,3 +1385,52 @@ fn a_rack_past_its_ledger_leaves_the_pool_to_the_other_racks() {
         as_vst3(&rig, c).assert_clean(&format!("rack {c}"));
     }
 }
+
+#[test]
+fn a_refused_attacks_put_off_release_never_takes_a_later_attacks_place() {
+    // review 6382623717 (1): a rack whose stage takes 16 events a block holds 512 live keys, its
+    // ledger full. In one block 15 parameter changes and a short sequenced attack at tick 400
+    // (frame 10 000) that ends in that block: the attack takes the stage's last place, its release
+    // is put off to the next block, and the ledger refuses the attack. In the next block one live
+    // key-up frees a key, 14 parameter changes, and a sequenced attack at tick 412 (frame 10 300):
+    // the refused attack's release is let go before the releases put off are retried, so the
+    // attack has the stage's last place and plays (the obsolete release took it, and the attack
+    // was dropped although the ledger had room)
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let p = project(&[(400, 1, 100), (412, 1000, 101)]);
+    let ch = p.channels[0].id;
+    let mut rig = Rig::with_limits(&p, 256, limits);
+    let dev = EventSource::MidiDevice(0);
+    let key = |k: usize| ((k / 128) as u8 + 1, (k % 128) as u8);
+    let sequenced = |rig: &Rig| -> Vec<(u64, u8)> {
+        rig.events(0)
+            .into_iter()
+            .filter_map(|(t, e)| match e.kind {
+                EventKind::NoteOn { pitch, .. } if e.source == EventSource::Transport => Some((t, pitch)),
+                _ => None,
+            })
+            .collect()
+    };
+    rig.send(EngineCommand::Play);
+    for block in 0..32 {
+        for k in block * 16..block * 16 + 16 {
+            let (channel, pitch) = key(k);
+            rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, dev, channel, k as u32 + 1, pitch, 0.8) });
+        }
+        rig.run_to((block as u64 + 1) * 256, &mut || 256);
+    }
+    assert_eq!(rig.ons(0).len(), 512, "the 512 live keys sound: the ledger is full");
+    rig.run_to(9_984, &mut || 256);
+    for _ in 0..15 {
+        rig.send(EngineCommand::Live { channel: ch, event: voice_mode(0.0) });
+    }
+    rig.run_to(10_240, &mut || 256);
+    assert_eq!(sequenced(&rig), [], "the attack at tick 400 is refused, the ledger full");
+    let (channel, pitch) = key(0);
+    rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_off(0, dev, channel, 1, pitch) });
+    for _ in 0..14 {
+        rig.send(EngineCommand::Live { channel: ch, event: voice_mode(0.0) });
+    }
+    rig.run_to(10_496, &mut || 256);
+    assert_eq!(sequenced(&rig), [(10_300, 101)], "the attack at tick 412 plays at its frame");
+}

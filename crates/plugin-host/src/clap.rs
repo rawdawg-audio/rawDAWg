@@ -846,6 +846,17 @@ fn expression_target(ch: u16, source: rawdawg_types::events::EventSource, note_i
 }
 
 impl ClapProcessor {
+    /// CLAP's reset (audio thread): kills every voice the plugin holds and keeps its parameters.
+    /// The notes it ended take their pitch ids with them (review 6381333743), whichever way the
+    /// reset came: a panic in the events, or a direct [`Processor::reset`] (review 6382623717:
+    /// the direct one kept them, and a retrigger's key-up went out under the dead voice's id).
+    fn reset_plugin(&mut self) {
+        if let Some(a) = self.audio.as_mut() {
+            a.reset();
+        }
+        self.pitch_ids.clear();
+    }
+
     /// Pass the plugin no notes from now on, as to an instrument with no note input: for tests,
     /// where a note it was given before plays on as a plugin's own sequencer would.
     pub fn ignore_note_input(&mut self) {
@@ -1127,19 +1138,13 @@ impl Processor for ClapProcessor {
             if at > start {
                 self.process_span(ctx, start, at);
             }
-            if let Some(a) = self.audio.as_mut() {
-                a.reset();
-            }
-            // the notes the reset ended take their pitch ids with them (review 6381333743)
-            self.pitch_ids.clear();
+            self.reset_plugin();
             (start, from, last) = (at, next, Some(at));
         }
         self.process_span(ctx, start, frames);
     }
     fn reset(&mut self) {
-        if let Some(a) = self.audio.as_mut() {
-            a.reset();
-        }
+        self.reset_plugin();
         self.pending.clear();
     }
     fn latency_frames(&self) -> u32 {

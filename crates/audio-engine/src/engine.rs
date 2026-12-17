@@ -2441,7 +2441,9 @@ impl Engine {
     }
 
     /// Let go of the scheduled notes whose attack a rack's ledger refused (it was full: their
-    /// release goes nowhere, N3), before the schedule's admission looks for places: one walk of
+    /// release goes nowhere, N3), before the releases put off are retried and before the
+    /// schedule's admission looks for places (a refused note's release, retried, took a stage
+    /// place a later attack needed: review 6382623717). Call after the plan migration: one walk of
     /// the pool, only after a block with such a refusal (review 6382386841: the refused notes kept
     /// their places to their ends, so a rack past its 512 keys left the whole pool full, and
     /// other racks' notes were refused). A note whose refusal is past what a stage remembers
@@ -2502,7 +2504,6 @@ impl Engine {
     /// Schedule transport note events for `[self.position, self.position + frames)`.
     /// Handles loop wrap inside the block (notes crossing the end are truncated).
     fn schedule_block(&mut self, frames: usize) {
-        self.retire_refused();
         self.span_count = 0;
         self.ctrl_budget = MAX_CONTROLLERS_PER_BLOCK;
         self.ctrl_chased = false;
@@ -3140,7 +3141,11 @@ impl Engine {
         if refused > self.status.refused_swaps.get() {
             self.status.refused_swaps.add(refused - self.status.refused_swaps.get());
         }
-        // 2. commands (timed live events due in this block first)
+        // 2. commands (timed live events due in this block first). The scheduled notes the racks
+        // refused last block go first, in the plan just installed: their releases, put off when
+        // the stage was full, would take places in this block's stage before any input
+        // (review 6382623717)
+        self.retire_refused();
         self.stage.clear();
         self.staged_releases.clear();
         self.release_frames.clear();
