@@ -198,7 +198,10 @@ writes made to a running plugin between blocks (`Processor::set_param`: a bypass
 automation, the UI) all reach it at the next block's first frame, so each adapter keeps one slot
 a parameter, its latest value (`hosted::QueuedParams`): every write is admitted, and the plugin
 gets the value the host reads back (review 6385555528: a queue of 512 writes for CLAP, 4096 for
-VST3, refused the later ones while the host took them as the plugin's value). The exported plugins take
+VST3, refused the later ones while the host took them as the plugin's value). The queued writes
+and the values the host reads back go on with the running plugin when a compatible plan takes it
+over, swapped without allocating (review 6385706150: they stayed in the retired plan, and a write
+made while the insert was bypassed never reached the plugin). The exported plugins take
 the default's events, give releases an allowance of their own, sort without allocating, keep the
 host's order within a frame (parameter values first: VST3 hands them over apart from the events),
 and look at a bounded number of host events; past it, the block ends every note (so with a
@@ -335,7 +338,10 @@ guard (`clap_the_output_sink_takes_any_number_of_events_without_allocating`); 10
 65 automation points to a VST3 synth's master gain in one block, its last point audible
 (`vst3_a_dense_parameter_curve_reaches_the_plugin_to_its_last_point`). Review 6385555528: 5 000
 queued writes of a hosted synth's master gain, then one more, in both formats, the last audible
-(`clap_`/`vst3_queued_parameter_writes_reach_the_plugin_at_their_latest_value`).
+(`clap_`/`vst3_queued_parameter_writes_reach_the_plugin_at_their_latest_value`). Review
+6385706150: a write queued, then the running plugin taken over by a compatible plan, in both
+formats: the replacement reads it back and the plugin plays it
+(`clap_`/`vst3_queued_parameter_writes_go_on_with_the_running_plugin`).
 Cost: `docs/verification/benchmarks.md`. Open: an independent third-party instrument (PL-05),
 including a VST3 plugin whose latch outlives `setProcessing` (not available here: our exported
 VST3 resets in it; what such a plugin gets is the note-off of every note, checked by

@@ -1315,3 +1315,79 @@ fn vst3_queued_parameter_writes_reach_the_plugin_at_their_latest_value() {
     assert!(levels[1] > 0.01, "VST3: A4 sounds at full gain: {levels:?}");
     assert!((levels[0] - levels[1]).abs() <= 0.01 * levels[1], "VST3: the plugin got the last write: {levels:?}");
 }
+
+/// Review 6385706150: a hosted synth holding A4 is given a write of its master gain at 1 between
+/// two blocks (a bypassed insert's automation: no block processed it), then a compatible plan
+/// takes the running plugin over (`migrate_from`). The replacement reads 1 back and delivers it
+/// in its first block, without allocating: the plugin plays at full gain, as one given gain 1 as
+/// an event of that block (the write stayed in the retired plan: the replacement read the old
+/// value back and the plugin played on at its default). `queued` false is the reference.
+fn queued_writes_go_on_with_the_running_plugin(format: &str, old: &mut dyn Processor, new: &mut dyn Processor, queued: bool) -> f32 {
+    let gain = ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
+    let transport = TransportView::stopped(SR);
+    let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+    let mut run = |rt: &mut dyn Processor, events: &[TimedEvent]| {
+        let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+        let mut ctx = ProcessContext { audio: AudioBlock::output_only(BLOCK, &mut outs), events, transport: &transport };
+        let ((), allocs) = rawdawg_rt::alloc_guard::measure_rt(|| rt.process(&mut ctx));
+        assert_eq!(allocs, 0, "{format}: the adapter allocates nothing");
+        (l.iter().map(|s| s * s).sum::<f32>() / BLOCK as f32).sqrt()
+    };
+    run(old, &[TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 69, 0.8)]);
+    let events = if queued {
+        assert!(old.set_param(gain, 1.0), "{format}: the write is admitted");
+        vec![]
+    } else {
+        vec![TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id: gain, value: 1.0 })]
+    };
+    let ((), allocs) = rawdawg_rt::alloc_guard::measure_rt(|| new.migrate_from(old));
+    assert_eq!(allocs, 0, "{format}: the migration allocates nothing");
+    if queued {
+        assert_eq!(new.param(gain), Some(1.0), "{format}: the replacement reads the write back");
+    }
+    let mut level = run(new, &events);
+    for _ in 0..40 {
+        level = run(new, &[]);
+    }
+    level
+}
+
+#[test]
+fn clap_queued_parameter_writes_go_on_with_the_running_plugin() {
+    let module = built_module("rawdawg-plugin-clap", "rawdawg_clap");
+    // SAFETY: our own freshly built module.
+    let library = unsafe { rawdawg_plugin_host::describe::describe_clap_library(&module) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.plugin_id == "rawdawg.synth").expect("synth").clone();
+    let mut cache = ModuleCache::default();
+    let mut levels = Vec::new();
+    for queued in [true, false] {
+        // SAFETY: the module passed the description above.
+        let loaded = unsafe { cache.load(&library.path) }.expect("load");
+        let mut synth = ClapInstance::new(loaded, &desc).expect("instantiate");
+        let mut old = synth.activate_for_rt(&spec()).expect("activate");
+        let mut new = synth.activate_for_rt(&spec()).expect("a carrying shell");
+        levels.push(queued_writes_go_on_with_the_running_plugin("CLAP", &mut old, &mut new, queued));
+    }
+    assert!(levels[1] > 0.01, "CLAP: A4 sounds at full gain: {levels:?}");
+    assert!((levels[0] - levels[1]).abs() <= 0.01 * levels[1], "CLAP: the replacement delivered the write: {levels:?}");
+}
+
+#[test]
+fn vst3_queued_parameter_writes_go_on_with_the_running_plugin() {
+    let bundle = vst3_bundle();
+    // SAFETY: our own freshly built module.
+    let library = unsafe { describe_vst3_module(&bundle) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.name == "rawDAWg Synth").expect("synth").clone();
+    let mut cache = Vst3ModuleCache::default();
+    let mut levels = Vec::new();
+    for queued in [true, false] {
+        // SAFETY: the module was described above.
+        let loaded = unsafe { cache.load(&library.path) }.expect("load");
+        let mut synth = Vst3Instance::new(loaded, &desc).expect("instantiate");
+        let mut old = synth.activate_for_rt(&spec()).expect("activate");
+        let mut new = synth.activate_for_rt(&spec()).expect("a carrying shell");
+        levels.push(queued_writes_go_on_with_the_running_plugin("VST3", &mut old, &mut new, queued));
+    }
+    assert!(levels[1] > 0.01, "VST3: A4 sounds at full gain: {levels:?}");
+    assert!((levels[0] - levels[1]).abs() <= 0.01 * levels[1], "VST3: the replacement delivered the write: {levels:?}");
+}

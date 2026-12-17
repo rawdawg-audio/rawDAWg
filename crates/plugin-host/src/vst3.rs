@@ -1904,6 +1904,10 @@ impl Processor for Vst3Processor {
             // (both preallocated to the same capacity: no allocation)
             std::mem::swap(&mut self.sounding, &mut prev.sounding);
             std::mem::swap(&mut self.pitch_ids, &mut prev.pitch_ids);
+            // the parameter writes queued for its next block, and the values the host reads back
+            // with them, go on with the plugin (review 6385706150, as for CLAP)
+            std::mem::swap(&mut self.pending, &mut prev.pending);
+            std::mem::swap(&mut self.values, &mut prev.values);
         }
     }
     fn descriptors(&self) -> &'static [ParamDescriptor] {
