@@ -186,9 +186,10 @@ impl Core {
 
     /// An edit made in the editor: in the main-thread state now, as `main` takes it (a processor
     /// may cap a write, as the synth caps its voice count, or refuse it: `main` keeps the value
-    /// taken as the one asked for), and queued, as asked, for the audio thread, which takes it
-    /// again where it plays it ([`AudioLink::take_edits`]): the host and `main` get the value
-    /// taken there, as what `main` had may have changed meanwhile.
+    /// taken as the one asked for, which is what the editor shows), and queued as taken, in the
+    /// order the edits are made, for the audio thread, which takes it again where it plays it
+    /// ([`AudioLink::take_edits`]): the host and `main` get the value taken there, as what
+    /// `main` had may have changed meanwhile.
     fn edit(&self, id: u32, value: f32) {
         let Some(mut main) = self.main() else { return };
         main.set(id, value);
@@ -198,7 +199,7 @@ impl Core {
             main.set(id, taken);
         }
         main.edit_seq[i] = gui::next_seq(main.edit_seq[i]);
-        self.edits.push_value(i, value, gui::Tag { generation: self.generation.load(Ordering::Relaxed), seq: main.edit_seq[i] });
+        self.edits.push_value(i, taken, gui::Tag { generation: self.generation.load(Ordering::Relaxed), seq: main.edit_seq[i] });
     }
 }
 
@@ -366,7 +367,7 @@ impl<'a> Shared<'a> {
         let (mailbox, loads) = Mailbox::create();
         *self.loader.lock().map_err(|_| poisoned())? = Some(Loader { mailbox });
         let generation = self.generation.load(Ordering::Relaxed);
-        let link = AudioLink { loads, installed: generation, applied: main.edit_seq.clone() };
+        let link = AudioLink { loads, installed: generation, applied: main.edit_seq.clone(), batch: Vec::with_capacity(main.edit_seq.len()) };
         Ok((Loaded { processor, bypass: main.bypass, mix: main.mix, generation }, link))
     }
 }
@@ -379,6 +380,19 @@ struct AudioLink {
     installed: u16,
     /// The count of the last editor edit applied, per slot of [`Core::edits`].
     applied: Vec<u16>,
+    /// The editor's edits a block took, to say what each took once all are written: slot, id,
+    /// flags, the value written. Room for every slot, so taking never allocates.
+    batch: Vec<(usize, u32, u8, f32)>,
+}
+
+/// A step of taking the editor's edits ([`AudioLink::take_edits`]).
+#[derive(Debug, Clone, Copy)]
+enum Play {
+    /// Write the value of an edit (at the block's start).
+    Write(u32, f32),
+    /// Once every edit of the block is written: the value the processor took for one, written
+    /// as that value (`None`: the parameter has no value).
+    Taken(u32, f32),
 }
 
 impl AudioLink {
@@ -408,29 +422,41 @@ impl AudioLink {
     }
 
     /// Take the editor's edits for a block of generation `block`, where the block plays them (at
-    /// its start, before the host's changes): `apply(id, value asked for)` plays each and gives
-    /// the value the processor took (it may cap or refuse a write; `None`: the parameter has no
-    /// value), which `report(id, flags, value)` sends to the host and which goes to `main`, as
-    /// taken there and then: the host's changes the block plays later follow it, on both sides.
-    fn take_edits(&mut self, core: &Core, block: u16, mut apply: impl FnMut(u32, f32) -> Option<f32>, mut report: impl FnMut(u32, u8, f32)) {
-        let applied = &mut self.applied;
+    /// its start, before the host's changes): `play(Play::Write(id, value))` writes each, then,
+    /// once all are written, `play(Play::Taken(id, value))` gives the value the processor took
+    /// for each (it may cap or refuse a write; `None`: the parameter has no value), which
+    /// `report(id, flags, value)` sends to the host and which goes to `main`. The values are
+    /// `main`'s, which took the edits in the order they were made; the processor takes the
+    /// edits of a block together, whatever order its slots come in, so a block holding two
+    /// edits ends as two blocks holding one each would. The host's changes the block plays
+    /// later follow, on both sides.
+    fn take_edits(&mut self, core: &Core, block: u16, mut play: impl FnMut(Play) -> Option<f32>, mut report: impl FnMut(u32, u8, f32)) {
+        let (applied, batch) = (&mut self.applied, &mut self.batch);
         core.edits.drain(block, |i, id, flags, n, tag| {
             // a replaced edit counts too: `main` has it, then the load
             if flags & (gui::VALUE | gui::REPLACED) != 0 {
                 applied[i] = tag.seq;
             }
+            if flags & gui::VALUE != 0 {
+                play(Play::Write(id, n));
+            }
+            if batch.len() < batch.capacity() {
+                batch.push((i, id, flags, n));
+            }
+        });
+        for (i, id, flags, n) in self.batch.drain(..) {
             if flags & gui::VALUE == 0 {
                 report(id, flags, n);
-                return;
+                continue;
             }
-            match apply(id, n) {
+            match play(Play::Taken(id, n)) {
                 Some(v) => {
-                    core.played.push_played(i, v, gui::Tag { generation: block, seq: tag.seq });
+                    core.played.push_played(i, v, gui::Tag { generation: block, seq: self.applied[i] });
                     report(id, flags, v);
                 }
                 None => report(id, flags & !gui::VALUE, n),
             }
-        });
+        }
     }
 
     /// A value of the host's, played in a block of generation `block`, for `main` (lock-free).
@@ -590,21 +616,28 @@ fn to_plain_rt(table: &[(u32, f64, f64)], id: u32, normalized: f32) -> f64 {
     }
 }
 
-/// An editor edit of the synth's `id` (asked: `asked`), played at once: the synth's setter and
-/// its parameter events are one function, so this is the block's start. Returns the value it
-/// took, read back before anything else writes it, and writes that value again when it differs
-/// (a capped write), so the synth keeps it as the one asked for, as `main` does.
-fn synth_edit(processor: &mut dyn Processor, discrete: &[(u32, f64, f64)], id: u32, asked: f32) -> Option<f32> {
-    processor.set_param(ParamId(id), asked);
-    let taken = processor.param(ParamId(id))?;
-    let same = match discrete.binary_search_by_key(&id, |e| e.0) {
-        Ok(_) => to_plain_rt(discrete, id, taken) == to_plain_rt(discrete, id, asked),
-        Err(_) => (taken - asked).abs() <= 1e-6,
-    };
-    if !same {
-        processor.set_param(ParamId(id), taken);
+/// A step of the synth's editor edits ([`AudioLink::take_edits`]): its setter and its parameter
+/// events are one function, so it writes them at the block's start; once all are written, it
+/// reads back what it took for each and writes that value again when it differs (a capped
+/// write), so the synth keeps it as the one asked for, as `main` does.
+fn synth_play(processor: &mut dyn Processor, discrete: &[(u32, f64, f64)], step: Play) -> Option<f32> {
+    match step {
+        Play::Write(id, value) => {
+            processor.set_param(ParamId(id), value);
+            None
+        }
+        Play::Taken(id, asked) => {
+            let taken = processor.param(ParamId(id))?;
+            let same = match discrete.binary_search_by_key(&id, |e| e.0) {
+                Ok(_) => to_plain_rt(discrete, id, taken) == to_plain_rt(discrete, id, asked),
+                Err(_) => (taken - asked).abs() <= 1e-6,
+            };
+            if !same {
+                processor.set_param(ParamId(id), taken);
+            }
+            Some(taken)
+        }
     }
-    Some(taken)
 }
 
 /// The value an effect takes for a write of `asked` to `id`, known without writing it: its
@@ -853,7 +886,8 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
         Ok(Self {
             processor,
             link,
-            events: Vec::with_capacity(MAX_EVENTS),
+            // the host's events and one per editor slot (`process`)
+            events: Vec::with_capacity(MAX_EVENTS + shared.edits.len()),
             in_l: scratch(fx_len),
             in_r: scratch(fx_len),
             sc_l: scratch(fx_len),
@@ -882,22 +916,22 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
         translate_events(events.input, &mut self.events, frames, &self.discrete);
         // edits made in the editor (`main` has them): applied at the start of this block, before
         // the host's changes, and reported to the host
-        let Self { link, events: evs, processor, wrapper, discrete, shared, is_synth, .. } = self;
+        let Self { link, events: evs, processor, discrete, shared, is_synth, .. } = self;
         let mut edits = 0;
-        let apply = |id: u32, n: f32| {
-            if *is_synth {
-                return synth_edit(processor.as_mut(), discrete, id, n);
-            }
-            let taken = effect_takes(id, n);
-            if evs.len() < evs.capacity() {
-                evs.insert(edits, TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(id), value: taken }));
+        let play = |step: Play| match step {
+            _ if *is_synth => synth_play(processor.as_mut(), discrete, step),
+            Play::Write(id, n) => {
+                // an effect's edits are events, as the host's are: the buffer has room for one
+                // per editor slot beyond the host's `MAX_EVENTS` (see `activate`), so the
+                // insert never allocates
+                debug_assert!(evs.len() < evs.capacity());
+                evs.insert(edits, TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(id), value: effect_takes(id, n) }));
                 edits += 1;
-            } else if !wrapper.apply_param(id, taken) {
-                processor.set_param(ParamId(id), taken);
+                None
             }
-            Some(taken)
+            Play::Taken(id, n) => Some(effect_takes(id, n)),
         };
-        link.take_edits(shared, block, apply, |id, flags, v| report_edits(events.output, id, flags, to_plain_rt(discrete, id, v)));
+        link.take_edits(shared, block, play, |id, flags, v| report_edits(events.output, id, flags, to_plain_rt(discrete, id, v)));
         // then what the host changed, in the order it plays
         for e in &evs[edits..] {
             if let EventKind::Param { id, value } = e.kind {
@@ -1168,15 +1202,16 @@ impl PluginAudioProcessorParams for AudioProcessor<'_> {
         link.take_edits(
             shared,
             block,
-            |id, n| {
-                if *is_synth {
-                    return synth_edit(processor.as_mut(), discrete, id, n);
+            |step| match step {
+                _ if *is_synth => synth_play(processor.as_mut(), discrete, step),
+                Play::Write(id, n) => {
+                    let taken = effect_takes(id, n);
+                    if !wrapper.apply_param(id, taken) {
+                        processor.set_param(ParamId(id), taken);
+                    }
+                    None
                 }
-                let taken = effect_takes(id, n);
-                if !wrapper.apply_param(id, taken) {
-                    processor.set_param(ParamId(id), taken);
-                }
-                Some(taken)
+                Play::Taken(id, n) => Some(effect_takes(id, n)),
             },
             |id, flags, v| report_edits(output, id, flags, to_plain_rt(discrete, id, v)),
         );
@@ -1269,7 +1304,7 @@ mod tests {
         fn take_edits(&mut self, shared: &Shared) {
             let processor = &mut self.processor;
             let table = integer_table(processor.descriptors());
-            self.link.take_edits(shared, self.block, |id, n| synth_edit(processor.as_mut(), &table, id, n), |_, _, _| {});
+            self.link.take_edits(shared, self.block, |step| synth_play(processor.as_mut(), &table, step), |_, _, _| {});
         }
         /// It plays a host change (later in the block than the edits).
         fn host(&mut self, shared: &Shared, value: f32) {
@@ -1413,12 +1448,15 @@ mod tests {
             link.take_edits(
                 &shared,
                 block,
-                |id, n| {
-                    let taken = effect_takes(id, n);
-                    if !wrapper.apply_param(id, taken) {
-                        processor.set_param(ParamId(id), taken);
+                |step| match step {
+                    Play::Write(id, n) => {
+                        let taken = effect_takes(id, n);
+                        if !wrapper.apply_param(id, taken) {
+                            processor.set_param(ParamId(id), taken);
+                        }
+                        None
                     }
-                    Some(taken)
+                    Play::Taken(id, n) => Some(effect_takes(id, n)),
                 },
                 |_, _, _| {},
             );
@@ -1490,7 +1528,7 @@ mod tests {
             audio.begin();
             let processor = &mut audio.processor;
             let table = integer_table(processor.descriptors());
-            audio.link.take_edits(&shared, audio.block, |id, n| synth_edit(processor.as_mut(), &table, id, n), |id, flags, n| report_edits(&mut output, id, flags, f64::from(n)));
+            audio.link.take_edits(&shared, audio.block, |step| synth_play(processor.as_mut(), &table, step), |id, flags, n| report_edits(&mut output, id, flags, f64::from(n)));
             buffer
                 .iter()
                 .map(|e| {
@@ -1535,7 +1573,7 @@ mod tests {
             audio.link.take_edits(
                 &shared,
                 audio.block,
-                |id, n| synth_edit(processor.as_mut(), &table, id, n),
+                |step| synth_play(processor.as_mut(), &table, step),
                 |id, flags, n| report_edits(&mut output, id, flags, to_plain_rt(&discrete, id, n)),
             );
             buffer.iter().filter_map(|e| e.as_event::<ParamValueEvent>().map(|v| (v.param_id().unwrap().get(), v.value()))).collect::<Vec<_>>()
@@ -1611,7 +1649,7 @@ mod tests {
         audio.link.take_edits(
             &shared,
             audio.block,
-            |id, n| synth_edit(processor.as_mut(), &table, id, n),
+            |step| synth_play(processor.as_mut(), &table, step),
             |id, flags, v| report_edits(&mut output, id, flags, to_plain_rt(&table, id, v)),
         );
         let sent: Vec<_> = buffer.iter().filter_map(|e| e.as_event::<ParamValueEvent>().map(|v| (v.param_id().unwrap().get(), v.value()))).collect();
@@ -1656,10 +1694,12 @@ mod tests {
         link.take_edits(
             &shared,
             block,
-            |id, n| {
-                let taken = effect_takes(id, n);
-                processor.set_param(ParamId(id), taken);
-                Some(taken)
+            |step| match step {
+                Play::Write(id, n) => {
+                    processor.set_param(ParamId(id), effect_takes(id, n));
+                    None
+                }
+                Play::Taken(id, n) => Some(effect_takes(id, n)),
             },
             |_, _, _| {},
         );
@@ -1874,6 +1914,75 @@ mod host_tests {
         let d = rig.core.main().unwrap().processor.descriptors().iter().find(|d| d.id.0 == P_OVERSAMPLE).copied().unwrap();
         rig.edit(P_OVERSAMPLE, d.to_normalized(0.0));
         let (_, sent) = rig.block(&[0.0; BLOCK], &[(10, P_OVERSAMPLE, 2.0)]);
+        assert_eq!(sent, vec![("begin", P_OVERSAMPLE, 0.0), ("value", P_OVERSAMPLE, 0.0), ("end", P_OVERSAMPLE, 0.0)]);
+        for _ in 0..4 {
+            rig.silence();
+        }
+        assert_eq!((heard(&mut rig), rig.latency()), (before, latency), "heard and reported with the activation's delay");
+    }
+
+    /// The review's patch: a pool of 64, four layers of four unison voices, then a fifth on
+    /// layer 0 from the host (17 oscillators a note: 60 voices).
+    fn at_the_budget_with_a_fifth_unison_voice() -> Rig {
+        let mut p = rawdawg_synthesizer::Patch { max_voices: 64, ..Default::default() };
+        p.layers = (0..4).map(|_| rawdawg_synthesizer::patch::Layer { unison: 4, ..rawdawg_synthesizer::patch::Layer::basic(rawdawg_dsp::oscillator::BasicWave::Saw) }).collect();
+        let mut rig = Rig::new(SYNTH_CLAP_ID);
+        rig.load(&p.to_json());
+        rig.restart();
+        rig.block(&[0.0; BLOCK], &[(0, params::layer_param(0, params::L_UNISON), 4.0)]);
+        assert_eq!(rig.plain(params::MAX_VOICES), 59.0);
+        rig
+    }
+
+    #[test]
+    fn two_editor_edits_that_depend_on_each_other_end_the_same_in_one_block_or_two() {
+        // review 6386166498: one unison voice fewer and 63 voices, in either order, made before
+        // one block or with a block between them
+        let (voices, unison) = (params::MAX_VOICES, params::layer_param(0, params::L_UNISON));
+        let descriptor = |rig: &Rig, id: u32| rig.core.main().unwrap().processor.descriptors().iter().find(|d| d.id.0 == id).copied().unwrap();
+        for (order, expected) in [([unison, voices], 62.0), ([voices, unison], 59.0)] {
+            let mut ends = Vec::new();
+            for together in [true, false] {
+                let mut rig = at_the_budget_with_a_fifth_unison_voice();
+                let mut sent_voices = None;
+                for (k, &id) in order.iter().enumerate() {
+                    let value = if id == voices { descriptor(&rig, voices).to_normalized(62.0) } else { descriptor(&rig, unison).to_normalized(3.0) };
+                    rig.edit(id, value);
+                    if !together || k == 1 {
+                        let (_, sent) = rig.block(&[0.0; BLOCK], &[]);
+                        sent_voices = sent.iter().find(|e| e.0 == "value" && e.1 == voices).map(|e| e.2).or(sent_voices);
+                    }
+                }
+                rig.silence();
+                let saved = rawdawg_synthesizer::Patch::from_json(&rig.save()).unwrap().max_voices;
+                ends.push((sent_voices, rig.plain(voices), saved));
+            }
+            assert_eq!(ends[0], ends[1], "{order:?}: one block and two end the same");
+            assert_eq!(ends[0], (Some(expected), expected, expected as u32 + 1), "{order:?}: as the editor showed it");
+        }
+    }
+
+    #[test]
+    fn an_editor_edit_in_a_block_full_of_host_events_plays_as_an_event_and_keeps_the_delay() {
+        // review 6386166498: 2× at activation; 1× in the editor, and 4 096 Drive events from the
+        // host in the same block
+        use rawdawg_effects::distortion::single::{P_DRIVE, P_OVERSAMPLE};
+        let mut rig = Rig::new("rawdawg.fx.distortion");
+        let latency = rig.latency();
+        let mut impulse = [0.0f32; BLOCK];
+        impulse[0] = 0.5;
+        let heard = |rig: &mut Rig| {
+            let (out, _) = rig.block(&impulse, &[]);
+            for _ in 0..4 {
+                rig.silence();
+            }
+            out.iter().enumerate().fold((0, 0.0f32), |best, (i, s)| if s.abs() > best.1 { (i, s.abs()) } else { best }).0
+        };
+        let before = heard(&mut rig);
+        let d = rig.core.main().unwrap().processor.descriptors().iter().find(|d| d.id.0 == P_OVERSAMPLE).copied().unwrap();
+        rig.edit(P_OVERSAMPLE, d.to_normalized(0.0));
+        let drive: Vec<(u32, u32, f64)> = (0..super::MAX_EVENTS).map(|k| ((k * BLOCK / super::MAX_EVENTS) as u32, P_DRIVE, 0.5)).collect();
+        let (_, sent) = rig.block(&[0.0; BLOCK], &drive);
         assert_eq!(sent, vec![("begin", P_OVERSAMPLE, 0.0), ("value", P_OVERSAMPLE, 0.0), ("end", P_OVERSAMPLE, 0.0)]);
         for _ in 0..4 {
             rig.silence();

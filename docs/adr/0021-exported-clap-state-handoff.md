@@ -1,8 +1,8 @@
 # ADR 0021 — State and parameter changes in an active exported CLAP plugin
 
 Status: accepted · Date: 2026-12-16 · Issue #84 · Amended after reviews 6365106387,
-6365868331, 6366749667, 6382669581, 6384993661, 6385591635 and 6385876837 on PR #86 ·
-Requirement PLUG-01 · Refines PLUGIN_API.md §2 (CLAP)
+6365868331, 6366749667, 6382669581, 6384993661, 6385591635, 6385876837 and 6386166498 on PR
+#86 · Requirement PLUG-01 · Refines PLUGIN_API.md §2 (CLAP)
 
 ## Context
 
@@ -104,6 +104,16 @@ Review 6385876837 found three more:
 22. A note that retriggered a voice fading out (stolen), or a burst of notes after the count went
     down, could take the playing or fading voices past their limits.
 
+Review 6386166498 found two more and a test fault:
+
+23. With 4 096 host events in a block the event buffer was full, and an effect's editor edit fell
+    back to the setter: the distortion's oversampling, and its delay, changed at once.
+24. The audio thread wrote and capped each editor edit as its slot came, in parameter order:
+    a unison voice fewer then 63 voices, made before one block, capped the 63 under the old
+    unison and kept 60, where the same two edits in two blocks gave 63.
+25. The retrigger regression released one note and played another (another note id), so it
+    never retriggered the fading voice.
+
 ## Decision
 
 **Load generations.** The plugin counts the states loaded (`Core::generation`, the generation of
@@ -186,22 +196,27 @@ count, and no more fade than when notes steal voices, before the next sample ren
 note a voice is taken for checks the same, after it: a note that retriggers a voice fading out
 (stolen) adds one playing voice, and a steal adds a fade, so the oldest beyond either limit go.
 
-**An editor edit is taken where it plays.** The main copy takes an edit at once as it accepts
-it (`Core::edit` reads it back and keeps that value), but what it had may change before the
-audio thread plays the edit (a host change the main copy has not taken yet). So the edit goes to
-the audio thread as asked, and the value the host and the main copy get is the one taken at the
-point the block applies it, its start, before the host's changes the block plays later
-(`AudioLink::take_edits`):
+**An editor edit is taken where it plays.** The main copy takes the edits in the order they
+are made, each as it accepts it (`Core::edit` reads it back and keeps that value, which is what
+the editor shows), and that value goes to the audio thread. What the main copy had may change
+before the audio thread plays the edit (a host change the main copy has not taken yet), so the
+value the host and the main copy get is the one taken where the block applies the edits, its
+start, before the host's changes the block plays later (`AudioLink::take_edits`). The block
+writes all the editor's edits it took first, then says what the processor took for each: the
+slots come in parameter order, not the order the edits were made, and writes that depend on each
+other (a unison voice fewer, then more voices) end the same in one block as in two, as the
+processor's limits follow the last write of each parameter (`Play::Write`, then `Play::Taken`):
 - the synth's setter and its parameter events are one function (`apply_param`), so its edits are
-  written with the setter at the block's start and read back at once; a capped write is written
-  again as the value taken, so the synth keeps it as the one asked for, as the main copy does
-  (`synth_edit`). The host's later changes in the block then play over it, and stay the ones
-  asked for;
+  written with the setter, then read back; a capped write is written again as the value taken,
+  so the synth keeps it as the one asked for, as the main copy does (`synth_play`). The host's
+  later changes in the block then play over it, and stay the ones asked for;
 - an effect's setter can reconfigure what its events do not (the distortion's oversampling,
-  whose delay is fixed per activation), so its edits stay events at the block's start, and the
-  value taken is known without writing anything: its parameters take any value in range
-  (`Params::set` clamps) and the wrapper's bypass is on or off (`effect_takes`). Nothing is
-  written twice, and nothing is read back after the host's changes.
+  whose delay is fixed per activation), so its edits are always events at the block's start:
+  the event buffer has room for one per editor slot beyond the host's `MAX_EVENTS`, so a block
+  full of host events changes nothing. The value taken is known without writing anything: its
+  parameters take any value in range (`Params::set` clamps) and the wrapper's bypass is on or
+  off (`effect_takes`). Nothing is written twice, and nothing is read back after the host's
+  changes.
 
 While inactive, the main copy is the only one and the host is sent its value.
 
@@ -295,6 +310,8 @@ main copy's bypass and mix (a `reset` keeps the wrapper's own mix).
 - An editor edit and a host change of the same parameter in one block, the host's later; the
   same for the distortion's oversampling; a stolen pitch played again before its fade ends; a
   burst of notes after the count goes down.
+- A block with the most host events (`MAX_EVENTS`) and editor edits; editor edits that depend on
+  each other, made before one block or across several, in any order.
 - A whole editor gesture written at any instant of the audio thread's take, or a new gesture
   begun before the end of the last was taken.
 - A state the audio thread's copy rejects (malformed, another plugin's, failing `prepare`):
@@ -474,3 +491,14 @@ latency.
   (the held-notes test fails). A note retriggering its own fading voice is left as it was: the
   check after the note keeps the limits (a guard against the retrigger passed alone, so it was
   dropped).
+- Review 6386166498's cases (`lib.rs` `host_tests`, through `process`): a unison voice fewer and
+  63 voices, in both orders, made before one block or with a block between them: one block and
+  two send, read back and save the same (63 when the unison came first, 60 when the voices did,
+  as the editor showed them); at 2× oversampling, the editor's 1× in a block with 4 096 host
+  Drive events plays as an event, and the impulse is heard where it was, with the activation's
+  latency. `crates/synthesizer/tests/synth.rs`: the stolen note itself (same id) played again
+  before its fade ends retriggers its voice, and 60 still play. Mutations: no limit check after
+  a note-on (61 play); each edit capped as its slot comes (one block 60, two blocks 63); the
+  edit sent as asked instead of as the main copy took it (one block 63, two 60); no room for the
+  editor's events, with the setter fallback restored (the impulse comes at frame 0 instead of
+  15): each fails a test.

@@ -109,6 +109,11 @@ impl PendingEdits {
         Self { words: ids.iter().map(|_| AtomicU64::new(0)).collect(), held: ids.iter().map(|_| AtomicU64::new(0)).collect(), ids, any: AtomicBool::new(false) }
     }
 
+    /// The number of slots.
+    pub(crate) fn len(&self) -> usize {
+        self.ids.len()
+    }
+
     /// The slot of `id` (queues made from the same ids share slots).
     pub(crate) fn slot(&self, id: u32) -> Option<usize> {
         self.ids.binary_search(&id).ok()

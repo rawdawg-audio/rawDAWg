@@ -1178,9 +1178,9 @@ fn held_voices_beyond_what_the_oscillator_budget_leaves_stop_rendering_when_unis
     let ((), allocs) = measure_rt(|| synth.process(&mut ctx));
     assert_eq!(allocs, 0);
     assert_eq!(budget(&h), (60, 4), "the 4 oldest fade out as stolen voices do");
-    // a pitch whose voice fades out, released and played again before its fade ends: a new
-    // note, which takes a voice within the count (review 6385876837)
-    h.block(16, &[off(1, 24), on(65, 24, 0.8)]);
+    // a note whose voice fades out, released and played again (the same note) before its fade
+    // ends: it retriggers that voice, and the count holds (reviews 6385876837, 6386166498)
+    h.block(16, &[off(1, 24), on(1, 24, 0.8)]);
     budget(&h);
     assert_eq!(h.synth.rendering_voices().0, 60);
     // the fades end; 60 notes go on
