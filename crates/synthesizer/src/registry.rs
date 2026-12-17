@@ -77,20 +77,22 @@ impl SustainTable {
     }
 }
 
-/// Bounded last-note-priority stack for mono modes.
+/// Bounded last-note-priority stack for mono modes: each key with its velocity and what the
+/// instrument keeps of the note while another holds the voice (`T`: the synth keeps its
+/// expression, review 6386807115).
 #[derive(Clone, Debug)]
-pub struct HeldNotes {
-    keys: [Option<(NoteKey, f32)>; 32],
+pub struct HeldNotes<T: Copy = ()> {
+    keys: [Option<(NoteKey, f32, T)>; 32],
     len: usize,
 }
 
-impl Default for HeldNotes {
+impl<T: Copy + Default> Default for HeldNotes<T> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl HeldNotes {
+impl<T: Copy + Default> HeldNotes<T> {
     pub fn new() -> Self {
         Self { keys: [None; 32], len: 0 }
     }
@@ -101,20 +103,24 @@ impl HeldNotes {
         self.len == 0
     }
     pub fn push(&mut self, key: NoteKey, velocity: f32) {
+        self.push_with(key, velocity, T::default());
+    }
+    /// [`Self::push`] with what the instrument keeps of the note.
+    pub fn push_with(&mut self, key: NoteKey, velocity: f32, kept: T) {
         self.remove(key);
         if self.len == self.keys.len() {
             // drop the oldest to stay bounded
             self.keys.copy_within(1.., 0);
             self.len -= 1;
         }
-        self.keys[self.len] = Some((key, velocity));
+        self.keys[self.len] = Some((key, velocity, kept));
         self.len += 1;
     }
     pub fn remove(&mut self, key: NoteKey) -> bool {
         let mut i = 0;
         let mut removed = false;
         while i < self.len {
-            if let Some((k, _)) = self.keys[i]
+            if let Some((k, _, _)) = self.keys[i]
                 && k == key
             {
                 self.keys.copy_within(i + 1..self.len, i);
@@ -130,7 +136,7 @@ impl HeldNotes {
     pub fn remove_source_channel(&mut self, source: u8, channel: u8) {
         let mut i = 0;
         while i < self.len {
-            if let Some((k, _)) = self.keys[i]
+            if let Some((k, _, _)) = self.keys[i]
                 && k.source == source
                 && k.channel == channel
             {
@@ -145,7 +151,7 @@ impl HeldNotes {
     pub fn remove_channel(&mut self, channel: u8) {
         let mut i = 0;
         while i < self.len {
-            if let Some((k, _)) = self.keys[i]
+            if let Some((k, _, _)) = self.keys[i]
                 && k.channel == channel
             {
                 self.keys.copy_within(i + 1..self.len, i);
@@ -159,7 +165,7 @@ impl HeldNotes {
     pub fn remove_source(&mut self, source: u8) {
         let mut i = 0;
         while i < self.len {
-            if let Some((k, _)) = self.keys[i]
+            if let Some((k, _, _)) = self.keys[i]
                 && k.source == source
             {
                 self.keys.copy_within(i + 1..self.len, i);
@@ -170,7 +176,17 @@ impl HeldNotes {
         }
     }
     pub fn top(&self) -> Option<(NoteKey, f32)> {
+        self.top_with().map(|(k, v, _)| (k, v))
+    }
+    /// [`Self::top`] with what the instrument kept of the note.
+    pub fn top_with(&self) -> Option<(NoteKey, f32, T)> {
         if self.len == 0 { None } else { self.keys[self.len - 1] }
+    }
+    /// Each held note's key and what the instrument keeps of it, to update.
+    pub fn for_each_kept(&mut self, mut f: impl FnMut(NoteKey, &mut T)) {
+        for (k, _, kept) in self.keys[..self.len].iter_mut().flatten() {
+            f(*k, kept);
+        }
     }
 }
 
@@ -184,7 +200,7 @@ mod tests {
 
     #[test]
     fn held_notes_last_priority() {
-        let mut h = HeldNotes::new();
+        let mut h = HeldNotes::<()>::new();
         h.push(key(1), 0.5);
         h.push(key(2), 0.6);
         h.push(key(3), 0.7);
@@ -200,7 +216,7 @@ mod tests {
 
     #[test]
     fn held_notes_bounded() {
-        let mut h = HeldNotes::new();
+        let mut h = HeldNotes::<()>::new();
         for i in 0..100 {
             h.push(key(i), 0.5);
         }

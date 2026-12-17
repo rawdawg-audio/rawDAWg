@@ -6,7 +6,7 @@ use crate::params::{self, DESCRIPTORS, ParamBlock};
 use crate::patch::{FmAlgorithm, Generator, GrainWindow, Layer, LfoShape, MAX_LAYERS, MAX_LFOS, MAX_MOD_ROUTES, ModRoute, ModSource, ModTarget, Patch, VoiceMode};
 use crate::registry::{HeldNotes, NoteKey, SustainTable, source_slot};
 use crate::tables::TableInbox;
-use crate::voice::{CONTROL_INTERVAL, LayerEngine, Voice, lfo_defs};
+use crate::voice::{CONTROL_INTERVAL, LayerEngine, NoteExpr, Voice, lfo_defs};
 use rawdawg_dsp::math::sanitize;
 use rawdawg_dsp::oscillator::{BasicTables, BasicWave};
 use rawdawg_dsp::processor::{PrepareError, PrepareSpec, ProcessContext, Processor, Tail, find_descriptor};
@@ -52,7 +52,8 @@ pub struct Synth {
     tables: Option<BasicTables>,
     voices: Vec<Voice>,
     sustain: SustainTable,
-    held: HeldNotes,
+    /// Mono modes' held keys, each with its expression while another holds the voice.
+    held: HeldNotes<NoteExpr>,
     bend: [f32; 16],
     mod_wheel: [f32; 16],
     aftertouch: [f32; 16],
@@ -332,7 +333,9 @@ impl Synth {
             }
             VoiceMode::MonoRetrigger | VoiceMode::MonoLegato => {
                 let was_sounding = self.mono_active.is_some_and(|k| self.voices[0].key == Some(k) && !self.voices[0].released);
-                self.held.push(key, velocity);
+                // each held key keeps its expression (`NoteExpression` updates it whether or not
+                // the key holds the voice), for when it takes the voice back
+                self.held.push_with(key, velocity, NoteExpr::for_attack(velocity));
                 let legato = self.patch.voice_mode == VoiceMode::MonoLegato && was_sounding;
                 let layers = &self.layers;
                 let v = &mut self.voices[0];
@@ -362,12 +365,13 @@ impl Synth {
             _ => {
                 self.held.remove(key);
                 if self.mono_active == Some(key) {
-                    if let Some((prev, vel)) = self.held.top() {
+                    if let Some((prev, vel, expr)) = self.held.top_with() {
                         let age = self.age;
                         let target = self.target_pitch(prev.pitch);
                         let legato = self.patch.voice_mode == VoiceMode::MonoLegato;
                         let layers = &self.layers;
                         self.voices[0].note_on(prev, vel, age, target, self.patch.portamento_s, !legato, layers);
+                        self.voices[0].restore_expression(expr);
                         self.mono_active = Some(prev);
                     } else if pedal {
                         self.voices[0].sustained = true;
@@ -436,13 +440,14 @@ impl Synth {
             _ => {
                 self.held.remove_source(source);
                 if let Some(active) = self.mono_active.filter(|k| k.source == source) {
-                    match self.held.top() {
-                        Some((prev, vel)) => {
+                    match self.held.top_with() {
+                        Some((prev, vel, expr)) => {
                             let age = self.age;
                             let target = self.target_pitch(prev.pitch);
                             let legato = self.patch.voice_mode == VoiceMode::MonoLegato;
                             let layers = &self.layers;
                             self.voices[0].note_on(prev, vel, age, target, self.patch.portamento_s, !legato, layers);
+                            self.voices[0].restore_expression(expr);
                             self.mono_active = Some(prev);
                         }
                         None if self.sustain.is_down(active.channel) => self.voices[0].sustained = true,
@@ -497,13 +502,14 @@ impl Synth {
                 // the pedal holds it, else it ends
                 self.held.remove_source_channel(source, channel);
                 if self.mono_active.is_some_and(addressed) {
-                    match self.held.top() {
-                        Some((prev, vel)) => {
+                    match self.held.top_with() {
+                        Some((prev, vel, expr)) => {
                             let age = self.age;
                             let target = self.target_pitch(prev.pitch);
                             let legato = self.patch.voice_mode == VoiceMode::MonoLegato;
                             let layers = &self.layers;
                             self.voices[0].note_on(prev, vel, age, target, self.patch.portamento_s, !legato, layers);
+                            self.voices[0].restore_expression(expr);
                             self.mono_active = Some(prev);
                         }
                         None if pedal => self.voices[0].sustained = true,
@@ -678,6 +684,13 @@ impl Synth {
                         v.set_expression(expression, value);
                     }
                 }
+                // and every held mono key keeps it, the one sounding and those another holds the
+                // voice from, for when they take the voice back (review 6386807115)
+                self.held.for_each_kept(|k, kept| {
+                    if addresses(k, source, ev.channel, note_id) {
+                        kept.apply(expression, value);
+                    }
+                });
             }
             EventKind::ParamMod { .. } => {}
         }

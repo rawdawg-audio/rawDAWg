@@ -529,6 +529,35 @@ fn exercise(factory: ComPtr<IPluginFactory>) {
         let mut r = Vec::new();
         let out = run(&processor, &[], None, vec![], vec![off], 60, false, &mut r);
         assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "and its note-off ends it");
+        // review 6386807115: a silent attack and `MAX_BLOCK_EVENTS - 1` points of the master gain
+        // in one block, the last at 1: what the host may send. The attack takes one place, so the
+        // last point gets through: once a volume raises the note it plays at gain 1, as after the
+        // attack and that point alone (its volume took a place too, and the last point was
+        // dropped: the note played at the default gain, 22 dB lower)
+        let gain = rawdawg_synthesizer::params::MASTER_GAIN;
+        let default_gain = f64::from(50.0f32 / 72.0);
+        let level = |id: i32, points: Vec<(i32, f64)>| {
+            let mut attack = note_event(0, 69, true);
+            attack.__field0.noteOn.velocity = 0.0;
+            attack.__field0.noteOn.noteId = id;
+            let mut r = Vec::new();
+            run(&processor, &[], None, vec![(gain, points)], vec![attack], 4, false, &mut r);
+            let mut volume: Event = std::mem::zeroed();
+            volume.r#type = Event_::EventTypes_::kNoteExpressionValueEvent as uint16;
+            volume.__field0.noteExpressionValue = NoteExpressionValueEvent { typeId: NoteExpressionTypeIDs_::kVolumeTypeID, noteId: id, value: 0.25 };
+            let out = run(&processor, &[], None, vec![], vec![volume], 20, false, &mut r);
+            let level = rms(&out[4096..]);
+            let mut off = note_event(0, 69, false);
+            off.__field0.noteOff.noteId = id;
+            run(&processor, &[], None, vec![(gain, vec![(0, default_gain)])], vec![off], 60, false, &mut r);
+            level
+        };
+        let dense: Vec<(i32, f64)> =
+            (0..rawdawg_types::limits::MAX_BLOCK_EVENTS - 1).map(|k| (0, if k + 2 == rawdawg_types::limits::MAX_BLOCK_EVENTS { 1.0 } else { default_gain })).collect();
+        let full = level(20, dense);
+        let alone = level(21, vec![(0, 1.0)]);
+        assert!(alone > 0.01, "the note sounds at gain 1: {alone}");
+        assert!((full - alone).abs() <= 0.01 * alone, "the last of the host's points gets through: {full} vs {alone}");
         let stream = MemStream::new(vec![]);
         let stream_ptr: ComPtr<IBStream> = stream.to_com_ptr().unwrap();
         assert_eq!(component.getState(stream_ptr.as_ptr()), kResultOk);

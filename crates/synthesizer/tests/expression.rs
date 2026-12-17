@@ -255,3 +255,70 @@ fn switching_cc74_brightness_off_returns_every_note_to_neutral() {
     assert!(bright > neutral * 1.3, "on: {bright:.0} vs {neutral:.0}");
     assert!((after - neutral).abs() < neutral * 0.03, "off again: the sounding note is neutral ({after:.0} vs {neutral:.0})");
 }
+
+fn on_at(id: u32, pitch: u8, velocity: f32) -> TimedEvent {
+    TimedEvent::note_on(0, EventSource::Host, 0, id, pitch, velocity)
+}
+
+fn off(id: u32, pitch: u8) -> TimedEvent {
+    TimedEvent::note_off(0, EventSource::Host, 0, id, pitch)
+}
+
+fn peak(buf: &[f32]) -> f32 {
+    buf.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+}
+
+fn mono(mode: rawdawg_synthesizer::patch::VoiceMode) -> Patch {
+    Patch { voice_mode: mode, ..sine() }
+}
+
+#[test]
+fn a_silent_onset_taking_a_legato_voice_over_is_silent_at_once() {
+    // review 6386807115: in Mono Legato an audible A4, then B4 of velocity 0 (a silent onset)
+    // takes the voice over without retriggering it: silent from its attack (its volume glided
+    // down from A4's, and B4 leaked for some milliseconds)
+    let mut h = Harness::new(mono(rawdawg_synthesizer::patch::VoiceMode::MonoLegato));
+    let (a, _) = h.render(4800, &[on_at(1, 69, 0.8)]);
+    assert!(rms(&a[2400..]) > 0.01, "A4 sounds");
+    let (b, _) = h.render(4800, &[on_at(2, 71, 0.0)]);
+    assert_eq!(peak(&b), 0.0, "B4, a silent onset, is silent from its attack");
+}
+
+#[test]
+fn a_held_mono_note_takes_the_voice_back_with_its_own_volume() {
+    // review 6386807115: in Mono, a silent A4 (velocity 0) held, an audible B4 takes the voice,
+    // then B4 is released: A4 takes the voice back silent (it came back at the neutral volume
+    // and sounded with no volume event). A volume that raised A4 before B4 came, or while B4
+    // held the voice, goes back with it
+    use rawdawg_synthesizer::patch::VoiceMode;
+    for raised in ["never", "before", "while held"] {
+        let mut h = Harness::new(mono(VoiceMode::MonoRetrigger));
+        let first: Vec<TimedEvent> = if raised == "before" { vec![on_at(1, 69, 0.0), expr(0, 1, NoteExpression::Volume, 1.0)] } else { vec![on_at(1, 69, 0.0)] };
+        let (a, _) = h.render(2400, &first);
+        assert_eq!(peak(&a) > 0.0, raised == "before", "{raised}: A4 is silent until a volume raises it");
+        let (b, _) = h.render(2400, &[on_at(2, 71, 0.8)]);
+        assert!(rms(&b[1200..]) > 0.01, "{raised}: B4 sounds");
+        if raised == "while held" {
+            h.render(BLOCK, &[expr(0, 1, NoteExpression::Volume, 1.0)]);
+        }
+        let (back, _) = h.render(9600, &[off(2, 71)]);
+        if raised == "never" {
+            assert_eq!(peak(&back), 0.0, "{raised}: A4 takes the voice back silent");
+        } else {
+            assert!(rms(&back[4800..]) > 0.01, "{raised}: A4 takes the voice back at the volume that raised it");
+            assert!(level_at(&back[4800..], hz(69)) > 0.01, "{raised}: A4, not B4");
+        }
+    }
+}
+
+#[test]
+fn a_volume_raises_a_silent_onset_at_full_velocity_sensitivity() {
+    // review 6386807115: at 100 % Velocity a note's velocity scales its whole gain; a silent
+    // onset's loudness is its volume's, so a volume expression raises it (velocity 0 held it at
+    // 0 whatever the volume)
+    let mut h = Harness::new(Patch { velocity_sensitivity: 1.0, ..sine() });
+    let (a, _) = h.render(4800, &[on_at(1, 69, 0.0)]);
+    assert_eq!(peak(&a), 0.0, "silent until a volume raises it");
+    let (b, _) = h.render(9600, &[expr(0, 1, NoteExpression::Volume, 1.0)]);
+    assert!(rms(&b[4800..]) > 0.05, "its volume raises it");
+}

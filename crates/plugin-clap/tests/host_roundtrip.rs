@@ -281,19 +281,23 @@ fn exercise_synth(entry: &PluginEntry) {
         60,
     );
     assert_eq!(peak(&last_sample[512 + 10_000..]), 0.0, "the key on the last sample ends with the block's recovery");
-    // review 6385876717: a native CLAP note-on of velocity 0 is an attack (CLAP defines it so):
-    // A4 sounds until its note-off (it went in as a note-off: nothing sounded); a raw MIDI
-    // note-on of velocity 0 is a release, as MIDI defines it: A4 played by MIDI ends there
+    // review 6385876717: a native CLAP note-on of velocity 0 is an attack (CLAP defines it so: it
+    // went in as a note-off); the synth starts it silent, as VST3 defines its note-on of velocity
+    // 0, for a volume expression to raise (review 6386807115). A4 is silent until its volume
+    // expression, then sounds until its note-off. A raw MIDI note-on of velocity 0 is a release,
+    // as MIDI defines it: A4 played by MIDI ends there
     let native_zero = render(
         &|block, buf| match block {
             0 => buf.push(&NoteOnEvent::new(0, Pckn::new(0u16, 0u16, 69u16, 12u32), 0.0)),
-            20 => buf.push(&NoteOffEvent::new(0, Pckn::new(0u16, 0u16, 69u16, 12u32), 0.0)),
+            10 => buf.push(&NoteExpressionEvent::new(0, Pckn::new(0u16, 0u16, 69u16, 12u32), NoteExpressionType::Volume, 1.0)),
+            30 => buf.push(&NoteOffEvent::new(0, Pckn::new(0u16, 0u16, 69u16, 12u32), 0.0)),
             _ => {}
         },
-        60,
+        70,
     );
-    assert!(rms(&native_zero[4096..20 * 512]) > 0.005, "a native note-on of velocity 0 sounds");
-    assert_eq!(peak(&native_zero[20 * 512 + 10_000..]), 0.0, "and its note-off ends it");
+    assert_eq!(peak(&native_zero[..10 * 512]), 0.0, "a native note-on of velocity 0 is silent");
+    assert!(rms(&native_zero[14 * 512..30 * 512]) > 0.02, "its volume expression raises it");
+    assert_eq!(peak(&native_zero[30 * 512 + 10_000..]), 0.0, "and its note-off ends it");
     let midi_zero = render(
         &|block, buf| match block {
             0 => buf.push(&MidiEvent::new(0, 0, [0x90, 69, 100])),
