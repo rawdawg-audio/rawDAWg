@@ -206,7 +206,12 @@ release and delivered as a note-off, so it never sounded, and a batch of them pa
 releases' allowance ended every note); a hold 2 (CC 69) lift is a release with the sustain and
 sostenuto lifts. Our exported VST3 plugin does the same (`admit_event`): a note-on of velocity 0
 is an attack, as VST3 defines it (a host sends a MIDI note-on of velocity 0 as a note-off), and
-only a note-off takes the releases' allowance (review 6386162187: the same misreading). The queued writes
+only a note-off takes the releases' allowance (review 6386162187: the same misreading). It is a
+silent attack (Steinberg): the plugin gives it a volume of 0 right after it, and the synth
+applies a note's volume, expression or pan set before the note's first sample at once, so the
+voice starts silent and a later volume expression raises it (review 6386547410: it sounded at
+once). A CLAP note-on of velocity 0 plays at its velocity (CLAP defines it as an attack, not as
+silent). The queued writes
 and the values the host reads back go on with the running plugin when a compatible plan takes it
 over, swapped without allocating (review 6385706150: they stayed in the retired plan, and a write
 made while the insert was bypassed never reached the plugin). The exported plugins take
@@ -356,7 +361,9 @@ native CLAP note-on of velocity 0 and a MIDI one, read and played by our exporte
 (`a_batch_of_attacks_past_the_release_allowance_ends_no_note`). Review 6386162187: the same for
 our exported VST3 plugin (`a_note_on_of_velocity_zero_is_an_attack` and
 `a_batch_of_attacks_past_the_release_allowance_ends_no_note` in its unit tests,
-`tests/factory_roundtrip.rs`: a velocity-0 A4 sounds until its note-off).
+`tests/factory_roundtrip.rs`). Review 6386547410: that A4 silent until its volume expression,
+then sounding until its note-off; the synth's expression ramps still glide once a note sounds
+(`expression_changes_are_ramped_without_clicks`).
 Cost: `docs/verification/benchmarks.md`. Open: an independent third-party instrument (PL-05),
 including a VST3 plugin whose latch outlives `setProcessing` (not available here: our exported
 VST3 resets in it; what such a plugin gets is the note-off of every note, checked by

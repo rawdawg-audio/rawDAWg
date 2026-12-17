@@ -407,6 +407,11 @@ pub struct Voice {
     vib_phase: f32,
     /// Output gains (left, right) reached at the end of the last sub-block; ramps follow them.
     out_gain: [f32; 2],
+    /// An attack this voice has not rendered yet: an expression of its gain (volume, expression,
+    /// pan) set before its first sample takes effect at once, with nothing to glide from (a
+    /// VST3 note-on of velocity 0 starts silent, review 6386547410; a host's initial values sent
+    /// with an attack apply from its first sample).
+    attack_unrendered: bool,
     random: f32,
     lfo: [LfoState; MAX_LFOS],
     rng: DeterministicRng,
@@ -453,6 +458,7 @@ impl Voice {
             expr: NoteExpr::default(),
             vib_phase: 0.0,
             out_gain: [1.0, 1.0],
+            attack_unrendered: false,
             random: 0.0,
             lfo: [LfoState::default(); MAX_LFOS],
             rng: DeterministicRng::new(seed, 0x77),
@@ -525,6 +531,7 @@ impl Voice {
             self.gate_pulse = true;
             self.vib_phase = 0.0;
             self.out_gain = self.expr.gains();
+            self.attack_unrendered = true;
             if let Some(g) = &mut self.graph {
                 g.reset();
             }
@@ -614,6 +621,9 @@ impl Voice {
             NoteExpression::Expression => e.expression = value.clamp(0.0, 1.0),
             NoteExpression::Brightness => e.brightness = Some(value.clamp(0.0, 1.0)),
             NoteExpression::Pressure => e.pressure = Some(value.clamp(0.0, 1.0)),
+        }
+        if self.attack_unrendered {
+            self.out_gain = self.expr.gains();
         }
     }
 
@@ -721,6 +731,9 @@ impl Voice {
         ws: &mut Workspace,
     ) -> bool {
         let len = out_l.len().min(out_r.len()).min(CONTROL_INTERVAL);
+        if len > 0 {
+            self.attack_unrendered = false;
+        }
         let mut pos = 0;
         while pos < len {
             let end = (pos + CONTROL_INTERVAL - self.control_counter.min(CONTROL_INTERVAL - 1)).min(len);

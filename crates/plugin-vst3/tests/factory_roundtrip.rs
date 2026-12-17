@@ -508,14 +508,22 @@ fn exercise(factory: ComPtr<IPluginFactory>) {
         let mut r = Vec::new();
         let out = run(&processor, &[], None, vec![], last, 60, false, &mut r);
         assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "the key on the last sample ends with the block's recovery");
-        // review 6386162187: a note-on of velocity 0 is an attack (VST3 defines it so): A4 sounds
-        // until its note-off (it went in as a note-off: nothing sounded)
+        // review 6386162187: a note-on of velocity 0 is an attack (VST3 defines it so: it went in
+        // as a note-off); review 6386547410: a silent one (Steinberg), whose voice a volume
+        // expression raises. A4 is silent until its volume expression (it sounded at once), then
+        // sounds, and its note-off ends it
         let mut zero = note_event(0, 69, true);
         zero.__field0.noteOn.velocity = 0.0;
         zero.__field0.noteOn.noteId = 12;
         let mut r = Vec::new();
         let out = run(&processor, &[], None, vec![], vec![zero], 20, false, &mut r);
-        assert!(rms(&out[4096..]) > 0.005, "a note-on of velocity 0 sounds");
+        assert_eq!(peak(&out), 0.0, "a note-on of velocity 0 is silent");
+        let mut volume: Event = std::mem::zeroed();
+        volume.r#type = Event_::EventTypes_::kNoteExpressionValueEvent as uint16;
+        volume.__field0.noteExpressionValue = NoteExpressionValueEvent { typeId: NoteExpressionTypeIDs_::kVolumeTypeID, noteId: 12, value: 0.25 };
+        let mut r = Vec::new();
+        let out = run(&processor, &[], None, vec![], vec![volume], 20, false, &mut r);
+        assert!(rms(&out[4096..]) > 0.005, "its volume expression raises it");
         let mut off = note_event(0, 69, false);
         off.__field0.noteOff.noteId = 12;
         let mut r = Vec::new();
