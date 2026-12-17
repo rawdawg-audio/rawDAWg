@@ -40,8 +40,9 @@ pub const SDK_VERSION: &str = "VST 3.7.9";
 /// Maximum frames per process call we prepare for; larger host blocks are split.
 const MAX_FRAMES: usize = 8192;
 /// Maximum events accepted per process call (bounded, preallocated): other events and
-/// releases, each within its own allowance.
-const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS + rawdawg_types::limits::RELEASE_ALLOWANCE;
+/// releases, each within its own allowance, and the volume each silent note-on brings, at most
+/// one per other event and apart from the host's allowance ([`admit_event`]).
+const MAX_EVENTS: usize = 2 * rawdawg_types::limits::MAX_BLOCK_EVENTS + rawdawg_types::limits::RELEASE_ALLOWANCE;
 /// Hard cap for host-provided state blobs.
 const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -795,13 +796,24 @@ fn admit_event(e: &Event, t: u32, others: &mut usize, releases: &mut usize, out:
         }
         *releases += 1;
     } else {
-        // (a note-on of velocity 0 is a silent onset, which the synth starts at volume 0 for a
-        // volume expression to raise: the attack itself carries it, and takes one place, as
-        // every host event does, review 6386807115)
         if *others >= rawdawg_types::limits::MAX_BLOCK_EVENTS {
             return true;
         }
         *others += 1;
+        // a note-on of velocity 0 is a silent note-on (Steinberg): the voice starts in silence and
+        // a volume note expression raises it. The synth plays it as an attack at full velocity
+        // (its loudness then the volume's, whatever the velocity sensitivity) with a volume of 0
+        // right after it, which applies before the voice sounds. That volume is the attack's
+        // own: it takes no place of the host's allowance (review 6386807115), and is bounded by
+        // the attacks admitted (owner decision 2026-12-17: a CLAP note-on of velocity 0 follows
+        // the velocity curve instead, and a MIDI one is a note-off)
+        if let EventKind::NoteOn { note_id, pitch, velocity } = event.kind
+            && velocity <= 0.0
+        {
+            out.push(TimedEvent::note_on(t, EventSource::Host, event.channel, note_id, pitch, 1.0));
+            out.push(TimedEvent::new(t, EventSource::Host, event.channel, EventKind::NoteExpression { note_id, expression: NoteExpression::Volume, value: 0.0 }));
+            return true;
+        }
     }
     out.push(event);
     true
@@ -1200,15 +1212,20 @@ mod tests {
     #[test]
     fn a_note_on_of_velocity_zero_is_an_attack() {
         // review 6386162187: VST3 defines a note-on of velocity 0 as an attack (it went in as a
-        // note-off, admitted as a release); a note-off stays a release. Each takes one place
-        // (review 6386807115: the silent attack took two, its volume's included)
+        // note-off, admitted as a release); a note-off stays a release. Reviews 6386547410,
+        // 6386807115: a silent one (Steinberg), played as an attack at full velocity with a volume
+        // of 0 right after it, taking one place of the host's allowance
         let (mut others, mut releases, mut out) = (0, 0, Vec::new());
         assert!(admit_event(&note(true, 60, 1, 0.0), 0, &mut others, &mut releases, &mut out));
         assert!(admit_event(&note(false, 62, 2, 0.0), 1, &mut others, &mut releases, &mut out));
-        assert!(matches!(out[0].kind, EventKind::NoteOn { pitch: 60, velocity: 0.0, note_id: 1 }), "{out:?}");
-        assert!(out[0].is_valid(64), "an attack of velocity 0 is a valid event");
-        assert!(matches!(out[1].kind, EventKind::NoteOff { pitch: 62, .. }), "{out:?}");
-        assert_eq!((others, releases), (1, 1), "one attack, one release");
+        assert!(matches!(out[0].kind, EventKind::NoteOn { pitch: 60, velocity: 1.0, note_id: 1 }), "{out:?}");
+        assert!(matches!(out[1].kind, EventKind::NoteExpression { note_id: 1, expression: NoteExpression::Volume, value: 0.0 }), "{out:?}");
+        assert!(matches!(out[2].kind, EventKind::NoteOff { pitch: 62, .. }), "{out:?}");
+        assert_eq!((others, releases), (1, 1), "one place for the attack, one release");
+        // an audible attack goes on as it came
+        let mut out = Vec::new();
+        assert!(admit_event(&note(true, 60, 3, 0.5), 0, &mut others, &mut releases, &mut out));
+        assert!(matches!(out[..], [TimedEvent { kind: EventKind::NoteOn { velocity: 0.5, .. }, .. }]), "{out:?}");
     }
 
     #[test]
@@ -1222,8 +1239,10 @@ mod tests {
             assert!(admit_event(&note(true, (k % 128) as i16, k as i32, 0.0), 0, &mut others, &mut releases, &mut out), "attack {k} ends no note");
         }
         assert_eq!(releases, 0);
-        assert_eq!(out.len(), rawdawg_types::limits::MAX_BLOCK_EVENTS, "the attacks the other events' allowance takes, one place each");
-        assert!(out.iter().all(|e| matches!(e.kind, EventKind::NoteOn { .. })));
+        assert_eq!(others, rawdawg_types::limits::MAX_BLOCK_EVENTS, "the attacks the other events' allowance takes, one place each");
+        assert_eq!(out.len(), 2 * rawdawg_types::limits::MAX_BLOCK_EVENTS, "each with its volume, apart from the allowance");
+        assert!(out.len() < MAX_EVENTS, "within the room the plugin keeps");
+        assert!(out.iter().all(|e| matches!(e.kind, EventKind::NoteOn { .. } | EventKind::NoteExpression { expression: NoteExpression::Volume, .. })));
     }
 
     fn controller(synth: bool) -> Controller {

@@ -207,19 +207,22 @@ releases' allowance ended every note); a hold 2 (CC 69) lift is a release with t
 sostenuto lifts. Our exported VST3 plugin does the same (`admit_event`): a note-on of velocity 0
 is an attack, as VST3 defines it (a host sends a MIDI note-on of velocity 0 as a note-off), and
 only a note-off takes the releases' allowance (review 6386162187: the same misreading).
-**Decision: an attack of velocity 0 is a silent onset in the synth** (reviews 6386547410,
-6386807115). Steinberg defines a VST3 note-on of velocity 0 as one: the voice starts in silence
-and a volume note expression raises it. The synth gives every attack of velocity 0 that meaning
-(`NoteExpr::for_attack`), the CLAP one included: CLAP defines it only as an attack, not as a
-note-off, and one meaning for both formats keeps the synth's response independent of its
-wrapper (the app's own notes and MIDI input never make one). Its volume starts at 0, at once,
-the attack of a legato voice included; its loudness is its volume's, not its velocity's (full
-velocity sensitivity would hold it at 0); a mono key held while another has the voice keeps its
-own expression (`HeldNotes<NoteExpr>`, updated by every expression addressed to it), and takes it
-back with the voice. The attack itself carries the silent onset: the plugins add no event for it,
-and each host event takes one place in their allowances (review 6386807115: a volume event added
-after it took a place the host's last parameter point needed). A note's volume, expression or pan
-set before its first sample applies at once (no glide from neutral). The queued writes
+**Decision (owner, 2026-12-17): a note-on of velocity 0 keeps each protocol's meaning**
+(reviews 6386547410, 6386807115). A CLAP note-on of velocity 0 is a valid attack (CLAP: not a
+note-off) whose level is the synth's velocity curve, like any other: as loud as velocity 1 at 0 %
+Velocity, 0.3 of it at the default 70 %, silent at 100 %; no CLAP-specific minimum velocity. A
+VST3 note-on of velocity 0 is Steinberg's silent note-on: the voice starts in silence and a volume
+note expression raises it; our VST3 plugin plays it as an attack at full velocity (its loudness
+then the volume's, whatever the velocity sensitivity) with a volume of 0 right after it, which is
+the attack's own: it takes no place of the host's allowance (review 6386807115: an added volume
+counted there took the place of the host's last parameter point) and is bounded by the attacks
+admitted. A MIDI 1.0 note-on of velocity 0 is a note-off. The synth has no rule of its own for
+velocity 0. A note's volume, expression or pan set before its first sample applies at once (no
+glide from neutral); a volume of 0 set before the first sample of a note that took a voice over
+legato silences it at once (review 6386807115: it glided down from the old note's volume); a mono
+key held while another has the voice keeps its own expression (`HeldNotes<NoteExpr>`, updated by
+every expression addressed to it) and takes it back with the voice (review 6386807115: it came
+back at the neutral volume). The queued writes
 and the values the host reads back go on with the running plugin when a compatible plan takes it
 over, swapped without allocating (review 6385706150: they stayed in the retired plan, and a write
 made while the insert was bypassed never reached the plugin). The exported plugins take
@@ -371,14 +374,15 @@ our exported VST3 plugin (`a_note_on_of_velocity_zero_is_an_attack` and
 `a_batch_of_attacks_past_the_release_allowance_ends_no_note` in its unit tests,
 `tests/factory_roundtrip.rs`). Review 6386547410: that A4 silent until its volume expression,
 then sounding until its note-off; the synth's expression ramps still glide once a note sounds
-(`expression_changes_are_ramped_without_clicks`). Review 6386807115: a silent onset taking a
-legato voice over (`a_silent_onset_taking_a_legato_voice_over_is_silent_at_once`), a held mono
-key taking the voice back with its own volume, raised or not, before or while another held it
-(`a_held_mono_note_takes_the_voice_back_with_its_own_volume`), a volume raising a silent onset at
-100 % Velocity (`a_volume_raises_a_silent_onset_at_full_velocity_sensitivity`, in
+(`expression_changes_are_ramped_without_clicks`). Review 6386807115: a silent start taking a legato voice
+over (`a_silent_start_taking_a_legato_voice_over_is_silent_at_once`), a held mono key taking the
+voice back with its own volume, raised or not, before or while another held it
+(`a_held_mono_note_takes_the_voice_back_with_its_own_volume`), an attack of velocity 0 following
+the velocity curve at 0, 70 and 100 % and ending at its note-off
+(`an_attack_of_velocity_zero_follows_the_velocity_curve`, in
 `crates/synthesizer/tests/expression.rs`); a silent VST3 attack and `MAX_BLOCK_EVENTS - 1` gain
 points, the last one heard (`tests/factory_roundtrip.rs`); the CLAP round trip's velocity-0 A4
-silent until its volume expression.
+sounding until its note-off.
 Cost: `docs/verification/benchmarks.md`. Open: an independent third-party instrument (PL-05),
 including a VST3 plugin whose latch outlives `setProcessing` (not available here: our exported
 VST3 resets in it; what such a plugin gets is the note-off of every note, checked by

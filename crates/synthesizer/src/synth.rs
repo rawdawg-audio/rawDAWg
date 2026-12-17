@@ -335,7 +335,7 @@ impl Synth {
                 let was_sounding = self.mono_active.is_some_and(|k| self.voices[0].key == Some(k) && !self.voices[0].released);
                 // each held key keeps its expression (`NoteExpression` updates it whether or not
                 // the key holds the voice), for when it takes the voice back
-                self.held.push_with(key, velocity, NoteExpr::for_attack(velocity));
+                self.held.push_with(key, velocity, NoteExpr::default());
                 let legato = self.patch.voice_mode == VoiceMode::MonoLegato && was_sounding;
                 let layers = &self.layers;
                 let v = &mut self.voices[0];

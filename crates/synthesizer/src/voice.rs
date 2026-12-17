@@ -370,17 +370,6 @@ impl Default for NoteExpr {
 }
 
 impl NoteExpr {
-    /// A new note's expression: neutral, except that an attack of velocity 0 is a silent onset
-    /// (VST3 defines its note-on of velocity 0 so, for a volume expression to raise, and the
-    /// synth gives the CLAP one the same meaning): volume 0 (review 6386547410).
-    pub fn for_attack(velocity: f32) -> Self {
-        let mut e = Self::default();
-        if velocity <= 0.0 {
-            e.volume = 0.0;
-        }
-        e
-    }
-
     /// One per-note expression in its documented range ([`NoteExpression`]).
     pub fn apply(&mut self, expression: NoteExpression, value: f32) {
         match expression {
@@ -438,6 +427,11 @@ pub struct Voice {
     /// VST3 note-on of velocity 0 starts silent, review 6386547410; a host's initial values sent
     /// with an attack apply from its first sample).
     attack_unrendered: bool,
+    /// A note that took this voice over legato (no retrigger) and has not rendered yet: a volume
+    /// of 0 set before its first sample silences it at once (a VST3 silent note-on, review
+    /// 6386807115: it glided down from the old note's volume); other changes glide, the voice
+    /// sounding already.
+    legato_unrendered: bool,
     random: f32,
     lfo: [LfoState; MAX_LFOS],
     rng: DeterministicRng,
@@ -485,6 +479,7 @@ impl Voice {
             vib_phase: 0.0,
             out_gain: [1.0, 1.0],
             attack_unrendered: false,
+            legato_unrendered: false,
             random: 0.0,
             lfo: [LfoState::default(); MAX_LFOS],
             rng: DeterministicRng::new(seed, 0x77),
@@ -541,7 +536,7 @@ impl Voice {
         self.released = false;
         self.sustained = false;
         self.velocity = velocity;
-        self.expr = NoteExpr::for_attack(velocity);
+        self.expr = NoteExpr::default();
         let sr = self.sample_rate as f32;
         self.rng = DeterministicRng::new(self.seed ^ u64::from(key.note_id), age);
         self.random = self.rng.bipolar_f32();
@@ -558,6 +553,7 @@ impl Voice {
             self.vib_phase = 0.0;
             self.out_gain = self.expr.gains();
             self.attack_unrendered = true;
+            self.legato_unrendered = false;
             if let Some(g) = &mut self.graph {
                 g.reset();
             }
@@ -592,11 +588,7 @@ impl Voice {
                 self.amp.note_on();
                 self.fenv.note_on();
             }
-            // a silent onset is silent from its attack, the voice it takes over included
-            // (review 6386807115: the new note's volume glided down from the old note's)
-            if self.expr.volume <= 0.0 {
-                self.out_gain = self.expr.gains();
-            }
+            self.legato_unrendered = true;
         }
         self.control_counter = 0;
     }
@@ -644,7 +636,7 @@ impl Voice {
     /// One per-note expression in its documented range ([`NoteExpression`]).
     pub fn set_expression(&mut self, expression: NoteExpression, value: f32) {
         self.expr.apply(expression, value);
-        if self.attack_unrendered {
+        if self.attack_unrendered || (self.legato_unrendered && self.expr.volume <= 0.0) {
             self.out_gain = self.expr.gains();
         }
     }
@@ -765,6 +757,7 @@ impl Voice {
         let len = out_l.len().min(out_r.len()).min(CONTROL_INTERVAL);
         if len > 0 {
             self.attack_unrendered = false;
+            self.legato_unrendered = false;
         }
         let mut pos = 0;
         while pos < len {
@@ -803,11 +796,7 @@ impl Voice {
         if self.control_counter >= CONTROL_INTERVAL {
             self.control_counter = 0;
         }
-        // a silent onset's loudness is its volume expression's, not its velocity's: velocity 0
-        // would hold it at 0 under full velocity sensitivity, whatever volume raised it (review
-        // 6386807115)
-        let velocity = if self.velocity <= 0.0 { 1.0 } else { self.velocity };
-        let vel_gain = (1.0 - patch.velocity_sensitivity * (1.0 - velocity)) * (1.0 + self.mods.get(ModTarget::Amp)).max(0.0);
+        let vel_gain = (1.0 - patch.velocity_sensitivity * (1.0 - self.velocity)) * (1.0 + self.mods.get(ModTarget::Amp)).max(0.0);
         let use_filter = patch.filter.enabled;
         let pan_mod = self.mods.get(ModTarget::Pan);
         let wt_mod = self.mods.get(ModTarget::WavePosition);
