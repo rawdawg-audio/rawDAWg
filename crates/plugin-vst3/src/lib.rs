@@ -273,63 +273,10 @@ impl Component {
                 if unsafe { list.getEvent(i, &mut e) } != kResultOk {
                     continue;
                 }
-                // past what rawDAWg's host sends, only the end of a note (the reserve): a note
-                // that sounds is never left without its release
-                // SAFETY: `noteOn` is read only for a note-on event (its type says which field holds it)
-                let release = e.r#type as Event_::EventTypes == Event_::EventTypes_::kNoteOffEvent
-                    || (e.r#type as Event_::EventTypes == Event_::EventTypes_::kNoteOnEvent && unsafe { e.__field0.noteOn }.velocity <= 0.0);
-                // releases and other events each have an allowance of their own (review
-                // 6324340546: the note-offs a host adds at a panic never take the room of an
-                // attack after them)
-                if release {
-                    if releases >= rawdawg_types::limits::RELEASE_ALLOWANCE {
-                        // a release with no room: the block ends every note instead
-                        over = true;
-                        continue;
-                    }
-                    releases += 1;
-                } else {
-                    if others >= rawdawg_types::limits::MAX_BLOCK_EVENTS {
-                        continue;
-                    }
-                    others += 1;
-                }
-                let t = clamp_t(e.sampleOffset);
-                match e.r#type as Event_::EventTypes {
-                    Event_::EventTypes_::kNoteOnEvent => {
-                        let n = unsafe { e.__field0.noteOn };
-                        let pitch = n.pitch.clamp(0, 127) as u8;
-                        let note_id = if n.noteId < 0 { u32::from(pitch) | 0x8000_0000 } else { n.noteId as u32 };
-                        let velocity = n.velocity.clamp(0.0, 1.0);
-                        let ch = n.channel.clamp(0, 15) as u8;
-                        if velocity > 0.0 {
-                            st.events.push(TimedEvent::note_on(t, EventSource::Host, ch, note_id, pitch, velocity));
-                        } else {
-                            st.events.push(TimedEvent::note_off(t, EventSource::Host, ch, note_id, pitch));
-                        }
-                    }
-                    Event_::EventTypes_::kNoteOffEvent => {
-                        let n = unsafe { e.__field0.noteOff };
-                        let pitch = n.pitch.clamp(0, 127) as u8;
-                        let note_id = if n.noteId < 0 { u32::from(pitch) | 0x8000_0000 } else { n.noteId as u32 };
-                        st.events.push(TimedEvent::note_off(t, EventSource::Host, n.channel.clamp(0, 15) as u8, note_id, pitch));
-                    }
-                    Event_::EventTypes_::kPolyPressureEvent => {
-                        let n = unsafe { e.__field0.polyPressure };
-                        let pitch = n.pitch.clamp(0, 127) as u8;
-                        let note_id = if n.noteId < 0 { u32::from(pitch) | 0x8000_0000 } else { n.noteId as u32 };
-                        st.events.push(TimedEvent::new(t, EventSource::Host, n.channel.clamp(0, 15) as u8, EventKind::NotePressure { note_id, value: n.pressure.clamp(0.0, 1.0) }));
-                    }
-                    Event_::EventTypes_::kNoteExpressionValueEvent => {
-                        let x = unsafe { e.__field0.noteExpressionValue };
-                        // VST3 addresses note expressions by note id only
-                        if x.noteId >= 0
-                            && let Some((expression, value)) = note_expression_from_vst3(x.typeId, x.value)
-                        {
-                            st.events.push(TimedEvent::new(t, EventSource::Host, 0, EventKind::NoteExpression { note_id: x.noteId as u32, expression, value }));
-                        }
-                    }
-                    _ => {}
+                // one reading of the event, for admission and delivery alike: a release with no
+                // room ends every note at the end of the block instead
+                if !admit_event(&e, clamp_t(e.sampleOffset), &mut others, &mut releases, &mut st.events) {
+                    over = true;
                 }
             }
         }
@@ -790,6 +737,73 @@ const NOTE_EXPRESSIONS: [(u32, &str, &str, &str, bool, f64); 6] = [
     (NoteExpressionTypeIDs_::kBrightnessTypeID, "Brightness", "Bright", "", true, 0.5),
 ];
 
+/// One host event as the instrument gets it, at `t`; `None` for an event it takes nothing from.
+/// A note-on is an attack whatever its velocity: VST3 defines a note-on of velocity 0 as one (a
+/// host sends a MIDI note-on of velocity 0 as a note-off), review 6386162187.
+fn translate_event(e: &Event, t: u32) -> Option<TimedEvent> {
+    let note_id = |id: i32, pitch: u8| if id < 0 { u32::from(pitch) | 0x8000_0000 } else { id as u32 };
+    match e.r#type as Event_::EventTypes {
+        Event_::EventTypes_::kNoteOnEvent => {
+            // SAFETY: the event's type says `noteOn` holds it.
+            let n = unsafe { e.__field0.noteOn };
+            let pitch = n.pitch.clamp(0, 127) as u8;
+            n.velocity.is_finite().then(|| TimedEvent::note_on(t, EventSource::Host, n.channel.clamp(0, 15) as u8, note_id(n.noteId, pitch), pitch, n.velocity.clamp(0.0, 1.0)))
+        }
+        Event_::EventTypes_::kNoteOffEvent => {
+            // SAFETY: the event's type says `noteOff` holds it.
+            let n = unsafe { e.__field0.noteOff };
+            let pitch = n.pitch.clamp(0, 127) as u8;
+            Some(TimedEvent::note_off(t, EventSource::Host, n.channel.clamp(0, 15) as u8, note_id(n.noteId, pitch), pitch))
+        }
+        Event_::EventTypes_::kPolyPressureEvent => {
+            // SAFETY: the event's type says `polyPressure` holds it.
+            let n = unsafe { e.__field0.polyPressure };
+            let pitch = n.pitch.clamp(0, 127) as u8;
+            Some(TimedEvent::new(
+                t,
+                EventSource::Host,
+                n.channel.clamp(0, 15) as u8,
+                EventKind::NotePressure { note_id: note_id(n.noteId, pitch), value: n.pressure.clamp(0.0, 1.0) },
+            ))
+        }
+        Event_::EventTypes_::kNoteExpressionValueEvent => {
+            // SAFETY: the event's type says `noteExpressionValue` holds it.
+            let x = unsafe { e.__field0.noteExpressionValue };
+            // VST3 addresses note expressions by note id only
+            if x.noteId < 0 {
+                return None;
+            }
+            let (expression, value) = note_expression_from_vst3(x.typeId, x.value)?;
+            Some(TimedEvent::new(t, EventSource::Host, 0, EventKind::NoteExpression { note_id: x.noteId as u32, expression, value }))
+        }
+        _ => None,
+    }
+}
+
+/// Admit one host event into `out`: a release (a note-off) in the releases' allowance, any
+/// other event in the other events' (review 6324340546: the note-offs a host adds at a panic
+/// never take the room of an attack after them), each read as [`translate_event`] gives it (review
+/// 6386162187: a note-on of velocity 0, an attack, took a release's place and was delivered as a
+/// note-off). Past what rawDAWg's host sends, only the end of a note: a note that sounds is never
+/// left without its release. `false` for a release with no room left (the block then ends every
+/// note).
+fn admit_event(e: &Event, t: u32, others: &mut usize, releases: &mut usize, out: &mut Vec<TimedEvent>) -> bool {
+    let Some(event) = translate_event(e, t) else { return true };
+    if matches!(event.kind, EventKind::NoteOff { .. }) {
+        if *releases >= rawdawg_types::limits::RELEASE_ALLOWANCE {
+            return false;
+        }
+        *releases += 1;
+    } else {
+        if *others >= rawdawg_types::limits::MAX_BLOCK_EVENTS {
+            return true;
+        }
+        *others += 1;
+    }
+    out.push(event);
+    true
+}
+
 /// A VST3 note expression value (normalized) as rawDAWg's expression in CLAP ranges: volume
 /// `4·v` (0.25 = 0 dB), tuning `240·(v − 0.5)` semitones, the others unchanged.
 pub fn note_expression_from_vst3(type_id: u32, normalized: f64) -> Option<(NoteExpression, f32)> {
@@ -1167,6 +1181,46 @@ pub extern "system" fn GetPluginFactory() -> *mut IPluginFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn note(on: bool, pitch: i16, id: i32, velocity: f32) -> Event {
+        // SAFETY: a plain C struct; every field the event type uses is written below.
+        let mut e: Event = unsafe { std::mem::zeroed() };
+        e.r#type = if on { Event_::EventTypes_::kNoteOnEvent } else { Event_::EventTypes_::kNoteOffEvent } as u16;
+        if on {
+            e.__field0.noteOn = NoteOnEvent { channel: 0, pitch, tuning: 0.0, velocity, length: 0, noteId: id };
+        } else {
+            e.__field0.noteOff = NoteOffEvent { channel: 0, pitch, velocity: 0.0, noteId: id, tuning: 0.0 };
+        }
+        e
+    }
+
+    #[test]
+    fn a_note_on_of_velocity_zero_is_an_attack() {
+        // review 6386162187: VST3 defines a note-on of velocity 0 as an attack (it went in as a
+        // note-off, admitted as a release); a note-off stays a release
+        let (mut others, mut releases, mut out) = (0, 0, Vec::new());
+        assert!(admit_event(&note(true, 60, 1, 0.0), 0, &mut others, &mut releases, &mut out));
+        assert!(admit_event(&note(false, 62, 2, 0.0), 1, &mut others, &mut releases, &mut out));
+        assert!(matches!(out[0].kind, EventKind::NoteOn { pitch: 60, velocity: 0.0, .. }), "{out:?}");
+        assert!(out[0].is_valid(64), "an attack of velocity 0 is a valid event");
+        assert!(matches!(out[1].kind, EventKind::NoteOff { pitch: 62, .. }), "{out:?}");
+        assert_eq!((others, releases), (1, 1), "one attack, one release");
+    }
+
+    #[test]
+    fn a_batch_of_attacks_past_the_release_allowance_ends_no_note() {
+        // review 6386162187: more note-ons of velocity 0 than the releases' allowance, with
+        // distinct ids and no release: attacks, taken up to the other events' allowance, and no
+        // release found the reserve full (they took its room, and the block ended every note)
+        let (mut others, mut releases) = (0, 0);
+        let mut out = Vec::with_capacity(rawdawg_types::limits::MAX_BLOCK_EVENTS);
+        for k in 0..rawdawg_types::limits::RELEASE_ALLOWANCE + 1 {
+            assert!(admit_event(&note(true, (k % 128) as i16, k as i32, 0.0), 0, &mut others, &mut releases, &mut out), "attack {k} ends no note");
+        }
+        assert_eq!(releases, 0);
+        assert_eq!(out.len(), rawdawg_types::limits::MAX_BLOCK_EVENTS, "the attacks the other events' allowance takes");
+        assert!(out.iter().all(|e| matches!(e.kind, EventKind::NoteOn { .. })));
+    }
 
     fn controller(synth: bool) -> Controller {
         let plugin = exported_plugins().iter().find(|p| p.is_synth() == synth).expect("an exported plugin of that kind");

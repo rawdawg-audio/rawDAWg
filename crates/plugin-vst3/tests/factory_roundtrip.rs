@@ -508,6 +508,19 @@ fn exercise(factory: ComPtr<IPluginFactory>) {
         let mut r = Vec::new();
         let out = run(&processor, &[], None, vec![], last, 60, false, &mut r);
         assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "the key on the last sample ends with the block's recovery");
+        // review 6386162187: a note-on of velocity 0 is an attack (VST3 defines it so): A4 sounds
+        // until its note-off (it went in as a note-off: nothing sounded)
+        let mut zero = note_event(0, 69, true);
+        zero.__field0.noteOn.velocity = 0.0;
+        zero.__field0.noteOn.noteId = 12;
+        let mut r = Vec::new();
+        let out = run(&processor, &[], None, vec![], vec![zero], 20, false, &mut r);
+        assert!(rms(&out[4096..]) > 0.005, "a note-on of velocity 0 sounds");
+        let mut off = note_event(0, 69, false);
+        off.__field0.noteOff.noteId = 12;
+        let mut r = Vec::new();
+        let out = run(&processor, &[], None, vec![], vec![off], 60, false, &mut r);
+        assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "and its note-off ends it");
         let stream = MemStream::new(vec![]);
         let stream_ptr: ComPtr<IBStream> = stream.to_com_ptr().unwrap();
         assert_eq!(component.getState(stream_ptr.as_ptr()), kResultOk);

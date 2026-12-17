@@ -204,7 +204,9 @@ by that reading: a native note-on of velocity 0 is an attack, as CLAP defines it
 MIDI note-on of velocity 0 a release (review 6385876717: the native one was admitted as a
 release and delivered as a note-off, so it never sounded, and a batch of them past the
 releases' allowance ended every note); a hold 2 (CC 69) lift is a release with the sustain and
-sostenuto lifts. The queued writes
+sostenuto lifts. Our exported VST3 plugin does the same (`admit_event`): a note-on of velocity 0
+is an attack, as VST3 defines it (a host sends a MIDI note-on of velocity 0 as a note-off), and
+only a note-off takes the releases' allowance (review 6386162187: the same misreading). The queued writes
 and the values the host reads back go on with the running plugin when a compatible plan takes it
 over, swapped without allocating (review 6385706150: they stayed in the retired plan, and a write
 made while the insert was bypassed never reached the plugin). The exported plugins take
@@ -351,7 +353,10 @@ formats: the replacement reads it back and the plugin plays it
 native CLAP note-on of velocity 0 and a MIDI one, read and played by our exported CLAP synth
 (`a_native_note_on_of_velocity_zero_is_an_attack_and_a_midi_one_a_release` in its unit tests,
 `tests/host_roundtrip.rs`); more such attacks than the releases' allowance, ending no note
-(`a_batch_of_attacks_past_the_release_allowance_ends_no_note`).
+(`a_batch_of_attacks_past_the_release_allowance_ends_no_note`). Review 6386162187: the same for
+our exported VST3 plugin (`a_note_on_of_velocity_zero_is_an_attack` and
+`a_batch_of_attacks_past_the_release_allowance_ends_no_note` in its unit tests,
+`tests/factory_roundtrip.rs`: a velocity-0 A4 sounds until its note-off).
 Cost: `docs/verification/benchmarks.md`. Open: an independent third-party instrument (PL-05),
 including a VST3 plugin whose latch outlives `setProcessing` (not available here: our exported
 VST3 resets in it; what such a plugin gets is the note-off of every note, checked by
