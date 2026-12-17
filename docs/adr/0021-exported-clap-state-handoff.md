@@ -1,8 +1,8 @@
 # ADR 0021 — State and parameter changes in an active exported CLAP plugin
 
 Status: accepted · Date: 2026-12-16 · Issue #84 · Amended after reviews 6365106387,
-6365868331, 6366749667, 6382669581 and 6384993661 on PR #86 · Requirement PLUG-01 · Refines
-PLUGIN_API.md §2 (CLAP)
+6365868331, 6366749667, 6382669581, 6384993661 and 6385591635 on PR #86 · Requirement PLUG-01
+· Refines PLUGIN_API.md §2 (CLAP)
 
 ## Context
 
@@ -82,6 +82,18 @@ Review 6384993661 (and an inline blocker on `0515d6a`) found three more:
 16. Holding back a taken value for a later load gave it back with a compare-and-swap loop on
     the audio thread, which an editor writing the same slot could make retry without bound.
 
+Review 6385591635 found two more and a test fault:
+
+17. The budget lowered the count saved and read back, but voices already sounding kept
+    rendering with the new unison: 64 held notes at 17 oscillators each went on rendering
+    1 088 oscillators.
+18. An editor edit was settled against the main copy when it was made. A host change the audio
+    thread played after taking the editor's slots, but before the edit reached it, could make
+    the audio thread take another value: the host was sent the main copy's 63 voices while the
+    plugin played, read back and saved 60.
+19. The threaded `PendingEdits` test asserted one schedule: a begin taken before its value
+    legitimately comes alone.
+
 ## Decision
 
 **Load generations.** The plugin counts the states loaded (`Core::generation`, the generation of
@@ -156,9 +168,20 @@ plays that many or as many as the oscillator budget leaves its enabled layers' u
 (`Patch::voice_limit`), whichever is fewer, after every write to Max voices, a layer's Unison
 or its enabling. The patch is valid after any writes, and the voice count is a function of the
 last write of each parameter, so the main copy, which takes the host's changes in parameter
-order, ends where the audio thread does. An editor edit takes the value the main copy accepted
-(`Core::edit` reads it back): the main copy takes that value as written, and it is what the
-audio thread plays and the host is sent.
+order, ends where the audio thread does. What renders follows at once: when the count goes down
+(or the unison per note up), the voices playing beyond it fade out as stolen voices do (oldest
+released first, then oldest), and the voices fading beyond the spare slots (`SPARE_VOICES`, 8)
+end now, oldest first (`Synth::keep_voices_within_the_count`). So no more voices play than the
+count, and no more fade than when notes steal voices, before the next sample renders.
+
+**An editor edit is settled where it plays.** The main copy takes an edit at once as it accepts
+it (`Core::edit` reads it back and keeps that value), but what it had may change before the
+audio thread plays the edit (a host change the main copy has not taken yet). So the edit goes to
+the audio thread as asked, and once the block (or active flush) that took it has played it, the
+audio thread reads back the value its processor took, writes it again as that value when it
+differs (so the synth keeps it as the count asked for, as the main copy does), sends the host
+that value, and passes it to the main copy (`AudioLink::settle_edits`, `settle_edit`). While
+inactive, the main copy is the only one and the host is sent its value.
 
 **The order of a load** (main thread, the main copy locked): make the main copy's and, while
 active, the audio thread's processor (a state either cannot take changes nothing); replace the
@@ -222,10 +245,12 @@ main copy's bypass and mix (a `reset` keeps the wrapper's own mix).
 8. The host gets an editor value inside its gesture: never before the gesture's begin, never
    after its end, and never an end before the begin it closes.
 9. Every state the plugin saves opens again, and reactivates.
-10. The value the host is sent for an editor edit is the value the plugin read back, saved and
-    played.
+10. The value the host is sent for an editor edit is the value the audio thread's processor
+    took when it played the edit, which the plugin then reads back and saves.
 11. The audio thread's work on the editor's queue is a fixed number of steps per parameter.
     Only the editor's (main) thread may retry.
+12. The synth renders at most its voice count of playing voices and `SPARE_VOICES` fading ones,
+    from the sample after any write that lowers the count.
 
 ## Failure model
 
@@ -243,6 +268,8 @@ main copy's bypass and mix (a `reset` keeps the wrapper's own mix).
 - A host that refreshes its latency compensation only when the plugin says it changed.
 - Writes that together pass the oscillator budget, from the host and the editor, in any order.
 - An editor writing the same slot at every instant the audio thread takes it.
+- Notes held in every voice when a write lowers the count; a host change between the audio
+  thread taking the editor's slots and playing an edit taken later.
 - A whole editor gesture written at any instant of the audio thread's take, or a new gesture
   begun before the end of the last was taken.
 - A state the audio thread's copy rejects (malformed, another plugin's, failing `prepare`):
@@ -267,6 +294,7 @@ main copy's bypass and mix (a `reset` keeps the wrapper's own mix).
   what is saved; the next activation sizes the pool from the saved count.
 - Two gestures on one parameter within one block reach the host as one (the end of the first
   and the begin of the second go).
+- Notes beyond a lowered voice count stop: up to eight fade, the oldest beyond them end at once.
 - When unison lowers the voices played, the host is not sent the new Max voices value: it reads
   it (`get_value`, a rescan) and the state saves it. The count asked for lasts until the next
   activation, which takes the saved count as asked.
@@ -392,3 +420,17 @@ latency.
   main copy keeping the count asked; held values dropped (five fail); held gestures not merged
   (three fail). The retry bound is structural (the taker has no loop): a test cannot fail a
   scheduler's interleaving deterministically.
+- Review 6385591635's cases. `crates/synthesizer/tests/synth.rs`: 64 notes held at the budget,
+  then a fifth unison voice on a layer, as an event in `process`: from that block 60 voices play
+  and 4 fade (16-frame blocks, so the fades are seen), never more than 60 × 17 oscillators
+  playing, no allocation; then 60 play; Max voices lowered to 20: 20 play, 8 fade, the rest end.
+  In `lib.rs`: the review's two-block interleaving (block A takes the editor's slots, the editor
+  chooses 63 voices, block A plays the host's fifth unison voice; block B plays the edit): the
+  host is sent 60 (plain 59), the value read back, played and saved, and both copies keep 60
+  when the unison comes down. In `gui.rs`: a begin taken before its value comes alone and the
+  value and end follow at the load (a test hook between them); the threaded test checks, over
+  every drain, that no value comes before its load, every value is inside its gesture, and
+  begins and ends alternate (30 runs, all pass). Mutations: no voice limit after a layer write;
+  none after a Max voices write; fades not limited to the spare slots (each fails the held-notes
+  test); the edit reported as asked (two fail); the settled value not passed to the main copy;
+  the settled value not written again on the audio thread (two fail).

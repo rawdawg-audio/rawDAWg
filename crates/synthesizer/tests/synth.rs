@@ -1152,3 +1152,40 @@ fn writes_that_cross_the_oscillator_budget_lower_the_voices_played_and_saved_in_
     assert!(ends.windows(2).all(|w| w[0] == w[1]), "the order of the writes does not matter");
     assert_eq!(Patch::from_json(&ends[0]).unwrap().max_voices, 1024 / (8 + 4 + 4));
 }
+
+#[test]
+fn held_voices_beyond_what_the_oscillator_budget_leaves_stop_rendering_when_unison_goes_up() {
+    // review 6385591635: 64 notes held at the budget, then one more unison voice on a layer
+    let mut h = Harness::new(patch_at_the_oscillator_budget(), SR, 256);
+    let notes: Vec<TimedEvent> = (0..64u32).map(|i| on(i + 1, 24 + i as u8, 0.8)).collect();
+    h.block(256, &notes);
+    h.block(256, &[]);
+    assert_eq!(h.synth.rendering_voices(), (64, 0));
+    let unison = params::layer_param(0, params::L_UNISON);
+    let d = params::DESCRIPTORS.iter().find(|d| d.id.0 == unison).unwrap();
+    let write = TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(unison), value: d.to_normalized(4.0) });
+    let budget = |h: &Harness| {
+        let (playing, fading) = h.synth.rendering_voices();
+        let per_note = h.synth.patch().unison_voices() as usize;
+        assert!(playing <= h.synth.patch().max_voices as usize && fading <= rawdawg_synthesizer::synth::SPARE_VOICES, "{playing} playing, {fading} fading");
+        assert!(playing * per_note <= 1024, "{playing} voices × {per_note} oscillators");
+        (playing, fading)
+    };
+    let events = [write];
+    let Harness { synth, l, r, transport } = &mut h;
+    let mut outs: [&mut [f32]; 2] = [&mut l[..16], &mut r[..16]];
+    let mut ctx = ProcessContext { audio: AudioBlock::output_only(16, &mut outs), events: &events, transport };
+    let ((), allocs) = measure_rt(|| synth.process(&mut ctx));
+    assert_eq!(allocs, 0);
+    assert_eq!(budget(&h), (60, 4), "the 4 oldest fade out as stolen voices do");
+    // the fades end; the 60 newest notes go on
+    for _ in 0..40 {
+        h.block(16, &[]);
+        budget(&h);
+    }
+    assert_eq!(h.synth.rendering_voices(), (60, 0));
+    // enabling no more layers but lowering the count: the same at once
+    let voices = params::DESCRIPTORS.iter().find(|d| d.id.0 == params::MAX_VOICES).unwrap();
+    h.block(16, &[TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(params::MAX_VOICES), value: voices.to_normalized(19.0) })]);
+    assert_eq!(budget(&h), (20, 8), "40 stolen: 8 fade, the older 32 end at once");
+}

@@ -572,6 +572,50 @@ pub(crate) mod tests {
         assert_eq!(drained(&e, 1), vec![(1, VALUE, 0.9)]);
     }
 
+    /// Checks what a taker gave across its drains, `(generation drained, flags, value)`: no
+    /// value before its generation (1) is current, every value inside a gesture, begins and ends
+    /// alternating; returns the last value given.
+    fn delivered_in_order(given: &[(u16, u8, f32)]) -> Option<f32> {
+        let mut open = false;
+        let mut last = None;
+        for &(generation, flags, value) in given {
+            if flags & BEGIN != 0 {
+                assert!(!open, "a begin inside a gesture: {given:?}");
+                open = true;
+            }
+            if flags & VALUE != 0 {
+                assert_eq!(generation, 1, "a value before its load: {given:?}");
+                assert!(open, "a value outside its gesture: {given:?}");
+                last = Some(value);
+            }
+            if flags & END != 0 {
+                assert!(open, "an end before its begin: {given:?}");
+                open = false;
+            }
+        }
+        assert!(!open, "a gesture left open: {given:?}");
+        last
+    }
+
+    #[test]
+    fn a_begin_taken_before_its_value_comes_alone_and_the_rest_follows_at_the_load() {
+        // review 6385591635: the taker comes between the begin and the value
+        let e = Arc::new(PendingEdits::new([1u32].into_iter()));
+        let mut given = Vec::new();
+        e.push_gesture(1, BEGIN);
+        let writer = e.clone();
+        after_next_take(0, move || {
+            writer.push_value(0, 0.5, tag(1, 1));
+            writer.push_gesture(1, END);
+        });
+        e.drain(0, |_, _, flags, v, _| given.push((0, flags, v)));
+        assert_eq!(given, vec![(0, BEGIN, 0.0)], "the begin, alone");
+        e.drain(0, |_, _, flags, v, _| given.push((0, flags, v)));
+        e.drain(1, |_, _, flags, v, _| given.push((1, flags, v)));
+        assert_eq!(given[1..], [(1, VALUE | END, 0.5)]);
+        assert_eq!(delivered_in_order(&given), Some(0.5));
+    }
+
     #[test]
     fn a_taker_racing_a_writer_on_another_thread_ends_with_the_last_value_and_whole_gestures() {
         let e = Arc::new(PendingEdits::new([1u32].into_iter()));
@@ -585,15 +629,15 @@ pub(crate) mod tests {
                 }
             })
         };
-        let mut seen = Vec::new();
+        let mut given = Vec::new();
         while !writer.is_finished() {
-            e.drain(0, |_, _, flags, _, _| seen.push(flags));
+            e.drain(0, |_, _, flags, v, _| given.push((0, flags, v)));
         }
         writer.join().unwrap();
-        assert!(seen.is_empty(), "every value is for load 1: none taken at 0");
-        let mut last = Vec::new();
-        e.drain(1, |_, _, flags, v, _| last.push((flags, v)));
-        assert_eq!(last, vec![(BEGIN | VALUE | END, 19_999.0)]);
+        e.drain(0, |_, _, flags, v, _| given.push((0, flags, v)));
+        e.drain(1, |_, _, flags, v, _| given.push((1, flags, v)));
+        assert_eq!(delivered_in_order(&given), Some(19_999.0));
+        assert!(!e.pending());
     }
 
     #[test]

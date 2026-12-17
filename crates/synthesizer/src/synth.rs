@@ -700,6 +700,7 @@ impl Synth {
         let Some(block) = params::decode(id.0) else { return false };
         let mut env_changed = false;
         let mut mode_changed = false;
+        let mut voices_changed = false;
         match block {
             ParamBlock::Global => {
                 let p = &mut self.patch;
@@ -761,6 +762,7 @@ impl Synth {
                         let pool_logical = (self.voices.len().saturating_sub(SPARE_VOICES)).max(1) as u32;
                         self.asked_voices = want.min(pool_logical);
                         p.max_voices = self.asked_voices.min(p.voice_limit());
+                        voices_changed = true;
                     }
                     params::TRANSPOSE => p.tuning.transpose_semitones = phys as i32 - 48,
                     params::DETUNE => p.tuning.detune_cents = phys as f32,
@@ -813,6 +815,7 @@ impl Synth {
                 if matches!(offset, params::L_ENABLED | params::L_UNISON) {
                     // the oscillator budget: as many of the voices asked for as it leaves
                     self.patch.max_voices = self.asked_voices.min(self.patch.voice_limit());
+                    self.keep_voices_within_the_count();
                 }
                 return true;
             }
@@ -904,7 +907,45 @@ impl Synth {
         if mode_changed {
             self.all_notes_off(None);
         }
+        if voices_changed {
+            self.keep_voices_within_the_count();
+        }
         true
+    }
+
+    /// RT: after the voice count went down (or the unison per note up), what renders goes down
+    /// with it at once: the voices playing beyond the count fade out as a stolen voice does
+    /// (oldest released first, then oldest), and the voices fading beyond the spare slots end
+    /// now (oldest first). So no more voices play than the count, and no more fade than
+    /// `SPARE_VOICES`: as when notes steal voices. Bounded by the pool's size.
+    fn keep_voices_within_the_count(&mut self) {
+        let count = self.logical_voice_count();
+        for _ in 0..self.voices.len() {
+            let playing = self.voices.iter().filter(|v| v.is_active() && !v.is_fading()).count();
+            if playing <= count {
+                break;
+            }
+            let oldest = |released: bool| {
+                self.voices.iter().enumerate().filter(|(_, v)| v.is_active() && !v.is_fading() && (v.released || !released)).min_by_key(|(_, v)| v.age).map(|(i, _)| i)
+            };
+            let Some(i) = oldest(true).or_else(|| oldest(false)) else { break };
+            self.stats.stolen_voices += 1;
+            self.voices[i].steal();
+        }
+        for _ in 0..self.voices.len() {
+            let fading = self.voices.iter().filter(|v| v.is_active() && v.is_fading()).count();
+            if fading <= SPARE_VOICES {
+                break;
+            }
+            let Some(i) = self.voices.iter().enumerate().filter(|(_, v)| v.is_active() && v.is_fading()).min_by_key(|(_, v)| v.age).map(|(i, _)| i) else { break };
+            self.voices[i].kill();
+        }
+    }
+
+    /// The voices rendering now: playing, and fading out (stolen).
+    pub fn rendering_voices(&self) -> (usize, usize) {
+        let fading = self.voices.iter().filter(|v| v.is_active() && v.is_fading()).count();
+        (self.voices.iter().filter(|v| v.is_active()).count() - fading, fading)
     }
 
     /// Render a span in control-interval chunks: global LFOs and crossfades advance per chunk.
