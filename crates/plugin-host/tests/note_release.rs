@@ -516,7 +516,8 @@ fn vst3_a_panic_in_a_full_block_ends_every_note_and_allocates_nothing() {
     for _ in 0..10 {
         run(&mut rt, &[]);
     }
-    let mut full: Vec<TimedEvent> = (0..rawdawg_plugin_host::vst3::MAX_EVENTS - 1).map(|_| TimedEvent::new(0, a, 1, EventKind::NotePressure { note_id: 1, value: 0.0 })).collect();
+    let mut full: Vec<TimedEvent> =
+        (0..rawdawg_types::limits::MAX_BLOCK_EVENTS - 1).map(|_| TimedEvent::new(0, a, 1, EventKind::NotePressure { note_id: 1, value: 0.0 })).collect();
     full.push(TimedEvent::new(1, EventSource::Transport, 0, EventKind::AllNotesOff { source: None }));
     let (allocs, before) = run(&mut rt, &full);
     assert!(before > 0.01, "the key sounded until the panic");
@@ -534,7 +535,7 @@ fn vst3_a_panic_in_a_full_block_ends_every_note_and_allocates_nothing() {
         (0..512u32).map(|k| TimedEvent::new(0, a, (k / 128) as u8, EventKind::NoteOn { note_id: 100 + k, pitch: (k % 128) as u8, velocity: 0.5 })).collect();
     run(&mut rt, &held);
     let mut after: Vec<TimedEvent> = vec![TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None })];
-    after.extend((0..rawdawg_plugin_host::vst3::MAX_EVENTS - 1).map(|_| TimedEvent::new(1, a, 5, EventKind::NotePressure { note_id: 7777, value: 0.0 })));
+    after.extend((0..rawdawg_types::limits::MAX_BLOCK_EVENTS - 1).map(|_| TimedEvent::new(1, a, 5, EventKind::NotePressure { note_id: 7777, value: 0.0 })));
     after.push(TimedEvent::new(2, a, 4, EventKind::NoteOn { note_id: 999, pitch: 72, velocity: 0.8 }));
     let (allocs, _) = run(&mut rt, &after);
     assert_eq!(allocs, 0, "the panic's note-offs and the full allowance fit the event list");
@@ -687,13 +688,59 @@ fn vst3_a_panic_gives_each_attack_one_release() {
 
 #[test]
 fn a_hosted_plugin_takes_everything_a_note_stage_can_deliver_in_a_block() {
-    // the note stage gives an instrument at most its delivery bound (ADR 0019); the adapters' event lists hold that many (and keep apart the room a panic's
-    // expansion takes), and rawDAWg's own plugins take what they send
-    let bound =
-        NoteStage::delivery_bound(rawdawg_types::limits::EngineLimits::DEFAULT.max_scheduled_events_per_block as usize + rawdawg_audio_engine::engine::GLOBAL_PANIC_RESERVE);
-    assert!(rawdawg_types::limits::MAX_BLOCK_EVENTS >= bound, "rawDAWg's plugins take {} of {bound}", rawdawg_types::limits::MAX_BLOCK_EVENTS);
-    assert!(rawdawg_plugin_host::clap::MAX_EVENTS >= bound, "CLAP takes {} of {bound}", rawdawg_plugin_host::clap::MAX_EVENTS);
-    assert!(rawdawg_plugin_host::vst3::MAX_EVENTS >= bound, "VST3 takes {} of {bound}", rawdawg_plugin_host::vst3::MAX_EVENTS);
+    // the note stage gives an instrument at most its delivery bound for the engine's event budget
+    // (ADR 0019); a plan prepares its processors for it (`PrepareSpec::max_events`), and the
+    // adapters' event lists hold that many (keeping apart the room a panic's expansion takes),
+    // for the default budget and a larger one `EngineLimits::is_valid` accepts (review
+    // 6384937060: they held the default's, whatever the budget). rawDAWg's own plugins take what
+    // the default sends. A VST3 block of 9 000 pressure events and a note-off after them, at the
+    // larger budget: the note-off reaches the plugin (it was cut off past 8 754 events)
+    use rawdawg_audio_engine::engine::delivery_bound;
+    use rawdawg_types::limits::EngineLimits;
+    assert!(rawdawg_types::limits::MAX_BLOCK_EVENTS >= delivery_bound(&EngineLimits::DEFAULT), "rawDAWg's plugins take the default's");
+    let larger = EngineLimits { max_scheduled_events_per_block: 16_384, ..EngineLimits::DEFAULT };
+    assert!(larger.is_valid());
+    let module = built_module("rawdawg-plugin-clap", "rawdawg_clap");
+    // SAFETY: our own freshly built module.
+    let library = unsafe { rawdawg_plugin_host::describe::describe_clap_library(&module) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.plugin_id == "rawdawg.synth").expect("synth").clone();
+    let mut cache = ModuleCache::default();
+    let bundle = vst3_bundle();
+    // SAFETY: our own freshly built module.
+    let vst3_library = unsafe { describe_vst3_module(&bundle) }.expect("describe");
+    let vst3_desc = vst3_library.plugins.iter().find(|p| p.name == "rawDAWg Synth").expect("synth").clone();
+    let mut vst3_cache = Vst3ModuleCache::default();
+    for limits in [EngineLimits::DEFAULT, larger] {
+        let bound = delivery_bound(&limits);
+        let spec = spec().with_max_events(bound);
+        // SAFETY: the module passed the description above.
+        let loaded = unsafe { cache.load(&library.path) }.expect("load");
+        let mut synth = ClapInstance::new(loaded, &desc).expect("instantiate");
+        let rt = synth.activate_for_rt(&spec).expect("activate");
+        assert!(rt.event_capacity() >= bound, "CLAP takes {} of {bound}", rt.event_capacity());
+        drop(rt);
+        // SAFETY: the module was described above.
+        let loaded = unsafe { vst3_cache.load(&vst3_library.path) }.expect("load");
+        let mut synth = Vst3Instance::new(loaded, &vst3_desc).expect("instantiate");
+        let mut rt = synth.activate_for_rt(&spec).expect("activate");
+        assert!(rt.event_capacity() >= bound, "VST3 takes {} of {bound}", rt.event_capacity());
+        if limits == larger {
+            let transport = TransportView::stopped(SR);
+            let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+            let a = EventSource::MidiDevice(0);
+            let mut run = |rt: &mut rawdawg_plugin_host::vst3::Vst3Processor, events: &[TimedEvent]| {
+                let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+                rt.process(&mut ProcessContext { audio: AudioBlock::output_only(BLOCK, &mut outs), events, transport: &transport });
+            };
+            run(&mut rt, &[TimedEvent::note_on(0, a, 0, 1, 60, 0.8)]);
+            let mut block: Vec<TimedEvent> = (0..9_000).map(|_| TimedEvent::new(10, a, 0, EventKind::NotePressure { note_id: 1, value: 0.5 })).collect();
+            block.push(TimedEvent::note_off(20, a, 0, 1, 60));
+            run(&mut rt, &block);
+            let off = vst3::Steinberg::Vst::Event_::EventTypes_::kNoteOffEvent as u16;
+            let offs: Vec<i16> = rt.delivered_notes().into_iter().filter(|n| n.0 == off).map(|n| n.2).collect();
+            assert_eq!(offs, [60], "VST3: the note-off after 9 000 events reaches the plugin");
+        }
+    }
 }
 
 /// A random performance for the channel note stage (owner decision 2026-12-14): keys from three

@@ -181,10 +181,18 @@ on port 0, which it never declared). VST3: only with an event input bus.
   the plugin (`setActive`, main thread) would reset it, at the cost of a gap and a round trip to
   the main thread; not done.
 
-**The adapters and our plugins take what the stage sends** (`rawdawg_types::limits::MAX_BLOCK_EVENTS`,
-8754). The exported plugins give releases an allowance of their own, sort without allocating, keep
-the host's order within a frame (parameter values first: VST3 hands them over apart from the
-events), and look at a bounded number of host events; past it, the block ends every note.
+**The adapters and our plugins take what the stage sends.** A plan prepares its processors for
+the stage's delivery bound under the engine's configured event budget
+(`PrepareSpec::max_events`, `engine::delivery_bound`: 8754 for the default 4096 a block,
+`rawdawg_types::limits::MAX_BLOCK_EVENTS`), and the hosting adapters size their event lists to it
+at activation, the CLAP list with room for the parameter sets queued between blocks as well
+(review 6384937060: the lists held the default's events whatever the budget, so with a larger
+one a release behind automation was cut off and the plugin played on). The exported plugins take
+the default's events, give releases an allowance of their own, sort without allocating, keep the
+host's order within a frame (parameter values first: VST3 hands them over apart from the events),
+and look at a bounded number of host events; past it, the block ends every note (so with a
+larger budget, our own plugin hosted in rawDAWg drops the non-release events past the default's,
+and never leaves a note sounding).
 
 ## Scope, failure model, limits
 
@@ -306,7 +314,11 @@ in the engine's unit tests); 2048 notes on one rack and another rack's later not
 attack whose release was put off, then an attack that needs the stage's last place in the next
 block (`a_refused_attacks_put_off_release_never_takes_a_later_attacks_place`); a CLAP plugin's
 direct reset and a retrigger known by its pitch
-(`clap_a_direct_reset_takes_the_ids_of_the_notes_known_by_their_pitch`).
+(`clap_a_direct_reset_takes_the_ids_of_the_notes_known_by_their_pitch`). Review 6384937060: an
+engine with a 16 384-event budget, a hosted CLAP synth and 12 000 automation writes before its
+note's release in one block (`a_hosted_instrument_gets_its_release_behind_a_larger_budgets_automation`,
+`tests/clap_host.rs`); both adapters' lists at the default and the larger budget, and a VST3
+note-off behind 9 000 events (`a_hosted_plugin_takes_everything_a_note_stage_can_deliver_in_a_block`).
 Cost: `docs/verification/benchmarks.md`. Open: an independent third-party instrument (PL-05),
 including a VST3 plugin whose latch outlives `setProcessing` (not available here: our exported
 VST3 resets in it; what such a plugin gets is the note-off of every note, checked by

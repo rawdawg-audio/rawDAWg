@@ -51,12 +51,9 @@ impl HostHandlers for RawdawgHost {
     }
 }
 
-/// Maximum events forwarded to a plugin per block (bounded, preallocated): what rawDAWg's own
-/// plugins take ([`rawdawg_types::limits::MAX_BLOCK_EVENTS`]): a channel note stage's delivery
-/// bound (checked in `tests/note_release.rs`). The adapter adds nothing to what the stage sends
-/// (a panic is not expanded: the stage sends every release and pedal lift itself), so the list
-/// never grows on the audio thread.
-pub const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS;
+/// Events a plugin's output list keeps in one block (bounded, preallocated). Its input list is
+/// sized at activation for the plan's event budget instead ([`ClapProcessor::event_capacity`]).
+const MAX_OUTPUT_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS;
 /// Maximum parameter sets queued from the non-RT `set_param` path between blocks.
 const MAX_PENDING_PARAMS: usize = 512;
 /// Opaque state larger than this is refused (PROJECT_FORMAT.md: 64 MiB per instance).
@@ -602,8 +599,9 @@ impl ClapInstance {
                 out_bufs: (0..out_ch).map(|_| vec![0.0f32; spec.max_frames]).collect(),
                 in_ports: AudioPorts::with_capacity(in_ch, this.layout.inputs.len()),
                 out_ports: AudioPorts::with_capacity(out_ch, this.layout.outputs.len()),
-                events_in: EventBuffer::with_capacity(MAX_EVENTS),
-                events_out: EventBuffer::with_capacity(MAX_EVENTS),
+                events_in: EventBuffer::with_capacity(spec.max_events + MAX_PENDING_PARAMS),
+                events_out: EventBuffer::with_capacity(MAX_OUTPUT_EVENTS),
+                max_events_in: spec.max_events + MAX_PENDING_PARAMS,
                 pending: Vec::with_capacity(MAX_PENDING_PARAMS),
                 steady_time: 0,
                 latency: this.latency,
@@ -814,6 +812,13 @@ pub struct ClapProcessor {
     out_ports: AudioPorts,
     events_in: EventBuffer,
     events_out: EventBuffer,
+    /// The events `events_in` holds (preallocated): every event a block of the plan's budget
+    /// passes (`PrepareSpec::max_events`), after the parameter sets queued before it. The adapter
+    /// adds nothing to what the stage sends (a panic is not expanded: the stage sends every
+    /// release and pedal lift itself), so a release is never cut off behind other events and the
+    /// list never grows on the audio thread (review 6384937060: the list was sized for the
+    /// default budget, and a larger one's release behind automation was cut off).
+    max_events_in: usize,
     pending: Vec<(u32, f32)>,
     steady_time: u64,
     latency: u32,
@@ -857,6 +862,12 @@ impl ClapProcessor {
         self.pitch_ids.clear();
     }
 
+    /// The events the adapter passes the plugin in one block: the plan's event budget
+    /// (`PrepareSpec::max_events`) and the parameter sets queued between blocks.
+    pub fn event_capacity(&self) -> usize {
+        self.max_events_in
+    }
+
     /// Pass the plugin no notes from now on, as to an instrument with no note input: for tests,
     /// where a note it was given before plays on as a plugin's own sequencer would.
     pub fn ignore_note_input(&mut self) {
@@ -892,9 +903,14 @@ impl ClapProcessor {
             .collect()
     }
 
+    /// The parameter values the plugin got in the last block: for tests of the adapter's room.
+    pub fn delivered_params(&self) -> usize {
+        self.events_in.iter().filter(|e| e.as_event::<ParamValueEvent>().is_some()).count()
+    }
+
     fn push_note_events(&mut self, events: &[TimedEvent], start: usize) {
         for e in events {
-            if self.events_in.len() as usize >= MAX_EVENTS {
+            if self.events_in.len() as usize >= self.max_events_in {
                 break;
             }
             let t = e.frame - start as u32;

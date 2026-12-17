@@ -533,7 +533,7 @@ pub fn compile_with(
     }
     let rate = project.sample_rate_hz;
     let sr = rate.as_f64();
-    let spec = PrepareSpec::new(sr, max_frames, BusLayout::Stereo);
+    let spec = PrepareSpec::new(sr, max_frames, BusLayout::Stereo).with_max_events(crate::engine::delivery_bound(limits));
 
     let n_channels = project.channels.len();
     let mut fingerprints = HashMap::new();

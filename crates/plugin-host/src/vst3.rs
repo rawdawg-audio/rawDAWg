@@ -35,19 +35,22 @@ use vst3::Steinberg::Vst::*;
 use vst3::Steinberg::*;
 use vst3::{Class, ComPtr, ComWrapper, Interface};
 
-/// Maximum events forwarded to a plugin per block (bounded, preallocated): what rawDAWg's own
-/// plugins take ([`rawdawg_types::limits::MAX_BLOCK_EVENTS`]): a channel note stage's delivery
-/// bound (checked in `tests/note_release.rs`).
-pub const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS;
+/// Events a plugin's output list keeps in one block (bounded, preallocated). The input list is
+/// sized at activation for the plan's event budget instead ([`Vst3Processor::event_capacity`]).
+const MAX_OUTPUT_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS;
 /// Notes passed to a plugin and not yet ended that the adapter keeps (channel, pitch, note id):
 /// VST3 has no all-notes-off, so a global panic ends each with its own note-off (review
 /// 6322210675).
 const SOUNDING_NOTES: usize = 512;
-/// The adapter's event list: [`MAX_EVENTS`] events passed on, and the note-offs the block's
-/// panics add, counted apart (review 6323958831: a panic never takes the room of a later
-/// release). Those end the notes kept from earlier blocks ([`SOUNDING_NOTES`] at most) and the
-/// note-ons passed on in this one: so the list never grows on the audio thread.
-const EVENT_LIST: usize = 2 * MAX_EVENTS + SOUNDING_NOTES;
+/// The adapter's event list for a block of at most `max_events` events (`PrepareSpec::max_events`,
+/// the plan's event budget: review 6384937060, a list sized for the default budget cut off a
+/// larger one's release): the events passed on, and the note-offs the block's panics add,
+/// counted apart (review 6323958831: a panic never takes the room of a later release). Those end
+/// the notes kept from earlier blocks ([`SOUNDING_NOTES`] at most) and the note-ons passed on in
+/// this one: so the list never grows on the audio thread.
+const fn event_list(max_events: usize) -> usize {
+    2 * max_events + SOUNDING_NOTES
+}
 /// Maximum parameter points queued per block.
 const MAX_POINTS: usize = 4096;
 /// Opaque state larger than this is refused (PROJECT_FORMAT.md: 64 MiB per instance).
@@ -565,7 +568,7 @@ impl IEventListTrait for HostEvents {
     unsafe fn addEvent(&self, e: *mut Event) -> tresult {
         // output events from the plugin: kept bounded, otherwise ignored
         let events = unsafe { &mut *self.events.get() };
-        if e.is_null() || events.len() >= MAX_EVENTS {
+        if e.is_null() || events.len() >= MAX_OUTPUT_EVENTS {
             return kResultFalse;
         }
         events.push(unsafe { *e });
@@ -1458,6 +1461,9 @@ pub struct Vst3Processor {
     in_buses: Vec<AudioBusBuffers>,
     out_buses: Vec<AudioBusBuffers>,
     events_in: ComWrapper<HostEvents>,
+    /// The events of a block passed on at most (`PrepareSpec::max_events`), a panic's
+    /// note-offs apart ([`event_list`]).
+    max_events: usize,
     events_out: ComWrapper<HostEvents>,
     changes: ComWrapper<HostChanges>,
     sink: ComWrapper<SinkChanges>,
@@ -1482,6 +1488,12 @@ pub struct Vst3Processor {
 unsafe impl Send for Vst3Processor {}
 
 impl Vst3Processor {
+    /// The events of a block the adapter passes the plugin, a panic's note-offs apart: the plan's
+    /// event budget (`PrepareSpec::max_events`).
+    pub fn event_capacity(&self) -> usize {
+        self.max_events
+    }
+
     /// Pass the plugin no events from now on, as to an instrument with no event input: for
     /// tests, where a note it was given before plays on as a plugin's own sequencer would.
     pub fn ignore_note_input(&mut self) {
@@ -1522,8 +1534,9 @@ impl Vst3Processor {
             out_ptrs,
             in_buses,
             out_buses,
-            events_in: ComWrapper::new(HostEvents { events: UnsafeCell::new(Vec::with_capacity(EVENT_LIST)) }),
-            events_out: ComWrapper::new(HostEvents { events: UnsafeCell::new(Vec::with_capacity(MAX_EVENTS)) }),
+            events_in: ComWrapper::new(HostEvents { events: UnsafeCell::new(Vec::with_capacity(event_list(spec.max_events))) }),
+            events_out: ComWrapper::new(HostEvents { events: UnsafeCell::new(Vec::with_capacity(MAX_OUTPUT_EVENTS)) }),
+            max_events: spec.max_events,
             changes: ComWrapper::new(HostChanges { queues, wrappers, active: UnsafeCell::new(Vec::with_capacity(inst.descriptors.len().max(1))) }),
             sink: ComWrapper::new(SinkChanges),
             pending: Vec::with_capacity(MAX_POINTS),
@@ -1621,7 +1634,7 @@ impl Vst3Processor {
                 EventKind::NoteOn { note_id, pitch, velocity } if self.layout.event_input => {
                     // an attack goes on only with its release kept for a panic (review
                     // 6323692355): beyond `SOUNDING_NOTES` notes sounding it is refused (counted)
-                    if list.len() - expanded >= MAX_EVENTS || self.sounding.len() >= SOUNDING_NOTES {
+                    if list.len() - expanded >= self.max_events || self.sounding.len() >= SOUNDING_NOTES {
                         if self.sounding.len() >= SOUNDING_NOTES {
                             self.problems.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -1661,7 +1674,7 @@ impl Vst3Processor {
                     } else {
                         vst3_note_id(e.source, note_id)
                     };
-                    if list.len() - expanded >= MAX_EVENTS {
+                    if list.len() - expanded >= self.max_events {
                         continue;
                     }
                     // SAFETY: `Event` is a plain C struct with a union of plain C structs (integers,
@@ -1681,7 +1694,7 @@ impl Vst3Processor {
                 }
                 // a panic ends every note passed on with its own note-off (VST3 has no
                 // all-notes-off; a live key held has no note-off coming). Counted apart from the
-                // allowance, within `EVENT_LIST`: only the notes kept from before and those passed
+                // allowance, within [`event_list`]: only the notes kept from before and those passed
                 // on since the last panic are left to end
                 EventKind::AllNotesOff { source: None } | EventKind::Reset if self.layout.event_input => {
                     expanded += self.sounding.len();
@@ -1699,7 +1712,7 @@ impl Vst3Processor {
                     self.pitch_ids.clear();
                 }
                 EventKind::NotePressure { note_id, value } | EventKind::NoteExpression { note_id, expression: NoteExpression::Pressure, value } if self.layout.event_input => {
-                    if list.len() - expanded >= MAX_EVENTS {
+                    if list.len() - expanded >= self.max_events {
                         continue;
                     }
                     // a note without an id is addressed by its pitch
@@ -1715,7 +1728,7 @@ impl Vst3Processor {
                 }
                 // VST3 addresses note expressions by note id only
                 EventKind::NoteExpression { note_id, expression, value } if self.layout.event_input && note_id & PITCH_NOTE_ID == 0 => {
-                    if list.len() - expanded >= MAX_EVENTS {
+                    if list.len() - expanded >= self.max_events {
                         continue;
                     }
                     let Some((type_id, normalized)) = note_expression_to_vst3(expression, value) else { continue };

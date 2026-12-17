@@ -190,6 +190,12 @@ ids): 28 960 B a channel (`bench-audio --units-only`, memory line). The release 
 on the same run: 12.7 ms mean without the releases, 13.0 ms with them (load average about 5 on 16
 cores). The stage timings were not re-measured.
 
+Review 6384937060 (2026-12-17): a hosting adapter's input event list is sized at activation for
+the plan's event budget (`PrepareSpec::max_events`) instead of the default's: 8754 events for
+the default budget as before (a CLAP list now also keeps room for its 512 queued parameter sets),
+and proportionally more per hosted plugin for a larger one, allocated off the audio thread. Not
+re-measured.
+
 ## Not measured yet
 
 - UI frame times, dense-playlist frame rate, waveform mouse-to-audible latency (need a display

@@ -562,6 +562,14 @@ fn is_graph_panic(ev: &TimedEvent) -> bool {
 /// `max_scheduled_events_per_block + GLOBAL_PANIC_RESERVE` events.
 pub const GLOBAL_PANIC_RESERVE: usize = 1;
 
+/// The most events one processor gets in a block from an engine with `limits`: a channel's note
+/// stage's delivery bound for its stage and the panic's place (an insert gets its stage's events,
+/// fewer). What a plan prepares its processors for (`PrepareSpec::max_events`), so a hosted
+/// plugin's adapter takes every event a configured budget lets through (review 6384937060).
+pub fn delivery_bound(limits: &EngineLimits) -> usize {
+    NoteStage::delivery_bound(limits.max_scheduled_events_per_block as usize + GLOBAL_PANIC_RESERVE)
+}
+
 /// Bounded per-channel event staging.
 struct EventStage {
     events: Vec<Vec<TimedEvent>>, // one preallocated Vec per channel (capacity fixed, plus the panic's place)
@@ -1144,7 +1152,7 @@ impl Engine {
             active: Vec::with_capacity(MAX_ACTIVE_SCHEDULED),
             releasing: Vec::with_capacity(2 * MAX_ACTIVE_SCHEDULED),
             attack_serial: 0,
-            note_out: Vec::with_capacity(NoteStage::delivery_bound(limits.max_scheduled_events_per_block as usize + GLOBAL_PANIC_RESERVE)),
+            note_out: Vec::with_capacity(delivery_bound(limits)),
             cursor: 0,
             param_cursor: 0,
             ctrl_cursor: 0,

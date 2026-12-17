@@ -77,11 +77,12 @@ impl Default for EngineLimits {
     }
 }
 
-/// The events rawDAWg gives a hosted plugin in one block at most, and the events its exported
-/// plugins take in one process call whatever they are: a channel's note stage's delivery bound
-/// (`rawdawg_audio_engine::note_stage::NoteStage::delivery_bound`, ADR 0019) for the default
-/// event stage and the place it keeps for a panic of the whole graph: 2 x (4096 + 1) + 512 keys +
-/// 3 hold pedals on 16 MIDI channels. A test in the engine checks it.
+/// The events rawDAWg gives a hosted plugin in one block at most under the default event budget
+/// (a larger budget prepares the plan for more: `PrepareSpec::max_events`, review 6384937060),
+/// and the events its exported plugins take in one process call whatever they are: a channel's
+/// note stage's delivery bound (`rawdawg_audio_engine::note_stage::NoteStage::delivery_bound`,
+/// ADR 0019) for the default event stage and the place it keeps for a panic of the whole graph:
+/// 2 x (4096 + 1) + 512 keys + 3 hold pedals on 16 MIDI channels. A test in the engine checks it.
 pub const MAX_BLOCK_EVENTS: usize = 2 * (4096 + 1) + 512 + 3 * 16;
 
 /// The exported plugins take releases (what ends a voice: note-offs, chokes, a pedal lifted, All
