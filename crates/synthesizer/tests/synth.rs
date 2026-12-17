@@ -1203,3 +1203,28 @@ fn held_voices_beyond_what_the_oscillator_budget_leaves_stop_rendering_when_unis
     }
     assert_eq!(h.synth.rendering_voices(), (20, 0));
 }
+
+#[test]
+fn unison_writes_at_the_same_sample_that_end_within_the_budget_end_no_held_note() {
+    // review 6386542344: 64 notes held at the budget; layer 1 to three unison voices and layer 0
+    // to five, in the order a block's slots come (layer 0 first) or in two blocks
+    let d = |id: u32| params::DESCRIPTORS.iter().find(|d| d.id.0 == id).unwrap();
+    let write = |id: u32, phys: f64| TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(id), value: d(id).to_normalized(phys) });
+    let (zero, one) = (params::layer_param(0, params::L_UNISON), params::layer_param(1, params::L_UNISON));
+    let held = || {
+        let mut h = Harness::new(patch_at_the_oscillator_budget(), SR, 256);
+        let notes: Vec<TimedEvent> = (0..64u32).map(|i| on(i + 1, 24 + i as u8, 0.8)).collect();
+        h.block(256, &notes);
+        h.block(16, &[]);
+        h
+    };
+    let mut together = held();
+    together.block(16, &[write(zero, 4.0), write(one, 2.0)]);
+    let mut apart = held();
+    apart.block(16, &[write(one, 2.0)]);
+    apart.block(16, &[write(zero, 4.0)]);
+    for (name, h) in [("one block", &together), ("two blocks", &apart)] {
+        assert_eq!(h.synth.rendering_voices(), (64, 0), "{name}: every held note plays on");
+        assert_eq!(h.synth.stats().stolen_voices, 0, "{name}");
+    }
+}

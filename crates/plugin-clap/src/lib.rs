@@ -1667,6 +1667,44 @@ mod tests {
     }
 
     #[test]
+    fn editor_unison_edits_taken_in_one_block_or_two_end_no_held_note() {
+        // review 6386542344: 64 notes held at the budget; the editor lowers layer 1 to three
+        // unison voices, then raises layer 0 to five: before one block, or with a block between
+        use rawdawg_synthesizer::params::{L_UNISON, layer_param};
+        use rawdawg_types::events::TimedEvent;
+        let exported = synth();
+        let mut p = rawdawg_synthesizer::Patch { max_voices: 64, ..Default::default() };
+        p.layers = (0..4).map(|_| rawdawg_synthesizer::patch::Layer { unison: 4, ..rawdawg_synthesizer::patch::Layer::basic(rawdawg_dsp::oscillator::BasicWave::Saw) }).collect();
+        let run = |together: bool| {
+            let shared = Shared::new(&exported).unwrap();
+            shared.load_state(&p.to_json()).unwrap();
+            let mut audio = Audio::new(&shared);
+            let play = |audio: &mut Audio, events: &[TimedEvent]| {
+                let (mut l, mut r) = (vec![0.0f32; 64], vec![0.0f32; 64]);
+                let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+                let transport = TransportView::stopped(48_000.0);
+                audio.processor.process(&mut ProcessContext { audio: AudioBlock::output_only(64, &mut outs), events, transport: &transport });
+            };
+            let notes: Vec<TimedEvent> = (0..64u32).map(|i| TimedEvent::note_on(0, EventSource::Host, 0, i + 1, 24 + i as u8, 0.8)).collect();
+            play(&mut audio, &notes);
+            let unison = |l: u32, phys: f64| (layer_param(l, L_UNISON), shared.descriptor_by_id(layer_param(l, L_UNISON)).unwrap().to_normalized(phys));
+            let (one, zero) = (unison(1, 2.0), unison(0, 4.0));
+            shared.edit(one.0, one.1);
+            if !together {
+                audio.block(&shared);
+                play(&mut audio, &[]);
+            }
+            shared.edit(zero.0, zero.1);
+            audio.block(&shared);
+            play(&mut audio, &[]);
+            let synth = audio.processor.as_any_mut().downcast_mut::<rawdawg_synthesizer::Synth>().unwrap();
+            (synth.rendering_voices(), synth.stats().stolen_voices)
+        };
+        assert_eq!(run(true), ((64, 0), 0), "one block: every held note plays on");
+        assert_eq!(run(false), ((64, 0), 0), "two blocks");
+    }
+
+    #[test]
     fn while_a_load_waits_for_the_restart_the_activation_plays_on_and_changes_count_for_both() {
         use rawdawg_effects::dynamics::limiter::{P_CEILING, P_LOOKAHEAD, P_RELEASE, TYPE_ID};
         let exported = exported_plugins().into_iter().find(|e| e.native_type_id == TYPE_ID).unwrap();

@@ -49,6 +49,10 @@ pub struct Synth {
     /// ([`Patch::voice_limit`]): the patch stays valid whatever writes come, and in any order,
     /// so two synths given the same last write of each parameter end on the same patch.
     asked_voices: u32,
+    /// A write changed the voice count or the oscillators per note: the voices playing and
+    /// fading are checked against it before the next sample renders (or a note takes a voice),
+    /// so writes at the same sample count as one change ([`Self::keep_voices_within_the_count`]).
+    voices_to_check: bool,
     layers: [LayerEngine; MAX_LAYERS],
     inbox: Option<TableInbox>,
     /// Boxed on purpose: unboxing would free the `Box` allocation on the audio thread.
@@ -102,6 +106,7 @@ impl Synth {
         let layers = std::array::from_fn(|_| LayerEngine::disabled());
         Self {
             asked_voices: patch.max_voices,
+            voices_to_check: false,
             patch,
             layers,
             inbox: None,
@@ -818,7 +823,7 @@ impl Synth {
                 if matches!(offset, params::L_ENABLED | params::L_UNISON) {
                     // the oscillator budget: as many of the voices asked for as it leaves
                     self.patch.max_voices = self.asked_voices.min(self.patch.voice_limit());
-                    self.keep_voices_within_the_count();
+                    self.voices_to_check = true;
                 }
                 return true;
             }
@@ -911,17 +916,18 @@ impl Synth {
             self.all_notes_off(None);
         }
         if voices_changed {
-            self.keep_voices_within_the_count();
+            self.voices_to_check = true;
         }
         true
     }
 
-    /// RT: after the voice count went down (or the unison per note up), and after every note a
-    /// voice was taken for, what renders stays within the count: the voices playing beyond the count fade out as a stolen voice does
+    /// RT: before rendering after the voice count went down (or the unison per note up), and
+    /// after every note a voice was taken for, what renders stays within the count: the voices playing beyond the count fade out as a stolen voice does
     /// (oldest released first, then oldest), and the voices fading beyond the spare slots end
     /// now (oldest first). So no more voices play than the count, and no more fade than
     /// `SPARE_VOICES`: as when notes steal voices. Bounded by the pool's size.
     fn keep_voices_within_the_count(&mut self) {
+        self.voices_to_check = false;
         let count = self.logical_voice_count();
         for _ in 0..self.voices.len() {
             let playing = self.voices.iter().filter(|v| v.is_active() && !v.is_fading()).count();
@@ -953,6 +959,11 @@ impl Synth {
 
     /// Render a span in control-interval chunks: global LFOs and crossfades advance per chunk.
     fn render_span(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
+        // the writes since the last sample, together (an edit that lowers the voices and one
+        // that raises them back at the same sample end no note)
+        if self.voices_to_check {
+            self.keep_voices_within_the_count();
+        }
         if self.tables.is_none() {
             return;
         }

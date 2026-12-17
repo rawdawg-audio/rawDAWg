@@ -1,8 +1,8 @@
 # ADR 0021 — State and parameter changes in an active exported CLAP plugin
 
 Status: accepted · Date: 2026-12-16 · Issue #84 · Amended after reviews 6365106387,
-6365868331, 6366749667, 6382669581, 6384993661, 6385591635, 6385876837 and 6386166498 on PR
-#86 · Requirement PLUG-01 · Refines PLUGIN_API.md §2 (CLAP)
+6365868331, 6366749667, 6382669581, 6384993661, 6385591635, 6385876837, 6386166498 and
+6386542344 on PR #86 · Requirement PLUG-01 · Refines PLUGIN_API.md §2 (CLAP)
 
 ## Context
 
@@ -114,6 +114,12 @@ Review 6386166498 found two more and a test fault:
 25. The retrigger regression released one note and played another (another note id), so it
     never retriggered the fading voice.
 
+Review 6386542344 found one more:
+
+26. The voices were checked at each write, which ends notes for good: with the block's edits
+    written in parameter order, a fifth unison voice on layer 0 then a third on layer 1 (the
+    editor made them the other way round) stole four held notes, which two blocks kept.
+
 ## Decision
 
 **Load generations.** The plugin counts the states loaded (`Core::generation`, the generation of
@@ -188,11 +194,14 @@ plays that many or as many as the oscillator budget leaves its enabled layers' u
 (`Patch::voice_limit`), whichever is fewer, after every write to Max voices, a layer's Unison
 or its enabling. The patch is valid after any writes, and the voice count is a function of the
 last write of each parameter, so the main copy, which takes the host's changes in parameter
-order, ends where the audio thread does. What renders follows at once: when the count goes down
-(or the unison per note up), the voices playing beyond it fade out as stolen voices do (oldest
-released first, then oldest), and the voices fading beyond the spare slots (`SPARE_VOICES`, 8)
-end now, oldest first (`Synth::keep_voices_within_the_count`). So no more voices play than the
-count, and no more fade than when notes steal voices, before the next sample renders. Every
+order, ends where the audio thread does. What renders follows before the next sample: when the
+count went down (or the unison per note up), the voices playing beyond it fade out as stolen
+voices do (oldest released first, then oldest), and the voices fading beyond the spare slots
+(`SPARE_VOICES`, 8) end now, oldest first (`Synth::keep_voices_within_the_count`). A write only
+marks the voices to check (`Synth::voices_to_check`); the check runs before the next sample
+renders, so writes at the same sample count as one change, in whatever order they come: a
+unison voice more on one layer and one fewer on another end no note. So no more voices play
+than the count, and no more fade than when notes steal voices, from the next sample. Every
 note a voice is taken for checks the same, after it: a note that retriggers a voice fading out
 (stolen) adds one playing voice, and a steal adds a fade, so the oldest beyond either limit go.
 
@@ -502,3 +511,10 @@ latency.
   edit sent as asked instead of as the main copy took it (one block 63, two 60); no room for the
   editor's events, with the setter fallback restored (the impulse comes at frame 0 instead of
   15): each fails a test.
+- Review 6386542344's case: 64 notes held at the budget, then layer 1 to three unison voices and
+  layer 0 to five, in one block (written layer 0 first) or two. `crates/synthesizer/tests/synth.rs`
+  (as host events at one frame) and `lib.rs` (as editor edits through `take_edits`, the synth
+  rendering after): every held note plays on, none stolen, both ways. Mutations: checking the
+  voices at each write (one block: 60 play, 4 fade; both tests fail); no check before rendering
+  (the held-notes test fails).
+
