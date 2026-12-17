@@ -180,7 +180,10 @@ impl EventKind {
         match self {
             EventKind::Reset | EventKind::AllNotesOff { .. } => true,
             EventKind::NoteOff { pitch, .. } => *pitch <= 127,
-            EventKind::NoteOn { pitch, velocity, .. } => *pitch <= 127 && velocity.is_finite() && *velocity > 0.0 && *velocity <= 1.0,
+            // velocity 0 is an attack (CLAP defines a note-on of velocity 0 as one, review
+            // 6385876717); a MIDI note-on of velocity 0, a release, is a note-off by then
+            // ([`midi_message_to_kind`])
+            EventKind::NoteOn { pitch, velocity, .. } => *pitch <= 127 && unit(*velocity),
             EventKind::Control { cc, value } => *cc <= 127 && unit(*value),
             EventKind::PitchBend { value } => value.is_finite() && (-1.0..=1.0).contains(value),
             EventKind::ChannelPressure { value } => unit(*value),
@@ -498,7 +501,9 @@ mod tests {
     fn validation_rejects_out_of_range() {
         assert!(!TimedEvent::note_on(0, EventSource::Transport, 16, 0, 60, 0.5).is_valid(64));
         assert!(!TimedEvent::note_on(64, EventSource::Transport, 0, 0, 60, 0.5).is_valid(64));
-        assert!(!TimedEvent::note_on(0, EventSource::Transport, 0, 0, 60, 0.0).is_valid(64));
+        assert!(TimedEvent::note_on(0, EventSource::Transport, 0, 0, 60, 0.0).is_valid(64), "velocity 0 is an attack");
+        assert!(!TimedEvent::note_on(0, EventSource::Transport, 0, 0, 60, -0.1).is_valid(64));
+        assert!(!TimedEvent::note_on(0, EventSource::Transport, 0, 0, 60, f32::NAN).is_valid(64));
         assert!(!TimedEvent::note_on(0, EventSource::Transport, 0, 0, 128, 0.5).is_valid(64));
         assert!(!TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id: ParamId(1), value: f32::NAN }).is_valid(64));
         assert!(TimedEvent::note_on(63, EventSource::Transport, 15, 0, 127, 1.0).is_valid(64));

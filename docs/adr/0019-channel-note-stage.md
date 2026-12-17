@@ -198,7 +198,13 @@ writes made to a running plugin between blocks (`Processor::set_param`: a bypass
 automation, the UI) all reach it at the next block's first frame, so each adapter keeps one slot
 a parameter, its latest value (`hosted::QueuedParams`): every write is admitted, and the plugin
 gets the value the host reads back (review 6385555528: a queue of 512 writes for CLAP, 4096 for
-VST3, refused the later ones while the host took them as the plugin's value). The queued writes
+VST3, refused the later ones while the host took them as the plugin's value). Our exported CLAP
+plugin reads each host event once, and admits it to the releases' allowance or the other events'
+by that reading: a native note-on of velocity 0 is an attack, as CLAP defines it, and a raw
+MIDI note-on of velocity 0 a release (review 6385876717: the native one was admitted as a
+release and delivered as a note-off, so it never sounded, and a batch of them past the
+releases' allowance ended every note); a hold 2 (CC 69) lift is a release with the sustain and
+sostenuto lifts. The queued writes
 and the values the host reads back go on with the running plugin when a compatible plan takes it
 over, swapped without allocating (review 6385706150: they stayed in the retired plan, and a write
 made while the insert was bypassed never reached the plugin). The exported plugins take
@@ -341,7 +347,11 @@ queued writes of a hosted synth's master gain, then one more, in both formats, t
 (`clap_`/`vst3_queued_parameter_writes_reach_the_plugin_at_their_latest_value`). Review
 6385706150: a write queued, then the running plugin taken over by a compatible plan, in both
 formats: the replacement reads it back and the plugin plays it
-(`clap_`/`vst3_queued_parameter_writes_go_on_with_the_running_plugin`).
+(`clap_`/`vst3_queued_parameter_writes_go_on_with_the_running_plugin`). Review 6385876717: a
+native CLAP note-on of velocity 0 and a MIDI one, read and played by our exported CLAP synth
+(`a_native_note_on_of_velocity_zero_is_an_attack_and_a_midi_one_a_release` in its unit tests,
+`tests/host_roundtrip.rs`); more such attacks than the releases' allowance, ending no note
+(`a_batch_of_attacks_past_the_release_allowance_ends_no_note`).
 Cost: `docs/verification/benchmarks.md`. Open: an independent third-party instrument (PL-05),
 including a VST3 plugin whose latch outlives `setProcessing` (not available here: our exported
 VST3 resets in it; what such a plugin gets is the note-off of every note, checked by
