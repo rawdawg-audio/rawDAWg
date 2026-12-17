@@ -25,7 +25,7 @@ use rawdawg_ui::{Editor, Tick};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub(crate) const BEGIN: u8 = 1;
 pub(crate) const VALUE: u8 = 2;
@@ -33,11 +33,24 @@ pub(crate) const END: u8 = 4;
 /// In place of `VALUE` when [`PendingEdits::drain`] drops a value a load replaced.
 pub(crate) const REPLACED: u8 = 8;
 
-/// The values an edit count takes ([`Tag::seq`]): 15 bits, so a pending value's mark fits in
-/// the same word as the value and its tag.
-pub(crate) const SEQ_MASK: u16 = 0x7FFF;
-/// The mark of a value not taken yet, in [`PendingEdits`]' word for a slot.
+/// The values an edit count takes ([`Tag::seq`]): 13 bits, so a slot's marks fit in the same
+/// word as its value and tag ([`PendingEdits`]).
+pub(crate) const SEQ_MASK: u16 = 0x1FFF;
+/// The marks of what a slot has not given yet, in [`PendingEdits`]' word: a value, and the
+/// start and end of a gesture.
 const UNTAKEN: u64 = 1 << 47;
+const GESTURE_BEGIN: u64 = 1 << 46;
+const GESTURE_END: u64 = 1 << 45;
+const GESTURES: u64 = GESTURE_BEGIN | GESTURE_END;
+const MARKS: u64 = UNTAKEN | GESTURES;
+
+/// The gesture marks of `earlier` then `later`, as one: a gesture that begins before the end of
+/// the one before was taken continues it (the end goes, and the begin), so the host never gets
+/// an end before the begin it closes.
+fn after(earlier: u64, later: u64) -> u64 {
+    let (earlier, later) = (earlier & GESTURES, later & GESTURES);
+    if earlier & GESTURE_END != 0 && later & GESTURE_BEGIN != 0 { (earlier & !GESTURE_END) | (later & !GESTURE_BEGIN) } else { earlier | later }
+}
 
 /// The edit count after `seq`.
 pub(crate) fn next_seq(seq: u16) -> u16 {
@@ -62,19 +75,19 @@ pub(crate) struct Tag {
     pub seq: u16,
 }
 
-/// Latest value per parameter, lock-free, with its [`Tag`]. One thread writes: the editor's
-/// main thread for [`crate::Core::edits`], the audio thread for what it played. One thread
-/// takes them (for the editor's, the audio thread or, while inactive, the main thread: CLAP
-/// never runs both flushes at once). A value is taken once: the taker takes it and its mark in
-/// one step, so a value written meanwhile stays for the next take.
+/// Latest value per parameter, lock-free, with its [`Tag`] and the editor's gestures. One
+/// thread writes: the editor's main thread for [`crate::Core::edits`], the audio thread for what
+/// it played. One thread takes them (for the editor's, the audio thread or, while inactive, the
+/// main thread: CLAP never runs both flushes at once). Everything a slot has to give is taken in
+/// one step: a value at most once, and with the gesture marks published before it, so a value
+/// never comes before the begin of its gesture or after its end; what is written meanwhile
+/// stays for the next take.
 pub(crate) struct PendingEdits {
     ids: Vec<u32>,
-    /// The tag (generation in bits 48–63, the edit count in bits 32–46), the [`UNTAKEN`] mark
-    /// (bit 47) and the value's bits (low half), in one word: a reader never pairs a value with
-    /// another value's tag, and taking a value clears its mark at once.
-    values: Vec<AtomicU64>,
-    /// The gestures (`BEGIN`, `END`) not taken yet.
-    flags: Vec<AtomicU8>,
+    /// Per slot, one word: the tag (generation in bits 48–63, the edit count in bits 32–44), the
+    /// marks (`UNTAKEN` bit 47, `GESTURE_BEGIN` 46, `GESTURE_END` 45) and the value's bits (low
+    /// half).
+    words: Vec<AtomicU64>,
     any: AtomicBool,
 }
 
@@ -83,7 +96,7 @@ impl PendingEdits {
         let mut ids: Vec<u32> = ids.collect();
         ids.sort_unstable();
         ids.dedup();
-        Self { values: ids.iter().map(|_| AtomicU64::new(0)).collect(), flags: ids.iter().map(|_| AtomicU8::new(0)).collect(), ids, any: AtomicBool::new(false) }
+        Self { words: ids.iter().map(|_| AtomicU64::new(0)).collect(), ids, any: AtomicBool::new(false) }
     }
 
     /// The slot of `id` (queues made from the same ids share slots).
@@ -91,35 +104,46 @@ impl PendingEdits {
         self.ids.binary_search(&id).ok()
     }
 
-    /// Record a new value in slot `i`.
-    pub(crate) fn push_value(&self, i: usize, value: f32, tag: Tag) {
-        let tag = u64::from(tag.generation) << 48 | u64::from(tag.seq & SEQ_MASK) << 32;
-        self.values[i].store(tag | UNTAKEN | u64::from(value.to_bits()), Ordering::Release);
+    /// Change slot `i`'s word (the writer's side), then say something waits.
+    fn publish(&self, i: usize, f: impl Fn(u64) -> u64) {
+        let _ = self.words[i].try_update(Ordering::AcqRel, Ordering::Acquire, |w| Some(f(w)));
         self.any.store(true, Ordering::Release);
+    }
+
+    /// Record a new value in slot `i`: after the gesture marks already there.
+    pub(crate) fn push_value(&self, i: usize, value: f32, tag: Tag) {
+        let word = u64::from(tag.generation) << 48 | u64::from(tag.seq & SEQ_MASK) << 32 | UNTAKEN | u64::from(value.to_bits());
+        self.publish(i, |w| word | (w & GESTURES));
     }
 
     /// Record the start (`BEGIN`) or end (`END`) of a gesture on `id`.
     pub(crate) fn push_gesture(&self, id: u32, flag: u8) {
         let Some(i) = self.slot(id) else { return };
-        self.raise(i, flag & (BEGIN | END));
+        let mark = if flag & BEGIN != 0 {
+            GESTURE_BEGIN
+        } else if flag & END != 0 {
+            GESTURE_END
+        } else {
+            return;
+        };
+        self.publish(i, |w| (w & !GESTURES) | after(w, mark));
     }
 
-    fn raise(&self, i: usize, flag: u8) {
-        self.flags[i].fetch_or(flag, Ordering::AcqRel);
-        self.any.store(true, Ordering::Release);
-    }
-
-    /// Take slot `i`'s value if it was not taken yet: the word, and whether it was untaken.
-    fn take(&self, i: usize) -> (u64, bool) {
-        let packed = self.values[i].fetch_and(!UNTAKEN, Ordering::AcqRel);
+    /// Take what slot `i` has to give: its word as it was, its marks cleared at once.
+    fn take(&self, i: usize) -> u64 {
+        let word = self.words[i].fetch_and(!MARKS, Ordering::AcqRel);
         #[cfg(test)]
         tests::after_take(i);
-        (packed & !UNTAKEN, packed & UNTAKEN != 0)
+        word
     }
 
-    /// Give back slot `i`'s value `packed`, unless a later one came meanwhile.
-    fn untake(&self, i: usize, packed: u64) {
-        let _ = self.values[i].compare_exchange(packed, packed | UNTAKEN, Ordering::AcqRel, Ordering::Relaxed);
+    /// Give back `taken` (a value and the gestures before it) to slot `i`, before what was
+    /// written meanwhile: a later value replaces it, later gestures follow its own.
+    fn untake(&self, i: usize, taken: u64) {
+        let _ = self.words[i].try_update(Ordering::AcqRel, Ordering::Acquire, |w| {
+            let value = if w & UNTAKEN != 0 { w & !GESTURES } else { taken & !GESTURES };
+            Some(value | after(taken, w))
+        });
     }
 
     pub(crate) fn pending(&self) -> bool {
@@ -127,33 +151,37 @@ impl PendingEdits {
     }
 
     /// Take the pending values for generation `current`: `f(slot, id, flags, latest value, its
-    /// tag)`, each value once. Allocation-free. A value of an earlier generation was replaced by
-    /// a load: it comes as `REPLACED` instead of `VALUE` (its gestures still go). A value of a
-    /// later generation was made after a load that `current` does not have yet: it stays, with
-    /// its gestures, for a later call.
+    /// tag)`, each value once, with the gestures published before it. Allocation-free. A value
+    /// of an earlier generation was replaced by a load: it comes as `REPLACED` instead of
+    /// `VALUE` (its gestures still go). A value of a later generation was made after a load that
+    /// `current` does not have yet: it stays, with its gestures, for a later call.
     pub(crate) fn drain(&self, current: u16, mut f: impl FnMut(usize, u32, u8, f32, Tag)) {
         if !self.any.swap(false, Ordering::AcqRel) {
             return;
         }
         let mut kept = false;
         for (i, id) in self.ids.iter().enumerate() {
-            let gestures = self.flags[i].swap(0, Ordering::AcqRel);
-            let (packed, untaken) = self.take(i);
-            let mut flags = gestures | if untaken { VALUE } else { 0 };
-            if flags == 0 {
+            let word = self.take(i);
+            if word & MARKS == 0 {
                 continue;
             }
-            let tag = Tag { generation: (packed >> 48) as u16, seq: (packed >> 32) as u16 & SEQ_MASK };
+            let tag = Tag { generation: (word >> 48) as u16, seq: (word >> 32) as u16 & SEQ_MASK };
+            let untaken = word & UNTAKEN != 0;
             if untaken && later(tag.generation, current) {
-                self.untake(i, packed);
-                self.flags[i].fetch_or(gestures, Ordering::AcqRel);
+                self.untake(i, word);
                 kept = true;
                 continue;
             }
-            if flags & VALUE != 0 && tag.generation != current {
+            let mut flags = 0;
+            for (mark, flag) in [(GESTURE_BEGIN, BEGIN), (UNTAKEN, VALUE), (GESTURE_END, END)] {
+                if word & mark != 0 {
+                    flags |= flag;
+                }
+            }
+            if untaken && tag.generation != current {
                 flags = flags & !VALUE | REPLACED;
             }
-            f(i, *id, flags, f32::from_bits(packed as u32), tag);
+            f(i, *id, flags, f32::from_bits(word as u32), tag);
         }
         if kept {
             self.any.store(true, Ordering::Release);
@@ -463,6 +491,43 @@ pub(crate) mod tests {
         let mut tags = Vec::new();
         e.drain(2, |_, _, _, _, t| tags.push(t));
         assert_eq!(tags, vec![tag(2, SEQ_MASK)]);
+    }
+
+    #[test]
+    fn a_value_comes_with_the_gesture_marks_written_before_it_and_never_before_its_begin() {
+        let e = Arc::new(PendingEdits::new([1u32, 2].into_iter()));
+        // a whole gesture written right after the take of its slot: all of it at the next take
+        e.push_value(0, 0.5, tag(0, 1));
+        let writer = e.clone();
+        after_next_take(1, move || {
+            writer.push_gesture(2, BEGIN);
+            writer.push_value(1, 0.3, tag(0, 1));
+            writer.push_gesture(2, END);
+        });
+        assert_eq!(drained(&e, 0), vec![(1, VALUE, 0.5)]);
+        assert_eq!(drained(&e, 0), vec![(2, BEGIN | VALUE | END, 0.3)]);
+        // a begin taken alone: the value and end come together after it
+        e.push_gesture(2, BEGIN);
+        assert_eq!(drained(&e, 0), vec![(2, BEGIN, 0.3)]);
+        e.push_value(1, 0.4, tag(0, 2));
+        e.push_gesture(2, END);
+        assert_eq!(drained(&e, 0), vec![(2, VALUE | END, 0.4)]);
+        // a gesture that begins before the end of the one before was taken continues it
+        e.push_gesture(2, BEGIN);
+        e.push_value(1, 0.5, tag(0, 3));
+        e.push_gesture(2, END);
+        e.push_gesture(2, BEGIN);
+        e.push_value(1, 0.6, tag(0, 4));
+        assert_eq!(drained(&e, 0), vec![(2, BEGIN | VALUE, 0.6)]);
+        e.push_gesture(2, END);
+        assert_eq!(drained(&e, 0), vec![(2, END, 0.6)]);
+        // held back for a later load with its begin; its end, written meanwhile, follows it
+        e.push_gesture(2, BEGIN);
+        e.push_value(1, 0.7, tag(1, 5));
+        let writer = e.clone();
+        after_next_take(1, move || writer.push_gesture(2, END));
+        assert!(drained(&e, 0).is_empty());
+        assert_eq!(drained(&e, 1), vec![(2, BEGIN | VALUE | END, 0.7)]);
     }
 
     #[test]

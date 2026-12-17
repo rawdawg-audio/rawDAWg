@@ -1,7 +1,8 @@
 # ADR 0021 — State and parameter changes in an active exported CLAP plugin
 
 Status: accepted · Date: 2026-12-16 · Issue #84 · Amended after reviews 6365106387,
-6365868331 and 6366749667 on PR #86 · Requirement PLUG-01 · Refines PLUGIN_API.md §2 (CLAP)
+6365868331, 6366749667 and 6382669581 on PR #86 · Requirement PLUG-01 · Refines PLUGIN_API.md
+§2 (CLAP)
 
 ## Context
 
@@ -52,6 +53,21 @@ hid:
     The behaviour predates this change; it breaks the fixed-latency invariant. The distortion's
     `reset` did the same with its oversampling factor.
 
+Review 6382669581 found three more:
+
+11. The two copies did not accept the same parameter writes. The synth's limits follow its
+    preparation: `prepare` reserves room for every modulation route and sizes the voice pool
+    from the patch, and a write past either is refused. The main copy was prepared once, at
+    creation, then had states loaded into it, which replaced the reserved routes; the audio
+    copy was prepared at each activation. After loading a patch without routes, a host's write
+    to route 0 played but was neither read back nor saved; after an activation with 8 voices, a
+    host's 16 was capped at 8 in what played and taken whole in what was saved.
+12. A restart that brought a new latency did not call `clap_host_latency.changed`, so a host
+    that refreshes its compensation only when told kept the old one.
+13. An editor slot's gesture marks and its value were taken in two reads. A whole gesture
+    written between them reached the host as its value in one block and its begin and end in
+    the next: a value outside its gesture.
+
 ## Decision
 
 **Load generations.** The plugin counts the states loaded (`Core::generation`, the generation of
@@ -71,7 +87,13 @@ the main copy). Every parameter change that crosses between the threads carries 
   reader takes a value and clears its mark in one operation (`fetch_and`), so a value is taken
   at most once and a value written after the take waits, marked, for the next one. A value held
   back for a later load is given back only if no newer one was written meanwhile
-  (`compare_exchange`). Gestures (begin/end) are their own flags and do not depend on the take.
+  (`compare_exchange`).
+- The gesture marks (begin, end) are in the same word, and the take clears all the marks at
+  once, so a value comes with the marks written before it: never before the begin of its
+  gesture, never after its end. A gesture that begins before the end of the one before was
+  taken continues it (the pending end and the new begin both go), so the host never gets an end
+  before the begin it closes. A value held back is given back with its marks, before the marks
+  written meanwhile.
 
 **One order for competing writes.** The audio thread's order of application decides, and the
 main copy follows it. In each block and active `params.flush` the audio thread applies the
@@ -99,9 +121,19 @@ after it. Three slots hold them. A load that returns success is therefore always
 no later load, restart or callback. (A first version had two slots and missed the object taken
 before a collection and retired after it. An independent review of this change found the gap.)
 
-**The order of a load** (main thread, the main copy locked): prepare the audio thread's copy
-first (a state it cannot take changes nothing); load the main copy; send to the mailbox; then
-count the new generation. The audio thread learns generations from the mailbox only: an edit
+**Both copies are made the same way.** The main copy's processor is never loaded into: at every
+activation and every load it is made anew from the same state bytes, and prepared with the same
+spec, as the audio thread's (`Shared::prepared`, `MainState::spec`: the active preparation, or
+the last one). A processor's limits can follow its preparation (the synth's voice pool), so
+equal construction gives equal limits, and the same writes in the order the audio thread
+applies them leave both copies equal, including writes either one refuses. (The main copy is
+always prepared now, so it keeps the synth's reserved modulation routes too. Making
+`Synth::set_patch` reserve them as well was tried and dropped: the patch mutator and breeder use
+unprepared synths through `set_patch`, and would then give other sounds for the same seeds.)
+
+**The order of a load** (main thread, the main copy locked): make the main copy's and, while
+active, the audio thread's processor (a state either cannot take changes nothing); replace the
+main copy's; send to the mailbox; then count the new generation. The audio thread learns generations from the mailbox only: an edit
 made after the load carries its generation, and a block that has not taken the load yet holds
 the edit back.
 
@@ -117,8 +149,12 @@ changes and editor edits made meanwhile are played on the activation's state and
 main copy.
 
 **The latency is set by preparation only.** `reset` clears a processor's buffers and keeps what
-sets its delay: the limiter keeps its lookahead, the distortion its oversampling factor. A lookahead or oversampling change takes effect at the next `prepare`, which a
-plugin's next activation does.
+sets its delay: the limiter keeps its lookahead, the distortion its oversampling factor. A
+lookahead or oversampling change takes effect at the next `prepare`, which a plugin's next
+activation does. When an activation's latency differs from the one reported before, `activate`
+calls `clap_host_latency.changed` (CLAP allows a latency to change only there), so a host that
+keeps its compensation until told updates it at the restart that brings the new delay, and is
+told nothing before.
 
 **The host reads the values again.** After every successful load, active or not, the plugin calls
 `clap_host_params.rescan(CLAP_PARAM_RESCAN_VALUES)` on the main thread, with the locks released.
@@ -148,6 +184,12 @@ main copy's bypass and mix (a `reset` keeps the wrapper's own mix).
 4. The audio thread neither allocates, frees, locks nor blocks for any of this.
 5. Each editor edit is applied by the audio thread at most once, and only to the state of the
    generation it was made in.
+6. The main copy and the audio thread's processor accept and refuse the same parameter writes,
+   across loads and activations.
+7. The host is told of a latency change (`clap_host_latency.changed`) in the activation that
+   brings it, and at no other time.
+8. The host gets an editor value inside its gesture: never before the gesture's begin, never
+   after its end, and never an end before the begin it closes.
 
 ## Failure model
 
@@ -160,6 +202,11 @@ main copy's bypass and mix (a `reset` keeps the wrapper's own mix).
 - A load made at any point of a block, including between two instructions of its start.
 - A host `reset` at any time while active, after any host change (the lookahead included).
 - Loads of the same and of another latency in any order, with or without blocks between them.
+- States of another shape than the one before (a patch with fewer modulation routes, another
+  voice count), loaded active or inactive, then reactivations at another voice count.
+- A host that refreshes its latency compensation only when the plugin says it changed.
+- A whole editor gesture written at any instant of the audio thread's take, or a new gesture
+  begun before the end of the last was taken.
 - A state the audio thread's copy rejects (malformed, another plugin's, failing `prepare`):
   refused, nothing changed.
 
@@ -174,9 +221,14 @@ main copy's bypass and mix (a `reset` keeps the wrapper's own mix).
 - While an editor edit is on its way to the audio thread, the main copy shows it and the audio
   thread plays the host's value until its next block.
 - `MAX_STATE_BYTES` and the parameter set are unchanged. Generations are 16 bits and edit
-  counts 15, and both wrap. Generations are compared by wrapping difference and counts by
-  equality, so they could only be confused across 32768 loads, or 32768 edits of one parameter,
-  between two readings.
+  counts 13, and both wrap. Generations are compared by wrapping difference and counts by
+  equality, so they could only be confused across 32768 loads, or 8192 edits of one parameter,
+  between two readings (every editor edit reads them).
+- The synth plays at most the voices its activation's pool was sized for. A host or editor
+  asking for more while active gets the pool's count, in what plays, what it reads back and
+  what is saved; the next activation sizes the pool from the saved count.
+- Two gestures on one parameter within one block reach the host as one (the end of the first
+  and the begin of the second go).
 - A parameter that sets a processor's latency (the limiter's lookahead, the distortion's
   oversampling) changes what plays only from the next activation. The distortion's Bitcrush mode
   and the delay's reverse mode still change the latency a processor reports while it plays:
@@ -204,14 +256,20 @@ main copy's bypass and mix (a `reset` keeps the wrapper's own mix).
 - **Suppress a second application of the same edit** (compare its count with the last one
   applied) instead of taking value and mark together. An edit pending at an activation already
   has the count the audio thread starts with: it would no longer be reported to the host.
+- **Pass the main copy the value the audio thread's processor ended on** (read back after
+  applying) instead of making both copies the same way. Host changes are applied inside
+  `process`, sample-accurately, so the value a processor accepted is known only after the
+  block, and the editor's edits reach the main copy before the audio thread. Equal construction
+  makes the copies refuse the same writes in the first place.
 - **Keep a latency-changing state out of the main copy until the restart.** The host would save
   the old state if it saved before restarting, and lose the preset it loaded.
 
 ## Compatibility
 
-No format change: the state envelope is the same. Hosts see a values rescan after loads, and a
+No format change: the state envelope is the same. Hosts see a values rescan after loads, a
 restart request only for a load with another latency (no longer for loads the audio thread had
-not caught up with).
+not caught up with), and a latency change notification in the activation that brings a new
+latency.
 
 ## Verification
 
@@ -262,3 +320,18 @@ not caught up with).
   frames late, unchanged. Mutations: no withdraw, and keeping the dry delay, each fail one. While
   the 10 ms load waits for the restart, a host Lookahead change to 10 ms and a host `reset`
   leave the impulse 48 frames late (mutation: the limiter's `reset` reconfiguring: 480).
+- Review 6382669581's cases. Through a CLAP host (`state_while_active.rs`): an Init patch (no
+  routes) loaded while active, then a host write to route 0's depth, is read back and saved
+  with the route, also loaded while inactive and written through the inactive `params.flush`,
+  then active again; 8 voices, a restart, then 16 asked: 8 is read back and saved, and fewer is
+  taken; the limiter's host, which refreshes its compensation only when told, is told nothing
+  while the restart waits and once at the restart (then compensates 480 frames, what is heard),
+  and nothing at a restart that keeps the latency. In `lib.rs`: the audio thread's synth, the
+  value read back and the saved state agree across a sparse load, a voice write, a reactivation
+  and an editor edit; a whole gesture written right after the block took its slot (test hook),
+  with another edit pending, reaches the host as begin, value, end in the next block. In
+  `gui.rs`: a value with the marks before it, a begin taken alone, a gesture continued, a value
+  held back with its begin and followed by an end written meanwhile. Mutations: taking the gesture marks and the value
+  in two reads (four tests fail); no gesture continuation; giving back a held value without the
+  later marks; no latency notification; the main copy not remade at activation (two fail); the
+  main copy loaded into at a load instead of made anew (two fail).

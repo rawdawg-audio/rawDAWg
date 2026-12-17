@@ -4,7 +4,7 @@
 //! keeps parameter values is told to read them again. A state with another latency waits for the
 //! host's restart.
 
-use clack_extensions::latency::PluginLatency;
+use clack_extensions::latency::{HostLatency, HostLatencyImpl, PluginLatency};
 use clack_extensions::params::{HostParams, HostParamsImplMainThread, HostParamsImplShared, ParamClearFlags, ParamRescanFlags, PluginParams};
 use clack_extensions::state::PluginState;
 use clack_host::events::event_types::*;
@@ -33,16 +33,24 @@ impl<'a> SharedHandler<'a> for Shared {
 impl HostParamsImplShared for Shared {
     fn request_flush(&self) {}
 }
-/// Counts the plugin's requests to read the parameter values again.
-struct MainThread(Arc<AtomicU32>);
+/// Counts the plugin's requests to read the parameter values again, and its latency changes.
+struct MainThread {
+    rescans: Arc<AtomicU32>,
+    latency_changes: Arc<AtomicU32>,
+}
 impl<'a> MainThreadHandler<'a> for MainThread {}
 impl HostParamsImplMainThread for MainThread {
     fn rescan(&self, flags: ParamRescanFlags) {
         if flags.contains(ParamRescanFlags::VALUES) {
-            self.0.fetch_add(1, Ordering::Relaxed);
+            self.rescans.fetch_add(1, Ordering::Relaxed);
         }
     }
     fn clear(&self, _: ClapId, _: ParamClearFlags) {}
+}
+impl HostLatencyImpl for MainThread {
+    fn changed(&self) {
+        self.latency_changes.fetch_add(1, Ordering::Relaxed);
+    }
 }
 struct Host;
 impl HostHandlers for Host {
@@ -50,7 +58,7 @@ impl HostHandlers for Host {
     type MainThread<'a> = MainThread;
     type AudioProcessor<'a> = ();
     fn declare_extensions(builder: &mut HostExtensions<Self>, _: &Self::Shared<'_>) {
-        builder.register::<HostParams>();
+        builder.register::<HostParams>().register::<HostLatency>();
     }
 }
 
@@ -62,6 +70,11 @@ struct Rig {
     audio: Option<StartedPluginAudioProcessor<Host>>,
     restarts: Arc<AtomicU32>,
     rescans: Arc<AtomicU32>,
+    latency_changes: Arc<AtomicU32>,
+    /// The delay the host compensates: read at the start, then again only when the plugin says
+    /// its latency changed.
+    compensation: u32,
+    compensated_at: u32,
     /// Parameter values as a host that keeps them has them: read once, then again only when the
     /// plugin asks for a rescan.
     cache: HashMap<u32, f64>,
@@ -73,12 +86,13 @@ impl Rig {
     fn new(id: &str) -> Self {
         let entry = PluginEntry::load_from_clack::<RawdawgEntry>(c"/test").unwrap();
         let info = HostInfo::new("test", "rawDAWg", "https://github.com/rawdawg-audio/rawDAWg", "0.1.0").unwrap();
-        let (restarts, rescans) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
-        let (r, v) = (restarts.clone(), rescans.clone());
+        let (restarts, rescans, latency_changes) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let (r, v, l) = (restarts.clone(), rescans.clone(), latency_changes.clone());
         let id = std::ffi::CString::new(id).unwrap();
-        let instance = PluginInstance::<Host>::new(|_| Shared(r), |_| MainThread(v), &entry, &id, &info).unwrap();
-        let mut rig = Self { instance, audio: None, restarts, rescans, cache: HashMap::new(), cached_at: 0, allocs: 0 };
+        let instance = PluginInstance::<Host>::new(|_| Shared(r), |_| MainThread { rescans: v, latency_changes: l }, &entry, &id, &info).unwrap();
+        let mut rig = Self { instance, audio: None, restarts, rescans, latency_changes, compensation: 0, compensated_at: 0, cache: HashMap::new(), cached_at: 0, allocs: 0 };
         rig.activate();
+        rig.compensation = rig.latency();
         rig
     }
     fn activate(&mut self) {
@@ -96,6 +110,15 @@ impl Rig {
         let audio = self.audio.as_mut().unwrap();
         let ((), n) = measure_rt(|| audio.reset());
         self.allocs += n;
+    }
+    /// The delay a host that refreshes it only when told compensates.
+    fn compensation(&mut self) -> u32 {
+        let changes = self.latency_changes.load(Ordering::Relaxed);
+        if changes != self.compensated_at {
+            self.compensated_at = changes;
+            self.compensation = self.latency();
+        }
+        self.compensation
     }
     fn latency(&mut self) -> u32 {
         let h = self.instance.plugin_handle();
@@ -271,6 +294,7 @@ fn a_state_with_another_latency_waits_for_the_restart_and_the_activation_keeps_i
     let mut rig = Rig::new("rawdawg.fx.limiter");
     let short = rig.latency();
     assert_eq!(short, 48, "1 ms at 48 kHz");
+    assert_eq!(rig.compensation(), short);
     let (at, peak) = impulse_response(&mut rig);
     assert_eq!(at, short as usize);
     assert!(peak < 0.95, "limited to the ceiling: {peak}");
@@ -284,6 +308,7 @@ fn a_state_with_another_latency_waits_for_the_restart_and_the_activation_keeps_i
     // values included, and its reported latency is still what is heard ...
     for _ in 0..3 {
         assert_eq!(rig.latency(), short);
+        assert_eq!(rig.compensation(), short, "the host is not told of a latency the plugin does not have yet");
         let (at, peak) = impulse_response(&mut rig);
         assert_eq!(at, short as usize);
         assert!(peak < 0.95, "not bypassed yet: {peak}");
@@ -307,9 +332,16 @@ fn a_state_with_another_latency_waits_for_the_restart_and_the_activation_keeps_i
     rig.restart();
     let long = rig.latency();
     assert_eq!(long, 480, "10 ms at 48 kHz");
+    // review 6382669581: the host is told during the activation that brings the new latency, so
+    // one that keeps its compensation until told compensates what is heard
+    assert_eq!(rig.latency_changes.load(Ordering::Relaxed), 1);
+    assert_eq!(rig.compensation(), long);
     let (at, peak) = impulse_response(&mut rig);
     assert_eq!(at, long as usize, "bypassed: the dry signal delayed by the new latency");
     assert!((peak - 1.0).abs() < 1e-6, "bypassed: {peak}");
+    // a restart that keeps the latency tells nothing
+    rig.restart();
+    assert_eq!(rig.latency_changes.load(Ordering::Relaxed), 1);
     assert_eq!(rig.allocs, 0);
 }
 
@@ -352,4 +384,57 @@ fn a_loaded_state_starts_without_the_audio_from_before_the_load() {
     // and the bypass plays from the first block after the load
     let (at, peak) = impulse_response(&mut rig);
     assert_eq!((at, peak), (48, 1.0));
+}
+
+#[test]
+fn a_modulation_route_the_host_adds_to_a_loaded_patch_without_one_is_saved_and_read_back() {
+    // review 6382669581: an Init patch has no routes; the host automates route 0's depth
+    let mut rig = Rig::new(SYNTH_CLAP_ID);
+    let init = Patch::default();
+    assert!(init.mod_routes.is_empty());
+    rig.load(&init.to_json());
+    let depth = params::mod_param(0, params::MOD_DEPTH);
+    let before = rig.value(depth);
+    rig.run(1, 0.0, |e| param(e, 0, depth, 0.8));
+    assert_ne!(before, 0.8);
+    assert!((rig.value(depth) - 0.8).abs() < 1e-6, "read back: {}", rig.value(depth));
+    let saved = Patch::from_json(&rig.save()).unwrap();
+    assert_eq!(saved.mod_routes.len(), 1, "saved with the route");
+    let mut played = rawdawg_synthesizer::Synth::default();
+    rawdawg_dsp::processor::Processor::load_state(&mut played, &rig.save()).unwrap();
+    assert!((rawdawg_dsp::processor::Processor::param(&played, ParamId(depth)).unwrap() - 0.8).abs() < 1e-6);
+    // also while inactive, then active again
+    let audio = rig.audio.take().unwrap();
+    rig.instance.deactivate(audio.stop_processing());
+    rig.load(&init.to_json());
+    {
+        let params = rig.instance.plugin_handle().get_extension::<PluginParams>().unwrap();
+        let mut input = EventBuffer::new();
+        param(&mut input, 0, depth, 0.6);
+        let mut out = EventBuffer::new();
+        let mut h = rig.instance.inactive_plugin_handle().unwrap();
+        params.flush(&mut h, &InputEvents::from_buffer(&input), &mut OutputEvents::from_buffer(&mut out));
+    }
+    assert!((rig.value(depth) - 0.6).abs() < 1e-6, "inactive: {}", rig.value(depth));
+    rig.activate();
+    rig.run(1, 0.0, |e| param(e, 0, depth, 0.7));
+    assert!((rig.value(depth) - 0.7).abs() < 1e-6, "active again: {}", rig.value(depth));
+    assert_eq!(rig.allocs, 0);
+}
+
+#[test]
+fn a_voice_count_the_activation_cannot_play_is_neither_read_back_nor_saved() {
+    // review 6382669581: 8 voices, a restart (the voice pool is sized for 8), then 16 asked
+    let mut rig = Rig::new(SYNTH_CLAP_ID);
+    let voices = params::MAX_VOICES;
+    rig.run(1, 0.0, |e| param(e, 0, voices, 7.0));
+    assert_eq!(rig.value(voices), 7.0, "8 voices");
+    rig.restart();
+    rig.run(1, 0.0, |e| param(e, 0, voices, 15.0));
+    assert_eq!(rig.value(voices), 7.0, "the activation plays 8, and the host reads 8");
+    assert_eq!(Patch::from_json(&rig.save()).unwrap().max_voices, 8, "and saves 8");
+    // fewer is played, read and saved
+    rig.run(1, 0.0, |e| param(e, 0, voices, 3.0));
+    assert_eq!(rig.value(voices), 3.0);
+    assert_eq!(Patch::from_json(&rig.save()).unwrap().max_voices, 4);
 }
