@@ -438,3 +438,30 @@ fn a_voice_count_the_activation_cannot_play_is_neither_read_back_nor_saved() {
     assert_eq!(rig.value(voices), 3.0);
     assert_eq!(Patch::from_json(&rig.save()).unwrap().max_voices, 4);
 }
+
+#[test]
+fn one_unison_step_past_the_oscillator_budget_saves_a_state_that_opens_and_reactivates() {
+    // review 6384993661: 64 voices × four layers of four unison voices is exactly the budget
+    let mut p = Patch { max_voices: 64, ..Patch::default() };
+    p.layers = (0..4).map(|_| rawdawg_synthesizer::patch::Layer { unison: 4, ..rawdawg_synthesizer::patch::Layer::basic(rawdawg_dsp::oscillator::BasicWave::Saw) }).collect();
+    p.validate().unwrap();
+    let mut rig = Rig::new(SYNTH_CLAP_ID);
+    rig.load(&p.to_json());
+    rig.restart(); // the pool sized for 64
+    let unison = params::layer_param(0, params::L_UNISON);
+    rig.run(1, 0.0, |e| param(e, 0, unison, 4.0)); // five voices on layer 0
+    assert_eq!(rig.value(unison), 4.0);
+    assert_eq!(rig.value(params::MAX_VOICES), 59.0, "60 voices: 1024 oscillators / 17 a note");
+    let saved = rig.save();
+    let reopened = Patch::from_json(&saved).expect("what is saved opens again");
+    assert_eq!((reopened.max_voices, reopened.layers[0].unison), (60, 5));
+    let mut fresh = Rig::new(SYNTH_CLAP_ID);
+    fresh.load(&saved);
+    assert_eq!(fresh.value(params::MAX_VOICES), 59.0);
+    rig.restart();
+    assert_eq!(rig.value(params::MAX_VOICES), 59.0, "and the instance reactivates");
+    // one step back: the 64 asked for
+    rig.run(1, 0.0, |e| param(e, 0, unison, 3.0));
+    assert_eq!(rig.value(params::MAX_VOICES), 59.0, "the restart took 60 as the count asked for");
+    assert_eq!(rig.allocs, 0);
+}

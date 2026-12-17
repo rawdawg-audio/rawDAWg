@@ -184,13 +184,20 @@ impl Core {
         self.main()?.value(id)
     }
 
-    /// An edit made in the editor: in the main-thread state now, and queued for the audio thread.
+    /// An edit made in the editor: in the main-thread state now, and queued for the audio thread
+    /// and the host. What goes is the value the plugin took (a processor may cap a write, as
+    /// the synth caps its voice count, or refuse it), so the audio thread, the host and the main
+    /// copy all have that value; the main copy takes it as written, as the audio thread will.
     fn edit(&self, id: u32, value: f32) {
         let Some(mut main) = self.main() else { return };
         main.set(id, value);
         let Some(i) = self.edits.slot(id) else { return };
+        let Some(taken) = main.value(id) else { return };
+        if taken != value {
+            main.set(id, taken);
+        }
         main.edit_seq[i] = gui::next_seq(main.edit_seq[i]);
-        self.edits.push_value(i, value, gui::Tag { generation: self.generation.load(Ordering::Relaxed), seq: main.edit_seq[i] });
+        self.edits.push_value(i, taken, gui::Tag { generation: self.generation.load(Ordering::Relaxed), seq: main.edit_seq[i] });
     }
 }
 
@@ -416,7 +423,7 @@ impl AudioLink {
     /// A value of the host's, played in a block of generation `block`, for `main` (lock-free).
     fn note_played(&self, core: &Core, block: u16, id: u32, value: f32) {
         if let Some(i) = core.played.slot(id) {
-            core.played.push_value(i, value, gui::Tag { generation: block, seq: self.applied[i] });
+            core.played.push_played(i, value, gui::Tag { generation: block, seq: self.applied[i] });
         }
     }
 }
@@ -1451,6 +1458,68 @@ mod tests {
         assert_eq!(block(&mut audio), vec![("value", PORTAMENTO)]);
         assert_eq!(block(&mut audio), vec![("begin", RES), ("value", RES), ("end", RES)]);
         assert_eq!(resonance(&shared, audio.processor.as_ref()), [0.3; 3]);
+    }
+
+    #[test]
+    fn an_editor_edit_the_plugin_caps_or_refuses_reaches_the_host_as_the_value_it_took() {
+        // review 6384993661: 32 voices chosen in an activation with a pool of 8; a waveform for a
+        // wavetable layer, which has none to choose
+        use clack_plugin::events::event_types::ParamValueEvent;
+        use clack_plugin::events::io::EventBuffer;
+        use rawdawg_synthesizer::params::{L_WAVE, MAX_VOICES, layer_param};
+        let exported = synth();
+        let shared = Shared::new(&exported).unwrap();
+        let wave = layer_param(0, L_WAVE);
+        let descriptor = |id: u32| shared.descriptor_by_id(id).unwrap();
+        shared.edit(MAX_VOICES, descriptor(MAX_VOICES).to_normalized(7.0));
+        let mut audio = Audio::new(&shared);
+        let discrete = integer_table(audio.processor.descriptors());
+        // the parameter values a block sends the host, as `process` sends them
+        let sent = |audio: &mut Audio| {
+            let mut buffer = EventBuffer::new();
+            let mut output = OutputEvents::from_buffer(&mut buffer);
+            audio.begin();
+            let processor = &mut audio.processor;
+            audio.link.take_edits(
+                &shared,
+                audio.block,
+                |id, n| {
+                    processor.set_param(ParamId(id), n);
+                },
+                |id, flags, n| report_edits(&mut output, id, flags, to_plain_rt(&discrete, id, n)),
+            );
+            buffer.iter().filter_map(|e| e.as_event::<ParamValueEvent>().map(|v| (v.param_id().unwrap().get(), v.value()))).collect::<Vec<_>>()
+        };
+        sent(&mut audio);
+        shared.edit(MAX_VOICES, descriptor(MAX_VOICES).to_normalized(31.0));
+        shared.edit(wave, descriptor(wave).to_normalized(2.0));
+        let out = sent(&mut audio);
+        assert_eq!(out, vec![(MAX_VOICES, 7.0), (wave, 0.0)], "8 voices, and no waveform");
+        for (id, plain) in out {
+            let read = to_plain(descriptor(id), shared.value(id).unwrap());
+            let played = to_plain(descriptor(id), audio.processor.param(ParamId(id)).unwrap());
+            assert_eq!((read, played), (plain, plain), "parameter {id}: sent, read back and played agree");
+        }
+        // 64 voices chosen where the oscillator budget leaves 60: both copies take 60 as the
+        // count asked for, so one unison voice fewer leaves 60 on both sides
+        use rawdawg_synthesizer::params::L_UNISON;
+        let mut p = rawdawg_synthesizer::Patch { max_voices: 64, ..Default::default() };
+        p.layers = (0..4).map(|_| rawdawg_synthesizer::patch::Layer { unison: 4, ..rawdawg_synthesizer::patch::Layer::basic(rawdawg_dsp::oscillator::BasicWave::Saw) }).collect();
+        shared.load_state(&p.to_json()).unwrap();
+        let mut audio = Audio::new(&shared); // a pool of 64
+        sent(&mut audio);
+        let unison = layer_param(0, L_UNISON);
+        let host = |audio: &mut Audio, phys: f64| {
+            let n = descriptor(unison).to_normalized(phys);
+            audio.link.note_played(&shared, audio.block, unison, n);
+            audio.processor.set_param(ParamId(unison), n);
+        };
+        host(&mut audio, 4.0); // five on layer 0: the budget leaves 60
+        shared.edit(MAX_VOICES, descriptor(MAX_VOICES).to_normalized(63.0));
+        assert_eq!(sent(&mut audio), vec![(MAX_VOICES, 59.0)]);
+        host(&mut audio, 3.0);
+        assert_eq!(shared.value(MAX_VOICES), audio.processor.param(ParamId(MAX_VOICES)));
+        assert_eq!(to_plain(descriptor(MAX_VOICES), shared.value(MAX_VOICES).unwrap()), 59.0);
     }
 
     #[test]

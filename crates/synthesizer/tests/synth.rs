@@ -1105,3 +1105,50 @@ fn a_table_for_a_frame_the_layer_does_not_have_edits_no_other_frame() {
     let peak = (0..64).map(|i| e.read_table(0, i as f64 / 64.0, 1.0).abs()).fold(0.0f32, f32::max);
     assert!(peak < 1e-6, "the last frame is still silent: {peak}");
 }
+
+/// 64 voices, four layers of four unison voices: exactly the oscillator budget.
+fn patch_at_the_oscillator_budget() -> Patch {
+    let mut p = Patch { max_voices: 64, ..Patch::default() };
+    p.layers = (0..4).map(|_| Layer { unison: 4, ..Layer::basic(rawdawg_dsp::oscillator::BasicWave::Saw) }).collect();
+    p.validate().unwrap();
+    p
+}
+
+#[test]
+fn writes_that_cross_the_oscillator_budget_lower_the_voices_played_and_saved_in_any_order() {
+    let d = |id: u32| params::DESCRIPTORS.iter().find(|d| d.id.0 == id).unwrap();
+    let unison = params::layer_param(0, params::L_UNISON);
+    let enabled = params::layer_param(3, params::L_ENABLED);
+    let write = |s: &mut Synth, id: u32, phys: f64| assert!(s.set_param(ParamId(id), d(id).to_normalized(phys)));
+    let prepared = || {
+        let mut s = Synth::new(patch_at_the_oscillator_budget());
+        s.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+        s
+    };
+    // one more unison voice on layer 0: 17 oscillators a note, so 60 voices
+    let mut s = prepared();
+    let ((), allocs) = measure_rt(|| write(&mut s, unison, 4.0));
+    assert_eq!(allocs, 0);
+    assert_eq!(s.patch().max_voices, 60);
+    let saved = s.save_state();
+    assert!(Patch::from_json(&saved).is_ok(), "what is saved opens again");
+    let mut reopened = Synth::default();
+    reopened.load_state(&saved).unwrap();
+    reopened.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+    // back to four: the 64 asked for again
+    write(&mut s, unison, 3.0);
+    assert_eq!(s.patch().max_voices, 64);
+    // several writes that interact end the same in any order
+    let writes = [(params::MAX_VOICES, 63.0), (unison, 7.0), (enabled, 0.0)];
+    let mut ends = Vec::new();
+    for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2], [1, 2, 0]] {
+        let mut s = prepared();
+        for i in order {
+            write(&mut s, writes[i].0, writes[i].1);
+        }
+        s.patch().validate().unwrap();
+        ends.push(s.save_state());
+    }
+    assert!(ends.windows(2).all(|w| w[0] == w[1]), "the order of the writes does not matter");
+    assert_eq!(Patch::from_json(&ends[0]).unwrap().max_voices, 1024 / (8 + 4 + 4));
+}

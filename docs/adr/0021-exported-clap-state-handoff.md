@@ -1,8 +1,8 @@
 # ADR 0021 — State and parameter changes in an active exported CLAP plugin
 
 Status: accepted · Date: 2026-12-16 · Issue #84 · Amended after reviews 6365106387,
-6365868331, 6366749667 and 6382669581 on PR #86 · Requirement PLUG-01 · Refines PLUGIN_API.md
-§2 (CLAP)
+6365868331, 6366749667, 6382669581 and 6384993661 on PR #86 · Requirement PLUG-01 · Refines
+PLUGIN_API.md §2 (CLAP)
 
 ## Context
 
@@ -68,6 +68,20 @@ Review 6382669581 found three more:
     written between them reached the host as its value in one block and its begin and end in
     the next: a value outside its gesture.
 
+Review 6384993661 (and an inline blocker on `0515d6a`) found three more:
+
+14. A host write to a layer's Unison (or its enabling, or Max voices) could take a patch past the
+    oscillator budget (voices × the enabled layers' unison ≤ 1 024), which the patch format
+    requires. The main copy saved it, and the saved bytes then failed to open and the plugin to
+    reactivate. Clamping each write would not do: whether a write fits depends on the others,
+    and the main copy applies the host's changes in parameter order where the audio thread
+    applied them in time order.
+15. The editor's edit went to the audio thread and the host as the value asked for, not the
+    value the plugin took: 32 voices chosen with a pool of 8 reached the host as 32 while the
+    plugin read back and saved 8.
+16. Holding back a taken value for a later load gave it back with a compare-and-swap loop on
+    the audio thread, which an editor writing the same slot could make retry without bound.
+
 ## Decision
 
 **Load generations.** The plugin counts the states loaded (`Core::generation`, the generation of
@@ -88,6 +102,11 @@ the main copy). Every parameter change that crosses between the threads carries 
   at most once and a value written after the take waits, marked, for the next one. A value held
   back for a later load is given back only if no newer one was written meanwhile
   (`compare_exchange`).
+- A value of a later generation that the taker took is held back in a word per slot that only
+  the taker reads and writes (`PendingEdits::held`), merged with what it takes next (the later
+  value, the gesture marks of both in order). The taker's work per slot is fixed: one
+  `fetch_and`, then a load and a store of its own word; the editor alone retries (main thread),
+  and the audio thread writes what it played with one store (`push_played`).
 - The gesture marks (begin, end) are in the same word, and the take clears all the marks at
   once, so a value comes with the marks written before it: never before the begin of its
   gesture, never after its end. A gesture that begins before the end of the one before was
@@ -131,6 +150,16 @@ always prepared now, so it keeps the synth's reserved modulation routes too. Mak
 `Synth::set_patch` reserve them as well was tried and dropped: the patch mutator and breeder use
 unprepared synths through `set_patch`, and would then give other sounds for the same seeds.)
 
+**What a write takes is the same in any order.** The synth keeps the voice count asked for
+(`Synth::asked_voices`: the patch's, or the last Max voices write within the voice pool), and
+plays that many or as many as the oscillator budget leaves its enabled layers' unison
+(`Patch::voice_limit`), whichever is fewer, after every write to Max voices, a layer's Unison
+or its enabling. The patch is valid after any writes, and the voice count is a function of the
+last write of each parameter, so the main copy, which takes the host's changes in parameter
+order, ends where the audio thread does. An editor edit takes the value the main copy accepted
+(`Core::edit` reads it back): the main copy takes that value as written, and it is what the
+audio thread plays and the host is sent.
+
 **The order of a load** (main thread, the main copy locked): make the main copy's and, while
 active, the audio thread's processor (a state either cannot take changes nothing); replace the
 main copy's; send to the mailbox; then count the new generation. The audio thread learns generations from the mailbox only: an edit
@@ -164,8 +193,10 @@ told nothing before.
 Changes the exported CLAP plugin (`crates/plugin-clap`), adds `rawdawg_rt::Mailbox`, and makes
 the limiter's and the distortion's `reset` keep their latency (this applies wherever they run:
 the CLAP and VST3 exports, and the app's engine, which resets a processor after a block of
-non-finite samples). The VST3 export's state handling, the app's engine otherwise and plugin
-hosting are unchanged. The audio thread no longer reads the
+non-finite samples), and makes the synth keep within its oscillator budget on every parameter
+write (the app's synth too: more unison lowers the voices played instead of leaving a patch
+that does not save; the mutator's output for a seed is unchanged). The VST3 export's state
+handling, the app's engine otherwise and plugin hosting are unchanged. The audio thread no longer reads the
 main copy's bypass and mix (a `reset` keeps the wrapper's own mix).
 
 ## Invariants
@@ -190,6 +221,11 @@ main copy's bypass and mix (a `reset` keeps the wrapper's own mix).
    brings it, and at no other time.
 8. The host gets an editor value inside its gesture: never before the gesture's begin, never
    after its end, and never an end before the begin it closes.
+9. Every state the plugin saves opens again, and reactivates.
+10. The value the host is sent for an editor edit is the value the plugin read back, saved and
+    played.
+11. The audio thread's work on the editor's queue is a fixed number of steps per parameter.
+    Only the editor's (main) thread may retry.
 
 ## Failure model
 
@@ -205,6 +241,8 @@ main copy's bypass and mix (a `reset` keeps the wrapper's own mix).
 - States of another shape than the one before (a patch with fewer modulation routes, another
   voice count), loaded active or inactive, then reactivations at another voice count.
 - A host that refreshes its latency compensation only when the plugin says it changed.
+- Writes that together pass the oscillator budget, from the host and the editor, in any order.
+- An editor writing the same slot at every instant the audio thread takes it.
 - A whole editor gesture written at any instant of the audio thread's take, or a new gesture
   begun before the end of the last was taken.
 - A state the audio thread's copy rejects (malformed, another plugin's, failing `prepare`):
@@ -229,6 +267,9 @@ main copy's bypass and mix (a `reset` keeps the wrapper's own mix).
   what is saved; the next activation sizes the pool from the saved count.
 - Two gestures on one parameter within one block reach the host as one (the end of the first
   and the begin of the second go).
+- When unison lowers the voices played, the host is not sent the new Max voices value: it reads
+  it (`get_value`, a rescan) and the state saves it. The count asked for lasts until the next
+  activation, which takes the saved count as asked.
 - A parameter that sets a processor's latency (the limiter's lookahead, the distortion's
   oversampling) changes what plays only from the next activation. The distortion's Bitcrush mode
   and the delay's reverse mode still change the latency a processor reports while it plays:
@@ -335,3 +376,19 @@ latency.
   in two reads (four tests fail); no gesture continuation; giving back a held value without the
   later marks; no latency notification; the main copy not remade at activation (two fail); the
   main copy loaded into at a load instead of made anew (two fail).
+- Review 6384993661's cases. `crates/synthesizer/tests/synth.rs`: one unison step past the
+  budget plays and saves 60 voices, without allocating, the state opens and prepares again, and
+  one step back plays 64; Max voices, a Unison and a layer's enabling written in four orders end
+  on the same, valid patch. Through a CLAP host (`state_while_active.rs`): the review's patch (64
+  voices, four layers of four), a restart, then one Unison step: 60 read back and saved, the
+  bytes open in a fresh instance, and the instance reactivates. In `lib.rs`: 32 voices chosen
+  with a pool of 8 and a waveform for a wavetable layer reach the host as 8 and the layer's
+  waveform unchanged, equal to what is read back and played; 64 chosen where the budget leaves
+  60 reaches the host as 60, and both copies keep 60 when the unison comes down. In `gui.rs`: a
+  value held back while the editor writes the slot after each of 50 takes comes once, the
+  latest, with its gestures in order; a writer thread publishing 20 000 gestures while the
+  taker drains ends with the last value and whole gestures. Mutations: no budget cap (two
+  fail); a cap that forgets the count asked for (the order test); the edit sent as asked; the
+  main copy keeping the count asked; held values dropped (five fail); held gestures not merged
+  (three fail). The retry bound is structural (the taker has no loop): a test cannot fail a
+  scheduler's interleaving deterministically.

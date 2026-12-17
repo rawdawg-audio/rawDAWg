@@ -44,6 +44,11 @@ pub struct SynthStats {
 
 pub struct Synth {
     patch: Patch,
+    /// The voice count asked for (by the patch set, or a write within the voice pool). The patch
+    /// plays this many, or fewer when its layers' unison leaves the oscillator budget fewer
+    /// ([`Patch::voice_limit`]): the patch stays valid whatever writes come, and in any order,
+    /// so two synths given the same last write of each parameter end on the same patch.
+    asked_voices: u32,
     layers: [LayerEngine; MAX_LAYERS],
     inbox: Option<TableInbox>,
     /// Boxed on purpose: unboxing would free the `Box` allocation on the audio thread.
@@ -96,6 +101,7 @@ impl Synth {
     pub fn new(patch: Patch) -> Self {
         let layers = std::array::from_fn(|_| LayerEngine::disabled());
         Self {
+            asked_voices: patch.max_voices,
             patch,
             layers,
             inbox: None,
@@ -169,6 +175,7 @@ impl Synth {
     /// Non-RT: replace the whole patch (rebuilds tables when prepared).
     pub fn set_patch(&mut self, patch: Patch) -> Result<(), String> {
         patch.validate()?;
+        self.asked_voices = patch.max_voices;
         self.patch = patch;
         if self.prepared {
             self.rebuild_engines();
@@ -752,7 +759,8 @@ impl Synth {
                     params::MAX_VOICES => {
                         let want = (phys as u32 + 1).clamp(1, 64);
                         let pool_logical = (self.voices.len().saturating_sub(SPARE_VOICES)).max(1) as u32;
-                        p.max_voices = want.min(pool_logical);
+                        self.asked_voices = want.min(pool_logical);
+                        p.max_voices = self.asked_voices.min(p.voice_limit());
                     }
                     params::TRANSPOSE => p.tuning.transpose_semitones = phys as i32 - 48,
                     params::DETUNE => p.tuning.detune_cents = phys as f32,
@@ -802,6 +810,10 @@ impl Synth {
                     _ => return false,
                 }
                 self.layers[li].update_mix(layer);
+                if matches!(offset, params::L_ENABLED | params::L_UNISON) {
+                    // the oscillator budget: as many of the voices asked for as it leaves
+                    self.patch.max_voices = self.asked_voices.min(self.patch.voice_limit());
+                }
                 return true;
             }
             ParamBlock::Gen { layer: li, offset } => {
