@@ -336,6 +336,9 @@ impl Synth {
                 v.set_controllers(mw, at);
                 v.set_timbre(timbre);
                 v.note_on(key, velocity, age, target, self.patch.portamento_s, true, layers);
+                // a retrigger of a voice fading out, or a steal, adds a voice or a fade: what
+                // renders stays within the count
+                self.keep_voices_within_the_count();
             }
             VoiceMode::MonoRetrigger | VoiceMode::MonoLegato => {
                 let was_sounding = self.mono_active.is_some_and(|k| self.voices[0].key == Some(k) && !self.voices[0].released);
@@ -913,8 +916,8 @@ impl Synth {
         true
     }
 
-    /// RT: after the voice count went down (or the unison per note up), what renders goes down
-    /// with it at once: the voices playing beyond the count fade out as a stolen voice does
+    /// RT: after the voice count went down (or the unison per note up), and after every note a
+    /// voice was taken for, what renders stays within the count: the voices playing beyond the count fade out as a stolen voice does
     /// (oldest released first, then oldest), and the voices fading beyond the spare slots end
     /// now (oldest first). So no more voices play than the count, and no more fade than
     /// `SPARE_VOICES`: as when notes steal voices. Bounded by the pool's size.

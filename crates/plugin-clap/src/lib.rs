@@ -186,9 +186,9 @@ impl Core {
 
     /// An edit made in the editor: in the main-thread state now, as `main` takes it (a processor
     /// may cap a write, as the synth caps its voice count, or refuse it: `main` keeps the value
-    /// taken as the one asked for), and queued for the audio thread, which settles it again
-    /// where it plays it ([`AudioLink::settle_edits`]): the host and `main` get the value taken
-    /// there, as what `main` had may have changed meanwhile.
+    /// taken as the one asked for), and queued, as asked, for the audio thread, which takes it
+    /// again where it plays it ([`AudioLink::take_edits`]): the host and `main` get the value
+    /// taken there, as what `main` had may have changed meanwhile.
     fn edit(&self, id: u32, value: f32) {
         let Some(mut main) = self.main() else { return };
         main.set(id, value);
@@ -275,7 +275,10 @@ impl<'a> Shared<'a> {
             edits: gui::PendingEdits::new(ids.iter().copied()),
             played: gui::PendingEdits::new(ids.into_iter()),
         };
-        Ok(Self { exported, core: Arc::new(core), latency: AtomicU32::new(latency), loader: Mutex::new(None) })
+        let core = Arc::new(core);
+        #[cfg(test)]
+        host_tests::created(&core);
+        Ok(Self { exported, core, latency: AtomicU32::new(latency), loader: Mutex::new(None) })
     }
     fn wrapper_descriptors(&self) -> &'static [ParamDescriptor] {
         wrapper_descriptors(self.exported.is_synth(), self.exported.has_mix)
@@ -363,7 +366,7 @@ impl<'a> Shared<'a> {
         let (mailbox, loads) = Mailbox::create();
         *self.loader.lock().map_err(|_| poisoned())? = Some(Loader { mailbox });
         let generation = self.generation.load(Ordering::Relaxed);
-        let link = AudioLink { loads, installed: generation, applied: main.edit_seq.clone(), taken: Vec::with_capacity(main.edit_seq.len()) };
+        let link = AudioLink { loads, installed: generation, applied: main.edit_seq.clone() };
         Ok((Loaded { processor, bypass: main.bypass, mix: main.mix, generation }, link))
     }
 }
@@ -376,9 +379,6 @@ struct AudioLink {
     installed: u16,
     /// The count of the last editor edit applied, per slot of [`Core::edits`].
     applied: Vec<u16>,
-    /// The edits a block took, to settle once it has played them ([`Self::settle_edits`]):
-    /// slot, id, flags and the value asked for. Room for every slot, so taking never allocates.
-    taken: Vec<(usize, u32, u8, f32)>,
 }
 
 impl AudioLink {
@@ -407,44 +407,30 @@ impl AudioLink {
         self.installed
     }
 
-    /// Take the editor's edits for a block of generation `block`: `apply(id, value)` for each
-    /// value to play, at the block's start, and `report(id, flags, value)` for each edit to
-    /// report to the host. The host's changes played after them include them.
-    fn take_edits(&mut self, core: &Core, block: u16, mut apply: impl FnMut(u32, f32)) {
-        let (applied, taken) = (&mut self.applied, &mut self.taken);
+    /// Take the editor's edits for a block of generation `block`, where the block plays them (at
+    /// its start, before the host's changes): `apply(id, value asked for)` plays each and gives
+    /// the value the processor took (it may cap or refuse a write; `None`: the parameter has no
+    /// value), which `report(id, flags, value)` sends to the host and which goes to `main`, as
+    /// taken there and then: the host's changes the block plays later follow it, on both sides.
+    fn take_edits(&mut self, core: &Core, block: u16, mut apply: impl FnMut(u32, f32) -> Option<f32>, mut report: impl FnMut(u32, u8, f32)) {
+        let applied = &mut self.applied;
         core.edits.drain(block, |i, id, flags, n, tag| {
             // a replaced edit counts too: `main` has it, then the load
             if flags & (gui::VALUE | gui::REPLACED) != 0 {
                 applied[i] = tag.seq;
             }
-            if flags & gui::VALUE != 0 {
-                apply(id, n);
-            }
-            if taken.len() < taken.capacity() {
-                taken.push((i, id, flags, n));
-            }
-        });
-    }
-
-    /// Once the block (or active flush) that took the editor's edits has played them: for each,
-    /// `settle(id, value asked for)` gives the value the processor took (it may cap or refuse a
-    /// write; `None`: the parameter has no value), and `report(id, flags, value)` sends the edit
-    /// to the host with that value, which also goes to `main`. So the host, `main` and what plays
-    /// agree on the value the audio thread took, whatever changed since the editor asked.
-    fn settle_edits(&mut self, core: &Core, block: u16, mut settle: impl FnMut(u32, f32) -> Option<f32>, mut report: impl FnMut(u32, u8, f32)) {
-        for (i, id, flags, n) in self.taken.drain(..) {
             if flags & gui::VALUE == 0 {
                 report(id, flags, n);
-                continue;
+                return;
             }
-            match settle(id, n) {
+            match apply(id, n) {
                 Some(v) => {
-                    core.played.push_played(i, v, gui::Tag { generation: block, seq: self.applied[i] });
+                    core.played.push_played(i, v, gui::Tag { generation: block, seq: tag.seq });
                     report(id, flags, v);
                 }
                 None => report(id, flags & !gui::VALUE, n),
             }
-        }
+        });
     }
 
     /// A value of the host's, played in a block of generation `block`, for `main` (lock-free).
@@ -604,23 +590,29 @@ fn to_plain_rt(table: &[(u32, f64, f64)], id: u32, normalized: f32) -> f64 {
     }
 }
 
-/// The value an editor edit of `id` (asked: `asked`) left the audio thread's state at, written
-/// again as that value when the processor took another (a capped write, so the processor keeps
-/// the value taken as the one asked for, as `main` does). `None`: the parameter has no value.
-fn settle_edit(processor: &mut dyn Processor, wrapper: Option<&mut EffectWrapper>, discrete: &[(u32, f64, f64)], id: u32, asked: f32) -> Option<f32> {
-    let taken = match &wrapper {
-        Some(w) if id == WRAP_BYPASS => Some(if w.bypass { 1.0 } else { 0.0 }),
-        Some(w) if id == WRAP_MIX => Some(w.mix_target()),
-        _ => processor.param(ParamId(id)),
-    }?;
+/// An editor edit of the synth's `id` (asked: `asked`), played at once: the synth's setter and
+/// its parameter events are one function, so this is the block's start. Returns the value it
+/// took, read back before anything else writes it, and writes that value again when it differs
+/// (a capped write), so the synth keeps it as the one asked for, as `main` does.
+fn synth_edit(processor: &mut dyn Processor, discrete: &[(u32, f64, f64)], id: u32, asked: f32) -> Option<f32> {
+    processor.set_param(ParamId(id), asked);
+    let taken = processor.param(ParamId(id))?;
     let same = match discrete.binary_search_by_key(&id, |e| e.0) {
         Ok(_) => to_plain_rt(discrete, id, taken) == to_plain_rt(discrete, id, asked),
         Err(_) => (taken - asked).abs() <= 1e-6,
     };
-    if !same && !wrapper.is_some_and(|w| w.apply_param(id, taken)) {
+    if !same {
         processor.set_param(ParamId(id), taken);
     }
     Some(taken)
+}
+
+/// The value an effect takes for a write of `asked` to `id`, known without writing it: its
+/// parameters take any value in range (`Params::set` clamps) and the wrapper's bypass is on or
+/// off. An effect's setter can reconfigure what its events do not (the distortion's
+/// oversampling), and its latency is fixed per activation, so its edits play as events.
+fn effect_takes(id: u32, asked: f32) -> f32 {
+    if id == WRAP_BYPASS { if asked >= 0.5 { 1.0 } else { 0.0 } } else { asked.clamp(0.0, 1.0) }
 }
 
 /// Report editor edits to the host: gesture begin, the latest value, gesture end.
@@ -890,17 +882,22 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
         translate_events(events.input, &mut self.events, frames, &self.discrete);
         // edits made in the editor (`main` has them): applied at the start of this block, before
         // the host's changes, and reported to the host
-        let Self { link, events: evs, processor, wrapper, shared, is_synth, .. } = self;
+        let Self { link, events: evs, processor, wrapper, discrete, shared, is_synth, .. } = self;
         let mut edits = 0;
         let apply = |id: u32, n: f32| {
-            if evs.len() < evs.capacity() {
-                evs.insert(edits, TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(id), value: n }));
-                edits += 1;
-            } else if *is_synth || !wrapper.apply_param(id, n) {
-                processor.set_param(ParamId(id), n);
+            if *is_synth {
+                return synth_edit(processor.as_mut(), discrete, id, n);
             }
+            let taken = effect_takes(id, n);
+            if evs.len() < evs.capacity() {
+                evs.insert(edits, TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(id), value: taken }));
+                edits += 1;
+            } else if !wrapper.apply_param(id, taken) {
+                processor.set_param(ParamId(id), taken);
+            }
+            Some(taken)
         };
-        link.take_edits(shared, block, apply);
+        link.take_edits(shared, block, apply, |id, flags, v| report_edits(events.output, id, flags, to_plain_rt(discrete, id, v)));
         // then what the host changed, in the order it plays
         for e in &evs[edits..] {
             if let EventKind::Param { id, value } = e.kind {
@@ -982,15 +979,6 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
             self.events = chunk_events;
             done = end;
         }
-        // the edits played: what the host and `main` get is what was taken
-        let Self { link, processor, wrapper, discrete, shared, is_synth, .. } = self;
-        let mut wrapper = (!*is_synth).then_some(wrapper);
-        link.settle_edits(
-            shared,
-            block,
-            |id, n| settle_edit(processor.as_mut(), wrapper.as_deref_mut(), discrete, id, n),
-            |id, flags, v| report_edits(events.output, id, flags, to_plain_rt(discrete, id, v)),
-        );
         Ok(self.status())
     }
 
@@ -1177,12 +1165,26 @@ impl PluginAudioProcessorParams for AudioProcessor<'_> {
         // editor edits while active but not processing, then the host's changes: applied in that
         // order, and the edits reported
         let Self { link, processor, wrapper, discrete, shared, is_synth, .. } = self;
+        link.take_edits(
+            shared,
+            block,
+            |id, n| {
+                if *is_synth {
+                    return synth_edit(processor.as_mut(), discrete, id, n);
+                }
+                let taken = effect_takes(id, n);
+                if !wrapper.apply_param(id, taken) {
+                    processor.set_param(ParamId(id), taken);
+                }
+                Some(taken)
+            },
+            |id, flags, v| report_edits(output, id, flags, to_plain_rt(discrete, id, v)),
+        );
         let mut play = |id: u32, n: f32| {
             if *is_synth || !wrapper.apply_param(id, n) {
                 processor.set_param(ParamId(id), n);
             }
         };
-        link.take_edits(shared, block, &mut play);
         for ev in input.iter() {
             if let Some(p) = ev.as_event::<clack_plugin::events::event_types::ParamValueEvent>()
                 && let Some(id) = p.param_id()
@@ -1192,13 +1194,6 @@ impl PluginAudioProcessorParams for AudioProcessor<'_> {
                 play(id.get(), v);
             }
         }
-        let mut wrapper = (!*is_synth).then_some(wrapper);
-        link.settle_edits(
-            shared,
-            block,
-            |id, n| settle_edit(processor.as_mut(), wrapper.as_deref_mut(), discrete, id, n),
-            |id, flags, v| report_edits(output, id, flags, to_plain_rt(discrete, id, v)),
-        );
     }
 }
 
@@ -1273,11 +1268,8 @@ mod tests {
         /// It takes the editor's edits and applies them at its start.
         fn take_edits(&mut self, shared: &Shared) {
             let processor = &mut self.processor;
-            self.link.take_edits(shared, self.block, |id, n| {
-                processor.set_param(ParamId(id), n);
-            });
             let table = integer_table(processor.descriptors());
-            self.link.settle_edits(shared, self.block, |id, n| settle_edit(processor.as_mut(), None, &table, id, n), |_, _, _| {});
+            self.link.take_edits(shared, self.block, |id, n| synth_edit(processor.as_mut(), &table, id, n), |_, _, _| {});
         }
         /// It plays a host change (later in the block than the edits).
         fn host(&mut self, shared: &Shared, value: f32) {
@@ -1418,13 +1410,18 @@ mod tests {
         assert_eq!(shared.load_state(&envelope(b.as_ref())).unwrap(), LoadOutcome::AtRestart);
         for _ in 0..2 {
             let block = link.begin(&mut processor, Some(&mut wrapper));
-            link.take_edits(&shared, block, |id, n| {
-                if !wrapper.apply_param(id, n) {
-                    processor.set_param(ParamId(id), n);
-                }
-            });
-            let table = integer_table(processor.descriptors());
-            link.settle_edits(&shared, block, |id, n| settle_edit(processor.as_mut(), Some(&mut wrapper), &table, id, n), |_, _, _| {});
+            link.take_edits(
+                &shared,
+                block,
+                |id, n| {
+                    let taken = effect_takes(id, n);
+                    if !wrapper.apply_param(id, taken) {
+                        processor.set_param(ParamId(id), taken);
+                    }
+                    Some(taken)
+                },
+                |_, _, _| {},
+            );
         }
         assert!(!wrapper.bypass, "the edit for A does not play on the activation's state");
         assert!(!shared.edits.pending(), "nor waits for a load that never comes");
@@ -1492,16 +1489,8 @@ mod tests {
             let mut output = OutputEvents::from_buffer(&mut buffer);
             audio.begin();
             let processor = &mut audio.processor;
-            audio.link.take_edits(&shared, audio.block, |id, n| {
-                processor.set_param(ParamId(id), n);
-            });
             let table = integer_table(processor.descriptors());
-            audio.link.settle_edits(
-                &shared,
-                audio.block,
-                |id, n| settle_edit(processor.as_mut(), None, &table, id, n),
-                |id, flags, n| report_edits(&mut output, id, flags, f64::from(n)),
-            );
+            audio.link.take_edits(&shared, audio.block, |id, n| synth_edit(processor.as_mut(), &table, id, n), |id, flags, n| report_edits(&mut output, id, flags, f64::from(n)));
             buffer
                 .iter()
                 .map(|e| {
@@ -1542,14 +1531,11 @@ mod tests {
             let mut output = OutputEvents::from_buffer(&mut buffer);
             audio.begin();
             let processor = &mut audio.processor;
-            audio.link.take_edits(&shared, audio.block, |id, n| {
-                processor.set_param(ParamId(id), n);
-            });
             let table = integer_table(processor.descriptors());
-            audio.link.settle_edits(
+            audio.link.take_edits(
                 &shared,
                 audio.block,
-                |id, n| settle_edit(processor.as_mut(), None, &table, id, n),
+                |id, n| synth_edit(processor.as_mut(), &table, id, n),
                 |id, flags, n| report_edits(&mut output, id, flags, to_plain_rt(&discrete, id, n)),
             );
             buffer.iter().filter_map(|e| e.as_event::<ParamValueEvent>().map(|v| (v.param_id().unwrap().get(), v.value()))).collect::<Vec<_>>()
@@ -1622,13 +1608,10 @@ mod tests {
         let mut output = OutputEvents::from_buffer(&mut buffer);
         audio.begin();
         let processor = &mut audio.processor;
-        audio.link.take_edits(&shared, audio.block, |id, n| {
-            processor.set_param(ParamId(id), n);
-        });
-        audio.link.settle_edits(
+        audio.link.take_edits(
             &shared,
             audio.block,
-            |id, n| settle_edit(processor.as_mut(), None, &table, id, n),
+            |id, n| synth_edit(processor.as_mut(), &table, id, n),
             |id, flags, v| report_edits(&mut output, id, flags, to_plain_rt(&table, id, v)),
         );
         let sent: Vec<_> = buffer.iter().filter_map(|e| e.as_event::<ParamValueEvent>().map(|v| (v.param_id().unwrap().get(), v.value()))).collect();
@@ -1670,11 +1653,16 @@ mod tests {
         processor.set_param(ParamId(P_CEILING), 0.5);
         shared.edit(P_RELEASE, 0.25);
         let block = link.begin(&mut processor, Some(&mut wrapper));
-        link.take_edits(&shared, block, |id, n| {
-            processor.set_param(ParamId(id), n);
-        });
-        let table = integer_table(processor.descriptors());
-        link.settle_edits(&shared, block, |id, n| settle_edit(processor.as_mut(), None, &table, id, n), |_, _, _| {});
+        link.take_edits(
+            &shared,
+            block,
+            |id, n| {
+                let taken = effect_takes(id, n);
+                processor.set_param(ParamId(id), taken);
+                Some(taken)
+            },
+            |_, _, _| {},
+        );
         assert_eq!(processor.param(ParamId(P_RELEASE)), Some(0.25));
         assert!(!shared.edits.pending());
         let saved = parse_state(TYPE_ID, &shared.save_state().unwrap()).unwrap();
@@ -1684,5 +1672,212 @@ mod tests {
         for (id, value) in [(P_LOOKAHEAD, 1.0), (P_CEILING, 0.5), (P_RELEASE, 0.25)] {
             assert_eq!(restarted.param(ParamId(id)), Some(value), "parameter {id}");
         }
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    //! Editor edits through `process`, as a host drives it, beside the host's own changes. The
+    //! editor's side is the plugin's shared state, as the editor window has it.
+    use super::{Core, RawdawgEntry, SYNTH_CLAP_ID, gui};
+    use clack_extensions::latency::PluginLatency;
+    use clack_extensions::state::PluginState;
+    use clack_host::events::event_types::*;
+    use clack_host::prelude::*;
+    use rawdawg_synthesizer::params;
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    thread_local! {
+        static CREATED: RefCell<Option<Arc<Core>>> = const { RefCell::new(None) };
+    }
+
+    /// The state of the instance created last on this thread (`Shared::new`).
+    pub(super) fn created(core: &Arc<Core>) {
+        CREATED.with(|c| *c.borrow_mut() = Some(core.clone()));
+    }
+
+    struct HostShared;
+    impl<'a> SharedHandler<'a> for HostShared {
+        fn request_restart(&self) {}
+        fn request_process(&self) {}
+        fn request_callback(&self) {}
+    }
+    struct HostMain;
+    impl<'a> MainThreadHandler<'a> for HostMain {}
+    struct Host;
+    impl HostHandlers for Host {
+        type Shared<'a> = HostShared;
+        type MainThread<'a> = HostMain;
+        type AudioProcessor<'a> = ();
+    }
+
+    const BLOCK: usize = 256;
+
+    struct Rig {
+        instance: PluginInstance<Host>,
+        audio: Option<StartedPluginAudioProcessor<Host>>,
+        core: Arc<Core>,
+    }
+
+    impl Rig {
+        fn new(id: &str) -> Self {
+            let entry = PluginEntry::load_from_clack::<RawdawgEntry>(c"/test").unwrap();
+            let info = HostInfo::new("test", "rawDAWg", "https://github.com/rawdawg-audio/rawDAWg", "0.1.0").unwrap();
+            let id = std::ffi::CString::new(id).unwrap();
+            let instance = PluginInstance::<Host>::new(|_| HostShared, |_| HostMain, &entry, &id, &info).unwrap();
+            let core = CREATED.with(|c| c.borrow_mut().take()).unwrap();
+            let mut rig = Self { instance, audio: None, core };
+            rig.activate();
+            rig
+        }
+        fn activate(&mut self) {
+            let config = PluginAudioConfiguration { sample_rate: 48_000.0, min_frames_count: 1, max_frames_count: BLOCK as u32 };
+            self.audio = Some(self.instance.activate(|_, _| (), config).unwrap().start_processing().unwrap());
+        }
+        fn restart(&mut self) {
+            let audio = self.audio.take().unwrap();
+            self.instance.deactivate(audio.stop_processing());
+            self.activate();
+        }
+        fn load(&mut self, bytes: &[u8]) {
+            let h = self.instance.plugin_handle();
+            h.get_extension::<PluginState>().unwrap().load(&h, &mut std::io::Cursor::new(bytes)).unwrap();
+        }
+        fn save(&mut self) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            let h = self.instance.plugin_handle();
+            h.get_extension::<PluginState>().unwrap().save(&h, &mut bytes).unwrap();
+            bytes
+        }
+        fn latency(&mut self) -> u32 {
+            let h = self.instance.plugin_handle();
+            h.get_extension::<PluginLatency>().unwrap().get(&h)
+        }
+        /// An edit in the editor: a gesture with one value, as the editor window makes it.
+        fn edit(&self, id: u32, value: f32) {
+            self.core.edits.push_gesture(id, gui::BEGIN);
+            self.core.edit(id, value);
+            self.core.edits.push_gesture(id, gui::END);
+        }
+        /// One block of `input` (both channels; `BLOCK` frames) with the host's parameter
+        /// changes `(frame, id, plain value)`: the left output, and what the plugin sent as
+        /// `(kind, id, value)` in order.
+        fn block(&mut self, input: &[f32], changes: &[(u32, u32, f64)]) -> (Vec<f32>, Vec<(&'static str, u32, f64)>) {
+            let mut events = EventBuffer::new();
+            for &(at, id, value) in changes {
+                events.push(&ParamValueEvent::new(at, ClapId::new(id), Pckn::match_all(), value));
+            }
+            let (mut il, mut ir) = (input.to_vec(), input.to_vec());
+            let (mut ol, mut or) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+            let (mut in_ports, mut out_ports) = (AudioPorts::with_capacity(2, 1), AudioPorts::with_capacity(2, 1));
+            let ins = in_ports.with_input_buffers([AudioPortBuffer {
+                latency: 0,
+                channels: AudioPortBufferType::f32_input_only([il.as_mut_slice(), ir.as_mut_slice()].into_iter().map(InputChannel::variable)),
+            }]);
+            let mut outs =
+                out_ports.with_output_buffers([AudioPortBuffer { latency: 0, channels: AudioPortBufferType::f32_output_only([ol.as_mut_slice(), or.as_mut_slice()].into_iter()) }]);
+            let mut sent = EventBuffer::with_capacity(64);
+            let evs = InputEvents::from_buffer(&events);
+            let mut output = OutputEvents::from_buffer(&mut sent);
+            self.audio.as_mut().unwrap().process(&ins, &mut outs, &evs, &mut output, None, None).unwrap();
+            let sent = sent
+                .iter()
+                .filter_map(|e| {
+                    if let Some(b) = e.as_event::<ParamGestureBeginEvent>() {
+                        Some(("begin", b.param_id()?.get(), 0.0))
+                    } else if let Some(v) = e.as_event::<ParamValueEvent>() {
+                        Some(("value", v.param_id()?.get(), v.value()))
+                    } else {
+                        e.as_event::<ParamGestureEndEvent>().and_then(|x| Some(("end", x.param_id()?.get(), 0.0)))
+                    }
+                })
+                .collect();
+            (ol, sent)
+        }
+        fn silence(&mut self) -> Vec<(&'static str, u32, f64)> {
+            self.block(&[0.0; BLOCK], &[]).1
+        }
+        /// The value the host reads, plain as CLAP has it.
+        fn plain(&self, id: u32) -> f64 {
+            let main = self.core.main().unwrap();
+            let d = main.processor.descriptors().iter().find(|d| d.id.0 == id).unwrap();
+            super::to_plain(d, main.value(id).unwrap())
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            if let Some(a) = self.audio.take() {
+                self.instance.deactivate(a.stop_processing());
+            }
+        }
+    }
+
+    #[test]
+    fn an_editor_gesture_and_a_later_host_change_in_one_block_go_to_the_host_and_on_as_played() {
+        // review 6385876837: resonance 0.25 in the editor, the host's 0.9 at frame 100
+        let mut rig = Rig::new(SYNTH_CLAP_ID);
+        rig.silence();
+        rig.edit(params::FILTER_RESONANCE, 0.25);
+        let (_, sent) = rig.block(&[0.0; BLOCK], &[(100, params::FILTER_RESONANCE, 0.9)]);
+        let res = params::FILTER_RESONANCE;
+        assert_eq!(sent, vec![("begin", res, 0.0), ("value", res, 0.25), ("end", res, 0.0)], "the editor's gesture, as the musician made it");
+        rig.silence();
+        assert_eq!(rig.plain(res), f64::from(0.9f32), "the host's later change goes on");
+        let saved = rawdawg_synthesizer::Patch::from_json(&rig.save()).unwrap();
+        let played = rawdawg_synthesizer::Synth::new(saved);
+        assert_eq!(rawdawg_dsp::processor::Processor::param(&played, rawdawg_types::ParamId(res)), Some(0.9));
+    }
+
+    #[test]
+    fn a_voice_count_the_host_asks_for_after_an_editor_edit_in_the_block_stays_the_one_asked_for() {
+        // review 6385876837: a pool of 64 the unison limits to 60; 50 in the editor, the host's
+        // 64 later in the block; then one unison voice fewer
+        let mut p = rawdawg_synthesizer::Patch { max_voices: 64, ..Default::default() };
+        p.layers = (0..4).map(|_| rawdawg_synthesizer::patch::Layer { unison: 4, ..rawdawg_synthesizer::patch::Layer::basic(rawdawg_dsp::oscillator::BasicWave::Saw) }).collect();
+        let mut rig = Rig::new(SYNTH_CLAP_ID);
+        rig.load(&p.to_json());
+        rig.restart();
+        let (voices, unison) = (params::MAX_VOICES, params::layer_param(0, params::L_UNISON));
+        rig.block(&[0.0; BLOCK], &[(0, unison, 4.0)]);
+        assert_eq!(rig.plain(voices), 59.0);
+        let d = rig.core.main().unwrap().processor.descriptors().iter().find(|d| d.id.0 == voices).copied().unwrap();
+        rig.edit(voices, d.to_normalized(49.0));
+        let (_, sent) = rig.block(&[0.0; BLOCK], &[(100, voices, 63.0)]);
+        assert_eq!(sent, vec![("begin", voices, 0.0), ("value", voices, 49.0), ("end", voices, 0.0)]);
+        assert_eq!(rig.plain(voices), 59.0, "the host's 64, as the budget leaves 60");
+        rig.block(&[0.0; BLOCK], &[(0, unison, 3.0)]);
+        rig.silence();
+        assert_eq!(rig.plain(voices), 63.0, "the host's 64 again");
+        assert_eq!(rawdawg_synthesizer::Patch::from_json(&rig.save()).unwrap().max_voices, 64);
+    }
+
+    #[test]
+    fn an_editor_and_a_host_oversampling_change_in_one_block_keep_the_activations_delay() {
+        // review 6385876837: 2× at activation; 1× in the editor, 4× from the host, one block
+        use rawdawg_effects::distortion::single::P_OVERSAMPLE;
+        let mut rig = Rig::new("rawdawg.fx.distortion");
+        let latency = rig.latency();
+        assert!(latency > 0);
+        // where an impulse is heard (the oversampling filters' peak), before and after
+        let mut impulse = [0.0f32; BLOCK];
+        impulse[0] = 0.5;
+        let heard = |rig: &mut Rig| {
+            let (out, _) = rig.block(&impulse, &[]);
+            for _ in 0..4 {
+                rig.silence();
+            }
+            out.iter().enumerate().fold((0, 0.0f32), |best, (i, s)| if s.abs() > best.1 { (i, s.abs()) } else { best }).0
+        };
+        let before = heard(&mut rig);
+        let d = rig.core.main().unwrap().processor.descriptors().iter().find(|d| d.id.0 == P_OVERSAMPLE).copied().unwrap();
+        rig.edit(P_OVERSAMPLE, d.to_normalized(0.0));
+        let (_, sent) = rig.block(&[0.0; BLOCK], &[(10, P_OVERSAMPLE, 2.0)]);
+        assert_eq!(sent, vec![("begin", P_OVERSAMPLE, 0.0), ("value", P_OVERSAMPLE, 0.0), ("end", P_OVERSAMPLE, 0.0)]);
+        for _ in 0..4 {
+            rig.silence();
+        }
+        assert_eq!((heard(&mut rig), rig.latency()), (before, latency), "heard and reported with the activation's delay");
     }
 }

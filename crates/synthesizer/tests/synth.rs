@@ -1178,7 +1178,12 @@ fn held_voices_beyond_what_the_oscillator_budget_leaves_stop_rendering_when_unis
     let ((), allocs) = measure_rt(|| synth.process(&mut ctx));
     assert_eq!(allocs, 0);
     assert_eq!(budget(&h), (60, 4), "the 4 oldest fade out as stolen voices do");
-    // the fades end; the 60 newest notes go on
+    // a pitch whose voice fades out, released and played again before its fade ends: a new
+    // note, which takes a voice within the count (review 6385876837)
+    h.block(16, &[off(1, 24), on(65, 24, 0.8)]);
+    budget(&h);
+    assert_eq!(h.synth.rendering_voices().0, 60);
+    // the fades end; 60 notes go on
     for _ in 0..40 {
         h.block(16, &[]);
         budget(&h);
@@ -1188,4 +1193,13 @@ fn held_voices_beyond_what_the_oscillator_budget_leaves_stop_rendering_when_unis
     let voices = params::DESCRIPTORS.iter().find(|d| d.id.0 == params::MAX_VOICES).unwrap();
     h.block(16, &[TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(params::MAX_VOICES), value: voices.to_normalized(19.0) })]);
     assert_eq!(budget(&h), (20, 8), "40 stolen: 8 fade, the older 32 end at once");
+    // a burst of new notes while those fade: each takes a voice within the count
+    let burst: Vec<TimedEvent> = (0..30u32).map(|i| on(100 + i, 30 + i as u8, 0.8)).collect();
+    h.block(16, &burst);
+    assert_eq!(budget(&h).0, 20, "20 play, and no more than 8 fade");
+    for _ in 0..40 {
+        h.block(16, &[]);
+        budget(&h);
+    }
+    assert_eq!(h.synth.rendering_voices(), (20, 0));
 }

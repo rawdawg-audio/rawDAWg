@@ -1,8 +1,8 @@
 # ADR 0021 — State and parameter changes in an active exported CLAP plugin
 
 Status: accepted · Date: 2026-12-16 · Issue #84 · Amended after reviews 6365106387,
-6365868331, 6366749667, 6382669581, 6384993661 and 6385591635 on PR #86 · Requirement PLUG-01
-· Refines PLUGIN_API.md §2 (CLAP)
+6365868331, 6366749667, 6382669581, 6384993661, 6385591635 and 6385876837 on PR #86 ·
+Requirement PLUG-01 · Refines PLUGIN_API.md §2 (CLAP)
 
 ## Context
 
@@ -94,6 +94,16 @@ Review 6385591635 found two more and a test fault:
 19. The threaded `PendingEdits` test asserted one schedule: a begin taken before its value
     legitimately comes alone.
 
+Review 6385876837 found three more:
+
+20. The audio thread read an editor edit back after the whole block, so a host change later in
+    the block went to the host as the editor's value, inside its gesture, and the extra write
+    could turn the host's voice count back into the capped value.
+21. That extra write called the effect's setter, which reconfigures where events do not: the
+    distortion's oversampling, and with it its delay, changed in an ordinary block.
+22. A note that retriggered a voice fading out (stolen), or a burst of notes after the count went
+    down, could take the playing or fading voices past their limits.
+
 ## Decision
 
 **Load generations.** The plugin counts the states loaded (`Core::generation`, the generation of
@@ -172,16 +182,28 @@ order, ends where the audio thread does. What renders follows at once: when the 
 (or the unison per note up), the voices playing beyond it fade out as stolen voices do (oldest
 released first, then oldest), and the voices fading beyond the spare slots (`SPARE_VOICES`, 8)
 end now, oldest first (`Synth::keep_voices_within_the_count`). So no more voices play than the
-count, and no more fade than when notes steal voices, before the next sample renders.
+count, and no more fade than when notes steal voices, before the next sample renders. Every
+note a voice is taken for checks the same, after it: a note that retriggers a voice fading out
+(stolen) adds one playing voice, and a steal adds a fade, so the oldest beyond either limit go.
 
-**An editor edit is settled where it plays.** The main copy takes an edit at once as it accepts
+**An editor edit is taken where it plays.** The main copy takes an edit at once as it accepts
 it (`Core::edit` reads it back and keeps that value), but what it had may change before the
 audio thread plays the edit (a host change the main copy has not taken yet). So the edit goes to
-the audio thread as asked, and once the block (or active flush) that took it has played it, the
-audio thread reads back the value its processor took, writes it again as that value when it
-differs (so the synth keeps it as the count asked for, as the main copy does), sends the host
-that value, and passes it to the main copy (`AudioLink::settle_edits`, `settle_edit`). While
-inactive, the main copy is the only one and the host is sent its value.
+the audio thread as asked, and the value the host and the main copy get is the one taken at the
+point the block applies it, its start, before the host's changes the block plays later
+(`AudioLink::take_edits`):
+- the synth's setter and its parameter events are one function (`apply_param`), so its edits are
+  written with the setter at the block's start and read back at once; a capped write is written
+  again as the value taken, so the synth keeps it as the one asked for, as the main copy does
+  (`synth_edit`). The host's later changes in the block then play over it, and stay the ones
+  asked for;
+- an effect's setter can reconfigure what its events do not (the distortion's oversampling,
+  whose delay is fixed per activation), so its edits stay events at the block's start, and the
+  value taken is known without writing anything: its parameters take any value in range
+  (`Params::set` clamps) and the wrapper's bypass is on or off (`effect_takes`). Nothing is
+  written twice, and nothing is read back after the host's changes.
+
+While inactive, the main copy is the only one and the host is sent its value.
 
 **The order of a load** (main thread, the main copy locked): make the main copy's and, while
 active, the audio thread's processor (a state either cannot take changes nothing); replace the
@@ -270,6 +292,9 @@ main copy's bypass and mix (a `reset` keeps the wrapper's own mix).
 - An editor writing the same slot at every instant the audio thread takes it.
 - Notes held in every voice when a write lowers the count; a host change between the audio
   thread taking the editor's slots and playing an edit taken later.
+- An editor edit and a host change of the same parameter in one block, the host's later; the
+  same for the distortion's oversampling; a stolen pitch played again before its fade ends; a
+  burst of notes after the count goes down.
 - A whole editor gesture written at any instant of the audio thread's take, or a new gesture
   begun before the end of the last was taken.
 - A state the audio thread's copy rejects (malformed, another plugin's, failing `prepare`):
@@ -434,3 +459,18 @@ latency.
   none after a Max voices write; fades not limited to the spare slots (each fails the held-notes
   test); the edit reported as asked (two fail); the settled value not passed to the main copy;
   the settled value not written again on the audio thread (two fail).
+- Review 6385876837's cases, through `process` as a host drives it (`lib.rs` `host_tests`; the
+  editor's side is the instance's shared state, which a test-only hook gives the test): an
+  editor gesture on resonance (0.25) and the host's 0.9 at frame 100 in one block send the host
+  begin, 0.25, end, and the next block reads and saves 0.9; with a pool of 64 the unison limits
+  to 60, the editor's 50 and the host's 64 later in the block send 50, and one unison voice
+  fewer brings back the host's 64; at 2× oversampling, the editor's 1× and the host's 4× in one
+  block send 1× and leave the impulse where it was heard before, with the activation's latency.
+  On `f909736`'s code each of the three fails with the review's numbers (0.9 sent, 60 sent, 4×
+  sent). `crates/synthesizer/tests/synth.rs`: a stolen pitch released and played again before
+  its fade ends keeps 60 playing; a burst of 30 notes after the count goes to 20 keeps 20
+  playing and at most 8 fading. Mutations: effect edits through the setter (the distortion test
+  fails); the capped synth edit not written again (two fail); no limit check after a note-on
+  (the held-notes test fails). A note retriggering its own fading voice is left as it was: the
+  check after the note keeps the limits (a guard against the retrigger passed alone, so it was
+  dropped).
