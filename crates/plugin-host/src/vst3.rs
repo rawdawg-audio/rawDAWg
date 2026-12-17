@@ -472,7 +472,7 @@ impl IBStreamTrait for MemStream {
 // realtime host objects (preallocated; touched only by the audio thread while processing)
 
 /// A block's parameter points, every parameter's in one pool (preallocated for the plan's event
-/// budget and the sets queued between blocks): (descriptor index, arrival, sample offset,
+/// budget and the writes queued between blocks, one a parameter): (descriptor index, arrival, sample offset,
 /// value), sorted by parameter and arrival before the plugin reads them, so each queue reads one
 /// run of it in time order. Every point a block of the budget carries reaches the plugin (review
 /// 6384937060 (2): a queue kept 64 points, and a dense curve's later points, its last value
@@ -1417,9 +1417,12 @@ impl Processor for Vst3Instance {
         if let Some(m) = self.cell.get() {
             unsafe { m.controller.setParamNormalized(id.0, f64::from(v)) };
         }
-        if self.active.is_none() && self.pending.len() < MAX_POINTS {
+        if self.active.is_none() {
+            // one entry a parameter (at most `MAX_PARAMS`, so there is always room for it)
             self.pending.retain(|(pid, _)| *pid != id.0);
-            self.pending.push((id.0, v));
+            if self.pending.len() < MAX_POINTS {
+                self.pending.push((id.0, v));
+            }
         }
         true
     }
@@ -1483,8 +1486,8 @@ pub struct Vst3Processor {
     events_out: ComWrapper<HostEvents>,
     changes: ComWrapper<HostChanges>,
     sink: ComWrapper<SinkChanges>,
-    /// Descriptor index → queue index (same order).
-    pending: Vec<(u32, f32)>,
+    /// Parameter writes made between blocks, the latest a parameter (`hosted::QueuedParams`).
+    pending: crate::hosted::QueuedParams,
     values: Vec<f32>,
     steady_frame: i64,
     latency: u32,
@@ -1535,7 +1538,7 @@ impl Vst3Processor {
         let (out_bufs, out_ptrs) = mk(&inst.layout.outputs);
         let in_buses: Vec<AudioBusBuffers> = inst.layout.inputs.iter().map(|_| unsafe { std::mem::zeroed() }).collect();
         let out_buses: Vec<AudioBusBuffers> = inst.layout.outputs.iter().map(|_| unsafe { std::mem::zeroed() }).collect();
-        let pool = Arc::new(PointPool(UnsafeCell::new(Vec::with_capacity(spec.max_events + MAX_POINTS))));
+        let pool = Arc::new(PointPool(UnsafeCell::new(Vec::with_capacity(spec.max_events + inst.descriptors.len()))));
         let wrappers: Vec<ComWrapper<HostQueue>> =
             inst.descriptors.iter().map(|d| ComWrapper::new(HostQueue { id: d.id.0, pool: pool.clone(), run: std::cell::Cell::new((0, 0)) })).collect();
         let queues: Vec<ComPtr<IParamValueQueue>> = wrappers.iter().filter_map(|w| w.to_com_ptr::<IParamValueQueue>()).collect();
@@ -1556,7 +1559,7 @@ impl Vst3Processor {
             max_events: spec.max_events,
             changes: ComWrapper::new(HostChanges { queues, wrappers, active: UnsafeCell::new(Vec::with_capacity(inst.descriptors.len().max(1))) }),
             sink: ComWrapper::new(SinkChanges),
-            pending: Vec::with_capacity(MAX_POINTS),
+            pending: crate::hosted::QueuedParams::new(inst.descriptors.len()),
             values: inst.values.clone(),
             steady_frame: 0,
             latency: inst.latency,
@@ -1645,8 +1648,10 @@ impl Vst3Processor {
                 }
             }
         };
-        for &(id, v) in &self.pending {
-            push_point(self, &mut points, id, 0, f64::from(v));
+        for k in 0..self.pending.len() {
+            if let Some((i, v)) = self.pending.get(k) {
+                push_point(self, &mut points, self.descriptors[i].id.0, 0, f64::from(v));
+            }
         }
         self.pending.clear();
         // the note-offs the block's panics added: counted apart from the allowance
@@ -1958,9 +1963,8 @@ impl Processor for Vst3Processor {
     fn set_param(&mut self, id: ParamId, normalized: f32) -> bool {
         let Some(i) = self.descriptors.iter().position(|d| d.id == id) else { return false };
         self.values[i] = normalized.clamp(0.0, 1.0);
-        if self.pending.len() < MAX_POINTS {
-            self.pending.push((id.0, self.values[i]));
-        }
+        // always admitted: one slot a parameter, the latest value (review 6385555528)
+        self.pending.set(i, self.values[i]);
         true
     }
     fn save_state(&self) -> Vec<u8> {

@@ -21,6 +21,52 @@ pub(crate) fn next_panic(events: &[TimedEvent], from: usize, after: Option<usize
     })
 }
 
+/// Parameter writes made to a running plugin between blocks (`Processor::set_param`: a bypassed
+/// insert's automation, the UI), delivered at the start of the next block, all at its first
+/// frame: so only each parameter's latest value matters, and that is what is kept. One slot a
+/// parameter, preallocated: every write is admitted (none refused), a later one replacing an
+/// earlier one's value, so the plugin gets the value the host reads back (review 6385555528: a
+/// queue of writes refused those past its length while the host took them as the plugin's
+/// values). In the order the parameters were first written.
+pub(crate) struct QueuedParams {
+    values: Vec<Option<f32>>,
+    order: Vec<u32>,
+}
+
+impl QueuedParams {
+    /// Off the audio thread: allocates a slot for each of `params` parameters.
+    pub(crate) fn new(params: usize) -> Self {
+        Self { values: vec![None; params], order: Vec::with_capacity(params) }
+    }
+
+    /// Queue `value` for the parameter at descriptor `index` (its earlier queued value goes).
+    pub(crate) fn set(&mut self, index: usize, value: f32) {
+        let Some(slot) = self.values.get_mut(index) else { return };
+        if slot.is_none() {
+            self.order.push(index as u32);
+        }
+        *slot = Some(value);
+    }
+
+    /// The parameters queued (at most one entry each).
+    pub(crate) fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    /// The `k`th queued parameter: (descriptor index, latest value).
+    pub(crate) fn get(&self, k: usize) -> Option<(usize, f32)> {
+        let i = *self.order.get(k)? as usize;
+        Some((i, self.values[i]?))
+    }
+
+    pub(crate) fn clear(&mut self) {
+        for &i in &self.order {
+            self.values[i as usize] = None;
+        }
+        self.order.clear();
+    }
+}
+
 /// Attacks known only by their pitch a hosted plugin may hold at once: a channel's note stage
 /// holds at most `LEDGER_KEYS` (512) keys.
 pub(crate) const PITCH_KEYS: usize = 512;

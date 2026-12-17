@@ -1241,3 +1241,77 @@ fn vst3_a_dense_parameter_curve_reaches_the_plugin_to_its_last_point() {
     assert!(levels[1] > 0.01, "A4 sounds at full gain: {levels:?}");
     assert!((levels[0] - levels[1]).abs() <= 0.01 * levels[1], "the dense curve leaves the plugin at its last point, as the last point alone: {levels:?}");
 }
+
+/// Review 6385555528: a hosted synth holding A4 is given 5 000 writes of its master gain at 0
+/// between two blocks (more than a queue of writes held: 512 for CLAP, 4 096 for VST3), then one
+/// at 1. Each write is admitted and the host reads 1 back; the plugin gets 1, and plays at full
+/// gain as one given that write alone, without the adapter allocating (the writes past the queue
+/// were refused while the host took them as the plugin's value, and the plugin played on at 0).
+/// `saturated` false is the reference: gain 1 given as an event of the block (its default is
+/// -10 dB, 1 is +12 dB).
+fn queued_writes_reach_the_plugin_at_their_latest_value(format: &str, rt: &mut dyn Processor, saturated: bool) -> f32 {
+    let gain = ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
+    let transport = TransportView::stopped(SR);
+    let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+    let mut run = |rt: &mut dyn Processor, events: &[TimedEvent]| {
+        let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+        let mut ctx = ProcessContext { audio: AudioBlock::output_only(BLOCK, &mut outs), events, transport: &transport };
+        let ((), allocs) = rawdawg_rt::alloc_guard::measure_rt(|| rt.process(&mut ctx));
+        assert_eq!(allocs, 0, "{format}: the adapter allocates nothing");
+        (l.iter().map(|s| s * s).sum::<f32>() / BLOCK as f32).sqrt()
+    };
+    run(rt, &[TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 69, 0.8)]);
+    let events = if saturated {
+        for _ in 0..5_000 {
+            assert!(rt.set_param(gain, 0.0), "{format}: a write is admitted");
+        }
+        assert!(rt.set_param(gain, 1.0), "{format}: the last write is admitted");
+        assert_eq!(rt.param(gain), Some(1.0), "{format}: the host reads the last write back");
+        vec![]
+    } else {
+        vec![TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id: gain, value: 1.0 })]
+    };
+    let mut level = run(rt, &events);
+    for _ in 0..40 {
+        level = run(rt, &[]);
+    }
+    level
+}
+
+#[test]
+fn clap_queued_parameter_writes_reach_the_plugin_at_their_latest_value() {
+    let module = built_module("rawdawg-plugin-clap", "rawdawg_clap");
+    // SAFETY: our own freshly built module.
+    let library = unsafe { rawdawg_plugin_host::describe::describe_clap_library(&module) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.plugin_id == "rawdawg.synth").expect("synth").clone();
+    let mut cache = ModuleCache::default();
+    let mut levels = Vec::new();
+    for saturated in [true, false] {
+        // SAFETY: the module passed the description above.
+        let loaded = unsafe { cache.load(&library.path) }.expect("load");
+        let mut synth = ClapInstance::new(loaded, &desc).expect("instantiate");
+        let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+        levels.push(queued_writes_reach_the_plugin_at_their_latest_value("CLAP", &mut rt, saturated));
+    }
+    assert!(levels[1] > 0.01, "CLAP: A4 sounds at full gain: {levels:?}");
+    assert!((levels[0] - levels[1]).abs() <= 0.01 * levels[1], "CLAP: the plugin got the last write: {levels:?}");
+}
+
+#[test]
+fn vst3_queued_parameter_writes_reach_the_plugin_at_their_latest_value() {
+    let bundle = vst3_bundle();
+    // SAFETY: our own freshly built module.
+    let library = unsafe { describe_vst3_module(&bundle) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.name == "rawDAWg Synth").expect("synth").clone();
+    let mut cache = Vst3ModuleCache::default();
+    let mut levels = Vec::new();
+    for saturated in [true, false] {
+        // SAFETY: the module was described above.
+        let loaded = unsafe { cache.load(&library.path) }.expect("load");
+        let mut synth = Vst3Instance::new(loaded, &desc).expect("instantiate");
+        let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+        levels.push(queued_writes_reach_the_plugin_at_their_latest_value("VST3", &mut rt, saturated));
+    }
+    assert!(levels[1] > 0.01, "VST3: A4 sounds at full gain: {levels:?}");
+    assert!((levels[0] - levels[1]).abs() <= 0.01 * levels[1], "VST3: the plugin got the last write: {levels:?}");
+}

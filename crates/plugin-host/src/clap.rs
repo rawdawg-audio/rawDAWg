@@ -51,8 +51,6 @@ impl HostHandlers for RawdawgHost {
     }
 }
 
-/// Maximum parameter sets queued from the non-RT `set_param` path between blocks.
-const MAX_PENDING_PARAMS: usize = 512;
 /// Opaque state larger than this is refused (PROJECT_FORMAT.md: 64 MiB per instance).
 pub const MAX_STATE_BYTES: usize = 64 * 1024 * 1024;
 /// Parameters above this count are not exposed as descriptors (the plugin's GUI still works).
@@ -596,9 +594,9 @@ impl ClapInstance {
                 out_bufs: (0..out_ch).map(|_| vec![0.0f32; spec.max_frames]).collect(),
                 in_ports: AudioPorts::with_capacity(in_ch, this.layout.inputs.len()),
                 out_ports: AudioPorts::with_capacity(out_ch, this.layout.outputs.len()),
-                events_in: EventBuffer::with_capacity(spec.max_events + MAX_PENDING_PARAMS),
-                max_events_in: spec.max_events + MAX_PENDING_PARAMS,
-                pending: Vec::with_capacity(MAX_PENDING_PARAMS),
+                events_in: EventBuffer::with_capacity(spec.max_events + this.descriptors.len()),
+                max_events_in: spec.max_events + this.descriptors.len(),
+                pending: crate::hosted::QueuedParams::new(this.descriptors.len()),
                 steady_time: 0,
                 latency: this.latency,
                 sample_rate: spec.sample_rate,
@@ -808,13 +806,14 @@ pub struct ClapProcessor {
     out_ports: AudioPorts,
     events_in: EventBuffer,
     /// The events `events_in` holds (preallocated): every event a block of the plan's budget
-    /// passes (`PrepareSpec::max_events`), after the parameter sets queued before it. The adapter
-    /// adds nothing to what the stage sends (a panic is not expanded: the stage sends every
-    /// release and pedal lift itself), so a release is never cut off behind other events and the
-    /// list never grows on the audio thread (review 6384937060: the list was sized for the
+    /// passes (`PrepareSpec::max_events`), after the parameter writes queued before it (one a
+    /// parameter at most). The adapter adds nothing to what the stage sends (a panic is not
+    /// expanded: the stage sends every release and pedal lift itself), so a release is never cut
+    /// off behind other events and the list never grows on the audio thread (review 6384937060: the list was sized for the
     /// default budget, and a larger one's release behind automation was cut off).
     max_events_in: usize,
-    pending: Vec<(u32, f32)>,
+    /// Parameter writes made between blocks, the latest a parameter (`hosted::QueuedParams`).
+    pending: crate::hosted::QueuedParams,
     steady_time: u64,
     latency: u32,
     sample_rate: f64,
@@ -866,7 +865,7 @@ impl ClapProcessor {
     }
 
     /// The events the adapter passes the plugin in one block: the plan's event budget
-    /// (`PrepareSpec::max_events`) and the parameter sets queued between blocks.
+    /// (`PrepareSpec::max_events`) and the parameter writes queued between blocks (one a parameter).
     pub fn event_capacity(&self) -> usize {
         self.max_events_in
     }
@@ -1002,9 +1001,10 @@ impl ClapProcessor {
         let frames = end - start;
         self.events_in.clear();
         // queued non-RT sets first (bypassed inserts, UI), then this block's events
-        for &(id, v) in &self.pending {
-            if let Some(i) = self.descriptors.iter().position(|d| d.id.0 == id) {
-                self.events_in.push(&ParamValueEvent::new(0, ClapId::new(id), Pckn::match_all(), to_plugin_value(&self.descriptors[i], v)));
+        for k in 0..self.pending.len() {
+            if let Some((i, v)) = self.pending.get(k) {
+                let d = &self.descriptors[i];
+                self.events_in.push(&ParamValueEvent::new(0, ClapId::new(d.id.0), Pckn::match_all(), to_plugin_value(d, v)));
             }
         }
         self.pending.clear();
@@ -1177,9 +1177,8 @@ impl Processor for ClapProcessor {
     fn set_param(&mut self, id: ParamId, normalized: f32) -> bool {
         let Some(i) = self.descriptors.iter().position(|d| d.id == id) else { return false };
         self.values[i] = normalized.clamp(0.0, 1.0);
-        if self.pending.len() < MAX_PENDING_PARAMS {
-            self.pending.push((id.0, self.values[i]));
-        }
+        // always admitted: one slot a parameter, the latest value (review 6385555528)
+        self.pending.set(i, self.values[i]);
         true
     }
     fn save_state(&self) -> Vec<u8> {
