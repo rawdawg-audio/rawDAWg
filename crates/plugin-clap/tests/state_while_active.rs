@@ -22,12 +22,18 @@ use std::sync::atomic::{AtomicU32, Ordering};
 #[global_allocator]
 static GLOBAL: GuardAllocator = GuardAllocator;
 
-struct Shared(Arc<AtomicU32>);
+/// Counts the plugin's requests to restart it, and to process it.
+struct Shared {
+    restarts: Arc<AtomicU32>,
+    processes: Arc<AtomicU32>,
+}
 impl<'a> SharedHandler<'a> for Shared {
     fn request_restart(&self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
+        self.restarts.fetch_add(1, Ordering::Relaxed);
     }
-    fn request_process(&self) {}
+    fn request_process(&self) {
+        self.processes.fetch_add(1, Ordering::Relaxed);
+    }
     fn request_callback(&self) {}
 }
 impl HostParamsImplShared for Shared {
@@ -69,8 +75,11 @@ struct Rig {
     instance: PluginInstance<Host>,
     audio: Option<StartedPluginAudioProcessor<Host>>,
     restarts: Arc<AtomicU32>,
+    processes: Arc<AtomicU32>,
     rescans: Arc<AtomicU32>,
     latency_changes: Arc<AtomicU32>,
+    /// What the last block returned.
+    status: Option<ProcessStatus>,
     /// The delay the host compensates: read at the start, then again only when the plugin says
     /// its latency changed.
     compensation: u32,
@@ -87,10 +96,24 @@ impl Rig {
         let entry = PluginEntry::load_from_clack::<RawdawgEntry>(c"/test").unwrap();
         let info = HostInfo::new("test", "rawDAWg", "https://github.com/rawdawg-audio/rawDAWg", "0.1.0").unwrap();
         let (restarts, rescans, latency_changes) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
-        let (r, v, l) = (restarts.clone(), rescans.clone(), latency_changes.clone());
+        let processes = Arc::new(AtomicU32::new(0));
+        let (r, p, v, l) = (restarts.clone(), processes.clone(), rescans.clone(), latency_changes.clone());
         let id = std::ffi::CString::new(id).unwrap();
-        let instance = PluginInstance::<Host>::new(|_| Shared(r), |_| MainThread { rescans: v, latency_changes: l }, &entry, &id, &info).unwrap();
-        let mut rig = Self { instance, audio: None, restarts, rescans, latency_changes, compensation: 0, compensated_at: 0, cache: HashMap::new(), cached_at: 0, allocs: 0 };
+        let instance = PluginInstance::<Host>::new(|_| Shared { restarts: r, processes: p }, |_| MainThread { rescans: v, latency_changes: l }, &entry, &id, &info).unwrap();
+        let mut rig = Self {
+            instance,
+            audio: None,
+            restarts,
+            processes,
+            rescans,
+            latency_changes,
+            status: None,
+            compensation: 0,
+            compensated_at: 0,
+            cache: HashMap::new(),
+            cached_at: 0,
+            allocs: 0,
+        };
         rig.activate();
         rig.compensation = rig.latency();
         rig
@@ -148,8 +171,8 @@ impl Rig {
             let evs = InputEvents::from_buffer(if b == 0 { &events } else { &none });
             let mut sent = OutputEvents::from_buffer(&mut sent);
             let audio = self.audio.as_mut().unwrap();
-            let (r, n) = measure_rt(|| audio.process(&ins, &mut outs, &evs, &mut sent, None, None).is_ok());
-            assert!(r);
+            let (r, n) = measure_rt(|| audio.process(&ins, &mut outs, &evs, &mut sent, None, None));
+            self.status = Some(r.unwrap());
             self.allocs += n;
             out.extend_from_slice(&ol);
         }
@@ -463,5 +486,31 @@ fn one_unison_step_past_the_oscillator_budget_saves_a_state_that_opens_and_react
     // one step back: the 64 asked for
     rig.run(1, 0.0, |e| param(e, 0, unison, 3.0));
     assert_eq!(rig.value(params::MAX_VOICES), 59.0, "the restart took 60 as the count asked for");
+    assert_eq!(rig.allocs, 0);
+}
+
+#[test]
+fn a_preset_that_sounds_without_a_note_loaded_into_a_quiet_instance_is_heard() {
+    // review 6386813004: a host that stops processing a quiet instance (CLAP lets it after
+    // `ContinueIfNotQuiet`) until the plugin asks; a patch whose global graph sounds on its own
+    use rawdawg_synthesizer::graph::{Edge, GraphNodeId, NodeKind, Scope, SubGraph};
+    let mut rig = Rig::new(SYNTH_CLAP_ID);
+    let out = rig.run(2, 0.0, |_| {});
+    assert!(out.iter().all(|s| *s == 0.0), "the Init patch is silent without a note");
+    assert_eq!(rig.status, Some(ProcessStatus::ContinueIfNotQuiet), "so the host may stop processing it");
+    let mut graph = SubGraph::passthrough(Scope::Global);
+    let osc = graph.add_node(NodeKind::Osc, 0.0, 0.0);
+    let stereo = graph.add_node(NodeKind::ToStereo, 0.0, 0.0);
+    graph.edges = vec![Edge { from: osc, from_port: 0, to: stereo, to_port: 0 }, Edge { from: stereo, from_port: 0, to: GraphNodeId(2), to_port: 0 }];
+    let mut p = Patch::default();
+    p.graph.global = graph;
+    let asked = rig.processes.load(Ordering::Relaxed);
+    rig.load(&p.to_json());
+    // the host processes again only if asked
+    assert_eq!(rig.processes.load(Ordering::Relaxed), asked + 1, "the plugin asks the host to process it");
+    let out = rig.run(1, 0.0, |_| {});
+    let rms = (out.iter().map(|s| s * s).sum::<f32>() / out.len() as f32).sqrt();
+    assert!(rms > 0.01, "the loaded patch is heard without a note: rms {rms}");
+    assert_eq!(rig.restarts.load(Ordering::Relaxed), 0);
     assert_eq!(rig.allocs, 0);
 }

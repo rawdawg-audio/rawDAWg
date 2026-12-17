@@ -1247,8 +1247,13 @@ impl PluginStateImpl for MainThread<'_> {
         if let Some(params) = self.host.get_extension::<HostParams>() {
             params.rescan(&self.host, ParamRescanFlags::VALUES);
         }
-        if outcome == LoadOutcome::AtRestart {
-            self.host.shared().request_restart();
+        match outcome {
+            LoadOutcome::AtRestart => self.host.shared().request_restart(),
+            // the audio thread takes it at its next block or active flush: a host that stopped
+            // processing a quiet instance (CLAP lets it, after `ContinueIfNotQuiet`) is asked
+            // for one, as the loaded state may sound without a note (a global graph)
+            LoadOutcome::Playing => self.host.shared().request_process(),
+            LoadOutcome::Inactive => {}
         }
         Ok(())
     }

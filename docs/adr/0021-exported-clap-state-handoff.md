@@ -1,8 +1,8 @@
 # ADR 0021 — State and parameter changes in an active exported CLAP plugin
 
 Status: accepted · Date: 2026-12-16 · Issue #84 · Amended after reviews 6365106387,
-6365868331, 6366749667, 6382669581, 6384993661, 6385591635, 6385876837, 6386166498 and
-6386542344 on PR #86 · Requirement PLUG-01 · Refines PLUGIN_API.md §2 (CLAP)
+6365868331, 6366749667, 6382669581, 6384993661, 6385591635, 6385876837, 6386166498, 6386542344
+and 6386813004 on PR #86 · Requirement PLUG-01 · Refines PLUGIN_API.md §2 (CLAP)
 
 ## Context
 
@@ -119,6 +119,12 @@ Review 6386542344 found one more:
 26. The voices were checked at each write, which ends notes for good: with the block's edits
     written in parameter order, a fifth unison voice on layer 0 then a third on layer 1 (the
     editor made them the other way round) stole four held notes, which two blocks kept.
+
+Review 6386813004 found one more:
+
+27. A load the audio thread plays from its next block waited for that block, and a host that
+    had stopped processing a quiet instance had no reason to run one: a patch that sounds
+    without a note stayed silent until something else woke the instance.
 
 ## Decision
 
@@ -257,6 +263,12 @@ told nothing before.
 **The host reads the values again.** After every successful load, active or not, the plugin calls
 `clap_host_params.rescan(CLAP_PARAM_RESCAN_VALUES)` on the main thread, with the locks released.
 
+**The host processes the load.** The audio thread takes a load at its next block or active
+flush, and CLAP lets a host stop processing an instance that returned `ContinueIfNotQuiet` and
+was quiet. A loaded state can sound without a note (a synth patch whose global graph has an
+oscillator), so after a load that plays from the next block the plugin calls
+`clap_host.request_process` (`LoadOutcome::Playing`).
+
 ## Scope
 
 Changes the exported CLAP plugin (`crates/plugin-clap`), adds `rawdawg_rt::Mailbox`, and makes
@@ -270,8 +282,9 @@ main copy's bypass and mix (a `reset` keeps the wrapper's own mix).
 
 ## Invariants
 
-1. A load that returns success is played from the audio thread's next block (`Playing`), or from
-   the restart it asks for (`AtRestart`), with no other call needed.
+1. A load that returns success is played from the audio thread's next block (`Playing`, which the
+   plugin asks the host to run), or from the restart it asks for (`AtRestart`), with no other
+   call needed.
 2. The latency the plugin reports and the delay it applies (processor and bypass path) do not
    change between activation and deactivation, whatever parameter changes, loads and resets
    come between.
@@ -517,4 +530,8 @@ latency.
   rendering after): every held note plays on, none stolen, both ways. Mutations: checking the
   voices at each write (one block: 60 play, 4 fade; both tests fail); no check before rendering
   (the held-notes test fails).
+- Review 6386813004's case (`state_while_active.rs`): the synth's Init patch, silent, returns
+  `ContinueIfNotQuiet`; a patch whose global graph runs an oscillator to the output is loaded;
+  the host, which processes again only when asked, is asked once, and the next block is heard
+  without a note or a restart, allocating nothing. Mutation: no `request_process` fails it.
 
