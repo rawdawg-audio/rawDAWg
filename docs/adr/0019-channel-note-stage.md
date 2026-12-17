@@ -217,9 +217,13 @@ then the volume's, whatever the velocity sensitivity) with a volume of 0 right a
 the attack's own: it takes no place of the host's allowance (review 6386807115: an added volume
 counted there took the place of the host's last parameter point) and is bounded by the attacks
 admitted. A MIDI 1.0 note-on of velocity 0 is a note-off. The synth has no rule of its own for
-velocity 0. A note's volume, expression or pan set before its first sample applies at once (no
-glide from neutral); a volume of 0 set before the first sample of a note that took a voice over
-legato silences it at once (review 6386807115: it glided down from the old note's volume); a mono
+velocity 0, and a note's loudness is its velocity curve's and its volume's for every generator
+(review 6388767501: the Pluck string's excitation was scaled by the velocity as well, so velocity
+set its level twice and a Pluck note of velocity 0 stayed silent whatever its Velocity setting
+or volume). A note's volume, expression or pan set before its first sample applies at once,
+whether its envelope retriggered or it took the voice over legato (`Voice::note_unrendered`;
+reviews 6386807115, 6388767501: a legato note's volume glided from the old note's gain); later
+changes glide. A mono
 key held while another has the voice keeps its own expression (`HeldNotes<NoteExpr>`, updated by
 every expression addressed to it) and takes it back with the voice (review 6386807115: it came
 back at the neutral volume). The queued writes
@@ -382,7 +386,11 @@ the velocity curve at 0, 70 and 100 % and ending at its note-off
 (`an_attack_of_velocity_zero_follows_the_velocity_curve`, in
 `crates/synthesizer/tests/expression.rs`); a silent VST3 attack and `MAX_BLOCK_EVENTS - 1` gain
 points, the last one heard (`tests/factory_roundtrip.rs`); the CLAP round trip's velocity-0 A4
-sounding until its note-off.
+sounding until its note-off. Review 6388767501: a Pluck-only patch's note of velocity 0
+following the velocity curve, with a volume at its attack, and a silent start raised at its
+attack (`a_pluck_note_of_velocity_zero_follows_the_velocity_curve`); a legato note's volume sent
+with it applying from its first sample, and a later one gliding
+(`a_legato_notes_volume_sent_with_it_applies_from_its_first_sample`).
 Cost: `docs/verification/benchmarks.md`. Open: an independent third-party instrument (PL-05),
 including a VST3 plugin whose latch outlives `setProcessing` (not available here: our exported
 VST3 resets in it; what such a plugin gets is the note-off of every note, checked by

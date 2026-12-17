@@ -338,3 +338,50 @@ fn an_attack_of_velocity_zero_follows_the_velocity_curve() {
         assert!((zero - ratio * full).abs() <= 0.01 * full, "Velocity {sensitivity}: velocity 0 plays at {ratio} of velocity 1: {zero} vs {full}");
     }
 }
+
+#[test]
+fn a_pluck_note_of_velocity_zero_follows_the_velocity_curve() {
+    // review 6388767501: the Pluck excitation was scaled by the velocity too, so a note of
+    // velocity 0 never excited the string: silent whatever its Velocity setting or volume. Its
+    // level is now the velocity curve's and its volume's, as for the sine: as loud as velocity 1
+    // at 0 % Velocity, 0.3 of it at 70 %; a volume sent with the attack shapes it, and a
+    // silent start (full velocity, volume 0) raised by a volume plays at that volume
+    use rawdawg_synthesizer::patch::{Generator, PluckSettings};
+    let pluck = |sensitivity: f32| Patch {
+        layers: vec![Layer { generator: Generator::Pluck(PluckSettings::default()), ..Layer::basic(BasicWave::Sine) }],
+        velocity_sensitivity: sensitivity,
+        ..Patch::default()
+    };
+    let level = |sensitivity: f32, events: &[TimedEvent]| {
+        let mut h = Harness::new(pluck(sensitivity));
+        let (a, _) = h.render(4800, events);
+        rms(&a)
+    };
+    for (sensitivity, ratio) in [(0.0f32, 1.0f32), (0.7, 0.3)] {
+        let full = level(sensitivity, &[on_at(1, 57, 1.0)]);
+        assert!(full > 0.01, "Velocity {sensitivity}: a pluck of velocity 1 sounds");
+        let zero = level(sensitivity, &[on_at(1, 57, 0.0)]);
+        assert!((zero - ratio * full).abs() <= 0.01 * full, "Velocity {sensitivity}: velocity 0 plays at {ratio} of velocity 1: {zero} vs {full}");
+        let raised = level(sensitivity, &[on_at(1, 57, 0.0), expr(0, 1, NoteExpression::Volume, 2.0)]);
+        assert!((raised - 2.0 * ratio * full).abs() <= 0.01 * full, "Velocity {sensitivity}: a volume at the attack shapes it: {raised} vs {full}");
+    }
+    let full = level(1.0, &[on_at(1, 57, 1.0)]);
+    let raised = level(1.0, &[on_at(1, 57, 1.0), expr(0, 1, NoteExpression::Volume, 0.0), expr(0, 1, NoteExpression::Volume, 1.0)]);
+    assert!((raised - full).abs() <= 0.01 * full, "a silent start raised at its attack plays at its volume: {raised} vs {full}");
+}
+
+#[test]
+fn a_legato_notes_volume_sent_with_it_applies_from_its_first_sample() {
+    // review 6388767501: in Mono Legato an audible A4, then B4 with a volume of 0.25 at the same
+    // sample: B4 plays at 0.25 from its first sample (it glided down from A4's gain over some
+    // milliseconds). A volume sent once B4 sounds still glides (no click)
+    let mut h = Harness::new(mono(rawdawg_synthesizer::patch::VoiceMode::MonoLegato));
+    h.render(4800, &[on_at(1, 69, 0.8)]);
+    let (b, _) = h.render(9600, &[on_at(2, 69, 0.8), expr(0, 2, NoteExpression::Volume, 0.25)]);
+    let (first, settled) = (peak(&b[..64]), peak(&b[4800..]));
+    assert!(settled > 0.01, "B4 sounds");
+    assert!(first <= 1.1 * settled, "B4 is at its volume from its first sample: {first} vs {settled}");
+    let (later, _) = h.render(4800, &[expr(0, 2, NoteExpression::Volume, 0.0)]);
+    assert!(peak(&later[..16]) > 0.5 * settled, "a later volume glides: {} vs {settled}", peak(&later[..16]));
+    assert_eq!(peak(&later[2400..]), 0.0, "and reaches it");
+}

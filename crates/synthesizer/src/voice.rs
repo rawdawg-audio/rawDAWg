@@ -422,16 +422,16 @@ pub struct Voice {
     vib_phase: f32,
     /// Output gains (left, right) reached at the end of the last sub-block; ramps follow them.
     out_gain: [f32; 2],
-    /// An attack this voice has not rendered yet: an expression of its gain (volume, expression,
-    /// pan) set before its first sample takes effect at once, with nothing to glide from (a
-    /// VST3 note-on of velocity 0 starts silent, review 6386547410; a host's initial values sent
-    /// with an attack apply from its first sample).
+    /// A note this voice has not rendered yet, whether its envelope retriggered or it took the
+    /// voice over legato: an expression of its gain (volume, expression, pan) set before its
+    /// first sample takes effect at once (a host's values sent with a note apply from its first
+    /// sample; a VST3 silent note-on is silent from it, reviews 6386547410, 6386807115,
+    /// 6388767501: a legato note's volume glided from the old note's). Later changes glide.
+    note_unrendered: bool,
+    /// The note not rendered yet retriggered the envelope: a mono key taking the voice back
+    /// gets its kept gain at once (there is nothing sounding to glide from); one taking it over
+    /// legato glides to it, unless that is silence.
     attack_unrendered: bool,
-    /// A note that took this voice over legato (no retrigger) and has not rendered yet: a volume
-    /// of 0 set before its first sample silences it at once (a VST3 silent note-on, review
-    /// 6386807115: it glided down from the old note's volume); other changes glide, the voice
-    /// sounding already.
-    legato_unrendered: bool,
     random: f32,
     lfo: [LfoState; MAX_LFOS],
     rng: DeterministicRng,
@@ -478,8 +478,8 @@ impl Voice {
             expr: NoteExpr::default(),
             vib_phase: 0.0,
             out_gain: [1.0, 1.0],
+            note_unrendered: false,
             attack_unrendered: false,
-            legato_unrendered: false,
             random: 0.0,
             lfo: [LfoState::default(); MAX_LFOS],
             rng: DeterministicRng::new(seed, 0x77),
@@ -553,7 +553,6 @@ impl Voice {
             self.vib_phase = 0.0;
             self.out_gain = self.expr.gains();
             self.attack_unrendered = true;
-            self.legato_unrendered = false;
             if let Some(g) = &mut self.graph {
                 g.reset();
             }
@@ -588,8 +587,9 @@ impl Voice {
                 self.amp.note_on();
                 self.fenv.note_on();
             }
-            self.legato_unrendered = true;
+            self.attack_unrendered = false;
         }
+        self.note_unrendered = true;
         self.control_counter = 0;
     }
 
@@ -636,7 +636,7 @@ impl Voice {
     /// One per-note expression in its documented range ([`NoteExpression`]).
     pub fn set_expression(&mut self, expression: NoteExpression, value: f32) {
         self.expr.apply(expression, value);
-        if self.attack_unrendered || (self.legato_unrendered && self.expr.volume <= 0.0) {
+        if self.note_unrendered {
             self.out_gain = self.expr.gains();
         }
     }
@@ -756,8 +756,8 @@ impl Voice {
     ) -> bool {
         let len = out_l.len().min(out_r.len()).min(CONTROL_INTERVAL);
         if len > 0 {
+            self.note_unrendered = false;
             self.attack_unrendered = false;
-            self.legato_unrendered = false;
         }
         let mut pos = 0;
         while pos < len {
@@ -878,7 +878,7 @@ impl Voice {
                     LayerKind::Pluck(s) => {
                         let hz = lv.osc[0].increment() * self.sample_rate;
                         // gain-matched to the other generators (a noise-excited loop sits ~4 dB lower)
-                        let v = lv.pluck.next(s, hz, self.velocity) * gain * 1.6;
+                        let v = lv.pluck.next(s, hz) * gain * 1.6;
                         l += v * le.pan_l;
                         r += v * le.pan_r;
                     }
