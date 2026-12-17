@@ -471,10 +471,22 @@ impl IBStreamTrait for MemStream {
 // ---------------------------------------------------------------------------------------------
 // realtime host objects (preallocated; touched only by the audio thread while processing)
 
-/// One parameter's queue for the current block.
+/// A block's parameter points, every parameter's in one pool (preallocated for the plan's event
+/// budget and the sets queued between blocks): (descriptor index, arrival, sample offset,
+/// value), sorted by parameter and arrival before the plugin reads them, so each queue reads one
+/// run of it in time order. Every point a block of the budget carries reaches the plugin (review
+/// 6384937060 (2): a queue kept 64 points, and a dense curve's later points, its last value
+/// included, were dropped while the host took them as the plugin's values).
+pub struct PointPool(UnsafeCell<Vec<(u32, u32, i32, f64)>>);
+// SAFETY: see HostQueue.
+unsafe impl Sync for PointPool {}
+unsafe impl Send for PointPool {}
+
+/// One parameter's queue for the current block: its run of the [`PointPool`] (start, length).
 pub struct HostQueue {
     id: u32,
-    points: UnsafeCell<Vec<(i32, f64)>>,
+    pool: Arc<PointPool>,
+    run: std::cell::Cell<(usize, usize)>,
 }
 // SAFETY: the audio thread is the only user while `process` runs; the main thread only
 // creates/destroys queues (never concurrently with a block).
@@ -488,11 +500,14 @@ impl IParamValueQueueTrait for HostQueue {
         self.id
     }
     unsafe fn getPointCount(&self) -> int32 {
-        unsafe { (*self.points.get()).len() as int32 }
+        self.run.get().1 as int32
     }
     unsafe fn getPoint(&self, index: int32, sample_offset: *mut int32, value: *mut ParamValue) -> tresult {
-        let points = unsafe { &*self.points.get() };
-        let Some((o, v)) = usize::try_from(index).ok().and_then(|i| points.get(i)) else { return kResultFalse };
+        let (start, len) = self.run.get();
+        // SAFETY: the pool is written only inside `process`, before the plugin is called; the
+        // plugin reads it during the call, on the same thread.
+        let points = unsafe { &*self.pool.0.get() };
+        let Some((_, _, o, v)) = usize::try_from(index).ok().filter(|&i| i < len).and_then(|i| points.get(start + i)) else { return kResultFalse };
         unsafe {
             *sample_offset = *o;
             *value = *v;
@@ -1269,8 +1284,9 @@ impl Vst3Instance {
             return;
         }
         let Some(m) = self.cell.get() else { return };
+        let pool = Arc::new(PointPool(UnsafeCell::new(self.pending.iter().enumerate().map(|(k, &(_, v))| (k as u32, k as u32, 0, f64::from(v))).collect())));
         let wrappers: Vec<ComWrapper<HostQueue>> =
-            self.pending.iter().map(|&(id, v)| ComWrapper::new(HostQueue { id, points: UnsafeCell::new(vec![(0, f64::from(v))]) })).collect();
+            self.pending.iter().enumerate().map(|(k, &(id, _))| ComWrapper::new(HostQueue { id, pool: pool.clone(), run: std::cell::Cell::new((k, 1)) })).collect();
         let queues: Vec<ComPtr<IParamValueQueue>> = wrappers.iter().filter_map(|w| w.to_com_ptr::<IParamValueQueue>()).collect();
         let active: Vec<usize> = (0..queues.len()).collect();
         let changes = ComWrapper::new(HostChanges { queues, wrappers, active: UnsafeCell::new(active) });
@@ -1519,8 +1535,9 @@ impl Vst3Processor {
         let (out_bufs, out_ptrs) = mk(&inst.layout.outputs);
         let in_buses: Vec<AudioBusBuffers> = inst.layout.inputs.iter().map(|_| unsafe { std::mem::zeroed() }).collect();
         let out_buses: Vec<AudioBusBuffers> = inst.layout.outputs.iter().map(|_| unsafe { std::mem::zeroed() }).collect();
+        let pool = Arc::new(PointPool(UnsafeCell::new(Vec::with_capacity(spec.max_events + MAX_POINTS))));
         let wrappers: Vec<ComWrapper<HostQueue>> =
-            inst.descriptors.iter().map(|d| ComWrapper::new(HostQueue { id: d.id.0, points: UnsafeCell::new(Vec::with_capacity(64)) })).collect();
+            inst.descriptors.iter().map(|d| ComWrapper::new(HostQueue { id: d.id.0, pool: pool.clone(), run: std::cell::Cell::new((0, 0)) })).collect();
         let queues: Vec<ComPtr<IParamValueQueue>> = wrappers.iter().filter_map(|w| w.to_com_ptr::<IParamValueQueue>()).collect();
         let mut p = Self {
             processor,
@@ -1608,21 +1625,28 @@ impl Vst3Processor {
         let active = unsafe { &mut *self.changes.active.get() };
         active.clear();
         for q in &self.changes.wrappers {
-            unsafe { (*q.points.get()).clear() };
+            q.run.set((0, 0));
         }
-        let push_point = |this: &Self, active: &mut Vec<usize>, id: u32, offset: i32, value: f64| {
-            if let Some(i) = this.descriptors.iter().position(|d| d.id.0 == id) {
-                let points = unsafe { &mut *this.changes.wrappers[i].points.get() };
-                if points.len() < 64 {
-                    if points.is_empty() {
-                        active.push(i);
-                    }
-                    points.push((offset, value));
+        // the block's points, every parameter's, in arrival order (sorted into runs below); room
+        // for the plan's budget and the queued sets, so none is dropped
+        let pool = self.changes.wrappers.first().map(|q| q.pool.clone());
+        // SAFETY: only the audio thread touches the pool, and only inside `process`, before the
+        // plugin is called.
+        let mut points = pool.as_ref().map(|p| unsafe { &mut *p.0.get() });
+        if let Some(points) = points.as_deref_mut() {
+            points.clear();
+        }
+        let push_point = |this: &Self, points: &mut Option<&mut Vec<(u32, u32, i32, f64)>>, id: u32, offset: i32, value: f64| {
+            if let (Some(i), Some(points)) = (this.descriptors.iter().position(|d| d.id.0 == id), points.as_deref_mut()) {
+                if points.len() < points.capacity() {
+                    points.push((i as u32, points.len() as u32, offset, value));
+                } else {
+                    this.problems.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
         };
         for &(id, v) in &self.pending {
-            push_point(self, active, id, 0, f64::from(v));
+            push_point(self, &mut points, id, 0, f64::from(v));
         }
         self.pending.clear();
         // the note-offs the block's panics added: counted apart from the allowance
@@ -1746,9 +1770,22 @@ impl Vst3Processor {
                     if let Some(i) = self.descriptors.iter().position(|d| d.id == id) {
                         self.values[i] = value.clamp(0.0, 1.0);
                     }
-                    push_point(self, active, id.0, t, f64::from(value.clamp(0.0, 1.0)));
+                    push_point(self, &mut points, id.0, t, f64::from(value.clamp(0.0, 1.0)));
                 }
                 _ => {}
+            }
+        }
+        // each parameter's points in one run, in the order they came (their time order: events
+        // come sorted, the queued sets first at offset 0); in place, no allocation
+        if let Some(points) = points {
+            points.sort_unstable_by_key(|p| (p.0, p.1));
+            let mut start = 0;
+            while start < points.len() {
+                let i = points[start].0;
+                let len = points[start..].iter().take_while(|p| p.0 == i).count();
+                self.changes.wrappers[i as usize].run.set((start, len));
+                active.push(i as usize);
+                start += len;
             }
         }
     }

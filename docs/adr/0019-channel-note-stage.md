@@ -187,7 +187,13 @@ the stage's delivery bound under the engine's configured event budget
 `rawdawg_types::limits::MAX_BLOCK_EVENTS`), and the hosting adapters size their event lists to it
 at activation, the CLAP list with room for the parameter sets queued between blocks as well
 (review 6384937060: the lists held the default's events whatever the budget, so with a larger
-one a release behind automation was cut off and the plugin played on). The exported plugins take
+one a release behind automation was cut off and the plugin played on). VST3 parameter changes
+travel apart from the events, in one pool of points for every parameter, sized the same way
+with the sets queued between blocks, each queue reading its run in time order: every point of a
+block reaches the plugin, a dense curve's last one included (review 6385370290: a queue kept 64
+points, and the host took the later ones as the plugin's values). A hosted CLAP plugin's output
+events go to a sink that discards them and allocates nothing (the adapter reads none; review
+6385370290: a reserved `EventBuffer` grew on the audio thread past its reservation). The exported plugins take
 the default's events, give releases an allowance of their own, sort without allocating, keep the
 host's order within a frame (parameter values first: VST3 hands them over apart from the events),
 and look at a bounded number of host events; past it, the block ends every note (so with a
@@ -319,6 +325,10 @@ engine with a 16 384-event budget, a hosted CLAP synth and 12 000 automation wri
 note's release in one block (`a_hosted_instrument_gets_its_release_behind_a_larger_budgets_automation`,
 `tests/clap_host.rs`); both adapters' lists at the default and the larger budget, and a VST3
 note-off behind 9 000 events (`a_hosted_plugin_takes_everything_a_note_stage_can_deliver_in_a_block`).
+Review 6385370290: 100 000 output events into a hosted CLAP plugin's sink, under the allocation
+guard (`clap_the_output_sink_takes_any_number_of_events_without_allocating`); 100 queued sets and
+65 automation points to a VST3 synth's master gain in one block, its last point audible
+(`vst3_a_dense_parameter_curve_reaches_the_plugin_to_its_last_point`).
 Cost: `docs/verification/benchmarks.md`. Open: an independent third-party instrument (PL-05),
 including a VST3 plugin whose latch outlives `setProcessing` (not available here: our exported
 VST3 resets in it; what such a plugin gets is the note-off of every note, checked by

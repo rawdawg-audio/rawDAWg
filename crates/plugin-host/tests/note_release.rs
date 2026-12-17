@@ -1173,3 +1173,71 @@ fn vst3_a_panic_takes_the_ids_of_the_notes_known_by_their_pitch() {
         vst3.delivered_notes().into_iter().map(|n| (n.0 == on, n.2, n.3)).collect()
     });
 }
+
+#[test]
+fn clap_the_output_sink_takes_any_number_of_events_without_allocating() {
+    // review 6385370290 (1): the sink a hosted CLAP plugin writes its output events to (every
+    // `process` call's) takes 100 000 of them, more than any list a block reserves, without
+    // allocating (an `EventBuffer` reserved for 8 754 events grew on the audio thread past them)
+    use clack_host::events::Match;
+    use clack_host::events::event_types::ParamValueEvent;
+    use clack_host::prelude::{ClapId, Pckn};
+    let mut sink = rawdawg_plugin_host::clap::ClapProcessor::output_sink();
+    let ((), allocs) = rawdawg_rt::alloc_guard::measure_rt(|| {
+        for k in 0..100_000u32 {
+            let ev = ParamValueEvent::new(0, ClapId::new(k % 512), Pckn::new(0u16, 0u16, Match::<u16>::All, Match::<u32>::All), 0.5);
+            assert!(sink.try_push(ev).is_ok());
+        }
+    });
+    assert_eq!(allocs, 0, "the output sink allocates nothing");
+}
+
+#[test]
+fn vst3_a_dense_parameter_curve_reaches_the_plugin_to_its_last_point() {
+    // review 6385370290 (2): a hosted VST3 synth holding A4; in one block 100 sets of its master
+    // gain queued between blocks, then 65 automation points at distinct offsets, the first 64
+    // at 0 and the last at 1. The plugin gets every point, the last included, without the
+    // adapter allocating: it plays at full gain, as one given the last point alone (a queue kept
+    // 64 points: the last was dropped while the host took it as the plugin's value, and the
+    // plugin played on at 0)
+    let gain = ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
+    let bundle = vst3_bundle();
+    // SAFETY: our own freshly built module.
+    let library = unsafe { describe_vst3_module(&bundle) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.name == "rawDAWg Synth").expect("synth").clone();
+    let mut cache = Vst3ModuleCache::default();
+    let transport = TransportView::stopped(SR);
+    let a = EventSource::MidiDevice(0);
+    let point = |frame: u32, value: f32| TimedEvent::new(frame, EventSource::Transport, 0, EventKind::Param { id: gain, value });
+    let mut levels = Vec::new();
+    for dense in [true, false] {
+        // SAFETY: the module was described above.
+        let loaded = unsafe { cache.load(&library.path) }.expect("load");
+        let mut synth = Vst3Instance::new(loaded, &desc).expect("instantiate");
+        let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+        let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+        let mut run = |rt: &mut rawdawg_plugin_host::vst3::Vst3Processor, events: &[TimedEvent]| {
+            let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+            let mut ctx = ProcessContext { audio: AudioBlock::output_only(BLOCK, &mut outs), events, transport: &transport };
+            let ((), allocs) = rawdawg_rt::alloc_guard::measure_rt(|| rt.process(&mut ctx));
+            assert_eq!(allocs, 0, "the adapter allocates nothing");
+            (l.iter().map(|s| s * s).sum::<f32>() / BLOCK as f32).sqrt()
+        };
+        run(&mut rt, &[TimedEvent::note_on(0, a, 0, 1, 69, 0.8)]);
+        let curve: Vec<TimedEvent> = if dense { (0..65u32).map(|k| point(k, if k == 64 { 1.0 } else { 0.0 })).collect() } else { vec![point(64, 1.0)] };
+        if dense {
+            for _ in 0..100 {
+                assert!(rt.set_param(gain, 0.0));
+            }
+        }
+        run(&mut rt, &curve);
+        assert_eq!(rt.param(gain), Some(1.0), "dense {dense}: the host's value is the last point's");
+        let mut level = 0.0f32;
+        for _ in 0..40 {
+            level = run(&mut rt, &[]);
+        }
+        levels.push(level);
+    }
+    assert!(levels[1] > 0.01, "A4 sounds at full gain: {levels:?}");
+    assert!((levels[0] - levels[1]).abs() <= 0.01 * levels[1], "the dense curve leaves the plugin at its last point, as the last point alone: {levels:?}");
+}

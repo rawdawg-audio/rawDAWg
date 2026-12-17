@@ -51,9 +51,6 @@ impl HostHandlers for RawdawgHost {
     }
 }
 
-/// Events a plugin's output list keeps in one block (bounded, preallocated). Its input list is
-/// sized at activation for the plan's event budget instead ([`ClapProcessor::event_capacity`]).
-const MAX_OUTPUT_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS;
 /// Maximum parameter sets queued from the non-RT `set_param` path between blocks.
 const MAX_PENDING_PARAMS: usize = 512;
 /// Opaque state larger than this is refused (PROJECT_FORMAT.md: 64 MiB per instance).
@@ -600,7 +597,6 @@ impl ClapInstance {
                 in_ports: AudioPorts::with_capacity(in_ch, this.layout.inputs.len()),
                 out_ports: AudioPorts::with_capacity(out_ch, this.layout.outputs.len()),
                 events_in: EventBuffer::with_capacity(spec.max_events + MAX_PENDING_PARAMS),
-                events_out: EventBuffer::with_capacity(MAX_OUTPUT_EVENTS),
                 max_events_in: spec.max_events + MAX_PENDING_PARAMS,
                 pending: Vec::with_capacity(MAX_PENDING_PARAMS),
                 steady_time: 0,
@@ -811,7 +807,6 @@ pub struct ClapProcessor {
     in_ports: AudioPorts,
     out_ports: AudioPorts,
     events_in: EventBuffer,
-    events_out: EventBuffer,
     /// The events `events_in` holds (preallocated): every event a block of the plan's budget
     /// passes (`PrepareSpec::max_events`), after the parameter sets queued before it. The adapter
     /// adds nothing to what the stage sends (a panic is not expanded: the stage sends every
@@ -860,6 +855,14 @@ impl ClapProcessor {
             a.reset();
         }
         self.pitch_ids.clear();
+    }
+
+    /// Where the plugin's output events go: nowhere. The adapter reads none of them (a parameter
+    /// the plugin changes itself is read from its main thread), and a sink that kept them would
+    /// grow on the audio thread past what it reserved (review 6385370290 (1): an `EventBuffer`
+    /// appends without a capacity check). It takes any number of events and allocates nothing.
+    pub fn output_sink() -> OutputEvents<'static> {
+        OutputEvents::void()
     }
 
     /// The events the adapter passes the plugin in one block: the plan's event budget
@@ -998,7 +1001,6 @@ impl ClapProcessor {
     fn process_span(&mut self, ctx: &mut ProcessContext<'_>, start: usize, end: usize) {
         let frames = end - start;
         self.events_in.clear();
-        self.events_out.clear();
         // queued non-RT sets first (bypassed inserts, UI), then this block's events
         for &(id, v) in &self.pending {
             if let Some(i) = self.descriptors.iter().position(|d| d.id.0 == id) {
@@ -1036,7 +1038,7 @@ impl ClapProcessor {
             b[..frames].fill(0.0);
         }
         let transport = self.transport_event(ctx, start);
-        let Self { audio, layout, in_bufs, out_bufs, in_ports, out_ports, events_in, events_out, steady_time, .. } = self;
+        let Self { audio, layout, in_bufs, out_bufs, in_ports, out_ports, events_in, steady_time, .. } = self;
         let status = {
             let input_audio = in_ports.with_input_buffers(PortChunks::new(in_bufs, &layout.inputs).map(|chunk| AudioPortBuffer {
                 latency: 0,
@@ -1047,7 +1049,7 @@ impl ClapProcessor {
                     .map(|chunk| AudioPortBuffer { latency: 0, channels: AudioPortBufferType::f32_output_only(chunk.iter_mut().map(move |b| &mut b[..frames])) }),
             );
             let in_events = events_in.as_input();
-            let mut out_events = events_out.as_output();
+            let mut out_events = ClapProcessor::output_sink();
             audio.as_mut().expect("checked above").process(&input_audio, &mut output_audio, &in_events, &mut out_events, Some(*steady_time), Some(&transport))
         };
         self.steady_time = self.steady_time.wrapping_add(frames as u64);

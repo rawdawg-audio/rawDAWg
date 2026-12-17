@@ -196,6 +196,11 @@ the default budget as before (a CLAP list now also keeps room for its 512 queued
 and proportionally more per hosted plugin for a larger one, allocated off the audio thread. Not
 re-measured.
 
+Review 6385370290 (2026-12-17): a hosted VST3 plugin's parameter points share one pool sized for
+the plan's budget and 4096 queued sets, 24 B a point (308 400 B for the default budget) in place
+of 64 points of 16 B for each parameter (1 KiB a parameter). A hosted CLAP plugin keeps no output
+event list (its 8754-event reservation is gone). Not re-measured.
+
 ## Not measured yet
 
 - UI frame times, dense-playlist frame rate, waveform mouse-to-audible latency (need a display
