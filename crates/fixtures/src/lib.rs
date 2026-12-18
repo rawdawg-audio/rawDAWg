@@ -107,6 +107,7 @@ pub fn demo_song_project(dir: &Path) -> anyhow::Result<Project> {
     p.tracks.push(Track { id: t1, name: "Lead".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     p.tracks.push(Track { id: t2, name: "Bass".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     p.clips.push(Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::from_u128(0xC11_0001),
         track_id: t1,
         start_tick: Tick(0),
@@ -115,6 +116,7 @@ pub fn demo_song_project(dir: &Path) -> anyhow::Result<Project> {
         content: ClipContent::Pattern { pattern_id: motif, source_offset_ticks: Tick::ZERO, looped: false },
     });
     p.clips.push(Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::from_u128(0xC11_0002),
         track_id: t1,
         start_tick: Tick(7680),
@@ -123,6 +125,7 @@ pub fn demo_song_project(dir: &Path) -> anyhow::Result<Project> {
         content: ClipContent::Pattern { pattern_id: motif, source_offset_ticks: Tick::ZERO, looped: true },
     });
     p.clips.push(Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::from_u128(0xC11_0003),
         track_id: t2,
         start_tick: Tick(3840),
@@ -149,6 +152,7 @@ pub fn demo_song_project(dir: &Path) -> anyhow::Result<Project> {
     let t3 = rawdawg_types::TrackId::from_u128(0x7A00_0003);
     p.tracks.push(Track { id: t3, name: "Automation".into(), color: Some([0xE6, 0xC9, 0x6E]), mute: false, solo: false, height: None, mixer_id: None });
     p.clips.push(Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::from_u128(0xC11_0004),
         track_id: t3,
         start_tick: Tick(7680),
@@ -226,6 +230,7 @@ pub fn demo_song_project(dir: &Path) -> anyhow::Result<Project> {
     let t4 = rawdawg_types::TrackId::from_u128(0x7A00_0004);
     p.tracks.push(Track { id: t4, name: "Audio".into(), color: Some([0x6E, 0xB5, 0xE6]), mute: false, solo: false, height: None, mixer_id: None });
     p.clips.push(Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::from_u128(0xC11_0009),
         track_id: t4,
         start_tick: Tick(0),

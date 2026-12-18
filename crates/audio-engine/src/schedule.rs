@@ -631,50 +631,32 @@ impl SongClips {
             })
             .collect();
         let precedence = clips.iter().enumerate().map(|(i, c)| (tracks.get(&c.track_id).map_or(usize::MAX, |t| t.0), i)).collect();
-        // the playing clip that carries on each one, in the song and in its source, on its own
-        // track; each taken by one clip only. First a split's halves: Split puts the right half
-        // just after the left in the list (review 6415820971: another clip of the track
-        // stopping at the same point, earlier in the list, took it). Then the rest, in list
-        // order, each taking the nearest after it in the list, else the nearest before. Candidates in ordered sets by where they carry on: each
-        // lookup and each taking is logarithmic, however many clips meet at one point (review
-        // 6415820971: a scan of every candidate at a shared point was quadratic)
-        type At = (rawdawg_types::TrackId, i64, i64, rawdawg_types::PatternId, bool);
-        let carries_on = |c: &rawdawg_project::Clip| -> Option<(At, At)> {
-            let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &c.content else { return None };
-            (c.length_ticks.0 > 0).then(|| {
-                let starts = (c.track_id, c.start_tick.0, source_offset_ticks.0, *pattern_id, *looped);
-                let stops = (c.track_id, c.end_tick().0, source_offset_ticks.0 + c.length_ticks.0, *pattern_id, *looped);
-                (starts, stops)
-            })
-        };
-        let mut starts: std::collections::HashMap<At, std::collections::BTreeSet<usize>> = std::collections::HashMap::new();
-        for (j, c) in clips.iter().enumerate() {
-            if let Some((at, _)) = carries_on(c)
-                && plays[j]
-                && at.2 > 0
-            {
-                starts.entry(at).or_default().insert(j);
-            }
-        }
+        // the clip that carries on each one: Split's right half (`Clip::split_from`), while it
+        // still starts where its left half stops, on its track and in its source, and both play.
+        // Only Split says so: two clips placed or trimmed to meet stay separate, as before
+        // (review 6416545368: inferred from where clips lay, independent clips were joined and
+        // notes of existing projects ran on past their clip). One pass over the clips
+        let place: std::collections::HashMap<rawdawg_types::ClipId, usize> = clips.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
         let mut next: Vec<Option<usize>> = vec![None; clips.len()];
-        let stops = |i: usize| carries_on(&clips[i]).filter(|_| plays[i]).map(|(_, stop)| stop);
-        for (i, slot) in next.iter_mut().enumerate() {
-            if let Some(stop) = stops(i)
-                && let Some(set) = starts.get_mut(&stop)
-                && set.remove(&(i + 1))
+        for (j, right) in clips.iter().enumerate() {
+            let Some(i) = right.split_from.and_then(|id| place.get(&id).copied()) else { continue };
+            let left = &clips[i];
+            let carries_on = match (&left.content, &right.content) {
+                (ClipContent::Pattern { pattern_id: lp, source_offset_ticks: lo, looped: ll }, ClipContent::Pattern { pattern_id: rp, source_offset_ticks: ro, looped: rl }) => {
+                    lp == rp && ll == rl && ro.0 == lo.0 + left.length_ticks.0
+                }
+                _ => false,
+            };
+            if i != j
+                && carries_on
+                && plays[i]
+                && plays[j]
+                && left.length_ticks.0 > 0
+                && right.track_id == left.track_id
+                && right.start_tick.0 == left.end_tick().0
+                && next[i].is_none()
             {
-                *slot = Some(i + 1);
-            }
-        }
-        for (i, slot) in next.iter_mut().enumerate() {
-            if slot.is_some() {
-                continue;
-            }
-            let Some(set) = stops(i).and_then(|stop| starts.get_mut(&stop)) else { continue };
-            let pick = set.range(i + 1..).next().or_else(|| set.range(..i).next_back()).copied();
-            if let Some(j) = pick {
-                set.remove(&j);
-                *slot = Some(j);
+                next[i] = Some(j);
             }
         }
         // from the latest start back: a continuation starts where its clip ends, later, so its

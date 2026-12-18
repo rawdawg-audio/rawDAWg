@@ -360,6 +360,14 @@ pub struct Clip {
     pub muted: bool,
     #[serde(flatten)]
     pub content: ClipContent,
+    /// The clip this one is the right half of, when Split made it (review 6416545368): while it
+    /// still starts where that clip stops, on its track and in its source, a pattern note of
+    /// that clip plays on into it, as it did before the split (Split sets it on audio and
+    /// automation halves too, where nothing reads it). `None` for clips Split did not make: two
+    /// clips placed or trimmed to meet stay separate, and a note ends at its clip's end, as
+    /// before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_from: Option<ClipId>,
 }
 
 impl Clip {

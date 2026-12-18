@@ -20,6 +20,7 @@ fn song() -> Project {
     p.tracks.push(Track { id: tid, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     // the one-bar pattern looped over two bars
     p.clips.push(Clip {
+        split_from: None,
         id: ClipId::new(),
         track_id: tid,
         start_tick: Tick(0),

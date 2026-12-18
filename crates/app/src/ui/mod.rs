@@ -1261,6 +1261,7 @@ impl App {
         commands.push(Command::AddTrack { track, index: None });
         commands.push(Command::AddClip {
             clip: rawdawg_project::Clip {
+                split_from: None,
                 id: rawdawg_types::ClipId::new(),
                 track_id: tid,
                 start_tick: rawdawg_types::units::Tick::ZERO,

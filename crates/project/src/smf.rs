@@ -310,6 +310,7 @@ pub fn pattern_project(project: &Project, pattern_id: rawdawg_types::PatternId) 
     view.meter.truncate(1);
     let track = crate::model::Track { id: rawdawg_types::TrackId::new(), name: pat.name.clone(), color: None, mute: false, solo: false, height: None, mixer_id: None };
     view.clips = vec![crate::model::Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::new(),
         track_id: track.id,
         start_tick: Tick::ZERO,

@@ -177,6 +177,7 @@ pub(crate) fn audio_clip_for(app: &App, asset_id: &AssetId, track: TrackId, tick
     let rate = audio_rate(app, asset_id, 1.0);
     let out_frames = frames as f64 / rate;
     Some(Clip {
+        split_from: None,
         id: ClipId::new(),
         track_id: track,
         start_tick: Tick(tick),
@@ -861,6 +862,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                     let plen = app.project.pattern(pid).map(|p| p.length_ticks.0).unwrap_or(PPQ * 4).max(1);
                     let t = snap_tick(tick_at(p.x), egrid).max(0);
                     let clip = Clip {
+                        split_from: None,
                         id: ClipId::new(),
                         track_id: track.id,
                         start_tick: Tick(t),
@@ -964,6 +966,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                 while cursor <= t {
                     if !app.project.clips.iter().any(|c| c.track_id == track && c.start_tick.0 < cursor + plen && c.end_tick().0 > cursor) {
                         let clip = Clip {
+                            split_from: None,
                             id: ClipId::new(),
                             track_id: track,
                             start_tick: Tick(cursor),
@@ -1040,7 +1043,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                 if app.history.owns_gesture(OWNER) {
                     let _ = app.history.cancel_gesture(OWNER, &mut app.project);
                 }
-                let copies: Vec<Clip> = moved.into_iter().map(|c| Clip { id: ClipId::new(), ..c }).collect();
+                let copies = copy_clips(moved.into_iter().map(|c| (c, None)));
                 app.playlist.selection = copies.iter().map(|c| c.id).collect();
                 cmds.push(Command::Batch { commands: copies.into_iter().map(|clip| Command::AddClip { clip }).collect() });
             }
@@ -1203,7 +1206,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                     Some(g) => ((last - first + g - 1) / g).max(1) * g,
                     None => last - first,
                 };
-                let copies: Vec<Clip> = sel.iter().map(|c| Clip { id: ClipId::new(), start_tick: Tick(c.start_tick.0 + span), ..c.clone() }).collect();
+                let copies = copy_clips(sel.iter().map(|c| (c.clone(), Some(Tick(c.start_tick.0 + span)))));
                 app.playlist.selection = copies.iter().map(|c| c.id).collect();
                 cmds.push(Command::Batch { commands: copies.into_iter().map(|clip| Command::AddClip { clip }).collect() });
             }
@@ -1243,6 +1246,18 @@ fn split_selected(app: &mut App, cmds: &mut Vec<Command>) {
     split_clips_at(app, cmds, &sel, at);
 }
 
+/// Copies of `clips` with new ids (each at its new start, if given). A copy is a split's right
+/// half only when its left half is copied with it: the copies keep that link between them, and
+/// no other (a copy of a right half alone is a clip of its own).
+pub(crate) fn copy_clips(clips: impl Iterator<Item = (Clip, Option<Tick>)>) -> Vec<Clip> {
+    let clips: Vec<(Clip, Option<Tick>)> = clips.collect();
+    let new_ids: std::collections::HashMap<ClipId, ClipId> = clips.iter().map(|(c, _)| (c.id, ClipId::new())).collect();
+    clips
+        .into_iter()
+        .map(|(c, start)| Clip { id: new_ids[&c.id], start_tick: start.unwrap_or(c.start_tick), split_from: c.split_from.and_then(|l| new_ids.get(&l).copied()), ..c })
+        .collect()
+}
+
 /// Split `clips` at tick `at` (clips that do not span it are left alone; one undo step).
 pub(crate) fn split_clips_at(app: &mut App, cmds: &mut Vec<Command>, clips: &[Clip], at: i64) {
     let mut batch = Vec::new();
@@ -1263,7 +1278,9 @@ pub(crate) fn split_clips_at(app: &mut App, cmds: &mut Vec<Command>, clips: &[Cl
             other => other.clone(),
         };
         let left = Clip { length_ticks: Tick(shift), ..c.clone() };
-        let right = Clip { id: ClipId::new(), start_tick: Tick(at), length_ticks: Tick(c.end_tick().0 - at), content, ..c.clone() };
+        // (the right half records that it is one: a note of the left plays on into it, as before
+        // the split, review 6416545368)
+        let right = Clip { id: ClipId::new(), start_tick: Tick(at), length_ticks: Tick(c.end_tick().0 - at), content, split_from: Some(c.id), ..c.clone() };
         // an audio clip plays its source range: the two halves divide that range at the split
         // (in source frames, through the tempo and the playback rate); each half plays its part
         // of the fades: the left the rest of its fade-out ramp lying right of the cut, the right
@@ -1318,6 +1335,17 @@ pub(crate) fn split_clips_at(app: &mut App, cmds: &mut Vec<Command>, clips: &[Cl
         // track the later clip's controller value plays at a shared moment, so a split keeps that
         let at_index = app.project.clips.iter().position(|x| x.id == left.id).map_or(usize::MAX, |i| i + 1);
         halves.push((at_index, left, right));
+    }
+    // a clip that carried on a clip split here carries on its new right half now, which ends
+    // where it starts (review 6416545368's adversarial pass: it still named the left half, and
+    // a second split cut its notes at the first), in the same undo step
+    let renamed: std::collections::HashMap<ClipId, ClipId> = halves.iter().map(|(_, left, right): &(usize, Clip, Clip)| (left.id, right.id)).collect();
+    let follow = |from: Option<ClipId>| from.map(|id| renamed.get(&id).copied().unwrap_or(id));
+    for (_, left, _) in halves.iter_mut() {
+        left.split_from = follow(left.split_from);
+    }
+    for x in app.project.clips.iter().filter(|x| !renamed.contains_key(&x.id) && x.split_from.is_some_and(|id| renamed.contains_key(&id))) {
+        batch.push(Command::UpdateClip { clip: Clip { split_from: follow(x.split_from), ..x.clone() } });
     }
     // inserted from the last place back, so each index is still the one computed above
     halves.sort_by_key(|(i, _, _)| std::cmp::Reverse(*i));

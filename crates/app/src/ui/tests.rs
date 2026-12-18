@@ -4937,6 +4937,7 @@ fn pattern_automation_is_created_captured_in_both_modes_and_learns_from_midi_con
     let tid = TrackId::new();
     h.app.apply(Command::AddTrack { track: Track { id: tid, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None }, index: None });
     let clip = Clip {
+        split_from: None,
         id: ClipId::new(),
         track_id: tid,
         start_tick: rawdawg_types::units::Tick(plen * 2),
@@ -16450,6 +16451,7 @@ fn splitting_a_clip_keeps_which_of_two_clips_bends_at_one_frame_wins() {
         let tracks: Vec<_> = (0..2).map(|_| rawdawg_types::TrackId::new()).collect();
         h.app.project.tracks = tracks.iter().map(|id| Track { id: *id, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None }).collect();
         let clip = |track, pattern_id| Clip {
+            split_from: None,
             id: rawdawg_types::ClipId::new(),
             track_id: track,
             start_tick: Tick(0),
@@ -16503,6 +16505,7 @@ fn a_split_on_one_track_keeps_its_place_against_a_clip_ending_at_the_same_point(
         let tracks: Vec<_> = (0..2).map(|_| rawdawg_types::TrackId::new()).collect();
         h.app.project.tracks = tracks.iter().map(|id| Track { id: *id, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None }).collect();
         let clip = |track, pattern_id, len: i64| Clip {
+            split_from: None,
             id: rawdawg_types::ClipId::new(),
             track_id: track,
             start_tick: Tick(0),
@@ -17451,6 +17454,7 @@ fn a_split_between_a_key_up_and_its_choke_changes_nothing_heard() {
         let tid = rawdawg_types::TrackId::new();
         h.app.project.tracks = vec![Track { id: tid, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None }];
         let clip = Clip {
+            split_from: None,
             id: rawdawg_types::ClipId::new(),
             track_id: tid,
             start_tick: Tick(0),
@@ -17500,6 +17504,7 @@ fn a_split_beside_another_clip_stopping_at_the_split_changes_nothing_heard() {
         let track = |name: &str| Track { id: rawdawg_types::TrackId::new(), name: name.into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
         let (t1, t2) = (track("1"), track("2"));
         let clip = |track_id, start: i64, length: i64, offset: i64| Clip {
+            split_from: None,
             id: rawdawg_types::ClipId::new(),
             track_id,
             start_tick: Tick(start),
@@ -17546,6 +17551,7 @@ fn a_split_keeps_its_right_half_against_an_earlier_clip_stopping_at_the_split() 
     h.app.project.patterns[0].lanes[0].notes = vec![note(50, 64), note(100, 60)];
     let t = Track { id: rawdawg_types::TrackId::new(), name: "1".into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
     let clip = |start: i64, length: i64| Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::new(),
         track_id: t.id,
         start_tick: Tick(start),
@@ -17571,4 +17577,119 @@ fn a_split_keeps_its_right_half_against_an_earlier_clip_stopping_at_the_split() 
     let after = render(&h);
     let diff = before.iter().zip(&after).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(diff < 1e-6, "the same sound: {diff}");
+}
+
+#[test]
+fn copies_of_a_splits_halves_keep_their_link_and_a_copied_right_half_alone_does_not() {
+    // review 6416545368: a split's right half records its left half; copies (Ctrl-drag,
+    // Duplicate) keep that link between the copies of both halves, and a copy of the right half
+    // alone is a clip of its own
+    use rawdawg_project::{Clip, ClipContent};
+    use rawdawg_types::units::Tick;
+    let h = Harness::new(None);
+    let pid = h.app.project.patterns[0].id;
+    let left = Clip {
+        split_from: None,
+        id: rawdawg_types::ClipId::new(),
+        track_id: rawdawg_types::TrackId::new(),
+        start_tick: Tick(0),
+        length_ticks: Tick(480),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(0), looped: false },
+    };
+    let right = Clip { split_from: Some(left.id), id: rawdawg_types::ClipId::new(), start_tick: Tick(480), ..left.clone() };
+    let both = super::playlist::copy_clips([(left.clone(), Some(Tick(3840))), (right.clone(), Some(Tick(4320)))].into_iter());
+    assert_eq!(both[1].split_from, Some(both[0].id), "the copies keep their link");
+    assert!(both[0].id != left.id && both[1].id != right.id);
+    let alone = super::playlist::copy_clips([(right, None)].into_iter());
+    assert_eq!(alone[0].split_from, None, "a right half copied alone is a clip of its own");
+}
+
+#[test]
+fn two_splits_in_either_order_change_nothing_heard() {
+    // review 6416545368's adversarial pass: a note from 400 to 600 in a clip [0, 960). Split at
+    // 480, then at 240 (the left half again), or at 240 then 480: the right half the first split
+    // made carries on the new middle piece, and the song sounds as before
+    use rawdawg_project::{Clip, ClipContent, Note, Track};
+    use rawdawg_types::units::Tick;
+    for order in [[480, 240], [240, 480]] {
+        let mut h = Harness::new(None);
+        let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..rawdawg_synthesizer::Patch::default().amp_env };
+        h.app.project.channels[0].instrument.state = serde_json::to_value(rawdawg_synthesizer::Patch { amp_env: short, ..Default::default() }).unwrap();
+        let pid = h.app.project.patterns[0].id;
+        h.app.project.patterns[0].lanes[0].notes =
+            vec![Note { choke: None, id: rawdawg_types::NoteId::new(), tick: Tick(400), duration_ticks: Tick(200), pitch: 60, velocity: 0.8, channel: 0 }];
+        let t = Track { id: rawdawg_types::TrackId::new(), name: "1".into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
+        let k = Clip {
+            split_from: None,
+            id: rawdawg_types::ClipId::new(),
+            track_id: t.id,
+            start_tick: Tick(0),
+            length_ticks: Tick(960),
+            muted: false,
+            content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(0), looped: false },
+        };
+        h.app.project.clips = vec![k.clone()];
+        h.app.project.tracks = vec![t];
+        let render = |h: &Harness| {
+            let opts =
+                rawdawg_audio_engine::offline::OfflineOptions { mode: rawdawg_audio_engine::commands::TransportMode::Song, end_tick: Some(Tick(1200)), ..Default::default() };
+            rawdawg_audio_engine::offline::render_project(&h.app.project, &opts).unwrap().0
+        };
+        let before = render(&h);
+        for at in order {
+            // (the clip that spans the point: the original keeps its id on its left half)
+            let c = h.app.project.clips.iter().find(|c| c.start_tick.0 < at && c.end_tick().0 > at).unwrap().clone();
+            let mut cmds = Vec::new();
+            super::playlist::split_clips_at(&mut h.app, &mut cmds, &[c], at);
+            for cmd in cmds {
+                h.app.apply(cmd);
+            }
+        }
+        assert_eq!(h.app.project.clips.len(), 3, "{order:?}: three pieces");
+        let after = render(&h);
+        let diff = before.iter().zip(&after).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(diff < 1e-6, "{order:?}: the same sound: {diff}");
+    }
+}
+
+#[test]
+fn ctrl_d_duplicates_a_splits_halves_with_their_link() {
+    // review 6416545368's adversarial pass: Duplicate (Ctrl+D in the playlist) through the app
+    use rawdawg_project::{Clip, ClipContent};
+    use rawdawg_types::units::Tick;
+    let mut h = Harness::new(None);
+    let pid = h.app.project.patterns[0].id;
+    let track = h.app.project.tracks.first().map(|t| t.id).unwrap_or_else(|| {
+        let t = rawdawg_project::Track { id: rawdawg_types::TrackId::new(), name: "1".into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
+        let id = t.id;
+        h.app.project.tracks.push(t);
+        id
+    });
+    let left = Clip {
+        split_from: None,
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(0),
+        length_ticks: Tick(480),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(0), looped: false },
+    };
+    let right = Clip {
+        split_from: Some(left.id),
+        id: rawdawg_types::ClipId::new(),
+        start_tick: Tick(480),
+        content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(480), looped: false },
+        ..left.clone()
+    };
+    h.app.project.clips = vec![left.clone(), right.clone()];
+    h.frame(vec![]);
+    h.app.playlist.selection = [left.id, right.id].into_iter().collect();
+    h.app.key_target = super::KeyTarget::Playlist;
+    h.key(egui::Key::D, egui::Modifiers::CTRL);
+    h.frame(vec![]);
+    assert_eq!(h.app.project.clips.len(), 4, "both halves duplicated");
+    let copy_left = h.app.project.clips.iter().find(|c| c.id != left.id && c.split_from.is_none()).expect("the left half's copy").id;
+    let copy_right = h.app.project.clips.iter().find(|c| c.id != right.id && c.split_from.is_some()).expect("the right half's copy");
+    assert_eq!(copy_right.split_from, Some(copy_left), "the copies keep their link");
 }

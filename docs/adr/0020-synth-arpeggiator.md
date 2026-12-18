@@ -61,11 +61,15 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   A choke past its pattern's end (a note moved or pasted there) is kept and never sent, in
   Pattern mode and in every pass of a Song clip; one past a Song clip's end comes at the clip's
   end, so a latched arpeggio stops with the clip. A clip's end there is the end of its source as
-  the song plays it on: a playing clip on its own track that carries on where it stops extends
-  it: a split's right half first, which Split puts just after its left half in the clip list,
-  then for the rest the nearest after it in the list; each continuation taken by one clip
-  (review 6415820971). Continuations are matched through ordered sets, in O(n log n) for n
-  clips, however many meet at one point; so a split changes neither a note's key-up nor its choke (review 6415184228). A note the
+  the song plays it on: Split's right half extends it (the right half records its left half,
+  `Clip::split_from`) while it still starts where the left half stops, on its track and in its
+  source, and both play. Nothing is inferred from where clips lie: two clips placed or trimmed
+  to meet stay separate, and a note ends at its own clip's end as before (review 6416545368);
+  copies of both halves keep their link, a copy of a right half alone does not; splitting a
+  left half again moves its right half's link to the new piece that now ends where it starts,
+  so two splits sound the same in either order. One pass over the clips. Make unique on a half
+  gives it a pattern of its own: it no longer carries on the other half's source, and a note of
+  the left half ends at the seam (accepted limitation). So a split changes neither a note's key-up nor its choke (review 6415184228). A note the
   schedule ends early (a stop, a seek, the loop's end) before its key-up gets its key-up and
   the choke it owes after it together, so a hosted plugin's arpeggio, told no stop, ends too. A Song take's pattern and clip reach its last
   choke (review 6406164792). A take that wraps keeps no choke from a later pass. A take does not know the instrument: a choke of
@@ -146,7 +150,9 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
 
 ## Compatibility
 
-Nothing of ADR 0018 was released. Existing projects and presets load, sound and save as before.
+Nothing of ADR 0018 was released. Existing projects and presets load, sound and save as before:
+a note and a clip gain optional fields (`Note::choke`, `Clip::split_from`), absent and not
+written when unused, and clips that meet without a recorded split keep their boundaries.
 The exported synth has six more parameters; existing IDs are unchanged.
 
 ## Verification

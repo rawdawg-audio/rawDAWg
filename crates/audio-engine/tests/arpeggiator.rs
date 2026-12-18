@@ -117,6 +117,7 @@ fn playback_and_export_sound_as_the_steps_written_as_notes_at_any_block_size_and
 fn song(mut p: Project) -> Project {
     let track = Track { id: rawdawg_types::TrackId::new(), name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
     p.clips.push(Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::new(),
         track_id: track.id,
         start_tick: Tick(0),

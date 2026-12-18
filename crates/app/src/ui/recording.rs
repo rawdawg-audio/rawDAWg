@@ -424,6 +424,7 @@ impl App {
                 };
                 batch.push(Command::AddClip {
                     clip: Clip {
+                        split_from: None,
                         id: ClipId::new(),
                         track_id,
                         start_tick: Tick(origin),
@@ -569,6 +570,7 @@ impl App {
             .unwrap_or(PPQ)
             .max(1);
         let clip = Clip {
+            split_from: None,
             id: ClipId::new(),
             track_id: track,
             start_tick: Tick(start_tick),

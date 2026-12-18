@@ -426,6 +426,7 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
                 &mut project,
                 Command::AddClip {
                     clip: Clip {
+                        split_from: None,
                         id: ClipId::new(),
                         track_id: t1,
                         start_tick: Tick(0),
@@ -439,6 +440,7 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
                 &mut project,
                 Command::AddClip {
                     clip: Clip {
+                        split_from: None,
                         id: ClipId::new(),
                         track_id: t2,
                         start_tick: Tick(0),
@@ -453,6 +455,7 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
                 &mut project,
                 Command::AddClip {
                     clip: Clip {
+                        split_from: None,
                         id: second,
                         track_id: t2,
                         start_tick: Tick(PPQ * 8),
@@ -471,6 +474,7 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
                         Command::AddPattern { pattern: unique },
                         Command::UpdateClip {
                             clip: Clip {
+                                split_from: None,
                                 id: second,
                                 track_id: t2,
                                 start_tick: Tick(PPQ * 8),
@@ -487,6 +491,7 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
                 &mut project,
                 Command::UpdateClip {
                     clip: Clip {
+                        split_from: None,
                         id: second,
                         track_id: t2,
                         start_tick: Tick(PPQ * 9),
@@ -602,12 +607,12 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
             history.apply(&mut project, Command::AddPattern { pattern: Pattern { id: pid, name: "motif".into(), color: None, length_ticks: imp.length_ticks, steps: 16, step_ticks: Tick(240), lanes } })?;
             let tid = TrackId::new();
             history.apply(&mut project, Command::AddTrack { track: Track { id: tid, name: "motif".into(), color: None, mute: false, solo: false, height: None, mixer_id: None }, index: None })?;
-            history.apply(&mut project, Command::AddClip { clip: Clip { id: ClipId::new(), track_id: tid, start_tick: Tick(0), length_ticks: imp.length_ticks, muted: false, content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick::ZERO, looped: false } } })?;
+            history.apply(&mut project, Command::AddClip { clip: Clip { split_from: None, id: ClipId::new(), track_id: tid, start_tick: Tick(0), length_ticks: imp.length_ticks, muted: false, content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick::ZERO, looped: false } } })?;
             history.apply(&mut project, Command::Batch { commands: vec![Command::SetTempoMap { tempo: imp.tempo.clone() }, Command::SetMeterMap { meter: imp.meter.clone() }] })?;
             // the WAV as an audio clip on its own track
             let at = TrackId::new();
             history.apply(&mut project, Command::AddTrack { track: Track { id: at, name: "Audio".into(), color: None, mute: false, solo: false, height: None, mixer_id: None }, index: None })?;
-            history.apply(&mut project, Command::AddClip { clip: Clip { id: ClipId::new(), track_id: at, start_tick: Tick(0), length_ticks: Tick(3840), muted: false, content: ClipContent::Audio { asset_id: wav.id.clone(), source_offset_frames: 0, source_length_frames: 96_000, gain_db: Db(-6.0), fade_in_frames: 0, fade_out_frames: 0, playback_rate: 1.0, fade_in_offset_frames: 0, fade_out_offset_frames: 0 } } })?;
+            history.apply(&mut project, Command::AddClip { clip: Clip { split_from: None, id: ClipId::new(), track_id: at, start_tick: Tick(0), length_ticks: Tick(3840), muted: false, content: ClipContent::Audio { asset_id: wav.id.clone(), source_offset_frames: 0, source_length_frames: 96_000, gain_db: Db(-6.0), fade_in_frames: 0, fade_out_frames: 0, playback_rate: 1.0, fade_in_offset_frames: 0, fade_out_offset_frames: 0 } } })?;
             rawdawg_project::save_project_dir(&dir, &project)?;
             let reloaded = rawdawg_project::load_project_dir(&dir)?;
             if reloaded.tempo != imp.tempo || reloaded.meter != imp.meter {
@@ -756,7 +761,7 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
             history.apply(
                 &mut project,
                 Command::AddClip {
-                    clip: Clip { id: ClipId::new(), track_id: track, start_tick: Tick(0), length_ticks: Tick(PPQ * 8), muted: false, content: ClipContent::Pattern { pattern_id: pattern, source_offset_ticks: Tick::ZERO, looped: true } },
+                    clip: Clip { split_from: None, id: ClipId::new(), track_id: track, start_tick: Tick(0), length_ticks: Tick(PPQ * 8), muted: false, content: ClipContent::Pattern { pattern_id: pattern, source_offset_ticks: Tick::ZERO, looped: true } },
                 },
             )?;
             let gain_param = eq::band_param(0, eq::B_GAIN);
@@ -775,7 +780,7 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
             let curve_id = curve.id;
             history.apply(&mut project, Command::Batch { commands: vec![
                 Command::AddAutomationCurve { curve },
-                Command::AddClip { clip: Clip { id: ClipId::new(), track_id: track, start_tick: Tick(0), length_ticks: Tick(PPQ * 8), muted: false, content: ClipContent::Automation { curve_id, source_offset_ticks: Tick::ZERO, looped: false } } },
+                Command::AddClip { clip: Clip { split_from: None, id: ClipId::new(), track_id: track, start_tick: Tick(0), length_ticks: Tick(PPQ * 8), muted: false, content: ClipContent::Automation { curve_id, source_offset_ticks: Tick::ZERO, looped: false } } },
             ] })?;
             let opts = OfflineOptions { mode: TransportMode::Song, end_tick: Some(Tick(PPQ * 8)), tail_seconds: 0.3, project_dir: Some(dir.clone()), ..Default::default() };
             // full mix: finite, no clipped samples, under full scale (master protection on)

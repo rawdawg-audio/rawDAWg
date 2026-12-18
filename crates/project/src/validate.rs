@@ -482,6 +482,30 @@ mod tests {
     }
 
     #[test]
+    fn a_split_half_saves_its_left_half_and_other_clips_save_as_before() {
+        // review 6416545368: Split records the right half's left half; other clips save no field
+        let mut p = base();
+        let track = rawdawg_types::TrackId::new();
+        let pid = p.patterns[0].id;
+        let clip = Clip {
+            split_from: None,
+            id: ClipId::new(),
+            track_id: track,
+            start_tick: Tick(0),
+            length_ticks: Tick(480),
+            muted: false,
+            content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(0), looped: false },
+        };
+        assert!(!serde_json::to_string(&clip).unwrap().contains("split_from"));
+        let right = Clip { split_from: Some(clip.id), id: ClipId::new(), start_tick: Tick(480), ..clip.clone() };
+        let back: Clip = serde_json::from_str(&serde_json::to_string(&right).unwrap()).unwrap();
+        assert_eq!(back, right);
+        p.tracks.push(crate::Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+        p.clips = vec![clip, right];
+        assert_eq!(validate(&p), Ok(()));
+    }
+
+    #[test]
     fn rejects_bad_notes() {
         let mut p = base();
         let pat = &mut p.patterns[0];

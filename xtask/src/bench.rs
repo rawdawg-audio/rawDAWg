@@ -152,6 +152,7 @@ pub fn reference_project(root: &Path, dir: &Path, bars: i64) -> anyhow::Result<P
     let track = TrackId::new();
     p.tracks.push(Track { id: track, name: "Song".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     p.clips.push(Clip {
+        split_from: None,
         id: ClipId::new(),
         track_id: track,
         start_tick: Tick(0),
@@ -179,6 +180,7 @@ pub fn reference_project(root: &Path, dir: &Path, bars: i64) -> anyhow::Result<P
         let cid = curve.id;
         p.automation.push(curve);
         p.clips.push(Clip {
+            split_from: None,
             id: ClipId::new(),
             track_id: auto_track,
             start_tick: Tick(0),
