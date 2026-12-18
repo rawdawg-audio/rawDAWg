@@ -338,7 +338,7 @@ impl Component {
                 }
                 // one reading of the event, for admission and delivery alike: a release with no
                 // room ends every note at the end of the block instead
-                if !admit_event(&e, clamp_t(e.sampleOffset), &mut others, &mut releases, &mut st.unnamed, &mut st.events) {
+                if !admit_event(&e, clamp_t(e.sampleOffset), &mut others, &mut releases, &mut st.events) {
                     over = true;
                 }
             }
@@ -376,6 +376,10 @@ impl Component {
         // in time, keeping the host's order within a frame (parameter values first): a mono
         // patch lets the notes of a frame go in the order they come, not by key
         sort_delivery_with(&mut st.events, &mut st.sort_scratch);
+        // then, in that order, the notes without a host id resolved and the silent ones expanded,
+        // through the scratch (as large as the list can grow: no allocation)
+        resolve_notes(&st.events, &mut st.unnamed, &mut st.sort_scratch);
+        std::mem::swap(&mut st.events, &mut st.sort_scratch);
         if over {
             // its own room past `MAX_EVENTS`: always taken, and last, after every event of the
             // final frame (an attack there would otherwise outlive it)
@@ -852,45 +856,57 @@ fn translate_event(e: &Event, t: u32) -> Option<TimedEvent> {
 /// note-off). Past what rawDAWg's host sends, only the end of a note: a note that sounds is never
 /// left without its release. `false` for a release with no room left (the block then ends every
 /// note).
-fn admit_event(e: &Event, t: u32, others: &mut usize, releases: &mut usize, unnamed: &mut UnnamedAttacks, out: &mut Vec<TimedEvent>) -> bool {
-    let Some(mut event) = translate_event(e, t) else { return true };
-    // (a plain pitch id here is a host event without a note id)
-    let unnamed_id = |id: u32| id & PITCH_NOTE_ID != 0;
-    if let EventKind::NoteOff { note_id, pitch } = event.kind {
+fn admit_event(e: &Event, t: u32, others: &mut usize, releases: &mut usize, out: &mut Vec<TimedEvent>) -> bool {
+    let Some(event) = translate_event(e, t) else { return true };
+    if matches!(event.kind, EventKind::NoteOff { .. }) {
         if *releases >= rawdawg_types::limits::RELEASE_ALLOWANCE {
             return false;
         }
         *releases += 1;
-        if unnamed_id(note_id) {
-            event.kind = EventKind::NoteOff { note_id: unnamed.release(event.channel, pitch), pitch };
-        }
-        out.push(event);
-        return true;
-    }
-    if *others >= rawdawg_types::limits::MAX_BLOCK_EVENTS {
-        return true;
-    }
-    *others += 1;
-    let EventKind::NoteOn { note_id, pitch, velocity } = event.kind else {
-        out.push(event);
-        return true;
-    };
-    let silent = velocity <= 0.0;
-    let note_id = if unnamed_id(note_id) { unnamed.attack(event.channel, pitch, silent) } else { note_id };
-    // a note-on of velocity 0 is a silent note-on (Steinberg): the voice starts in silence and a
-    // volume note expression raises it. The synth plays it as an attack at full velocity (its
-    // loudness then the volume's, whatever the velocity sensitivity) with a volume of 0 right
-    // after it, under the attack's own id, which applies before the voice sounds. That volume
-    // is the attack's own: it takes no place of the host's allowance (review 6386807115), and is
-    // bounded by the attacks admitted (owner decision 2026-12-17: a CLAP note-on of velocity 0
-    // follows the velocity curve instead, and a MIDI one is a note-off)
-    if silent {
-        out.push(TimedEvent::note_on(t, EventSource::Host, event.channel, note_id, pitch, 1.0));
-        out.push(TimedEvent::new(t, EventSource::Host, event.channel, EventKind::NoteExpression { note_id, expression: NoteExpression::Volume, value: 0.0 }));
     } else {
-        out.push(TimedEvent::note_on(t, EventSource::Host, event.channel, note_id, pitch, velocity));
+        if *others >= rawdawg_types::limits::MAX_BLOCK_EVENTS {
+            return true;
+        }
+        *others += 1;
     }
+    out.push(event);
     true
+}
+
+/// The block's notes as the synth plays them, `events` sorted in time (the host's order within a
+/// frame), into `out`: each note without a host id resolved in the order the notes play
+/// ([`UnnamedAttacks`]: review 6403857368, resolved in the order the host listed them, a release
+/// listed before an attack it came after took the wrong attack's id, and a note sounded on), and
+/// each silent note-on (velocity 0) expanded. A note-on of velocity 0 is a silent note-on
+/// (Steinberg): the voice starts in silence and a volume note expression raises it. The synth
+/// plays it as an attack at full velocity (its loudness then the volume's, whatever the
+/// velocity sensitivity) with a volume of 0 right after it, under the attack's own id, which
+/// applies before the voice sounds. That volume is the attack's own: it takes no place of the
+/// host's allowance (review 6386807115), and is bounded by the attacks admitted (owner decision
+/// 2026-12-17: a CLAP note-on of velocity 0 follows the velocity curve instead, and a MIDI one is
+/// a note-off). `out` has room for `events` and one volume each.
+fn resolve_notes(events: &[TimedEvent], unnamed: &mut UnnamedAttacks, out: &mut Vec<TimedEvent>) {
+    // (a plain pitch id here is a host event without a note id)
+    let unnamed_id = |id: u32| id & PITCH_NOTE_ID != 0;
+    out.clear();
+    for &event in events {
+        match event.kind {
+            EventKind::NoteOff { note_id, pitch } if unnamed_id(note_id) => {
+                out.push(TimedEvent { kind: EventKind::NoteOff { note_id: unnamed.release(event.channel, pitch), pitch }, ..event });
+            }
+            EventKind::NoteOn { note_id, pitch, velocity } => {
+                let silent = velocity <= 0.0;
+                let note_id = if unnamed_id(note_id) { unnamed.attack(event.channel, pitch, silent) } else { note_id };
+                if silent {
+                    out.push(TimedEvent { kind: EventKind::NoteOn { note_id, pitch, velocity: 1.0 }, ..event });
+                    out.push(TimedEvent { kind: EventKind::NoteExpression { note_id, expression: NoteExpression::Volume, value: 0.0 }, ..event });
+                } else {
+                    out.push(TimedEvent { kind: EventKind::NoteOn { note_id, pitch, velocity }, ..event });
+                }
+            }
+            _ => out.push(event),
+        }
+    }
 }
 
 /// A VST3 note expression value (normalized) as rawDAWg's expression in CLAP ranges: volume
@@ -1283,22 +1299,42 @@ mod tests {
         e
     }
 
+    /// The host's events of one block, `(sample offset, event)` in list order, as the plugin
+    /// takes them (`collect_events`): admitted, sorted in time, then resolved. With the places
+    /// taken of the other events' and the releases' allowances.
+    fn intake(events: &[(u32, Event)], unnamed: &mut UnnamedAttacks) -> (Vec<TimedEvent>, usize, usize) {
+        let (mut others, mut releases) = (0, 0);
+        let mut admitted = Vec::with_capacity(MAX_EVENTS + 1);
+        for (t, e) in events {
+            assert!(admit_event(e, *t, &mut others, &mut releases, &mut admitted), "no release goes without room");
+        }
+        let mut scratch = Vec::with_capacity(MAX_EVENTS + 1);
+        sort_delivery_with(&mut admitted, &mut scratch);
+        resolve_notes(&admitted, unnamed, &mut scratch);
+        (scratch, others, releases)
+    }
+
+    fn note_id_of(e: &TimedEvent) -> u32 {
+        match e.kind {
+            EventKind::NoteOn { note_id, .. } | EventKind::NoteOff { note_id, .. } | EventKind::NoteExpression { note_id, .. } => note_id,
+            _ => panic!("{e:?}"),
+        }
+    }
+
     #[test]
     fn a_note_on_of_velocity_zero_is_an_attack() {
         // review 6386162187: VST3 defines a note-on of velocity 0 as an attack (it went in as a
         // note-off, admitted as a release); a note-off stays a release. Reviews 6386547410,
         // 6386807115: a silent one (Steinberg), played as an attack at full velocity with a volume
         // of 0 right after it, taking one place of the host's allowance
-        let (mut others, mut releases, mut out, mut unnamed) = (0, 0, Vec::new(), UnnamedAttacks::new());
-        assert!(admit_event(&note(true, 60, 1, 0.0), 0, &mut others, &mut releases, &mut unnamed, &mut out));
-        assert!(admit_event(&note(false, 62, 2, 0.0), 1, &mut others, &mut releases, &mut unnamed, &mut out));
+        let mut unnamed = UnnamedAttacks::new();
+        let (out, others, releases) = intake(&[(0, note(true, 60, 1, 0.0)), (1, note(false, 62, 2, 0.0))], &mut unnamed);
         assert!(matches!(out[0].kind, EventKind::NoteOn { pitch: 60, velocity: 1.0, note_id: 1 }), "{out:?}");
         assert!(matches!(out[1].kind, EventKind::NoteExpression { note_id: 1, expression: NoteExpression::Volume, value: 0.0 }), "{out:?}");
         assert!(matches!(out[2].kind, EventKind::NoteOff { pitch: 62, .. }), "{out:?}");
         assert_eq!((others, releases), (1, 1), "one place for the attack, one release");
         // an audible attack goes on as it came
-        let mut out = Vec::new();
-        assert!(admit_event(&note(true, 60, 3, 0.5), 0, &mut others, &mut releases, &mut unnamed, &mut out));
+        let (out, _, _) = intake(&[(0, note(true, 60, 3, 0.5))], &mut unnamed);
         assert!(matches!(out[..], [TimedEvent { kind: EventKind::NoteOn { velocity: 0.5, .. }, .. }]), "{out:?}");
     }
 
@@ -1308,27 +1344,33 @@ mod tests {
         // volume of 0 under it (under the plain pitch id it reached every voice at the pitch);
         // an audible one keeps the plain pitch id; a note-off without an id ends the oldest open
         // attack at its key, under that attack's id, and one with an id ends that note
-        let (mut others, mut releases, mut out, mut unnamed) = (0, 0, Vec::new(), UnnamedAttacks::new());
-        let mut admit = |e: Event, out: &mut Vec<TimedEvent>| assert!(admit_event(&e, 0, &mut others, &mut releases, &mut unnamed, out));
-        admit(note(true, 69, -1, 0.0), &mut out);
-        let silent = match (out[0].kind, out[1].kind) {
-            (EventKind::NoteOn { note_id, velocity: 1.0, .. }, EventKind::NoteExpression { note_id: volume_of, expression: NoteExpression::Volume, value: 0.0 }) => {
-                assert_eq!(note_id, volume_of, "its volume goes to the silent attack itself");
-                note_id
-            }
-            _ => panic!("{out:?}"),
-        };
+        let mut unnamed = UnnamedAttacks::new();
+        let (out, _, _) = intake(&[(0, note(true, 69, -1, 0.0))], &mut unnamed);
+        let silent = note_id_of(&out[0]);
+        assert!(matches!(out[0].kind, EventKind::NoteOn { velocity: 1.0, .. }), "{out:?}");
+        assert!(matches!(out[1].kind, EventKind::NoteExpression { expression: NoteExpression::Volume, value: 0.0, .. }), "{out:?}");
+        assert_eq!(note_id_of(&out[1]), silent, "its volume goes to the silent attack itself");
         assert_ne!(silent, pitch_note_id(69), "an id of its own, not the plain pitch id");
         assert_eq!(silent & 0x7F, 69, "still at its pitch");
-        out.clear();
-        admit(note(true, 69, -1, 0.8), &mut out);
-        assert!(matches!(out[..], [TimedEvent { kind: EventKind::NoteOn { note_id, .. }, .. }] if note_id == pitch_note_id(69)), "{out:?}");
-        out.clear();
-        admit(note(false, 69, -1, 0.0), &mut out);
-        admit(note(false, 69, -1, 0.0), &mut out);
-        admit(note(false, 69, 17, 0.0), &mut out);
-        let ids: Vec<u32> = out.iter().map(|e| if let EventKind::NoteOff { note_id, .. } = e.kind { note_id } else { panic!("{e:?}") }).collect();
-        assert_eq!(ids, [silent, pitch_note_id(69), 17], "the oldest open attack first, each under its id; an id ends its own note");
+        let (out, _, _) = intake(&[(0, note(true, 69, -1, 0.8))], &mut unnamed);
+        assert_eq!(out.iter().map(note_id_of).collect::<Vec<_>>(), [pitch_note_id(69)], "an audible one keeps the plain pitch id");
+        let (out, _, _) = intake(&[(0, note(false, 69, -1, 0.0)), (0, note(false, 69, -1, 0.0)), (0, note(false, 69, 17, 0.0))], &mut unnamed);
+        assert_eq!(out.iter().map(note_id_of).collect::<Vec<_>>(), [silent, pitch_note_id(69), 17], "the oldest open attack first, each under its id; an id ends its own note");
+    }
+
+    #[test]
+    fn notes_without_a_host_id_are_resolved_in_the_order_they_play() {
+        // review 6403857368: a silent A4 without an id held from the last block, then three A4
+        // events without an id listed `off@64, on@32 (audible), off@0`: in time the held note
+        // ends at 0 and the new one plays 32 to 64. Each release takes the attack it ends (they
+        // were resolved in list order: the release at 64 took the held note's id and the one at
+        // 0 the new note's, before its attack, and the new note sounded on)
+        let mut unnamed = UnnamedAttacks::new();
+        let (held, _, _) = intake(&[(0, note(true, 69, -1, 0.0))], &mut unnamed);
+        let held = note_id_of(&held[0]);
+        let (out, _, _) = intake(&[(64, note(false, 69, -1, 0.0)), (32, note(true, 69, -1, 0.9)), (0, note(false, 69, -1, 0.0))], &mut unnamed);
+        let played: Vec<(u32, bool, u32)> = out.iter().map(|e| (e.frame, matches!(e.kind, EventKind::NoteOn { .. }), note_id_of(e))).collect();
+        assert_eq!(played, [(0, false, held), (32, true, pitch_note_id(69)), (64, false, pitch_note_id(69))], "in time, each release ending the attack before it");
     }
 
     #[test]
@@ -1336,11 +1378,8 @@ mod tests {
         // review 6386162187: more note-ons of velocity 0 than the releases' allowance, with
         // distinct ids and no release: attacks, taken up to the other events' allowance, and no
         // release found the reserve full (they took its room, and the block ended every note)
-        let (mut others, mut releases, mut unnamed) = (0, 0, UnnamedAttacks::new());
-        let mut out = Vec::with_capacity(rawdawg_types::limits::MAX_BLOCK_EVENTS);
-        for k in 0..rawdawg_types::limits::RELEASE_ALLOWANCE + 1 {
-            assert!(admit_event(&note(true, (k % 128) as i16, k as i32, 0.0), 0, &mut others, &mut releases, &mut unnamed, &mut out), "attack {k} ends no note");
-        }
+        let batch: Vec<(u32, Event)> = (0..rawdawg_types::limits::RELEASE_ALLOWANCE + 1).map(|k| (0, note(true, (k % 128) as i16, k as i32, 0.0))).collect();
+        let (out, others, releases) = intake(&batch, &mut UnnamedAttacks::new());
         assert_eq!(releases, 0);
         assert_eq!(others, rawdawg_types::limits::MAX_BLOCK_EVENTS, "the attacks the other events' allowance takes, one place each");
         assert_eq!(out.len(), 2 * rawdawg_types::limits::MAX_BLOCK_EVENTS, "each with its volume, apart from the allowance");

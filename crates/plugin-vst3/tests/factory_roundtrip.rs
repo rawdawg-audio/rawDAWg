@@ -580,6 +580,27 @@ fn exercise(factory: ComPtr<IPluginFactory>) {
         off_17.__field0.noteOff.noteId = 17;
         let out = run(&processor, &[], None, vec![], vec![off, off_17], 60, false, &mut r);
         assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "both notes end");
+        // review 6403857368: a silent A4 without an id held from an earlier block, then three A4
+        // events without an id listed `off@64, on@32 (audible), off@0`: in time the held note ends
+        // at 0 and the new one plays from 32 and ends at 64 (resolved in list order, the release
+        // at 0 took the new note's id before its attack, and A4 sounded on)
+        let mut held = note_event(0, 69, true);
+        held.__field0.noteOn.velocity = 0.0;
+        held.__field0.noteOn.noteId = -1;
+        let mut r = Vec::new();
+        run(&processor, &[], None, vec![], vec![held], 4, false, &mut r);
+        let unnamed = |offset: i32, on: bool| {
+            let mut e = note_event(offset, 69, on);
+            if on {
+                e.__field0.noteOn.noteId = -1;
+            } else {
+                e.__field0.noteOff.noteId = -1;
+            }
+            e
+        };
+        let out = run(&processor, &[], None, vec![], vec![unnamed(64, false), unnamed(32, true), unnamed(0, false)], 60, false, &mut r);
+        assert!(peak(&out[..BLOCK]) > 0.0, "the new A4 sounds from 32");
+        assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "and ends at its release at 64");
         let stream = MemStream::new(vec![]);
         let stream_ptr: ComPtr<IBStream> = stream.to_com_ptr().unwrap();
         assert_eq!(component.getState(stream_ptr.as_ptr()), kResultOk);

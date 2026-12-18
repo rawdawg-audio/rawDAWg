@@ -221,7 +221,11 @@ admitted. That volume reaches the attack alone: a silent note-on without a host 
 addresses as that one attack where a plain pitch id addresses every note at the pitch; a
 note-off without an id ends the oldest open attack at its key under the id it was given
 (`UnnamedAttacks`, 512 open at most, cleared at every reset; past that a silent attack keeps the
-plain pitch id: accepted limitation). An audible note-on without an id keeps the plain pitch id
+plain pitch id: accepted limitation). The plugin admits the host's events, sorts them in time
+(the host's order within a frame), and only then resolves these ids and expands the silent
+attacks, in the order the notes play (`resolve_notes`; review 6403857368: resolved in the order
+the host listed them, a release listed before an attack it followed took the wrong attack's id,
+and a note sounded on). An audible note-on without an id keeps the plain pitch id
 (review 6403223557: the silent attack's volume, under the plain pitch id, muted a held note at
 its pitch with an id of its own). A MIDI 1.0 note-on of velocity 0 is a note-off. The synth has no rule of its own for
 velocity 0, and a note's loudness is its velocity curve's and its volume's for every generator
@@ -401,7 +405,10 @@ with it applying from its first sample, and a later one gliding
 with id 17, then a silent A4 without an id: A4 plays on at its level, and the note-offs end both
 (`tests/factory_roundtrip.rs`); the ids given and the order of releases
 (`a_silent_attack_without_a_host_id_is_addressed_alone_and_released_in_order`, the VST3
-plugin's unit tests).
+plugin's unit tests). Review 6403857368: a silent A4 without an id held, then A4 events without an
+id listed `off@64, on@32, off@0`: the new A4 ends at 64 (`tests/factory_roundtrip.rs`), each
+release under the id of the attack it follows
+(`notes_without_a_host_id_are_resolved_in_the_order_they_play`).
 Cost: `docs/verification/benchmarks.md`. Open: an independent third-party instrument (PL-05),
 including a VST3 plugin whose latch outlives `setProcessing` (not available here: our exported
 VST3 resets in it; what such a plugin gets is the note-off of every note, checked by
