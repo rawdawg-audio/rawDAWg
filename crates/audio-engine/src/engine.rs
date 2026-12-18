@@ -542,30 +542,6 @@ fn ends_every_sources_notes(kind: &EventKind) -> bool {
     matches!(kind, EventKind::AllNotesOff { source: None } | EventKind::Control { cc: 120, .. })
 }
 
-/// Entries of a rack's release table: 17 for every release, 17 for those that end every note
-/// they reach ([`EventStage::cut`]).
-const CUTS: usize = 34;
-
-/// Whether a release ends every key it reaches whatever holds it: all but All Notes Off (CC 123),
-/// under which an arpeggiator's pedal keeps the key (its sender's release, as a key-up).
-fn hard_release(released: crate::note_stage::Released) -> bool {
-    !matches!(released, crate::note_stage::Released::SourceChannel(..))
-}
-
-/// A release table's code for `released` ([`transport_cut`]'s entry, with 0x80 for a hard one).
-fn cut_code(released: crate::note_stage::Released) -> Option<u8> {
-    transport_cut(released).map(|c| if hard_release(released) { c | 0x80 } else { c })
-}
-
-/// Note a release of code `code` ([`cut_code`]) at `frame` in a rack's release table.
-fn mark_cut(table: &mut [Option<u32>; CUTS], code: u8, frame: u32) {
-    let c = usize::from(code & 0x7F);
-    table[c] = table[c].max(Some(frame));
-    if code & 0x80 != 0 {
-        table[17 + c] = table[17 + c].max(Some(frame));
-    }
-}
-
 /// Where a release of all of some keys ends the transport's notes on its rack: every MIDI channel
 /// (16), or one; `None` when it ends none of them. The release table's column
 /// ([`Engine::retire_panicked`]).
@@ -628,10 +604,8 @@ struct EventStage {
     released: Vec<u16>,
     /// Per channel, the latest frame a release of the transport's notes there was staged at, for
     /// each MIDI channel and (16) the whole rack: the schedule's release table
-    /// ([`Engine::retire_panicked`]), filled for the channels noted. Entries 17 to 33 the same for
-    /// the releases that end every note they reach, whatever holds it ([`hard_release`]): not the
-    /// transport's All Notes Off, under which the pedal keeps a key in an arpeggiator.
-    cut: Vec<[Option<u32>; CUTS]>,
+    /// ([`Engine::retire_panicked`]), filled for the channels noted.
+    cut: Vec<[Option<u32>; 17]>,
 }
 
 impl EventStage {
@@ -645,7 +619,7 @@ impl EventStage {
             panicked: vec![false; channels],
             noted: vec![false; channels],
             released: Vec::with_capacity(channels),
-            cut: vec![[None; CUTS]; channels],
+            cut: vec![[None; 17]; channels],
         }
     }
     fn ensure_channels(&mut self, channels: usize) {
@@ -657,7 +631,7 @@ impl EventStage {
         self.played.resize(self.events.len(), 0);
         self.panicked.resize(self.events.len(), false);
         self.noted.resize(self.events.len(), false);
-        self.cut.resize(self.events.len(), [None; CUTS]);
+        self.cut.resize(self.events.len(), [None; 17]);
         self.released.reserve(self.events.len().saturating_sub(self.released.len()));
     }
     fn clear(&mut self) {
@@ -2396,7 +2370,7 @@ impl Engine {
     /// block's events are final ([`Self::retire_panicked`]). A later purge may still take it
     /// away, so nothing is decided here (review 6360404367).
     fn note_panic(&mut self, ci: usize, released: crate::note_stage::Released, frame: u32) {
-        let Some(cut) = cut_code(released) else { return };
+        let Some(cut) = transport_cut(released) else { return };
         self.stage.note_release(ci);
         if !self.release_frames.contains(&frame) && self.release_frames.len() < self.release_frames.capacity() {
             self.release_frames.push(frame);
@@ -2431,8 +2405,9 @@ impl Engine {
             let ci = usize::from(self.stage.released[i]);
             for j in 0..self.stage.events.get(ci).map_or(0, Vec::len) {
                 let e = self.stage.events[ci][j];
-                if let Some(cut) = crate::note_stage::Released::by(&e).and_then(cut_code) {
-                    mark_cut(&mut self.stage.cut[ci], cut, e.frame);
+                if let Some(cut) = crate::note_stage::Released::by(&e).and_then(transport_cut) {
+                    let at = &mut self.stage.cut[ci][usize::from(cut)];
+                    *at = (*at).max(Some(e.frame));
                 }
             }
         }
@@ -2455,7 +2430,7 @@ impl Engine {
                 let ci = usize::from(self.stage.released[i]);
                 for j in 0..self.stage.events.get(ci).map_or(0, Vec::len) {
                     let e = self.stage.events[ci][j];
-                    if let Some(cut) = crate::note_stage::Released::by(&e).and_then(cut_code) {
+                    if let Some(cut) = crate::note_stage::Released::by(&e).and_then(transport_cut) {
                         if self.cuts.len() == self.cuts.capacity() {
                             break 'racks;
                         }
@@ -2467,7 +2442,8 @@ impl Engine {
         self.clear_cuts();
         for &(ci, cut, frame) in &self.cuts {
             if frame <= limit {
-                mark_cut(&mut self.stage.cut[usize::from(ci)], cut, frame);
+                let at = &mut self.stage.cut[usize::from(ci)][usize::from(cut)];
+                *at = (*at).max(Some(frame));
             }
         }
         self.retire_cut();
@@ -2477,16 +2453,18 @@ impl Engine {
     fn clear_cuts(&mut self) {
         for i in 0..self.stage.released.len() {
             let ci = usize::from(self.stage.released[i]);
-            self.stage.cut[ci] = [None; CUTS];
+            self.stage.cut[ci] = [None; 17];
         }
     }
 
     /// Let go of every scheduled note attacked before the latest release of the transport's
     /// notes on its rack (whole rack, or its MIDI channel) in the release table: one walk of the
     /// pool, each note looked up in its rack's entry. A note that owes a choke (a recorded one)
-    /// keeps it through All Notes Off, which ended its key as a key-up does: under the pedal an
-    /// arpeggiator keeps the key, and only the choke stops it (review 6406164792). A release
-    /// that ends every note (a panic, All Sound Off, a cancellation) takes the choke too.
+    /// keeps it, to its time: the release ended its key as a key-up does, and an arpeggiator may
+    /// keep the key (under the pedal after All Notes Off, review 6406164792), or the instrument
+    /// never got the release (a hosted plugin is told no source's cancellation, and one that
+    /// takes CLAP notes no All Sound Off, review 6415184228). Only the choke stops it; an
+    /// instrument that let go of the note takes the choke for nothing.
     fn retire_cut(&mut self) {
         let (rendered, stage) = (self.rendered, &self.stage);
         let keep = |n: &mut ScheduledNote| {
@@ -2495,23 +2473,22 @@ impl Engine {
                 return true;
             }
             let cut = &stage.cut[ci];
-            let m = usize::from(n.midi_channel & 15);
-            let before = |at: Option<u32>| at.is_some_and(|at| n.attacked < rendered + u64::from(at));
-            if !before(cut[16].max(cut[m])) {
+            let at = cut[16].max(cut[usize::from(n.midi_channel & 15)]);
+            if at.is_none_or(|at| n.attacked >= rendered + u64::from(at)) {
                 return true;
             }
+            // its key has had its release there: only a choke is still owed
             let choke = match n.owes {
                 Owes::Choke => Some(n.off_frame),
                 Owes::ReleaseThenChoke(c) => Some(c),
                 Owes::Release => None,
             };
             match choke {
-                // its key has had its release (the All Notes Off): only the choke is owed
-                Some(at) if !before(cut[17 + 16].max(cut[17 + m])) => {
+                Some(at) => {
                     *n = ScheduledNote { off_frame: at, owes: Owes::Choke, ..*n };
                     true
                 }
-                _ => false,
+                None => false,
             }
         };
         self.active.retain_mut(keep);
@@ -2577,15 +2554,15 @@ impl Engine {
         }
     }
 
-    /// Stage what a scheduled note owes at `at` (its release, or its choke; a choke still to come
-    /// after a release is dropped: the schedule ends the note early). When its channel's stage is
-    /// full the note is kept (`releasing`) and its release staged first in the next block, where
-    /// the stage is still empty: a transport note is never left sounding for lack of room.
+    /// Stage what a scheduled note owes at `at`: its release, or its choke, or both when the
+    /// schedule ends it early (a stop, a seek, the loop's end) before its key-up and a choke
+    /// that was to come after it: the choke comes with the key-up then, or a hosted plugin's
+    /// arpeggio, told no stop, would play on (review 6415184228's adversarial pass). When its
+    /// channel's stage is full the note is kept (`releasing`) with what it still owes, staged
+    /// first in the next block, where the stage is still empty: a transport note is never left
+    /// sounding for lack of room.
     fn release_scheduled(&mut self, n: ScheduledNote, at: u32) {
-        let ev = n.end_event(at);
-        if self.stage.push(n.channel_index as usize, ev) {
-            return;
-        }
+        let Some(n) = self.stage_owed(n, at) else { return };
         if self.releasing.len() < self.releasing.capacity() {
             self.releasing.push(n);
         } else {
@@ -2597,14 +2574,27 @@ impl Engine {
     fn retry_scheduled_releases(&mut self) {
         let mut keep = 0;
         for i in 0..self.releasing.len() {
-            let n = self.releasing[i];
-            let ev = n.end_event(0);
-            if !self.stage.push(n.channel_index as usize, ev) {
+            if let Some(n) = self.stage_owed(self.releasing[i], 0) {
                 self.releasing[keep] = n;
                 keep += 1;
             }
         }
         self.releasing.truncate(keep);
+    }
+
+    /// Stage every end `n` owes at `at` ([`Self::release_scheduled`]); what the stage had no
+    /// room for, if any.
+    fn stage_owed(&mut self, n: ScheduledNote, at: u32) -> Option<ScheduledNote> {
+        let ci = n.channel_index as usize;
+        let n = if let Owes::ReleaseThenChoke(_) = n.owes {
+            if !self.stage.push(ci, ScheduledNote { owes: Owes::Release, ..n }.end_event(at)) {
+                return Some(n);
+            }
+            ScheduledNote { owes: Owes::Choke, ..n }
+        } else {
+            n
+        };
+        (!self.stage.push(ci, n.end_event(at))).then_some(n)
     }
 
     /// Schedule transport note events for `[self.position, self.position + frames)`.

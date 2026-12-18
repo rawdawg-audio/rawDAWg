@@ -61,12 +61,17 @@ attack of (512 a channel, every source and MIDI channel together).
   rule (`note_stage::release_reaches`): the notes it records last as long as the rack plays them,
   and a choke is saved with its note (`Note::choke`): the scheduler sends it as a choke, at the
   note's end or after its key-up (`schedule::Owes`), keeping the note in its pool until then; a
-  note the schedule ends early (a stop, a seek, the loop's end) gets what it owes next there
-  (review 6405732212). A note is admitted only with a place for every end it owes, its later
+  note the schedule ends early (a stop, a seek, the loop's end) gets every end it still owes
+  there, its key-up and a choke that was to come after it together (reviews 6405732212,
+  6415184228). A note is admitted only with a place for every end it owes, its later
   choke included, and one kept in the pool to a later choke counts twice there (its key-up and
-  its choke) for every admission after it; and the transport's All Notes Off, which ends its keys as key-ups do, leaves
-  a note its choke (under the pedal an arpeggiator keeps the key, and only the choke stops it),
-  where a panic, All Sound Off or a cancellation takes it too (review 6406164792).
+  its choke) for every admission after it; and a release of all of some keys that ends a note's
+  key (All Notes Off, All Sound Off, a cancellation) leaves the note its choke, which comes at
+  its time: an arpeggiator may keep the key (under the pedal, review 6406164792), or the
+  instrument never got that release (a hosted plugin is told no source's cancellation, and one
+  that takes CLAP notes no All Sound Off, review 6415184228); one that let go of the note takes
+  the choke for nothing. A panic of the whole graph, which resets hosted plugins, lets go of
+  the schedule's notes, chokes and all.
   A hosted CLAP plugin gets a release of a note by its id on any key (`ANY_KEY`) as CLAP's key
   wildcard (-1).
   Keys given up together go oldest press first, where a mono instrument

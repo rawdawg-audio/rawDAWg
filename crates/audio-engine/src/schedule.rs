@@ -419,14 +419,18 @@ impl Schedule {
                         if local_on < 0 || local_on >= clip.length_ticks.0 {
                             continue;
                         }
-                        let local_off = (n.end_tick().0 + rep * plen - source_offset_ticks.0).min(clip.length_ticks.0);
+                        // (cut at the end of the source as the song plays it on: the clip's, or
+                        // that of the clips that carry it on, so a split changes nothing)
+                        let reach = index.reach[i];
+                        let local_off = (n.end_tick().0 + rep * plen - source_offset_ticks.0).min(reach);
                         let on_tick = Tick(clip.start_tick.0 + local_on);
                         let off_tick = Tick(clip.start_tick.0 + local_off);
                         let on = tempo.tick_to_frame(on_tick, rate);
                         // (a choke past its pattern's end is never sent, as in Pattern mode;
-                        // one past the clip's end comes at the clip's end, which cuts the note
-                        // and what still sounds of it: a latched arpeggio stops with the clip)
-                        let local_choke = n.choke.filter(|c| n.tick.0 + c.0 <= plen).map(|c| (n.tick.0 + c.0 + rep * plen - source_offset_ticks.0).min(clip.length_ticks.0));
+                        // one past the end of the clip, and of the clips that carry it on, comes
+                        // there, which cuts the note and what still sounds of it: a latched
+                        // arpeggio stops with the clip)
+                        let local_choke = n.choke.filter(|c| n.tick.0 + c.0 <= plen).map(|c| (n.tick.0 + c.0 + rep * plen - source_offset_ticks.0).min(reach));
                         let choke = local_choke.map(|c| tempo.tick_to_frame(Tick(clip.start_tick.0 + c), rate));
                         let (off, owes) = ScheduledNote::ends(on, tempo.tick_to_frame(off_tick, rate), choke);
                         notes.push(ScheduledNote {
@@ -588,6 +592,11 @@ pub struct SongClips {
     /// the source (what Split makes): its entry is a seam, not a new start, so it gets no entry
     /// state ([`entry_state`]) and the song's merged timeline holds across it.
     pub continues: Vec<bool>,
+    /// The ticks from each clip's start to the end of its source as the song plays it on: its
+    /// own length, and that of each playing clip that carries on where it stops (a split's right
+    /// half). A note of the clip, and its choke, are cut there, not at a seam (review 6415184228:
+    /// a split ended the left half's notes at the split, though the right half plays on).
+    pub reach: Vec<i64>,
     /// Which of two controllers at one frame (same instrument, channel and controller) wins: the
     /// higher. The clip's track's place in the playlist (lower tracks win), then its own place
     /// in the project's clip list (the later wins). Split keeps that place for both halves (the
@@ -622,7 +631,48 @@ impl SongClips {
             })
             .collect();
         let precedence = clips.iter().enumerate().map(|(i, c)| (tracks.get(&c.track_id).map_or(usize::MAX, |t| t.0), i)).collect();
-        Self { plays, continues: before.iter().map(Option::is_some).collect(), precedence }
+        // the playing clip that carries on each one, in the song and in its source: on its own
+        // track, the nearest after it in the list (where Split puts a right half), each taken by
+        // one clip only (review 6415184228's adversarial pass: by where clips stop alone, a split
+        // half's continuation went to another clip stopping at the same point)
+        let mut starts: std::collections::HashMap<(i64, i64, rawdawg_types::PatternId, bool), Vec<usize>> = std::collections::HashMap::new();
+        for (j, c) in clips.iter().enumerate() {
+            if let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &c.content
+                && plays[j]
+                && c.length_ticks.0 > 0
+                && source_offset_ticks.0 > 0
+            {
+                starts.entry((c.start_tick.0, source_offset_ticks.0, *pattern_id, *looped)).or_default().push(j);
+            }
+        }
+        let mut taken = vec![false; clips.len()];
+        let mut next: Vec<Option<usize>> = vec![None; clips.len()];
+        for (i, c) in clips.iter().enumerate() {
+            let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &c.content else { continue };
+            if !plays[i] || c.length_ticks.0 <= 0 {
+                continue;
+            }
+            let Some(candidates) = starts.get(&(c.end_tick().0, source_offset_ticks.0 + c.length_ticks.0, *pattern_id, *looped)) else { continue };
+            let own = |j: &&usize| **j != i && !taken[**j] && clips[**j].track_id == c.track_id;
+            // (after it in the list first, the nearest; else the nearest before it)
+            let pick = candidates.iter().filter(own).filter(|j| **j > i).min().or_else(|| candidates.iter().filter(own).max()).copied();
+            if let Some(j) = pick {
+                taken[j] = true;
+                next[i] = Some(j);
+            }
+        }
+        // from the latest start back: a continuation starts where its clip ends, later, so its
+        // reach is known first (one pass)
+        let mut order: Vec<usize> = (0..clips.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(clips[i].start_tick.0));
+        let mut reach = vec![0i64; clips.len()];
+        for &i in &order {
+            reach[i] = match next[i] {
+                Some(j) => clips[j].start_tick.0 - clips[i].start_tick.0 + reach[j],
+                None => clips[i].length_ticks.0,
+            };
+        }
+        Self { plays, continues: before.iter().map(Option::is_some).collect(), reach, precedence }
     }
 }
 

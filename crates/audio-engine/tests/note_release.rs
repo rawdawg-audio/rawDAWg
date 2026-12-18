@@ -1477,23 +1477,58 @@ fn a_note_is_admitted_only_with_a_place_for_every_end_it_owes() {
 }
 
 #[test]
-fn a_release_that_ends_every_note_takes_a_notes_owed_choke_and_all_notes_off_does_not() {
-    // the adversarial pass on review 6406164792: C4 released at tick 10 and choked at tick 400; a
-    // recorded All Sound Off (CC 120) at tick 100 ends it for good: no choke comes after it. A
-    // recorded All Notes Off (CC 123) there leaves the choke owed: it comes at its time
+fn a_notes_owed_choke_comes_at_its_time_whatever_release_came_between() {
+    // reviews 6406164792 and 6415184228: C4 released at tick 10 and choked at tick 400 (frame
+    // 10 000); a recorded All Sound Off (CC 120) or All Notes Off (CC 123), or a cancellation of
+    // the transport, at tick 100 ends its key, but an arpeggiator may keep it (the pedal), or the
+    // instrument never got that release (a hosted plugin): the choke still comes, at its time
     use rawdawg_project::{ControllerEvent, ControllerKind};
-    for (cc, choked) in [(120u8, false), (123, true)] {
+    for between in ["CC 120", "CC 123", "cancellation"] {
         let mut p = project(&[(0, 10, 60)]);
         p.patterns[0].lanes[0].notes[0].choke = Some(Tick(400));
-        p.patterns[0].lanes[0].controllers =
-            vec![ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(100), channel: 0, kind: ControllerKind::Cc { cc, value: 0.0 } }];
+        let cc = match between {
+            "CC 120" => Some(120u8),
+            "CC 123" => Some(123),
+            _ => None,
+        };
+        p.patterns[0].lanes[0].controllers = cc
+            .map(|cc| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(100), channel: 0, kind: ControllerKind::Cc { cc, value: 0.0 } })
+            .into_iter()
+            .collect();
         rawdawg_project::validate(&p).unwrap();
         for block in [256, 64] {
             let mut rig = Rig::new(&p, block);
             rig.send(EngineCommand::Play);
+            if cc.is_none() {
+                rig.run_to(2500, &mut || block);
+                rig.send(EngineCommand::Panic { source: Some(EventSource::Transport) });
+            }
             rig.run_to(20_000, &mut || block);
             let chokes: Vec<u64> = rig.events(0).into_iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteChoke { .. })).map(|(t, _)| t).collect();
-            assert_eq!(chokes, if choked { vec![10_000] } else { vec![] }, "CC {cc}, blocks of {block}");
+            assert_eq!(chokes, [10_000], "{between}, blocks of {block}");
         }
     }
+}
+
+#[test]
+fn a_note_ended_early_gets_its_key_up_and_its_choke() {
+    // review 6415184228's adversarial pass: C4 to tick 200, choked at tick 400; Stop at tick 100
+    // ends it early: its key-up and its choke come at the stop (a hosted plugin, told no stop,
+    // would keep its arpeggio otherwise)
+    let mut p = project(&[(0, 200, 60)]);
+    p.patterns[0].lanes[0].notes[0].choke = Some(Tick(400));
+    rawdawg_project::validate(&p).unwrap();
+    let ends = |rig: &Rig| {
+        rig.events(0)
+            .into_iter()
+            .filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. } | EventKind::NoteChoke { .. }))
+            .map(|(t, e)| (t, matches!(e.kind, EventKind::NoteChoke { .. })))
+            .collect::<Vec<_>>()
+    };
+    let mut rig = Rig::new(&p, 256);
+    rig.send(EngineCommand::Play);
+    rig.run_to(2560, &mut || 256);
+    rig.send(EngineCommand::Stop);
+    rig.run_to(20_000, &mut || 256);
+    assert_eq!(ends(&rig), [(2560, false), (2560, true)], "at the stop: the key-up, then the choke");
 }

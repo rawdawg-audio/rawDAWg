@@ -60,7 +60,12 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   after the key-up. The arpeggio a take replays stops where it stopped live (review 6405732212).
   A choke past its pattern's end (a note moved or pasted there) is kept and never sent, in
   Pattern mode and in every pass of a Song clip; one past a Song clip's end comes at the clip's
-  end, so a latched arpeggio stops with the clip. A Song take's pattern and clip reach its last
+  end, so a latched arpeggio stops with the clip. A clip's end there is the end of its source as
+  the song plays it on: a playing clip on its own track that carries on where it stops (a
+  split's right half: the nearest after it in the clip list, each taken by one clip) extends
+  it, so a split changes neither a note's key-up nor its choke (review 6415184228). A note the
+  schedule ends early (a stop, a seek, the loop's end) before its key-up gets its key-up and
+  the choke it owes after it together, so a hosted plugin's arpeggio, told no stop, ends too. A Song take's pattern and clip reach its last
   choke (review 6406164792). A take that wraps keeps no choke from a later pass. A take does not know the instrument: a choke of
   every note on a key cuts released notes as the native instruments do, also when a hosted CLAP
   plugin, which took it only for its held keys, played the take live (accepted limitation).
