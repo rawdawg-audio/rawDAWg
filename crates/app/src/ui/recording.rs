@@ -353,9 +353,7 @@ impl App {
                 let Some(pid) = self.project.selected_pattern.or_else(|| self.project.patterns.first().map(|p| p.id)) else { return };
                 let len = self.project.pattern(pid).map(|p| p.length_ticks.0).unwrap_or(PPQ * 4);
                 let constant = rawdawg_transport::TempoMap::constant(tempo.tempo_at(Tick::ZERO));
-                let mut take = Take::new(pid, channel, len, 0, true, constant, sr, self.prefs.record_offset_ms);
-                take.set_latch(self.latches(channel));
-                self.record.take = Some(take);
+                self.record.take = Some(Take::new(pid, channel, len, 0, true, constant, sr, self.prefs.record_offset_ms));
                 self.record.song_pattern = None;
             }
             TransportMode::Song => {
@@ -364,28 +362,11 @@ impl App {
                 let origin = now.div_euclid(bar) * bar;
                 let pid = PatternId::new();
                 let name = format!("Take {}", self.project.patterns.len() + 1);
-                let mut take = Take::new(pid, channel, i64::MAX / 4, origin, false, tempo, sr, self.prefs.record_offset_ms);
-                take.set_latch(self.latches(channel));
-                self.record.take = Some(take);
+                self.record.take = Some(Take::new(pid, channel, i64::MAX / 4, origin, false, tempo, sr, self.prefs.record_offset_ms));
                 self.record.song_pattern = Some((pid, name));
             }
         }
         self.status_line = "Recording…".into();
-    }
-
-    /// Whether `channel`'s instrument can latch keys now: the rawDAWg Synth, or a corner of a
-    /// morph rack, with its arpeggiator and Latch on. A take into it keeps the unlatches a panic
-    /// or an All Notes Off made ([`Take::set_latch`]).
-    fn latches(&self, channel: rawdawg_types::ChannelId) -> bool {
-        let Some(c) = self.project.channels.iter().find(|c| c.id == channel) else { return false };
-        let latch = |p: &rawdawg_synthesizer::Patch| p.arp.on && p.arp.latch;
-        match c.instrument.type_id.as_str() {
-            rawdawg_types::ids::native_types::SYNTH => serde_json::from_value::<rawdawg_synthesizer::Patch>(c.instrument.state.clone()).is_ok_and(|p| latch(&p)),
-            rawdawg_types::ids::native_types::MORPH => {
-                serde_json::from_value::<rawdawg_synthesizer::morph_rack::MorphRackState>(c.instrument.state.clone()).is_ok_and(|s| s.corners.iter().any(latch))
-            }
-            _ => false,
-        }
     }
 
     /// Finish the MIDI take at transport clock `clock`.

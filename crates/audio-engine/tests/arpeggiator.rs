@@ -34,6 +34,7 @@ fn project(arp: ArpSettings, notes: &[(i64, i64, u8)]) -> Project {
     p.patterns[0].lanes[0].notes = notes
         .iter()
         .map(|&(tick, dur, pitch)| Note {
+            unlatch_keeps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -619,6 +620,18 @@ fn a_recorded_all_notes_off_after_the_pedal_kept_a_chord_stops_it_too() {
 /// Record `played` (stream frame, event) from the song's start, with `then` sent after
 /// `then_at` frames; replay the take in blocks of `block`: the live and replayed left outputs.
 fn record_and_replay(arp: ArpSettings, played: &[(u64, TimedEvent)], then: Option<(usize, EngineCommand)>, block: usize) -> (Vec<f32>, Vec<f32>) {
+    record_and_replay_with(arp, played, then, block, &|_| Vec::new())
+}
+
+/// [`record_and_replay`], with the commands `before` gives for the synth's instance sent before
+/// the take, live and in replay (an edit of a setting that is not saved, as automation makes).
+fn record_and_replay_with(
+    arp: ArpSettings,
+    played: &[(u64, TimedEvent)],
+    then: Option<(usize, EngineCommand)>,
+    block: usize,
+    before: &dyn Fn(InstanceId) -> Vec<EngineCommand>,
+) -> (Vec<f32>, Vec<f32>) {
     use rawdawg_audio_engine::{Recorded, Take};
     let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..Patch::default().amp_env };
     let mut p = project(arp, &[]);
@@ -626,6 +639,10 @@ fn record_and_replay(arp: ArpSettings, played: &[(u64, TimedEvent)], then: Optio
     let ch = p.channels[0].id;
     let mut rig = Rig::new(&p);
     let mut live = rig.handle.take_live_input().expect("live input");
+    let synth = p.channels[0].instrument.id;
+    for cmd in before(synth) {
+        rig.send(cmd);
+    }
     rig.send(EngineCommand::SetRecording(true));
     rig.send(EngineCommand::Play);
     for &(at, ev) in played {
@@ -648,6 +665,9 @@ fn record_and_replay(arp: ArpSettings, played: &[(u64, TimedEvent)], then: Optio
     q.patterns[0].lanes[0].controllers = take.controllers.clone();
     rawdawg_project::validate(&q).unwrap();
     let mut replay = Rig::new(&q);
+    for cmd in before(synth) {
+        replay.send(cmd);
+    }
     replay.send(EngineCommand::Play);
     replay.run_to(48_000, block);
     (rig.left, replay.left)
@@ -690,6 +710,119 @@ fn a_recorded_panic_or_cancellation_stops_a_latched_arpeggio_in_the_take() {
 }
 
 #[test]
+fn a_take_keeps_a_panic_by_the_latch_the_arpeggiator_plays_not_the_saved_one() {
+    // review 6418551113 (1): the saved patch has Latch off; a change that is not saved (as
+    // automation makes) turns it on before the take. C4 pressed at 0, up at 5000 (Latch keeps
+    // it); a panic at 15 000 stops the arpeggio live, and in the take (replayed with the same
+    // change): the take read the arpeggiator as it played, not the saved patch
+    use rawdawg_synthesizer::arp::P_LATCH;
+    let dev = EventSource::MidiDevice(0);
+    let key = [(0u64, TimedEvent::note_on(0, dev, 0, 1, 60, 0.8)), (5000, TimedEvent::note_off(0, dev, 0, 1, 60))];
+    let latch = |synth| vec![EngineCommand::Param { instance: synth, id: rawdawg_types::ParamId(P_LATCH), value: 1.0 }];
+    let (live, replay) = record_and_replay_with(on_with(Mode::Up), &key, Some((15_104, EngineCommand::Panic { source: None })), 256, &latch);
+    assert!(peak(&live[12_000..14_000]) > 0.02 && peak(&live[18_000..]) == 0.0, "live: Latch keeps C4 until the panic");
+    assert!(peak(&replay[12_000..14_000]) > 0.02, "the take: Latch keeps C4");
+    assert_eq!(peak(&replay[18_000..]), 0.0, "and the panic stops it there too");
+}
+
+#[test]
+fn a_take_keeps_a_cancellation_of_a_press_another_devices_pedal_kept() {
+    // review 6418551113 (1): Latch off. Device A presses the pedal at 0; device B presses C4 at
+    // 25 and lets go at 5000 (A's pedal keeps it); B is unplugged at 15 000 (its cancellation):
+    // live, C4 leaves, A's pedal stays down; the take, played back, stops there too
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    let played =
+        [(0u64, TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: 1.0 })), (25, TimedEvent::note_on(0, b, 0, 1, 60, 0.8)), (5000, TimedEvent::note_off(0, b, 0, 1, 60))];
+    let (live, replay) = record_and_replay(on_with(Mode::Up), &played, Some((15_104, EngineCommand::Panic { source: Some(b) })), 256);
+    assert!(peak(&live[12_000..14_000]) > 0.02 && peak(&live[18_000..]) == 0.0, "live: A's pedal keeps C4 until B's cancellation");
+    assert!(peak(&replay[12_000..14_000]) > 0.02, "the take: the pedal keeps C4");
+    assert_eq!(peak(&replay[18_000..]), 0.0, "and B's cancellation stops it there too");
+}
+
+#[test]
+fn a_take_keeps_an_all_notes_off_under_the_pedal_ending_the_sounding_step() {
+    // review 6418551113 (2): quarter-note steps (24 000 frames) at a 100 % gate, Latch on, a short
+    // release. The pedal down at 0; C4 pressed at 25, up at 3000; All Notes Off at 6000, a quarter
+    // into the first step: it ends the step there, and the pedal keeps C4, whose next step plays at
+    // 24 000. The take, played back, does the same: a gap, then the next step
+    let dev = EventSource::MidiDevice(0);
+    let arp = ArpSettings { latch: true, rate: Rate::Quarter, gate: 1.0, ..on_with(Mode::Up) };
+    let cc = |cc: u8, value: f32| TimedEvent::new(0, dev, 0, EventKind::Control { cc, value });
+    let played = [(0u64, cc(64, 1.0)), (25, TimedEvent::note_on(0, dev, 0, 1, 60, 0.8)), (3000, TimedEvent::note_off(0, dev, 0, 1, 60)), (6000, cc(123, 0.0))];
+    for block in [64, 256] {
+        let (live, replay) = record_and_replay(arp, &played, None, block);
+        for (what, out) in [("live", &live), ("the take", &replay)] {
+            assert!(peak(&out[1000..5000]) > 0.02, "{what}, blocks of {block}: the first step sounds");
+            assert_eq!(peak(&out[7000..23_000]), 0.0, "{what}, blocks of {block}: and ends at the All Notes Off");
+            assert!(peak(&out[25_000..30_000]) > 0.02, "{what}, blocks of {block}: the pedal kept C4: the next step plays");
+        }
+    }
+}
+
+#[test]
+fn a_take_keeps_an_all_notes_off_ending_the_step_of_a_key_let_go() {
+    // the adversarial pass on review 6418551113: quarter-note steps at a 100 % gate, the pedal up.
+    // C4 pressed at 25 and let go at 3000: its step sounds on to its gate (Latch off: nothing
+    // keeps the key; Latch on: E4 pressed at 4000 starts a new chord, letting C4 go). All Notes Off
+    // at 6000 ends what sounds: silent until the next step, live and in the take
+    let dev = EventSource::MidiDevice(0);
+    let all_notes_off = (6000u64, TimedEvent::new(0, dev, 0, EventKind::Control { cc: 123, value: 0.0 }));
+    let c4 = [(25u64, TimedEvent::note_on(0, dev, 0, 1, 60, 0.8)), (3000, TimedEvent::note_off(0, dev, 0, 1, 60))];
+    for latch in [false, true] {
+        let arp = ArpSettings { latch, rate: Rate::Quarter, gate: 1.0, ..on_with(Mode::Up) };
+        let mut played = c4.to_vec();
+        if latch {
+            played.push((4000, TimedEvent::note_on(0, dev, 0, 2, 64, 0.8)));
+        }
+        played.push(all_notes_off);
+        for block in [64, 256] {
+            let (live, replay) = record_and_replay(arp, &played, None, block);
+            for (what, out) in [("live", &live), ("the take", &replay)] {
+                assert!(peak(&out[4000..5500]) > 0.02, "{what}, Latch {latch}, blocks of {block}: the step sounds after the key-up");
+                assert_eq!(peak(&out[7000..23_000]), 0.0, "{what}, Latch {latch}, blocks of {block}: and ends at the All Notes Off");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_panic_is_recorded_with_the_arpeggiator_of_the_rack_live_notes_went_to() {
+    // the adversarial pass on review 6418551113: a panic reaches every rack. With a second synth
+    // latching, a take of notes played into the first, whose arpeggiator is off, keeps the panic
+    // with that one's arpeggiator (off): it adds nothing to the take; played into the second, with
+    // the second's
+    use rawdawg_audio_engine::Recorded;
+    let latching = ArpSettings { latch: true, ..on_with(Mode::Up) };
+    let mut p = project(ArpSettings::default(), &[]);
+    let mut second = p.channels[0].clone();
+    second.id = rawdawg_types::ChannelId::new();
+    second.instrument.id = InstanceId::new();
+    second.name = "Second".into();
+    second.instrument.state = patch(latching);
+    p.channels.push(second);
+    rawdawg_project::validate(&p).unwrap();
+    for (into, on) in [(0, false), (1, true)] {
+        let mut rig = Rig::new(&p);
+        let mut live = rig.handle.take_live_input().expect("live input");
+        let dev = EventSource::MidiDevice(0);
+        rig.send(EngineCommand::SetRecording(true));
+        rig.send(EngineCommand::Play);
+        assert!(live.send_event(p.channels[into].id, TimedEvent::note_on(0, dev, 0, 1, 60, 0.8), 0));
+        assert!(live.send_event(p.channels[into].id, TimedEvent::note_off(0, dev, 0, 1, 60), 3000));
+        rig.run_to(10_240, 256);
+        rig.send(EngineCommand::Panic { source: None });
+        rig.run_to(12_000, 256);
+        let panics: Vec<_> = std::iter::from_fn(|| rig.handle.poll_record())
+            .filter_map(|r| match r {
+                Recorded::Event(ev) if matches!(ev.event.kind, EventKind::AllNotesOff { .. }) => Some(ev.arp),
+                _ => None,
+            })
+            .collect();
+        assert!(!panics.is_empty() && panics.iter().all(|a| a.on == on && a.latch == on), "played into channel {into}: {panics:?}");
+    }
+}
+
+#[test]
 fn simultaneous_notes_of_an_older_project_reach_a_mono_synth_as_before() {
     // review 6418077480 (3): Arp off, Mono Retrigger; C5 on MIDI channel 1 and C4 on channel 2
     // at one tick, no recorded press order: they reach the synth by MIDI channel, then pitch, as
@@ -698,6 +831,7 @@ fn simultaneous_notes_of_an_older_project_reach_a_mono_synth_as_before() {
     let patch = Patch { voice_mode: rawdawg_synthesizer::patch::VoiceMode::MonoRetrigger, ..Patch::default() };
     p.channels[0].instrument.state = serde_json::to_value(patch).unwrap();
     let note = |pitch: u8, channel: u8| rawdawg_project::Note {
+        unlatch_keeps: false,
         order: None,
         unlatch: None,
         choke: None,

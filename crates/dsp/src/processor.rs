@@ -185,6 +185,25 @@ pub enum Tail {
     Infinite,
 }
 
+/// An instrument's arpeggiator as it plays ([`Processor::arpeggiator`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArpState {
+    /// It arpeggiates.
+    pub on: bool,
+    /// It keeps released keys (Latch).
+    pub latch: bool,
+    /// How long its oldest step still sounding has sounded, in frames; none while none sounds. A
+    /// step can be a key's whose key is up and that nothing keeps: it sounds to its gate.
+    pub sounding: Option<u64>,
+}
+
+impl ArpState {
+    /// Either's: one of two instruments arpeggiates, one latches, the older sounding step.
+    pub fn or(self, other: ArpState) -> ArpState {
+        ArpState { on: self.on || other.on, latch: self.latch || other.latch, sounding: self.sounding.max(other.sounding) }
+    }
+}
+
 /// The native processor contract.
 ///
 /// `prepare` is non-RT and may allocate. `process`, `reset`, `latency_frames`
@@ -255,6 +274,13 @@ pub trait Processor: Send + std::any::Any {
     /// Default: `false`.
     fn silences_at_hard_releases(&self) -> bool {
         false
+    }
+    /// Its arpeggiator as the blocks processed so far left it (settings applied: automation,
+    /// writes): on, latching, and its steps sounding. A take reads it at an All Notes Off or a
+    /// panic, before the block that takes the message, to keep what the arpeggiator did there
+    /// (review 6418551113). Default: none, off.
+    fn arpeggiator(&self) -> ArpState {
+        ArpState::default()
     }
     /// Number of currently sounding voices (instruments), for status display.
     fn active_voices(&self) -> u32 {

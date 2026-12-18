@@ -880,6 +880,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                         let pitch = root + iv;
                         if (0..=127).contains(&pitch) {
                             new_notes.push(Note {
+                                unlatch_keeps: false,
                                 unlatch: None,
                                 order: None,
                                 choke: None,
@@ -1277,7 +1278,18 @@ mod tests {
 
     #[test]
     fn quantize_strength_moves_proportionally_and_keeps_order() {
-        let n = |tick: i64| Note { unlatch: None, order: None, choke: None, id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(100), pitch: 60, velocity: 0.8, channel: 0 };
+        let n = |tick: i64| Note {
+            unlatch_keeps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(tick),
+            duration_ticks: Tick(100),
+            pitch: 60,
+            velocity: 0.8,
+            channel: 0,
+        };
         let notes = vec![n(250), n(470), n(1000)];
         let full = quantize_notes(&notes, 240, 1.0);
         assert_eq!(full.iter().map(|x| x.tick.0).collect::<Vec<_>>(), vec![240, 480, 960]);

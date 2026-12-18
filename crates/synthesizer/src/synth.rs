@@ -1304,6 +1304,10 @@ impl Processor for Synth {
     fn takes_note_wildcards(&self) -> bool {
         true
     }
+    fn arpeggiator(&self) -> rawdawg_dsp::processor::ArpState {
+        let sounding = self.arp.as_ref().and_then(|a| a.sounding_for());
+        rawdawg_dsp::processor::ArpState { on: self.patch.arp.on, latch: self.patch.arp.on && self.patch.arp.latch, sounding }
+    }
     /// All Sound Off and a reset silence its notes, latched ones too.
     fn silences_at_hard_releases(&self) -> bool {
         true

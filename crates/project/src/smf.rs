@@ -181,6 +181,7 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
                     if let Some((on, vel)) = open[*ch as usize * 128 + key.as_int() as usize].pop_front() {
                         let dur = (*tick - on).max(1);
                         notes.push(Note {
+                            unlatch_keeps: false,
                             unlatch: None,
                             order: None,
                             choke: None,
@@ -205,6 +206,7 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
                                 let (on, vel) = q.pop_front().expect("just checked");
                                 let dur = *tick - on;
                                 notes.push(Note {
+                                    unlatch_keeps: false,
                                     unlatch: None,
                                     order: None,
                                     choke: None,
@@ -252,6 +254,7 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
             while let Some((on, vel)) = q.pop_front() {
                 let dur = (end_tick - on).max(PPQ / 4);
                 notes.push(Note {
+                    unlatch_keeps: false,
                     unlatch: None,
                     order: None,
                     choke: None,

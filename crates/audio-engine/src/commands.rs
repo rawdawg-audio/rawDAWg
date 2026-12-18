@@ -144,6 +144,11 @@ pub struct RecordedEvent {
     /// durations are measured on it, also across loop wraps.
     pub clock: i64,
     pub event: TimedEvent,
+    /// For an All Notes Off or a panic: the arpeggiator of the rack it reached as the blocks
+    /// before it left it (for one that reached them all, the rack live notes last went to), with
+    /// `sounding` counted up to the event, for the take to keep what it did (review 6418551113).
+    /// Off for every other event.
+    pub arp: rawdawg_dsp::processor::ArpState,
 }
 
 /// What travels on the engine's record queue, in the order the engine made it. A recording is

@@ -234,6 +234,7 @@ fn project(notes: &[(i64, i64, u8)]) -> Project {
     let mut p = Project::new_default("t", serde_json::json!({}));
     for &(tick, dur, pitch) in notes {
         p.patterns[0].lanes[0].notes.push(Note {
+            unlatch_keeps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -332,6 +333,7 @@ fn the_scheduler_attacks_a_note_only_with_its_release_owned() {
     }
     for k in 0..2049usize {
         let note = Note {
+            unlatch_keeps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -369,6 +371,7 @@ fn a_rack_plays_at_most_its_ledgers_notes_at_once_and_a_panic_releases_each_once
     let mut p = project(&[]);
     p.patterns[0].lanes[0].notes = (0..513usize)
         .map(|k| Note {
+            unlatch_keeps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -429,6 +432,7 @@ fn a_panic_of_one_rack_releases_its_notes_once_and_leaves_other_racks_playing() 
 /// tick 1600; rack B (a synth, row 1) with a note that sounds past it too.
 fn two_racks() -> Project {
     let note = |tick: i64, dur: i64, pitch: u8| Note {
+        unlatch_keeps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -509,6 +513,7 @@ fn an_edit_while_playing_never_gives_a_sounding_notes_id_to_another() {
         {
             let what = "an edit while playing";
             let c4 = |tick: i64, end: i64| Note {
+                unlatch_keeps: false,
                 unlatch: None,
                 order: None,
                 choke: None,
@@ -688,6 +693,7 @@ fn racks_after(empty: usize) -> Project {
     }
     for k in 0..2048usize {
         let note = Note {
+            unlatch_keeps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -702,6 +708,7 @@ fn racks_after(empty: usize) -> Project {
     }
     // the fifth rack's note: tick 1000 (frame 25 000) for 500 ticks, over several blocks
     p.patterns[0].lanes[empty + 4].notes.push(Note {
+        unlatch_keeps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -1417,6 +1424,7 @@ fn a_release_after_a_loop_wrap_frees_places_for_a_later_attack_in_its_block() {
         p.channels.push(c);
     }
     let note = |tick: i64, dur: i64, pitch: u8, channel: u8| Note {
+        unlatch_keeps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -1488,6 +1496,7 @@ fn a_rack_past_its_ledger_leaves_the_pool_to_the_other_racks() {
     p.channels.push(c);
     p.patterns[0].lanes[0].notes = (0..2048usize)
         .map(|k| Note {
+            unlatch_keeps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -1499,8 +1508,18 @@ fn a_rack_past_its_ledger_leaves_the_pool_to_the_other_racks() {
             channel: (k / 128) as u8,
         })
         .collect();
-    p.patterns[0].lanes[1].notes =
-        vec![Note { unlatch: None, order: None, choke: None, id: NoteId::new(), tick: Tick(100), duration_ticks: Tick(1000), pitch: 60, velocity: 0.8, channel: 0 }];
+    p.patterns[0].lanes[1].notes = vec![Note {
+        unlatch_keeps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: NoteId::new(),
+        tick: Tick(100),
+        duration_ticks: Tick(1000),
+        pitch: 60,
+        velocity: 0.8,
+        channel: 0,
+    }];
     rawdawg_project::validate(&p).unwrap();
     let mut rig = Rig::new(&p, 256);
     rig.send(EngineCommand::Play);

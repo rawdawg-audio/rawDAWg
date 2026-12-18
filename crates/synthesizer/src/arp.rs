@@ -274,6 +274,8 @@ struct Press {
 #[derive(Clone, Copy, Debug)]
 struct Pending {
     at: i64,
+    /// When it started (`Arp::now` frames).
+    from: i64,
     source: EventSource,
     channel: u8,
     id: u32,
@@ -645,14 +647,16 @@ impl Arp {
                     out(f, Out::Pass(ev));
                 }
             }
-            EventKind::NoteUnlatch { note_id, pitch } => {
-                // the press, its key up, leaves the latch, as its sender's All Notes Off (the
-                // pedal up), its cancellation or a panic took it: the notes of it end with their
-                // gates (review 6417011446). The pedal is not looked at again: the take decided
-                // with the pedal it heard, and a pedal event on the same frame may come either side
-                // of this (review 6418077480)
-                let gone = |k: &Press| !k.held && addressed(k, ev.source, ev.channel, note_id, pitch);
-                self.keys.retain(|k| !gone(k));
+            EventKind::NoteUnlatch { note_id, pitch, keep } => {
+                // what its sender's All Notes Off, its cancellation or a panic did to the press:
+                // the steps of it sounding end (released), and, unless the pedal kept it, the
+                // press, its key up, leaves the latch (reviews 6417011446, 6418551113). The pedal
+                // is not looked at again: the take decided with the pedal it heard, and a pedal
+                // event on the same frame may come either side of this (review 6418077480)
+                if !keep {
+                    let gone = |k: &Press| !k.held && addressed(k, ev.source, ev.channel, note_id, pitch);
+                    self.keys.retain(|k| !gone(k));
+                }
                 self.end_notes(f, |p| p.source == ev.source && p.channel == ev.channel && p.key_id == note_id && p.key == pitch, out);
             }
             EventKind::NoteOff { note_id, pitch } if is_any_note_id(note_id) => {
@@ -1103,7 +1107,16 @@ impl Arp {
         self.next_id = self.next_id.wrapping_add(1) & !PITCH_NOTE_ID;
         out(f, Out::Start { channel: p.channel, id, pitch: value, velocity: p.velocity, from: Address { source: p.source, note_id: p.note_id, pitch: p.pitch } });
         if let Some(slot) = self.pending.iter_mut().find(|s| s.is_none()) {
-            *slot = Some(Pending { at: self.now + i64::from(f) + gate, source: p.source, channel: p.channel, id, pitch: value, key: p.pitch, key_id: p.note_id });
+            *slot = Some(Pending {
+                at: self.now + i64::from(f) + gate,
+                from: self.now + i64::from(f),
+                source: p.source,
+                channel: p.channel,
+                id,
+                pitch: value,
+                key: p.pitch,
+                key_id: p.note_id,
+            });
             self.n_pending += 1;
         }
     }
@@ -1122,6 +1135,12 @@ impl Arp {
                 out(f, Out::Choke { channel: p.channel, id: p.id, pitch: p.pitch });
             }
         }
+    }
+
+    /// How long its oldest note still sounding has sounded, in frames, at the end of the last
+    /// block run; none while none sounds.
+    pub(crate) fn sounding_for(&self) -> Option<u64> {
+        self.pending.iter().flatten().map(|p| (self.now - p.from).max(0) as u64).max()
     }
 
     /// End its notes `which` selects, at `f`.

@@ -108,6 +108,7 @@ pub fn reference_project(root: &Path, dir: &Path, bars: i64) -> anyhow::Result<P
         let notes = (0..4i64)
             .flat_map(|b| {
                 (0..8u8).map(move |k| Note {
+                    unlatch_keeps: false,
                     unlatch: None,
                     order: None,
                     choke: None,
@@ -145,6 +146,7 @@ pub fn reference_project(root: &Path, dir: &Path, bars: i64) -> anyhow::Result<P
         });
         let notes = (0..16i64)
             .map(|beat| Note {
+                unlatch_keeps: false,
                 unlatch: None,
                 order: None,
                 choke: None,
@@ -675,6 +677,7 @@ fn release_saturation_costs(runs: usize) -> anyhow::Result<Vec<UnitCost>> {
             p.channels.push(c);
         }
         let note = |tick: i64, dur: i64, pitch: u8, channel: u8| Note {
+            unlatch_keeps: false,
             unlatch: None,
             order: None,
             choke: None,

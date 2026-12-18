@@ -274,6 +274,10 @@ pub struct Note {
     /// keeps it until the next chord or Latch off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unlatch: Option<Tick>,
+    /// At its `unlatch`, the press stays (an All Notes Off under the pedal): only the steps of it
+    /// sounding end, released (review 6418551113). Not written when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlatch_keeps: bool,
 }
 
 impl Note {

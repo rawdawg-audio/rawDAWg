@@ -44,13 +44,16 @@ pub enum EventKind {
         note_id: u32,
         pitch: u8,
     },
-    /// A press whose key is up already leaves an arpeggiator's latch, as its sender's All Notes
-    /// Off takes it with the pedal up: its steps end with their gates, nothing is cut, and
-    /// nothing else hears it (review 6417011446: a take keeps it where a recorded All Notes Off
-    /// stopped a latched arpeggio). Addressed by the press's note id and key.
+    /// What its sender's All Notes Off or cancellation, or a panic, did to a press in an
+    /// arpeggiator: the steps of it sounding end (with their release), and, unless `keep` (an All
+    /// Notes Off under the pedal, which keeps the press), the press leaves the latch. Nothing is
+    /// cut, and nothing else hears it: a take keeps it where such an action reached a press the
+    /// arpeggiator held, latched or kept by the pedal (reviews 6417011446, 6418551113).
+    /// Addressed by the press's note id and key.
     NoteUnlatch {
         note_id: u32,
         pitch: u8,
+        keep: bool,
     },
     /// Controller change, value normalized to [0,1] (MIDI 0..127 maps linearly).
     Control {

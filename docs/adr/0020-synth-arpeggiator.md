@@ -67,10 +67,22 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   pedal keeps the arpeggiator's released keys over it). A panic, or a source's cancellation,
   takes the addressed presses from the latch whatever the pedal, and the take records an unlatch
   for them too (review 6418077480): in the native arpeggiator only (a hosted plugin, reset by a
-  live panic, ignores the unlatch in replay). A take keeps unlatches only when the instrument it
-  records into can latch when it starts (the rawDAWg Synth, or a morph rack corner, with the
-  arpeggiator and Latch on, `Take::set_latch`): otherwise a panic would extend a Song take to it
-  with nothing latched. On replay the arpeggiator takes an unlatch as it comes,
+  live panic, ignores the unlatch in replay). An All Notes Off under the pedal ends the steps of
+  its sender's presses sounding and leaves the presses (the pedal keeps them): the take records
+  that as an unlatch that keeps the press (`Note::unlatch_keeps`), which ends the press's steps
+  sounding, with their release, and nothing more (review 6418551113). The take decides with the
+  arpeggiator as it played at the message or panic, not the saved patch (review 6418551113):
+  the engine passes each All Notes Off and panic it records with its instrument's
+  `Processor::arpeggiator()` (on, Latch on, settings and automation applied, and how long its
+  oldest step still sounding has sounded; a morph rack's corners together; for a panic or a
+  source's cancellation, which reach every rack, the rack live notes last went to), and the take
+  keeps an unlatch only where the arpeggiator was on, for the notes the message just ended, for
+  those of the chord it still kept, by Latch or by a pedal down on their channel, whoever pressed
+  it (another device's pedal keeps a cancelled device's keys), and for those let go after a step
+  still sounding started (it sounds to its gate, with nothing keeping its key, and the message
+  ends it): with the arpeggiator off nothing is kept, and a panic does not extend a Song take. A note keeps one unlatch: the first, or a later one that
+  takes its press from the latch after one that kept it. On replay the arpeggiator takes an
+  unlatch as it comes,
   without looking at the pedal again: the take decided with the pedal it heard, and a pedal event
   on the same frame may reach it on either side, by the block size. Notes without a recorded
   press order reach the instrument by MIDI channel, then pitch, as before (their attack ids are
@@ -80,7 +92,17 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   their MIDI channel. Accepted limitations: a take does not see the transport's own keys or hold
   pedal, so in an overdub a key the song held while a new chord began can leave a chord the
   recording does not unlatch, and an All Notes Off under a pedal the song held is recorded as an
-  unlatch the live arpeggiator did not make; a take decides with the Latch setting at its start; a note that owes both an unlatch and a later choke gets the earlier only (no
+  unlatch the live arpeggiator did not make; the take reads the arpeggiator as the blocks before
+  the message's left it (a change in the message's own block, before or after it, is not seen),
+  and for a
+  pedal-kept press it looks at the pedal down then, not at the key-up (a pedal lifted and pressed
+  again in between records an unlatch of a press the arpeggiator had let go, which ends nothing);
+  a panic or a cancellation is read with the arpeggiator of the rack live notes last went to, so
+  a take whose notes went to another rack before (the selected channel changed while recording)
+  reads it with the last one's; a note let go after a step started keeps an unlatch whether or
+  not that step was its own, which ends nothing; of two All Notes Off under the pedal, a
+  note keeps the first, and of one under the pedal and a later one that takes the press from the
+  latch, the later only (the step the first ended sounds to its gate in replay); a note that owes both an unlatch and a later choke gets the earlier only (no
   source in the app sends a choke today); attack ids wrap after 16 777 216 attacks, and a chord
   whose ids straddle the wrap reaches the arpeggiator in another order once.
 - **A take keeps a choke.** A note choked while held, or after its key-up (its release, or Latch
@@ -181,6 +203,7 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
 
 Nothing of ADR 0018 was released. Existing projects and presets load, sound and save as before:
 a note and a clip gain optional fields (`Note::choke`, `Note::order`, `Note::unlatch`,
+`Note::unlatch_keeps`,
 `Clip::split_from`), absent and not written when unused, and clips that meet without a recorded
 split keep their boundaries.
 The exported synth has six more parameters; existing IDs are unchanged.

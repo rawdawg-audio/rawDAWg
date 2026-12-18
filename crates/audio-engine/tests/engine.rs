@@ -21,6 +21,7 @@ fn project_with_notes(notes: &[(i64, i64, u8)]) -> Project {
     let lane = &mut p.patterns[0].lanes[0];
     for (tick, dur, pitch) in notes {
         lane.notes.push(Note {
+            unlatch_keeps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -441,6 +442,7 @@ fn editing_notes_while_playing_keeps_note_offs_and_picks_up_new_notes() {
     let mut p2 = p.clone();
     p2.patterns[0].lanes[0].notes.clear();
     p2.patterns[0].lanes[0].notes.push(Note {
+        unlatch_keeps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -1354,6 +1356,7 @@ fn swap_test_project() -> Project {
     second.name = "Second".into();
     second.mixer_id = plain;
     let notes = [(480, 1440, 48), (2400, 1200, 55)].map(|(t, d, k)| Note {
+        unlatch_keeps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -1477,7 +1480,8 @@ fn gain_test_project() -> Project {
     second.instrument.id = rawdawg_types::InstanceId::new();
     second.name = "Second".into();
     second.mixer_id = strip_b;
-    let note = Note { unlatch: None, order: None, choke: None, id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(3600), pitch: 55, velocity: 0.8, channel: 0 };
+    let note =
+        Note { unlatch_keeps: false, unlatch: None, order: None, choke: None, id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(3600), pitch: 55, velocity: 0.8, channel: 0 };
     p.patterns[0].lanes.push(Lane { channel_id: second.id, notes: vec![note], controllers: vec![] });
     p.channels.push(second);
     rawdawg_project::validate(&p).unwrap();
@@ -4047,8 +4051,18 @@ fn a_late_clip_entry_carries_in_states_but_not_commands() {
     let mut held = p.patterns[0].clone();
     held.id = rawdawg_types::PatternId::new();
     held.lanes[0].controllers.clear();
-    held.lanes[0].notes =
-        vec![Note { unlatch: None, order: None, choke: None, id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3000), pitch: 48, velocity: 0.9, channel: 0 }];
+    held.lanes[0].notes = vec![Note {
+        unlatch_keeps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: rawdawg_types::NoteId::new(),
+        tick: Tick(0),
+        duration_ticks: Tick(3000),
+        pitch: 48,
+        velocity: 0.9,
+        channel: 0,
+    }];
     let held_id = held.id;
     p.patterns.push(held);
     let track = rawdawg_types::TrackId::new();
@@ -6280,8 +6294,18 @@ fn a_choke_is_placed_in_song_clips_with_their_offset_and_repeats_and_cut_with_th
     use rawdawg_types::{ClipId, TrackId};
     let mut p = Project::new_default("t", serde_json::json!({}));
     let pid = p.patterns[0].id;
-    p.patterns[0].lanes[0].notes =
-        vec![Note { unlatch: None, order: None, choke: Some(Tick(1440)), id: NoteId::new(), tick: Tick(960), duration_ticks: Tick(480), pitch: 60, velocity: 0.8, channel: 0 }];
+    p.patterns[0].lanes[0].notes = vec![Note {
+        unlatch_keeps: false,
+        unlatch: None,
+        order: None,
+        choke: Some(Tick(1440)),
+        id: NoteId::new(),
+        tick: Tick(960),
+        duration_ticks: Tick(480),
+        pitch: 60,
+        velocity: 0.8,
+        channel: 0,
+    }];
     let tid = TrackId::new();
     p.tracks.push(Track { id: tid, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     let clip = |length: i64| Clip {
@@ -6322,8 +6346,18 @@ fn a_choke_is_placed_in_song_clips_with_their_offset_and_repeats_and_cut_with_th
     assert_eq!(s.notes.iter().map(|n| n.owes).collect::<Vec<_>>(), [Owes::ReleaseThenChoke(2400 * 25)]);
     // review 6406164792 (4): a choke past its pattern's end (tick 3600, 240 long, choked 480 from
     // its start: tick 4080) is never sent, in Pattern mode and in every pass of a Song clip
-    p.patterns[0].lanes[0].notes =
-        vec![Note { unlatch: None, order: None, choke: Some(Tick(480)), id: NoteId::new(), tick: Tick(3600), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0 }];
+    p.patterns[0].lanes[0].notes = vec![Note {
+        unlatch_keeps: false,
+        unlatch: None,
+        order: None,
+        choke: Some(Tick(480)),
+        id: NoteId::new(),
+        tick: Tick(3600),
+        duration_ticks: Tick(240),
+        pitch: 60,
+        velocity: 0.8,
+        channel: 0,
+    }];
     let s = Schedule::for_pattern(&p, pid, &p.tempo_map().unwrap(), SampleRate(48_000));
     assert_eq!(s.notes.iter().map(|n| n.owes).collect::<Vec<_>>(), [Owes::Release]);
     p.clips[0] = Clip { content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick::ZERO, looped: true }, ..clip(7680) };
@@ -6339,7 +6373,18 @@ fn an_edit_that_moves_a_choke_past_its_pattern_leaves_a_project_that_saves() {
     let mut p = Project::new_default("t", serde_json::json!({}));
     let pid = p.patterns[0].id;
     let ch = p.channels[0].id;
-    let pasted = Note { unlatch: None, order: None, choke: Some(Tick(480)), id: NoteId::new(), tick: Tick(3600), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0 };
+    let pasted = Note {
+        unlatch_keeps: false,
+        unlatch: None,
+        order: None,
+        choke: Some(Tick(480)),
+        id: NoteId::new(),
+        tick: Tick(3600),
+        duration_ticks: Tick(240),
+        pitch: 60,
+        velocity: 0.8,
+        channel: 0,
+    };
     let mut h = rawdawg_project::History::new();
     h.apply(&mut p, rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: ch, notes: vec![pasted] }).unwrap();
     assert_eq!(rawdawg_project::validate(&p), Ok(()));
@@ -6358,8 +6403,18 @@ fn clips_that_meet_without_a_split_keep_their_notes_to_their_own_ends() {
     use rawdawg_types::{ClipId, TrackId};
     let mut p = Project::new_default("t", serde_json::json!({}));
     let pid = p.patterns[0].id;
-    p.patterns[0].lanes[0].notes =
-        vec![Note { unlatch: None, order: None, choke: None, id: NoteId::new(), tick: Tick(100), duration_ticks: Tick(700), pitch: 60, velocity: 0.8, channel: 0 }];
+    p.patterns[0].lanes[0].notes = vec![Note {
+        unlatch_keeps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: NoteId::new(),
+        tick: Tick(100),
+        duration_ticks: Tick(700),
+        pitch: 60,
+        velocity: 0.8,
+        channel: 0,
+    }];
     let tid = TrackId::new();
     p.tracks.push(Track { id: tid, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     let clip = |start: i64| Clip {

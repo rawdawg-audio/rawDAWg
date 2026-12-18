@@ -91,6 +91,7 @@ fn project_with_notes(notes: &[(i64, i64, u8)]) -> Project {
     let lane = &mut p.patterns[0].lanes[0];
     for (tick, dur, pitch) in notes {
         lane.notes.push(Note {
+            unlatch_keeps: false,
             unlatch: None,
             order: None,
             choke: None,

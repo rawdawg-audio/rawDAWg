@@ -312,6 +312,9 @@ impl Processor for MorphRack {
     fn takes_note_wildcards(&self) -> bool {
         true
     }
+    fn arpeggiator(&self) -> rawdawg_dsp::processor::ArpState {
+        self.synths.iter().fold(rawdawg_dsp::processor::ArpState::default(), |a, s| a.or(s.arpeggiator()))
+    }
     /// All Sound Off and a reset silence its notes, latched ones too.
     fn silences_at_hard_releases(&self) -> bool {
         true

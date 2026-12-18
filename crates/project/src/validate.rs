@@ -463,11 +463,27 @@ mod tests {
     #[test]
     fn a_notes_choke_saves_and_loads_and_a_choke_past_the_pattern_is_kept() {
         // review 6405732212 (3): a choke comes with the note; a note without one saves as before
-        let plain = Note { unlatch: None, order: None, choke: None, id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(100), pitch: 60, velocity: 0.5, channel: 0 };
+        let plain = Note {
+            unlatch_keeps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(0),
+            duration_ticks: Tick(100),
+            pitch: 60,
+            velocity: 0.5,
+            channel: 0,
+        };
         assert!(!serde_json::to_string(&plain).unwrap().contains("choke"), "a note without a choke saves as before");
         let choked = Note { choke: Some(Tick(400)), ..plain };
         let back: Note = serde_json::from_str(&serde_json::to_string(&choked).unwrap()).unwrap();
         assert_eq!(back, choked);
+        // an unlatch that keeps the press (review 6418551113) saves and loads; one that does not
+        // saves as before
+        assert!(!serde_json::to_string(&Note { unlatch: Some(Tick(200)), ..plain }).unwrap().contains("unlatch_keeps"));
+        let kept = Note { unlatch: Some(Tick(200)), unlatch_keeps: true, ..plain };
+        assert_eq!(serde_json::from_str::<Note>(&serde_json::to_string(&kept).unwrap()).unwrap(), kept);
         let mut p = base();
         p.patterns[0].lanes[0].notes.push(choked);
         assert_eq!(validate(&p), Ok(()));
@@ -515,10 +531,22 @@ mod tests {
     fn rejects_bad_notes() {
         let mut p = base();
         let pat = &mut p.patterns[0];
-        pat.lanes[0].notes.push(Note { unlatch: None, order: None, choke: None, id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(0), pitch: 60, velocity: 0.5, channel: 0 });
+        pat.lanes[0].notes.push(Note {
+            unlatch_keeps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(0),
+            duration_ticks: Tick(0),
+            pitch: 60,
+            velocity: 0.5,
+            channel: 0,
+        });
         assert!(matches!(validate(&p), Err(ValidationError::InvalidValue(_))));
         let mut p = base();
         p.patterns[0].lanes[0].notes.push(Note {
+            unlatch_keeps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -532,6 +560,7 @@ mod tests {
         assert!(matches!(validate(&p), Err(ValidationError::InvalidValue(_))));
         let mut p = base();
         p.patterns[0].lanes[0].notes.push(Note {
+            unlatch_keeps: false,
             unlatch: None,
             order: None,
             choke: None,

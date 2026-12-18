@@ -23,6 +23,8 @@ pub struct ScheduledNote {
     /// Its press order among the notes starting on its frame (`Note::order`; 0: none), before
     /// pitch.
     pub order: u32,
+    /// Its unlatch keeps the press (`Note::unlatch_keeps`).
+    pub unlatch_keeps: bool,
 }
 
 /// What a scheduled note owes its instrument next, at its `off_frame`.
@@ -60,7 +62,9 @@ impl ScheduledNote {
     /// makes the end a choke (the note lasts to its end: lengthened, it is choked at its new
     /// end), and nothing follows (the choke takes the press from the latch too); otherwise the
     /// earlier of a later choke and the unlatch comes after the key-up (a choke on a tie), and
-    /// the other is not sent: either takes the press from the latch.
+    /// the other is not sent: either takes the press from the latch, but for an unlatch that
+    /// keeps it (`Note::unlatch_keeps`), whose later choke is lost (an accepted limitation of
+    /// ADR 0020: nothing in the app sends a choke after a key-up today).
     pub fn ends(on: i64, off: i64, choke: Option<i64>, unlatch: Option<i64>) -> (i64, Owes) {
         let off = off.max(on + 1);
         match (choke, unlatch.map(|u| u.max(off))) {
@@ -78,7 +82,7 @@ impl ScheduledNote {
         let (note_id, pitch) = (self.id, self.pitch);
         let kind = match self.owes {
             Owes::Choke => EventKind::NoteChoke { note_id, pitch },
-            Owes::Unlatch => EventKind::NoteUnlatch { note_id, pitch },
+            Owes::Unlatch => EventKind::NoteUnlatch { note_id, pitch, keep: self.unlatch_keeps },
             _ => EventKind::NoteOff { note_id, pitch },
         };
         TimedEvent::new(at, EventSource::Transport, self.midi_channel, kind)
@@ -312,6 +316,7 @@ impl Schedule {
                     attacked: 0,
                     owes,
                     order: n.order.unwrap_or(0),
+                    unlatch_keeps: n.unlatch_keeps,
                 });
             }
             // the lane's expression, inside the pattern (it loops with it)
@@ -479,6 +484,7 @@ impl Schedule {
                             attacked: 0,
                             owes,
                             order: n.order.unwrap_or(0),
+                            unlatch_keeps: n.unlatch_keeps,
                         });
                     }
                     // the lane's expression, placed and repeated as its notes are
@@ -835,8 +841,30 @@ mod tests {
         let mut p = Project::new_default("t", serde_json::json!({}));
         let pid = p.patterns[0].id;
         let lane = &mut p.patterns[0].lanes[0];
-        lane.notes.push(Note { unlatch: None, order: None, choke: None, id: NoteId::new(), tick: Tick(960), duration_ticks: Tick(480), pitch: 60, velocity: 0.5, channel: 0 });
-        lane.notes.push(Note { unlatch: None, order: None, choke: None, id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 64, velocity: 0.5, channel: 0 });
+        lane.notes.push(Note {
+            unlatch_keeps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(960),
+            duration_ticks: Tick(480),
+            pitch: 60,
+            velocity: 0.5,
+            channel: 0,
+        });
+        lane.notes.push(Note {
+            unlatch_keeps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(0),
+            duration_ticks: Tick(240),
+            pitch: 64,
+            velocity: 0.5,
+            channel: 0,
+        });
         let s = Schedule::for_pattern(&p, pid, &p.tempo_map().unwrap(), SampleRate(48_000));
         assert_eq!(s.notes.len(), 2);
         assert_eq!(s.notes[0].on_frame, 0);

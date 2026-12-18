@@ -155,6 +155,7 @@ pub(crate) fn step_row(app: &mut App, ui: &mut egui::Ui, channel_id: ChannelId, 
                         pattern_id: pid,
                         channel_id,
                         notes: vec![Note {
+                            unlatch_keeps: false,
                             unlatch: None,
                             order: None,
                             choke: None,

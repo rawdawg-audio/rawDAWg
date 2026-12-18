@@ -250,6 +250,7 @@ pub fn run(root: &Path, minutes: f64, seed: u64) -> anyhow::Result<()> {
                             let dur = PPQ / 4 * (1 + rng.below(8) as i64);
                             let tick = (rng.below(((len - dur) / (PPQ / 4)).max(1) as usize) as i64) * (PPQ / 4);
                             Note {
+                                unlatch_keeps: false,
                                 unlatch: None,
                                 order: None,
                                 choke: None,
@@ -352,6 +353,7 @@ pub fn run(root: &Path, minutes: f64, seed: u64) -> anyhow::Result<()> {
                         channel_id: id,
                         notes: (0..4)
                             .map(|b| Note {
+                                unlatch_keeps: false,
                                 unlatch: None,
                                 order: None,
                                 choke: None,

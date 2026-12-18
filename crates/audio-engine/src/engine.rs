@@ -924,6 +924,9 @@ pub struct Engine {
     echo: Vec<(usize, TimedEvent)>,
     /// Live events of this block the echo list had no room for.
     echo_lost: usize,
+    /// The channel live notes last went to ([`Self::send_echo`]): a panic or a source's
+    /// cancellation reaches every rack, and a take records with that one's arpeggiator.
+    live_channel: Option<ChannelId>,
     /// Scratch for sorting the echo into the order the processors apply it (frame, then kind)
     /// without allocating. Preallocated ([`ECHO_CAPACITY`]).
     echo_scratch: Vec<(usize, TimedEvent)>,
@@ -1192,6 +1195,7 @@ impl Engine {
             owed_pedal_lifts: Vec::with_capacity(OWED_PEDAL_LIFTS),
             echo: Vec::with_capacity(ECHO_CAPACITY),
             echo_lost: 0,
+            live_channel: None,
             echo_scratch: Vec::with_capacity(ECHO_CAPACITY),
             plans: plan_c,
             status: status.clone(),
@@ -1946,10 +1950,26 @@ impl Engine {
             if self.recording_open {
                 self.status.record_overflows.add(self.echo_lost as u64);
                 for i in 0..self.echo.len() {
-                    let ev = self.echo[i].1;
+                    let (ci, ev) = self.echo[i];
                     let at = ev.frame as usize;
                     let frame = self.block_map.frame_at(at);
-                    if self.record.push(Recorded::Event(RecordedEvent { frame, clock: block_clock + at as i64, event: ev })).is_err() {
+                    if matches!(ev.kind, EventKind::NoteOn { .. })
+                        && let Some(c) = self.plan.channels.get(ci)
+                    {
+                        self.live_channel = Some(c.id);
+                    }
+                    // an All Notes Off or a panic: the arpeggiator it reached, as the blocks before
+                    // left it (for one that reached every rack, the one live notes went to), its
+                    // steps' age counted up to the event, for the take (review 6418551113)
+                    let arp = match ev.kind {
+                        EventKind::AllNotesOff { .. } | EventKind::Control { cc: 123, .. } => {
+                            let rack = if ci == ECHO_ALL_CHANNELS { self.plan.channels.iter().find(|c| Some(c.id) == self.live_channel) } else { self.plan.channels.get(ci) };
+                            let arp = rack.map(|c| c.processor.arpeggiator()).unwrap_or_default();
+                            rawdawg_dsp::processor::ArpState { sounding: arp.sounding.map(|s| s + at as u64), ..arp }
+                        }
+                        _ => rawdawg_dsp::processor::ArpState::default(),
+                    };
+                    if self.record.push(Recorded::Event(RecordedEvent { arp, frame, clock: block_clock + at as i64, event: ev })).is_err() {
                         self.status.record_overflows.incr();
                     }
                 }
@@ -3786,6 +3806,7 @@ mod tests {
         let mut p = rawdawg_project::Project::new_default("t", serde_json::json!({}));
         p.patterns[0].lanes[0].notes = (0..3u8)
             .map(|k| rawdawg_project::Note {
+                unlatch_keeps: false,
                 unlatch: None,
                 order: None,
                 choke: None,
