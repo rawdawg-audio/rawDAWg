@@ -615,3 +615,104 @@ fn a_recorded_all_notes_off_after_the_pedal_kept_a_chord_stops_it_too() {
     assert!(peak(&replay.left[..12_000]) > 0.02, "the take arpeggiates");
     assert_eq!(peak(&replay.left[18_000..48_000]), 0.0, "and is silent after the All Notes Off, both presses taken from the latch");
 }
+
+/// Record `played` (stream frame, event) from the song's start, with `then` sent after
+/// `then_at` frames; replay the take in blocks of `block`: the live and replayed left outputs.
+fn record_and_replay(arp: ArpSettings, played: &[(u64, TimedEvent)], then: Option<(usize, EngineCommand)>, block: usize) -> (Vec<f32>, Vec<f32>) {
+    use rawdawg_audio_engine::{Recorded, Take};
+    let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..Patch::default().amp_env };
+    let mut p = project(arp, &[]);
+    p.channels[0].instrument.state = serde_json::to_value(Patch { amp_env: short, arp, ..Patch::default() }).unwrap();
+    let ch = p.channels[0].id;
+    let mut rig = Rig::new(&p);
+    let mut live = rig.handle.take_live_input().expect("live input");
+    rig.send(EngineCommand::SetRecording(true));
+    rig.send(EngineCommand::Play);
+    for &(at, ev) in played {
+        assert!(live.send_event(ch, ev, at));
+    }
+    if let Some((at, cmd)) = then {
+        rig.run_to(at, 256);
+        rig.send(cmd);
+    }
+    rig.run_to(48_000, 256);
+    let mut take = Take::new(p.patterns[0].id, ch, p.patterns[0].length_ticks.0, 0, true, p.tempo_map().unwrap(), SR, 0.0);
+    for r in std::iter::from_fn(|| rig.handle.poll_record()) {
+        if let Recorded::Event(ev) = r {
+            take.push(ev);
+        }
+    }
+    take.finish(48_000);
+    let mut q = p.clone();
+    q.patterns[0].lanes[0].notes = take.notes.clone();
+    q.patterns[0].lanes[0].controllers = take.controllers.clone();
+    rawdawg_project::validate(&q).unwrap();
+    let mut replay = Rig::new(&q);
+    replay.send(EngineCommand::Play);
+    replay.run_to(48_000, block);
+    (rig.left, replay.left)
+}
+
+#[test]
+fn a_replayed_unlatch_stops_the_arpeggio_whatever_the_block_size() {
+    // review 6418077480 (1): Latch on. The pedal down at 0; C4 pressed at 25, up at 75; the pedal
+    // up at 125 and All Notes Off at 126, both on tick 5 of the take: the unlatch and the pedal's
+    // lift come on one frame in replay, in either order by the block size. The arpeggio stops
+    // after its first step, live and in the take, in 64- and 256-frame blocks
+    let dev = EventSource::MidiDevice(0);
+    let cc = |cc: u8, value: f32| TimedEvent::new(0, dev, 0, EventKind::Control { cc, value });
+    let played = [(0u64, cc(64, 1.0)), (25, TimedEvent::note_on(0, dev, 0, 1, 60, 0.8)), (75, TimedEvent::note_off(0, dev, 0, 1, 60)), (125, cc(64, 0.0)), (126, cc(123, 0.0))];
+    for block in [64, 256] {
+        let (live, replay) = record_and_replay(ArpSettings { latch: true, ..on_with(Mode::Up) }, &played, None, block);
+        assert!(peak(&live[..3000]) > 0.02 && peak(&live[5000..]) == 0.0, "live: one step");
+        assert!(peak(&replay[..3000]) > 0.02, "blocks of {block}: the take's first step");
+        assert_eq!(peak(&replay[5000..]), 0.0, "blocks of {block}: and no other");
+    }
+}
+
+#[test]
+fn a_recorded_panic_or_cancellation_stops_a_latched_arpeggio_in_the_take() {
+    // review 6418077480 (2): Latch on, C4 pressed at 0 and up at 5000 (Latch keeps it); a panic
+    // (Escape), or the device's cancellation with its pedal down, at 15 000 stops the arpeggio
+    // live: the take stops there too
+    let dev = EventSource::MidiDevice(0);
+    let pedal = (1u64, TimedEvent::new(0, dev, 0, EventKind::Control { cc: 64, value: 1.0 }));
+    let key = [(0u64, TimedEvent::note_on(0, dev, 0, 1, 60, 0.8)), (5000, TimedEvent::note_off(0, dev, 0, 1, 60))];
+    for (what, played, cmd) in [
+        ("a panic", key.to_vec(), EngineCommand::Panic { source: None }),
+        ("a cancellation under the pedal", vec![key[0], pedal, key[1]], EngineCommand::Panic { source: Some(dev) }),
+    ] {
+        let (live, replay) = record_and_replay(ArpSettings { latch: true, ..on_with(Mode::Up) }, &played, Some((15_104, cmd)), 256);
+        assert!(peak(&live[12_000..14_000]) > 0.02 && peak(&live[18_000..]) == 0.0, "{what}: live, it stops there");
+        assert!(peak(&replay[12_000..14_000]) > 0.02, "{what}: the take arpeggiates");
+        assert_eq!(peak(&replay[18_000..]), 0.0, "{what}: and stops there too");
+    }
+}
+
+#[test]
+fn simultaneous_notes_of_an_older_project_reach_a_mono_synth_as_before() {
+    // review 6418077480 (3): Arp off, Mono Retrigger; C5 on MIDI channel 1 and C4 on channel 2
+    // at one tick, no recorded press order: they reach the synth by MIDI channel, then pitch, as
+    // they always did, so the voice ends on C4
+    let mut p = project(ArpSettings::default(), &[]);
+    let patch = Patch { voice_mode: rawdawg_synthesizer::patch::VoiceMode::MonoRetrigger, ..Patch::default() };
+    p.channels[0].instrument.state = serde_json::to_value(patch).unwrap();
+    let note = |pitch: u8, channel: u8| rawdawg_project::Note {
+        order: None,
+        unlatch: None,
+        choke: None,
+        id: rawdawg_types::NoteId::new(),
+        tick: rawdawg_types::units::Tick(0),
+        duration_ticks: rawdawg_types::units::Tick(1920),
+        pitch,
+        velocity: 0.8,
+        channel,
+    };
+    p.patterns[0].lanes[0].notes = vec![note(72, 1), note(60, 2)];
+    rawdawg_project::validate(&p).unwrap();
+    let mut rig = Rig::new(&p);
+    rig.send(EngineCommand::Play);
+    rig.run_to(30_000, 256);
+    let f = rawdawg_dsp::analysis::dominant_frequency(&rig.left[10_000..30_000], 48_000.0);
+    assert!((f - 261.63).abs() < 3.0, "the mono voice on C4: {f} Hz");
+}

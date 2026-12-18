@@ -64,11 +64,23 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   leaves the latch, its steps end with their gates, nothing is cut. Hosted plugins ignore it (live,
   they get each key's note-off for All Notes Off, so their latch behaves the same). A Song take's
   pattern and clip reach its last unlatch; while a hold pedal is down no new chord starts (the
-  pedal keeps the arpeggiator's released keys over it). Recorded notes keep their press order
+  pedal keeps the arpeggiator's released keys over it). A panic, or a source's cancellation,
+  takes the addressed presses from the latch whatever the pedal, and the take records an unlatch
+  for them too (review 6418077480): in the native arpeggiator only (a hosted plugin, reset by a
+  live panic, ignores the unlatch in replay). A take keeps unlatches only when the instrument it
+  records into can latch when it starts (the rawDAWg Synth, or a morph rack corner, with the
+  arpeggiator and Latch on, `Take::set_latch`): otherwise a panic would extend a Song take to it
+  with nothing latched. On replay the arpeggiator takes an unlatch as it comes,
+  without looking at the pedal again: the take decided with the pedal it heard, and a pedal event
+  on the same frame may reach it on either side, by the block size. Notes without a recorded
+  press order reach the instrument by MIDI channel, then pitch, as before (their attack ids are
+  given in that order; the one exception is a chord whose attack ids straddle their wrap, once in
+  16 777 216 attacks). Recorded notes keep their press order
   whatever their MIDI channel, and the transport attacks a frame's notes by attack id, before
-  their MIDI channel. Accepted limitations: a take does not see the transport's own keys, so in
-  an overdub a key the song held while a new chord began can leave a chord the recording does
-  not unlatch; a note that owes both an unlatch and a later choke gets the earlier only (no
+  their MIDI channel. Accepted limitations: a take does not see the transport's own keys or hold
+  pedal, so in an overdub a key the song held while a new chord began can leave a chord the
+  recording does not unlatch, and an All Notes Off under a pedal the song held is recorded as an
+  unlatch the live arpeggiator did not make; a take decides with the Latch setting at its start; a note that owes both an unlatch and a later choke gets the earlier only (no
   source in the app sends a choke today); attack ids wrap after 16 777 216 attacks, and a chord
   whose ids straddle the wrap reaches the arpeggiator in another order once.
 - **A take keeps a choke.** A note choked while held, or after its key-up (its release, or Latch

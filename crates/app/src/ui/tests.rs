@@ -18008,3 +18008,37 @@ fn a_song_take_keeps_an_all_notes_off_after_its_notes_end_and_plays_it() {
     // 126 000, after the choke at 125 000, does not)
     assert!((120_000..126_000).contains(&last), "the song stops at the All Notes Off: {last}");
 }
+
+#[test]
+fn a_panic_extends_a_song_take_only_when_its_instrument_latches() {
+    // the adversarial pass on review 6418077480: a chord from tick 0 to 100 in Song mode, then a
+    // panic (Escape) at tick 5000. With Latch on the take reaches the panic (it stopped the latched
+    // arpeggio there); with the arpeggiator off nothing was latched: a one-bar take, as before
+    use rawdawg_audio_engine::commands::RecordedEvent;
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    for latch in [true, false] {
+        let mut h = Harness::new(None);
+        let arp = rawdawg_synthesizer::arp::ArpSettings { on: latch, latch, ..Default::default() };
+        h.app.project.channels[0].instrument.state = serde_json::to_value(rawdawg_synthesizer::Patch { arp, ..Default::default() }).unwrap();
+        h.app.selected_channel = Some(h.app.project.channels[0].id);
+        let sr = h.app.project.sample_rate_hz;
+        h.app.start_take(0, sr, rawdawg_audio_engine::commands::TransportMode::Song, 0);
+        let dev = EventSource::MidiDevice(0);
+        let take = h.app.record.take.as_mut().expect("a take");
+        for (frame, event) in [
+            (0, TimedEvent::note_on(0, dev, 0, 1, 60, 0.8)),
+            (2500, TimedEvent::note_off(0, dev, 0, 1, 60)),
+            (125_000, TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None })),
+        ] {
+            take.push(RecordedEvent { frame, clock: frame, event });
+        }
+        let pid = h.app.record.song_pattern.as_ref().expect("a song take").0;
+        h.app.finish_take(200_000);
+        let length = h.app.project.pattern(pid).expect("the take's pattern").length_ticks.0;
+        if latch {
+            assert!(length >= 5000, "Latch on: the take reaches the panic: {length}");
+        } else {
+            assert_eq!(length, 3840, "nothing latched: one bar");
+        }
+    }
+}

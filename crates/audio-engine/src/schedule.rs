@@ -815,9 +815,10 @@ fn emit_curve(curve: &rawdawg_project::AutomationCurve, slot: u16, at: &Placemen
 }
 
 fn finish(notes: &mut [ScheduledNote]) {
-    // (notes starting together in the order they were pressed, then by pitch: the engine attacks
-    // them in this order, with increasing ids, review 6417011446)
-    notes.sort_by_key(|n| (n.on_frame, n.channel_index, n.order, n.pitch, n.midi_channel));
+    // (notes starting together in the order they were pressed, then by MIDI channel and pitch,
+    // as the transport's attacks of a frame always reached their instrument: the engine attacks
+    // them in this order, with increasing ids, reviews 6417011446 and 6418077480)
+    notes.sort_by_key(|n| (n.on_frame, n.channel_index, n.order, n.midi_channel, n.pitch));
     for (i, n) in notes.iter_mut().enumerate() {
         n.id = i as u32;
     }

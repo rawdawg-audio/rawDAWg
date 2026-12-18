@@ -51,6 +51,9 @@ pub struct Take {
     ended: Vec<(HeldNote, usize)>,
     /// Presses so far ([`HeldNote::order`]).
     presses: u32,
+    /// The instrument recorded into can latch keys (an arpeggiator with Latch on when the take
+    /// began, [`Self::set_latch`]): only then does a take keep an unlatch (`Note::unlatch`).
+    latches: bool,
     /// The first press of the chord an arpeggiator's Latch would hold now: a press with no key
     /// down starts a new one, and Latch lets go of the one before.
     chord_from: u32,
@@ -78,6 +81,7 @@ impl Take {
             open: Vec::new(),
             ended: Vec::new(),
             presses: 0,
+            latches: true,
             chord_from: 0,
             notes: Vec::new(),
             controllers: Vec::new(),
@@ -145,7 +149,13 @@ impl Take {
                 ended
             }
             EventKind::AllNotesOff { source } => {
-                self.close_all(ev.clock, |n| source.is_none_or(|src| src == n.source));
+                let theirs = |n: &HeldNote| source.is_none_or(|src| src == n.source);
+                self.close_all(ev.clock, theirs);
+                // a panic (every source) or a source's cancellation takes their presses from an
+                // arpeggiator's latch whatever the pedal: each note of them keeps that, those it
+                // just ended and those of the chord still latched (review 6418077480)
+                let from = self.chord_from;
+                self.unlatch_ended(ev.clock, |n| theirs(n) && n.order >= from);
                 // the engine's cancellation lifts the pedals the source pressed in the instruments
                 // too: the take keeps that lift as a pedal-up, or its pedal-down would hold the
                 // notes played after it in replay (review 6164276117). A take records only live
@@ -239,11 +249,22 @@ impl Take {
         self.end(n, off_clock, false);
     }
 
+    /// Whether the instrument recorded into can latch keys (an arpeggiator with Latch on): when
+    /// it cannot, the take keeps no unlatch, and a panic or an All Notes Off adds nothing to it
+    /// (the adversarial pass on review 6418077480: every panic extended a Song take to it, with
+    /// nothing latched). Default: it can.
+    pub fn set_latch(&mut self, latches: bool) {
+        self.latches = latches;
+    }
+
     /// The presses of the notes `which` selects among those ended by their key-up leave an
     /// arpeggiator's latch at transport clock `clock` (`Note::unlatch`; when the take wraps, not
-    /// past the pattern's end). Whether any did.
+    /// past the pattern's end; nothing when the instrument cannot latch). Whether any did.
     fn unlatch_ended(&mut self, clock: i64, which: impl Fn(&HeldNote) -> bool) -> bool {
         let mut any = false;
+        if !self.latches {
+            return false;
+        }
         for i in 0..self.ended.len() {
             let (n, at) = self.ended[i];
             if !which(&n) {
