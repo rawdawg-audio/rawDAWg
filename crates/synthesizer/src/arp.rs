@@ -274,8 +274,6 @@ struct Press {
 #[derive(Clone, Copy, Debug)]
 struct Pending {
     at: i64,
-    /// When it started (`Arp::now` frames).
-    from: i64,
     source: EventSource,
     channel: u8,
     id: u32,
@@ -1107,16 +1105,7 @@ impl Arp {
         self.next_id = self.next_id.wrapping_add(1) & !PITCH_NOTE_ID;
         out(f, Out::Start { channel: p.channel, id, pitch: value, velocity: p.velocity, from: Address { source: p.source, note_id: p.note_id, pitch: p.pitch } });
         if let Some(slot) = self.pending.iter_mut().find(|s| s.is_none()) {
-            *slot = Some(Pending {
-                at: self.now + i64::from(f) + gate,
-                from: self.now + i64::from(f),
-                source: p.source,
-                channel: p.channel,
-                id,
-                pitch: value,
-                key: p.pitch,
-                key_id: p.note_id,
-            });
+            *slot = Some(Pending { at: self.now + i64::from(f) + gate, source: p.source, channel: p.channel, id, pitch: value, key: p.pitch, key_id: p.note_id });
             self.n_pending += 1;
         }
     }
@@ -1137,10 +1126,13 @@ impl Arp {
         }
     }
 
-    /// How long its oldest note still sounding has sounded, in frames, at the end of the last
-    /// block run; none while none sounds.
-    pub(crate) fn sounding_for(&self) -> Option<u64> {
-        self.pending.iter().flatten().map(|p| (self.now - p.from).max(0) as u64).max()
+    /// The presses whose notes still sound, at the end of the last block run.
+    pub(crate) fn owners(&self) -> rawdawg_dsp::processor::PressSet {
+        let mut set = rawdawg_dsp::processor::PressSet::default();
+        for p in self.pending.iter().flatten() {
+            set.insert(p.source, p.channel, p.key_id, p.key);
+        }
+        set
     }
 
     /// End its notes `which` selects, at `f`.

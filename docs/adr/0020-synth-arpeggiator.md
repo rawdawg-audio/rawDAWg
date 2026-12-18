@@ -73,14 +73,18 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   sounding, with their release, and nothing more (review 6418551113). The take decides with the
   arpeggiator as it played at the message or panic, not the saved patch (review 6418551113):
   the engine passes each All Notes Off and panic it records with its instrument's
-  `Processor::arpeggiator()` (on, Latch on, settings and automation applied, and how long its
-  oldest step still sounding has sounded; a morph rack's corners together; for a panic or a
+  `Processor::arpeggiator()` (on, Latch on, settings and automation applied, and the presses
+  that own its steps sounding, each by sender, MIDI channel, note id and key, in a fixed
+  256-bit set, `PressSet`; a morph rack's corners together; for a panic or a
   source's cancellation, which reach every rack, the rack live notes last went to), and the take
   keeps an unlatch only where the arpeggiator was on, for the notes the message just ended, for
   those of the chord it still kept, by Latch or by a pedal down on their channel, whoever pressed
-  it (another device's pedal keeps a cancelled device's keys), and for those let go after a step
-  still sounding started (it sounds to its gate, with nothing keeping its key, and the message
-  ends it): with the arpeggiator off nothing is kept, and a panic does not extend a Song take. A note keeps one unlatch: the first, or a later one that
+  it (another device's pedal keeps a cancelled device's keys), and for those whose press owns a
+  step still sounding, whatever keeps the press now (a step sounds to its gate after its key is
+  let go, or after the pedal that started it lifts, and the message ends it; reviews 6418551113,
+  6419341296): the arpeggiator names them, and the take finds them by the same sender, MIDI
+  channel, note id and key (the note stage passes live note ids through; a MIDI device and the
+  typing keyboard give each press its own): with the arpeggiator off nothing is kept, and a panic does not extend a Song take. A note keeps one unlatch: the first, or a later one that
   takes its press from the latch after one that kept it. On replay the arpeggiator takes an
   unlatch as it comes,
   without looking at the pedal again: the take decided with the pedal it heard, and a pedal event
@@ -99,8 +103,9 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   again in between records an unlatch of a press the arpeggiator had let go, which ends nothing);
   a panic or a cancellation is read with the arpeggiator of the rack live notes last went to, so
   a take whose notes went to another rack before (the selected channel changed while recording)
-  reads it with the last one's; a note let go after a step started keeps an unlatch whether or
-  not that step was its own, which ends nothing; of two All Notes Off under the pedal, a
+  reads it with the last one's; the set of owners, fixed in size, finds now and
+  then a press that owns no step (with four owners, about one press in 70 000): the take gives
+  it an unlatch that ends nothing, which can lengthen a Song take to the message; of two All Notes Off under the pedal, a
   note keeps the first, and of one under the pedal and a later one that takes the press from the
   latch, the later only (the step the first ended sounds to its gate in replay); a note that owes both an unlatch and a later choke gets the earlier only (no
   source in the app sends a choke today); attack ids wrap after 16 777 216 attacks, and a chord

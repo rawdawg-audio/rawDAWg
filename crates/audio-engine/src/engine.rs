@@ -1959,13 +1959,12 @@ impl Engine {
                         self.live_channel = Some(c.id);
                     }
                     // an All Notes Off or a panic: the arpeggiator it reached, as the blocks before
-                    // left it (for one that reached every rack, the one live notes went to), its
-                    // steps' age counted up to the event, for the take (review 6418551113)
+                    // left it (for one that reached every rack, the one live notes went to), for
+                    // the take (reviews 6418551113, 6419341296)
                     let arp = match ev.kind {
                         EventKind::AllNotesOff { .. } | EventKind::Control { cc: 123, .. } => {
                             let rack = if ci == ECHO_ALL_CHANNELS { self.plan.channels.iter().find(|c| Some(c.id) == self.live_channel) } else { self.plan.channels.get(ci) };
-                            let arp = rack.map(|c| c.processor.arpeggiator()).unwrap_or_default();
-                            rawdawg_dsp::processor::ArpState { sounding: arp.sounding.map(|s| s + at as u64), ..arp }
+                            rack.map(|c| c.processor.arpeggiator()).unwrap_or_default()
                         }
                         _ => rawdawg_dsp::processor::ArpState::default(),
                     };

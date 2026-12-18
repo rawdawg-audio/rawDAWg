@@ -18068,7 +18068,7 @@ fn a_song_take_keeps_an_all_notes_off_after_its_notes_end_and_plays_it() {
         (125_000, TimedEvent::new(0, dev, 0, EventKind::Control { cc: 123, value: 0.0 })),
     ] {
         // (as the engine gives it: the arpeggiator on, latching)
-        let arp = rawdawg_dsp::processor::ArpState { on: true, latch: true, sounding: None };
+        let arp = rawdawg_dsp::processor::ArpState { on: true, latch: true, owners: Default::default() };
         take.push(RecordedEvent { arp, frame, clock: frame, event });
     }
     h.app.record.take = Some(take);
@@ -18099,7 +18099,11 @@ fn a_panic_extends_a_song_take_only_when_its_arpeggiator_kept_the_notes() {
     use rawdawg_audio_engine::commands::RecordedEvent;
     use rawdawg_dsp::processor::ArpState;
     use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
-    for (arp, reaches) in [(ArpState { on: true, latch: true, sounding: None }, true), (ArpState { on: true, latch: false, sounding: None }, false), (ArpState::default(), false)] {
+    for (arp, reaches) in [
+        (ArpState { on: true, latch: true, owners: Default::default() }, true),
+        (ArpState { on: true, latch: false, owners: Default::default() }, false),
+        (ArpState::default(), false),
+    ] {
         let mut h = Harness::new(None);
         h.app.selected_channel = Some(h.app.project.channels[0].id);
         let sr = h.app.project.sample_rate_hz;

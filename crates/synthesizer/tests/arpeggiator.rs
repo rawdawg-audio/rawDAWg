@@ -413,22 +413,22 @@ fn a_rate_change_between_blocks_keeps_the_stopped_clocks_time_as_one_inside_a_bl
 fn it_tells_a_take_how_its_arpeggiator_plays() {
     // review 6418551113: what a take reads at an All Notes Off or a panic. Latch saved off and
     // turned on by a write: on, latching. C4 played at 100: its step sounds from there, to its
-    // gate; at the end of a block at 2100 it has sounded 2000 frames, and after its gate none
-    // sounds. A morph rack tells the same of its corners together
+    // gate, its press's; after its gate none sounds. A morph rack tells the same of its corners together
     use rawdawg_dsp::processor::ArpState;
     use rawdawg_synthesizer::morph_rack::{MorphRack, MorphRackState};
     let mut s = prepared(with(on_with(Mode::Up)));
-    assert_eq!(s.arpeggiator(), ArpState { on: true, latch: false, sounding: None });
+    assert_eq!(s.arpeggiator(), ArpState { on: true, latch: false, owners: Default::default() });
     render(&mut s, 0, 100, 100, true, &[param(0, P_LATCH, 1.0)]);
-    assert_eq!(s.arpeggiator(), ArpState { on: true, latch: true, sounding: None }, "Latch by a write");
+    assert_eq!(s.arpeggiator(), ArpState { on: true, latch: true, owners: Default::default() }, "Latch by a write");
     render(&mut s, 100, 2100, 2000, true, &[on(100, 1, 60), off(1000, 1, 60)]);
-    assert_eq!(s.arpeggiator().sounding, Some(2000), "the step sounding since 100");
+    let owners = s.arpeggiator().owners;
+    assert!(owners.contains(KB, 0, 1, 60) && !owners.contains(KB, 0, 2, 60), "the step sounding is C4's press's (review 6419341296)");
     render(&mut s, 2100, 5900, 3800, true, &[]);
-    assert_eq!(s.arpeggiator().sounding, None, "its gate (half a sixteenth) ended");
+    assert!(s.arpeggiator().owners.is_empty(), "its gate (half a sixteenth) ended");
     assert_eq!(prepared(Patch::default()).arpeggiator(), ArpState::default(), "off");
     let latching = with(ArpSettings { latch: true, ..on_with(Mode::Up) });
     let rack = MorphRack::new(MorphRackState::new([Patch::default(), latching, Patch::default(), Patch::default()], 0.0, 0.0));
-    assert_eq!(rack.arpeggiator(), ArpState { on: true, latch: true, sounding: None }, "a corner latches");
+    assert_eq!(rack.arpeggiator(), ArpState { on: true, latch: true, owners: Default::default() }, "a corner latches");
     let plain = MorphRack::new(MorphRackState::new([Patch::default(), Patch::default(), Patch::default(), Patch::default()], 0.0, 0.0));
     assert_eq!(plain.arpeggiator(), ArpState::default());
 }

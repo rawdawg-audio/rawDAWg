@@ -48,8 +48,7 @@ pub struct Take {
     /// Notes ended by their key-up, with their place in `notes`: a choke of one that comes later
     /// (its release still sounding, or an arpeggiator's Latch keeping it) is saved with it
     /// (`Note::choke`, review 6405732212).
-    /// With each, the transport clock of its key-up.
-    ended: Vec<(HeldNote, usize, i64)>,
+    ended: Vec<(HeldNote, usize)>,
     /// Presses so far ([`HeldNote::order`]).
     presses: u32,
     /// The first press of the chord an arpeggiator's Latch would hold now: a press with no key
@@ -227,7 +226,7 @@ impl Take {
         let on_tick = self.tick_of(n.frame);
         let dur = self.duration(n.frame, off_clock - n.clock);
         if !choke {
-            self.ended.push((n, self.notes.len(), off_clock));
+            self.ended.push((n, self.notes.len()));
         }
         let note = Note {
             unlatch_keeps: false,
@@ -251,9 +250,11 @@ impl Take {
 
     /// What the All Notes Off or panic `ev` did, in an arpeggiator, to the presses it addresses
     /// (`addressed`) of the notes ended by their key-up: those it just ended (from `just` in
-    /// `ended`), those `kept` selects (Latch or the pedal kept them), and those let go while a
-    /// step still sounding started, which may be theirs (`ArpState::sounding`: it sounds to its
-    /// gate, the message ends it). When the arpeggiator played (`RecordedEvent::arp`), each keeps
+    /// `ended`), those `kept` selects (Latch or the pedal kept them), and those whose press owns a
+    /// step still sounding, whatever keeps the press now (it sounds to its gate, the message ends
+    /// it; review 6419341296): the arpeggiator names those presses (`ArpState::owners`, by
+    /// sender, MIDI channel, note id and key, as the take saw them). When the arpeggiator played
+    /// (`RecordedEvent::arp`), each keeps
     /// it at the event's transport clock (`Note::unlatch`; when the take wraps, not past the
     /// pattern's end): their steps end, and, unless `keep` (the pedal kept the presses), the
     /// presses leave the latch. A note keeps one: the first, or a later one that took the press
@@ -264,11 +265,11 @@ impl Take {
         if !ev.arp.on {
             return false;
         }
-        let steps_from = ev.arp.sounding.map(|s| ev.clock - s as i64);
+        let owns = |n: &HeldNote| ev.arp.owners.contains(n.source, n.channel, n.note_id, n.pitch);
         let mut any = false;
         for i in 0..self.ended.len() {
-            let (n, at, off) = self.ended[i];
-            if !addressed(&n) || (i < just && !kept(&n) && steps_from.is_none_or(|from| off < from)) {
+            let (n, at) = self.ended[i];
+            if !addressed(&n) || (i < just && !kept(&n) && !owns(&n)) {
                 continue;
             }
             let after = (self.tick_of_unwrapped(n.frame + (ev.clock - n.clock).max(0)) - self.tick_of_unwrapped(n.frame)).max(1);
@@ -290,7 +291,7 @@ impl Take {
         let mut any = false;
         let mut i = 0;
         while i < self.ended.len() {
-            let (n, at, _) = self.ended[i];
+            let (n, at) = self.ended[i];
             if which(&n) {
                 // (when the take wraps, a choke past the pattern's end, a later pass, cannot be
                 // told: the note keeps none, and goes from the list)
@@ -526,7 +527,7 @@ mod tests {
         for (action, pedal) in [(cc(123, 0.0), false), (cc(123, 0.0), true), (panic, true)] {
             for on in [false, true] {
                 let mut t = take(false, 0.0);
-                let arp = ArpState { on, latch: false, sounding: None };
+                let arp = ArpState { on, latch: false, owners: Default::default() };
                 let ev = |frame: i64, event: TimedEvent| RecordedEvent { arp, frame, clock: frame, event };
                 if pedal {
                     t.push(ev(0, cc(64, 1.0)));
@@ -542,6 +543,47 @@ mod tests {
     }
 
     #[test]
+    fn an_all_notes_off_reaches_the_presses_owning_the_steps_sounding() {
+        // review 6419341296 and its adversarial pass: nothing keeps the presses (Latch off, the
+        // pedal up). C4 twice (ids 1 and 2), E4 and D4 by one device, G4 by another, each let
+        // go before the device's All Notes Off. The arpeggiator names the presses whose steps
+        // sound: the first C4 (the second, let go first, left before its step), D4 and the other
+        // device's G4. The take reaches the first C4 and D4, as the arpeggiator ended their steps,
+        // not the second C4 nor E4 (no step of theirs sounds) nor G4 (another sender's)
+        use rawdawg_dsp::processor::{ArpState, PressSet};
+        let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+        let mut t = take(false, 0.0);
+        let plain = |frame: i64, event: TimedEvent| RecordedEvent { arp: ArpState::default(), frame, clock: frame, event };
+        for (frame, src, id, pitch) in [(0, a, 1, 60), (1_200, a, 2, 60), (2_400, a, 3, 64), (3_000, b, 4, 67), (6_000, a, 5, 62)] {
+            t.push(plain(frame, TimedEvent::note_on(0, src, 0, id, pitch, 0.9)));
+            t.push(plain(frame + 600, TimedEvent::note_off(0, src, 0, id, pitch)));
+        }
+        let mut owners = PressSet::default();
+        for (src, id, pitch) in [(a, 1, 60), (a, 5, 62), (b, 4, 67)] {
+            owners.insert(src, 0, id, pitch);
+        }
+        let arp = ArpState { on: true, latch: false, owners };
+        t.push(RecordedEvent { arp, frame: 7_200, clock: 7_200, event: TimedEvent::new(0, a, 0, EventKind::Control { cc: 123, value: 0.0 }) });
+        let unlatched: Vec<_> = t.notes.iter().map(|n| (n.tick.0, n.pitch, n.unlatch.is_some())).collect();
+        assert_eq!(unlatched, [(0, 60, true), (48, 60, false), (96, 64, false), (120, 67, false), (240, 62, true)]);
+    }
+
+    #[test]
+    fn a_press_set_finds_every_press_put_in_and_seldom_another() {
+        use rawdawg_dsp::processor::PressSet;
+        let mut set = PressSet::default();
+        assert!(set.is_empty());
+        let pressed =
+            [(EventSource::MidiDevice(0), 0, 1, 60), (EventSource::MidiDevice(3), 9, 77, 61), (EventSource::TypingKeyboard, 0, 5, 60), (EventSource::MidiDevice(0), 0, 2, 60)];
+        for (s, c, id, k) in pressed {
+            set.insert(s, c, id, k);
+        }
+        assert!(pressed.iter().all(|&(s, c, id, k)| set.contains(s, c, id, k)));
+        let others = (0..100_000u32).filter(|&id| set.contains(EventSource::MidiDevice(1), 0, id, 60)).count();
+        assert!(others < 10, "about one in 70 000 found that was not put in: {others}");
+    }
+
+    #[test]
     fn a_note_keeps_the_first_unlatch_or_a_later_one_taking_its_press() {
         // review 6418551113's adversarial pass: the pedal down, an arpeggiator on. A note from 0
         // to 1200 frames; two All Notes Off under the pedal (at 2400 and 3600) keep its press:
@@ -549,7 +591,7 @@ mod tests {
         // note keeps that one in its place, the press leaving there
         use rawdawg_dsp::processor::ArpState;
         let a = EventSource::MidiDevice(0);
-        let arp = ArpState { on: true, latch: false, sounding: None };
+        let arp = ArpState { on: true, latch: false, owners: Default::default() };
         let ev = |frame: i64, event: TimedEvent| RecordedEvent { arp, frame, clock: frame, event };
         let cc = |cc: u8, value: f32| TimedEvent::new(0, a, 0, EventKind::Control { cc, value });
         let mut t = take(false, 0.0);

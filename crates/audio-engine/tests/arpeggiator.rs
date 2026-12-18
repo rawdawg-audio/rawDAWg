@@ -786,6 +786,48 @@ fn a_take_keeps_an_all_notes_off_ending_the_step_of_a_key_let_go() {
 }
 
 #[test]
+fn a_take_keeps_an_all_notes_off_ending_a_step_the_pedal_started_after_the_key_up() {
+    // review 6419341296: quarter-note steps (24 000 frames) at a 100 % gate, Latch off, a short
+    // release. The pedal down at 0; C4 pressed at 25, let go at 5000 (the pedal keeps it): its
+    // second step starts at 24 000; the pedal up at 28 000 lets the press go, the step sounds on
+    // to its gate; All Notes Off at 32 000 ends it. Live and in the take: silent from there on
+    let dev = EventSource::MidiDevice(0);
+    let arp = ArpSettings { rate: Rate::Quarter, gate: 1.0, ..on_with(Mode::Up) };
+    let cc = |cc: u8, value: f32| TimedEvent::new(0, dev, 0, EventKind::Control { cc, value });
+    let played =
+        [(0u64, cc(64, 1.0)), (25, TimedEvent::note_on(0, dev, 0, 1, 60, 0.8)), (5000, TimedEvent::note_off(0, dev, 0, 1, 60)), (28_000, cc(64, 0.0)), (32_000, cc(123, 0.0))];
+    for block in [64, 256] {
+        let (live, replay) = record_and_replay(arp, &played, None, block);
+        for (what, out) in [("live", &live), ("the take", &replay)] {
+            assert!(peak(&out[25_000..27_000]) > 0.02 && peak(&out[29_000..31_500]) > 0.02, "{what}, blocks of {block}: the second step sounds, past the pedal's lift");
+            assert_eq!(peak(&out[33_000..48_000]), 0.0, "{what}, blocks of {block}: and ends at the All Notes Off");
+        }
+    }
+}
+
+#[test]
+fn a_take_keeps_a_panic_ending_the_step_of_an_earlier_press_of_its_key() {
+    // review 6419341296's adversarial pass: quarter-note steps at a 100 % gate, Latch off, the
+    // pedal up. C4 pressed twice, each by its own key (the typing keyboard across an octave
+    // change): the first at 0, the second at 1000 and let go at 2000. The step at 24 000 is the
+    // first press's; it is let go at 30 000, its step sounding on; a panic at 36 000 ends it.
+    // Live and in the take: silent from there on
+    let kb = EventSource::TypingKeyboard;
+    let arp = ArpSettings { rate: Rate::Quarter, gate: 1.0, ..on_with(Mode::Up) };
+    let played = [
+        (0u64, TimedEvent::note_on(0, kb, 0, 1, 60, 0.8)),
+        (1000, TimedEvent::note_on(0, kb, 0, 2, 60, 0.8)),
+        (2000, TimedEvent::note_off(0, kb, 0, 2, 60)),
+        (30_000, TimedEvent::note_off(0, kb, 0, 1, 60)),
+    ];
+    let (live, replay) = record_and_replay(arp, &played, Some((36_096, EngineCommand::Panic { source: None })), 256);
+    for (what, out) in [("live", &live), ("the take", &replay)] {
+        assert!(peak(&out[31_000..35_500]) > 0.02, "{what}: the step sounds past its key-up");
+        assert_eq!(peak(&out[37_500..48_000]), 0.0, "{what}: and ends at the panic");
+    }
+}
+
+#[test]
 fn a_panic_is_recorded_with_the_arpeggiator_of_the_rack_live_notes_went_to() {
     // the adversarial pass on review 6418551113: a panic reaches every rack. With a second synth
     // latching, a take of notes played into the first, whose arpeggiator is off, keeps the panic
