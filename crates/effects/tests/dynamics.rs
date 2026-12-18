@@ -7,6 +7,7 @@ use rawdawg_dsp::{AudioBlock, BusLayout};
 use rawdawg_effects::dynamics::{compressor, gate, limiter};
 use rawdawg_rt::alloc_guard::{GuardAllocator, measure_rt};
 use rawdawg_types::ParamId;
+use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
 
 #[global_allocator]
 static GLOBAL: GuardAllocator = GuardAllocator;
@@ -56,6 +57,20 @@ fn prepared(type_id: &str) -> Box<dyn Processor> {
 fn set(p: &mut dyn Processor, id: u32, phys: f64) {
     let d = p.descriptors().iter().find(|x| x.id.0 == id).copied().unwrap();
     assert!(p.set_param(ParamId(id), d.to_normalized(phys)));
+}
+
+/// One silent block that brings a parameter change as an event, the way a host's automation
+/// reaches a playing processor (not through `set_param`).
+fn play_change(p: &mut dyn Processor, id: u32, phys: f64) {
+    let d = p.descriptors().iter().find(|x| x.id.0 == id).copied().unwrap();
+    let events = [TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(id), value: d.to_normalized(phys) })];
+    let x = [0.0f32; 64];
+    let inputs: [&[f32]; 2] = [&x, &x];
+    let (mut ol, mut or) = ([0.0f32; 64], [0.0f32; 64]);
+    let mut outputs: [&mut [f32]; 2] = [&mut ol, &mut or];
+    let transport = TransportView::stopped(SR);
+    let mut ctx = ProcessContext { audio: AudioBlock { frames: 64, inputs: &inputs, outputs: &mut outputs, sidechain: &[] }, events: &events, transport: &transport };
+    p.process(&mut ctx);
 }
 
 fn db(x: f32) -> f32 {
@@ -204,6 +219,26 @@ fn limiter_holds_the_ceiling_reports_latency_and_true_peak_sees_intersample_peak
         tpk = tpk.max(det.push(*v));
     }
     assert!(db(tpk) < -3.0 + 0.3, "output true peak ≤ ceiling: {} dBTP", db(tpk));
+}
+
+#[test]
+fn the_limiter_keeps_its_lookahead_through_a_reset_until_it_is_prepared_again() {
+    // the lookahead is the latency a host compensates: a host's reset (on a seek, say) after it
+    // moved the lookahead must not change it while the plugin stays active (review 6366749667)
+    let mut l = prepared(limiter::TYPE_ID);
+    set(l.as_mut(), limiter::P_CEILING, 0.0);
+    assert_eq!(l.latency_frames(), 48);
+    play_change(l.as_mut(), limiter::P_LOOKAHEAD, 10.0);
+    let ((), allocs) = measure_rt(|| l.reset());
+    assert_eq!(allocs, 0, "reset allocates nothing");
+    assert_eq!(l.latency_frames(), 48, "reported");
+    let mut impulse = vec![0.0f32; 2048];
+    impulse[0] = 0.5;
+    let y = run(l.as_mut(), &impulse);
+    let at = y.iter().position(|s| s.abs() > 0.25).unwrap();
+    assert_eq!(at, 48, "heard");
+    l.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+    assert_eq!(l.latency_frames(), 480, "the next preparation takes the new lookahead");
 }
 
 #[test]
