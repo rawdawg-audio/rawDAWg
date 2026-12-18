@@ -69,9 +69,12 @@ attack of (512 a channel, every source and MIDI channel together).
   key (All Notes Off, All Sound Off, a cancellation) leaves the note its choke, which comes at
   its time: an arpeggiator may keep the key (under the pedal, review 6406164792), or the
   instrument never got that release (a hosted plugin is told no source's cancellation, and one
-  that takes CLAP notes no All Sound Off, review 6415184228); one that let go of the note takes
-  the choke for nothing. A panic of the whole graph, which resets hosted plugins, lets go of
-  the schedule's notes, chokes and all.
+  that takes CLAP notes no All Sound Off, review 6415184228), or its release tail still sounds
+  (a panic or a cancellation releases the voices; the choke cuts the tail). All Sound Off or a
+  reset reaching a native instrument, which silences every note it reaches itself, release tails
+  and latched keys too (`Processor::silences_at_hard_releases`), lets go of the note, choke and
+  all: its place is free for other racks' notes (review 6415820971). A panic of the whole
+  graph, which resets hosted plugins, lets go of the schedule's notes, chokes and all.
   A hosted CLAP plugin gets a release of a note by its id on any key (`ANY_KEY`) as CLAP's key
   wildcard (-1).
   Keys given up together go oldest press first, where a mono instrument

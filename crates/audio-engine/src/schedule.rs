@@ -631,34 +631,50 @@ impl SongClips {
             })
             .collect();
         let precedence = clips.iter().enumerate().map(|(i, c)| (tracks.get(&c.track_id).map_or(usize::MAX, |t| t.0), i)).collect();
-        // the playing clip that carries on each one, in the song and in its source: on its own
-        // track, the nearest after it in the list (where Split puts a right half), each taken by
-        // one clip only (review 6415184228's adversarial pass: by where clips stop alone, a split
-        // half's continuation went to another clip stopping at the same point)
-        let mut starts: std::collections::HashMap<(i64, i64, rawdawg_types::PatternId, bool), Vec<usize>> = std::collections::HashMap::new();
+        // the playing clip that carries on each one, in the song and in its source, on its own
+        // track; each taken by one clip only. First a split's halves: Split puts the right half
+        // just after the left in the list (review 6415820971: another clip of the track
+        // stopping at the same point, earlier in the list, took it). Then the rest, in list
+        // order, each taking the nearest after it in the list, else the nearest before. Candidates in ordered sets by where they carry on: each
+        // lookup and each taking is logarithmic, however many clips meet at one point (review
+        // 6415820971: a scan of every candidate at a shared point was quadratic)
+        type At = (rawdawg_types::TrackId, i64, i64, rawdawg_types::PatternId, bool);
+        let carries_on = |c: &rawdawg_project::Clip| -> Option<(At, At)> {
+            let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &c.content else { return None };
+            (c.length_ticks.0 > 0).then(|| {
+                let starts = (c.track_id, c.start_tick.0, source_offset_ticks.0, *pattern_id, *looped);
+                let stops = (c.track_id, c.end_tick().0, source_offset_ticks.0 + c.length_ticks.0, *pattern_id, *looped);
+                (starts, stops)
+            })
+        };
+        let mut starts: std::collections::HashMap<At, std::collections::BTreeSet<usize>> = std::collections::HashMap::new();
         for (j, c) in clips.iter().enumerate() {
-            if let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &c.content
+            if let Some((at, _)) = carries_on(c)
                 && plays[j]
-                && c.length_ticks.0 > 0
-                && source_offset_ticks.0 > 0
+                && at.2 > 0
             {
-                starts.entry((c.start_tick.0, source_offset_ticks.0, *pattern_id, *looped)).or_default().push(j);
+                starts.entry(at).or_default().insert(j);
             }
         }
-        let mut taken = vec![false; clips.len()];
         let mut next: Vec<Option<usize>> = vec![None; clips.len()];
-        for (i, c) in clips.iter().enumerate() {
-            let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &c.content else { continue };
-            if !plays[i] || c.length_ticks.0 <= 0 {
+        let stops = |i: usize| carries_on(&clips[i]).filter(|_| plays[i]).map(|(_, stop)| stop);
+        for (i, slot) in next.iter_mut().enumerate() {
+            if let Some(stop) = stops(i)
+                && let Some(set) = starts.get_mut(&stop)
+                && set.remove(&(i + 1))
+            {
+                *slot = Some(i + 1);
+            }
+        }
+        for (i, slot) in next.iter_mut().enumerate() {
+            if slot.is_some() {
                 continue;
             }
-            let Some(candidates) = starts.get(&(c.end_tick().0, source_offset_ticks.0 + c.length_ticks.0, *pattern_id, *looped)) else { continue };
-            let own = |j: &&usize| **j != i && !taken[**j] && clips[**j].track_id == c.track_id;
-            // (after it in the list first, the nearest; else the nearest before it)
-            let pick = candidates.iter().filter(own).filter(|j| **j > i).min().or_else(|| candidates.iter().filter(own).max()).copied();
+            let Some(set) = stops(i).and_then(|stop| starts.get_mut(&stop)) else { continue };
+            let pick = set.range(i + 1..).next().or_else(|| set.range(..i).next_back()).copied();
             if let Some(j) = pick {
-                taken[j] = true;
-                next[i] = Some(j);
+                set.remove(&j);
+                *slot = Some(j);
             }
         }
         // from the latest start back: a continuation starts where its clip ends, later, so its

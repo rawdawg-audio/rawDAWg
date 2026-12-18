@@ -247,6 +247,15 @@ pub trait Processor: Send + std::any::Any {
     fn takes_note_wildcards(&self) -> bool {
         false
     }
+    /// `true` when the instrument itself silences every note that All Sound Off on its MIDI
+    /// channel or a reset reaches, voices, release tails and an arpeggiator's latched keys (the
+    /// native instruments): the schedule then lets go of a note whose key such a release ended,
+    /// its owed choke included, freeing its place. `false` (hosted plugins: a CLAP plugin that
+    /// takes CLAP notes is told no All Sound Off): the note keeps its choke to its time.
+    /// Default: `false`.
+    fn silences_at_hard_releases(&self) -> bool {
+        false
+    }
     /// Number of currently sounding voices (instruments), for status display.
     fn active_voices(&self) -> u32 {
         0

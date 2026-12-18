@@ -17489,25 +17489,73 @@ fn a_split_beside_another_clip_stopping_at_the_split_changes_nothing_heard() {
     // A's continuation, not D's. The song sounds as before
     use rawdawg_project::{Clip, ClipContent, Note, Track};
     use rawdawg_types::units::Tick;
+    // (review 6415820971: D on A's own track too, earlier in the list)
+    for same_track in [false, true] {
+        let mut h = Harness::new(None);
+        let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..rawdawg_synthesizer::Patch::default().amp_env };
+        h.app.project.channels[0].instrument.state = serde_json::to_value(rawdawg_synthesizer::Patch { amp_env: short, ..Default::default() }).unwrap();
+        let pid = h.app.project.patterns[0].id;
+        h.app.project.patterns[0].lanes[0].notes =
+            vec![Note { choke: None, id: rawdawg_types::NoteId::new(), tick: Tick(100), duration_ticks: Tick(700), pitch: 60, velocity: 0.8, channel: 0 }];
+        let track = |name: &str| Track { id: rawdawg_types::TrackId::new(), name: name.into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
+        let (t1, t2) = (track("1"), track("2"));
+        let clip = |track_id, start: i64, length: i64, offset: i64| Clip {
+            id: rawdawg_types::ClipId::new(),
+            track_id,
+            start_tick: Tick(start),
+            length_ticks: Tick(length),
+            muted: false,
+            content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(offset), looped: false },
+        };
+        let a = clip(t1.id, 0, 1000, 0);
+        h.app.project.clips = vec![clip(if same_track { t1.id } else { t2.id }, 240, 240, 240), a.clone()];
+        h.app.project.tracks = vec![t1, t2];
+        rawdawg_project::validate(&h.app.project).unwrap();
+        let render = |h: &Harness| {
+            let opts =
+                rawdawg_audio_engine::offline::OfflineOptions { mode: rawdawg_audio_engine::commands::TransportMode::Song, end_tick: Some(Tick(1200)), ..Default::default() };
+            rawdawg_audio_engine::offline::render_project(&h.app.project, &opts).unwrap().0
+        };
+        let before = render(&h);
+        let mut cmds = Vec::new();
+        super::playlist::split_clips_at(&mut h.app, &mut cmds, &[a], 480);
+        for cmd in cmds {
+            h.app.apply(cmd);
+        }
+        assert_eq!(h.app.project.clips.len(), 3, "split");
+        let after = render(&h);
+        let last = |v: &[f32]| v.iter().rposition(|s| s.abs() > 1e-4).unwrap_or(0);
+        assert!(last(&before) > 800 * 25, "same track {same_track}: C4 sounds to tick 800: {}", last(&before));
+        assert_eq!(last(&after), last(&before), "same track {same_track}: and still does after the split");
+    }
+}
+
+#[test]
+fn a_split_keeps_its_right_half_against_an_earlier_clip_stopping_at_the_split() {
+    // review 6415820971 (1): on one track, D plays the pattern from 0 to 480 and A from 100 to
+    // 1000 (entering at 100); E4 from tick 50 and C4 from tick 100, both to 800. D's notes stop at
+    // 480, A's C4 sounds to 800. Split A at 480: its right half carries on A, not D (which starts
+    // earlier and stops at the same point): the song sounds as before
+    use rawdawg_project::{Clip, ClipContent, Note, Track};
+    use rawdawg_types::units::Tick;
     let mut h = Harness::new(None);
     let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..rawdawg_synthesizer::Patch::default().amp_env };
     h.app.project.channels[0].instrument.state = serde_json::to_value(rawdawg_synthesizer::Patch { amp_env: short, ..Default::default() }).unwrap();
     let pid = h.app.project.patterns[0].id;
-    h.app.project.patterns[0].lanes[0].notes =
-        vec![Note { choke: None, id: rawdawg_types::NoteId::new(), tick: Tick(100), duration_ticks: Tick(700), pitch: 60, velocity: 0.8, channel: 0 }];
-    let track = |name: &str| Track { id: rawdawg_types::TrackId::new(), name: name.into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
-    let (t1, t2) = (track("1"), track("2"));
-    let clip = |track_id, start: i64, length: i64, offset: i64| Clip {
+    let note = |tick: i64, pitch: u8| Note { choke: None, id: rawdawg_types::NoteId::new(), tick: Tick(tick), duration_ticks: Tick(800 - tick), pitch, velocity: 0.8, channel: 0 };
+    h.app.project.patterns[0].lanes[0].notes = vec![note(50, 64), note(100, 60)];
+    let t = Track { id: rawdawg_types::TrackId::new(), name: "1".into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
+    let clip = |start: i64, length: i64| Clip {
         id: rawdawg_types::ClipId::new(),
-        track_id,
+        track_id: t.id,
         start_tick: Tick(start),
         length_ticks: Tick(length),
         muted: false,
-        content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(offset), looped: false },
+        content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(start), looped: false },
     };
-    let a = clip(t1.id, 0, 1000, 0);
-    h.app.project.clips = vec![clip(t2.id, 240, 240, 240), a.clone()];
-    h.app.project.tracks = vec![t1, t2];
+    let a = clip(100, 900);
+    h.app.project.clips = vec![clip(0, 480), a.clone()];
+    h.app.project.tracks = vec![t.clone()];
     rawdawg_project::validate(&h.app.project).unwrap();
     let render = |h: &Harness| {
         let opts = rawdawg_audio_engine::offline::OfflineOptions { mode: rawdawg_audio_engine::commands::TransportMode::Song, end_tick: Some(Tick(1200)), ..Default::default() };
@@ -17521,7 +17569,6 @@ fn a_split_beside_another_clip_stopping_at_the_split_changes_nothing_heard() {
     }
     assert_eq!(h.app.project.clips.len(), 3, "split");
     let after = render(&h);
-    let last = |v: &[f32]| v.iter().rposition(|s| s.abs() > 1e-4).unwrap_or(0);
-    assert!(last(&before) > 800 * 25, "C4 sounds to tick 800: {}", last(&before));
-    assert_eq!(last(&after), last(&before), "and still does after the split");
+    let diff = before.iter().zip(&after).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(diff < 1e-6, "the same sound: {diff}");
 }

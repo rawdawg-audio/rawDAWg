@@ -1303,6 +1303,10 @@ impl Processor for Synth {
     fn takes_note_wildcards(&self) -> bool {
         true
     }
+    /// All Sound Off and a reset silence its notes, latched ones too.
+    fn silences_at_hard_releases(&self) -> bool {
+        true
+    }
     fn active_voices(&self) -> u32 {
         self.voices.iter().filter(|v| v.is_active()).count() as u32
     }

@@ -542,6 +542,34 @@ fn ends_every_sources_notes(kind: &EventKind) -> bool {
     matches!(kind, EventKind::AllNotesOff { source: None } | EventKind::Control { cc: 120, .. })
 }
 
+/// Entries of a rack's release table: 17 for every release, 17 for the hard ones
+/// ([`EventStage::cut`]).
+const CUTS: usize = 34;
+
+/// Whether a release silences what it reaches in a native instrument, voices and an
+/// arpeggiator's keys, release tails included: All Sound Off and a reset. A panic or a
+/// cancellation releases the voices (their tails ring, a recorded choke still cuts them), and
+/// All Notes Off leaves an arpeggiator's key to the pedal (adversarial pass on review
+/// 6415820971).
+fn silencing(ev: &TimedEvent) -> bool {
+    matches!(ev.kind, EventKind::Control { cc: 120, .. } | EventKind::Reset)
+}
+
+/// A release table's code for `released` staged as `ev` ([`transport_cut`]'s column, with 0x80
+/// when it silences, [`silencing`]).
+fn cut_code(released: crate::note_stage::Released, ev: &TimedEvent) -> Option<u8> {
+    transport_cut(released).map(|c| if silencing(ev) { c | 0x80 } else { c })
+}
+
+/// Note a release of code `code` ([`cut_code`]) at `frame` in a rack's release table.
+fn mark_cut(table: &mut [Option<u32>; CUTS], code: u8, frame: u32) {
+    let c = usize::from(code & 0x7F);
+    table[c] = table[c].max(Some(frame));
+    if code & 0x80 != 0 {
+        table[17 + c] = table[17 + c].max(Some(frame));
+    }
+}
+
 /// Where a release of all of some keys ends the transport's notes on its rack: every MIDI channel
 /// (16), or one; `None` when it ends none of them. The release table's column
 /// ([`Engine::retire_panicked`]).
@@ -604,8 +632,10 @@ struct EventStage {
     released: Vec<u16>,
     /// Per channel, the latest frame a release of the transport's notes there was staged at, for
     /// each MIDI channel and (16) the whole rack: the schedule's release table
-    /// ([`Engine::retire_panicked`]), filled for the channels noted.
-    cut: Vec<[Option<u32>; 17]>,
+    /// ([`Engine::retire_panicked`]), filled for the channels noted. Entries 17 to 33 the same for
+    /// the releases that silence what they reach ([`silencing`]): a native instrument has nothing
+    /// left of a note they reach.
+    cut: Vec<[Option<u32>; CUTS]>,
 }
 
 impl EventStage {
@@ -619,7 +649,7 @@ impl EventStage {
             panicked: vec![false; channels],
             noted: vec![false; channels],
             released: Vec::with_capacity(channels),
-            cut: vec![[None; 17]; channels],
+            cut: vec![[None; CUTS]; channels],
         }
     }
     fn ensure_channels(&mut self, channels: usize) {
@@ -631,7 +661,7 @@ impl EventStage {
         self.played.resize(self.events.len(), 0);
         self.panicked.resize(self.events.len(), false);
         self.noted.resize(self.events.len(), false);
-        self.cut.resize(self.events.len(), [None; 17]);
+        self.cut.resize(self.events.len(), [None; CUTS]);
         self.released.reserve(self.events.len().saturating_sub(self.released.len()));
     }
     fn clear(&mut self) {
@@ -2361,7 +2391,7 @@ impl Engine {
     /// taken until their own ends).
     fn note_staged_release(&mut self, ci: usize, ev: &TimedEvent) {
         if let Some(released) = crate::note_stage::Released::by(ev) {
-            self.note_panic(ci, released, ev.frame);
+            self.note_panic(ci, released, ev);
         }
     }
 
@@ -2369,8 +2399,9 @@ impl Engine {
     /// channel `ci`: when it ends some of the transport's notes, the channel is looked at once the
     /// block's events are final ([`Self::retire_panicked`]). A later purge may still take it
     /// away, so nothing is decided here (review 6360404367).
-    fn note_panic(&mut self, ci: usize, released: crate::note_stage::Released, frame: u32) {
-        let Some(cut) = transport_cut(released) else { return };
+    fn note_panic(&mut self, ci: usize, released: crate::note_stage::Released, ev: &TimedEvent) {
+        let frame = ev.frame;
+        let Some(cut) = cut_code(released, ev) else { return };
         self.stage.note_release(ci);
         if !self.release_frames.contains(&frame) && self.release_frames.len() < self.release_frames.capacity() {
             self.release_frames.push(frame);
@@ -2405,9 +2436,8 @@ impl Engine {
             let ci = usize::from(self.stage.released[i]);
             for j in 0..self.stage.events.get(ci).map_or(0, Vec::len) {
                 let e = self.stage.events[ci][j];
-                if let Some(cut) = crate::note_stage::Released::by(&e).and_then(transport_cut) {
-                    let at = &mut self.stage.cut[ci][usize::from(cut)];
-                    *at = (*at).max(Some(e.frame));
+                if let Some(cut) = crate::note_stage::Released::by(&e).and_then(|r| cut_code(r, &e)) {
+                    mark_cut(&mut self.stage.cut[ci], cut, e.frame);
                 }
             }
         }
@@ -2430,7 +2460,7 @@ impl Engine {
                 let ci = usize::from(self.stage.released[i]);
                 for j in 0..self.stage.events.get(ci).map_or(0, Vec::len) {
                     let e = self.stage.events[ci][j];
-                    if let Some(cut) = crate::note_stage::Released::by(&e).and_then(transport_cut) {
+                    if let Some(cut) = crate::note_stage::Released::by(&e).and_then(|r| cut_code(r, &e)) {
                         if self.cuts.len() == self.cuts.capacity() {
                             break 'racks;
                         }
@@ -2442,8 +2472,7 @@ impl Engine {
         self.clear_cuts();
         for &(ci, cut, frame) in &self.cuts {
             if frame <= limit {
-                let at = &mut self.stage.cut[usize::from(ci)][usize::from(cut)];
-                *at = (*at).max(Some(frame));
+                mark_cut(&mut self.stage.cut[usize::from(ci)], cut, frame);
             }
         }
         self.retire_cut();
@@ -2453,7 +2482,7 @@ impl Engine {
     fn clear_cuts(&mut self) {
         for i in 0..self.stage.released.len() {
             let ci = usize::from(self.stage.released[i]);
-            self.stage.cut[ci] = [None; 17];
+            self.stage.cut[ci] = [None; CUTS];
         }
     }
 
@@ -2463,19 +2492,27 @@ impl Engine {
     /// keeps it, to its time: the release ended its key as a key-up does, and an arpeggiator may
     /// keep the key (under the pedal after All Notes Off, review 6406164792), or the instrument
     /// never got the release (a hosted plugin is told no source's cancellation, and one that
-    /// takes CLAP notes no All Sound Off, review 6415184228). Only the choke stops it; an
-    /// instrument that let go of the note takes the choke for nothing.
+    /// takes CLAP notes no All Sound Off, review 6415184228), or a release tail still sounds
+    /// (a panic, a cancellation). Only the choke stops it then. All Sound Off or a reset reaching
+    /// a native instrument, which silences every note it reaches itself, lets go of the note,
+    /// choke and all: its place is free (review 6415820971).
     fn retire_cut(&mut self) {
-        let (rendered, stage) = (self.rendered, &self.stage);
+        let (rendered, stage, channels) = (self.rendered, &self.stage, &self.plan.channels);
         let keep = |n: &mut ScheduledNote| {
             let ci = usize::from(n.channel_index);
             if !stage.noted.get(ci).copied().unwrap_or(false) {
                 return true;
             }
             let cut = &stage.cut[ci];
-            let at = cut[16].max(cut[usize::from(n.midi_channel & 15)]);
-            if at.is_none_or(|at| n.attacked >= rendered + u64::from(at)) {
+            let m = usize::from(n.midi_channel & 15);
+            let before = |at: Option<u32>| at.is_some_and(|at| n.attacked < rendered + u64::from(at));
+            if !before(cut[16].max(cut[m])) {
                 return true;
+            }
+            // a release that silences every note it reaches in the rack's instrument: nothing is
+            // owed
+            if before(cut[17 + 16].max(cut[17 + m])) && channels.get(ci).is_some_and(|c| c.processor.silences_at_hard_releases()) {
+                return false;
             }
             // its key has had its release there: only a choke is still owed
             let choke = match n.owes {

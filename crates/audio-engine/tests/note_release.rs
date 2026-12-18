@@ -37,6 +37,10 @@ struct Probe {
     /// unless a test sets it, so the probe is fed as a hosted plugin is (each note its own
     /// note-off), what the VST3 model below checks.
     takes_cc_123: bool,
+    /// Whether it passes on its instrument's ending every note at a hard release
+    /// (`silences_at_hard_releases`): `false` unless the rig is native, so the probe is fed as a
+    /// hosted plugin is (a note's choke kept through a release it may never get).
+    native: bool,
 }
 
 impl Processor for Probe {
@@ -76,6 +80,9 @@ impl Processor for Probe {
     }
     fn takes_note_wildcards(&self) -> bool {
         self.inner.takes_note_wildcards()
+    }
+    fn silences_at_hard_releases(&self) -> bool {
+        self.native && self.inner.silences_at_hard_releases()
     }
     fn active_voices(&self) -> u32 {
         self.inner.active_voices()
@@ -137,6 +144,8 @@ struct Rig {
     max_frames: usize,
     left: Vec<f32>,
     limits: EngineLimits,
+    /// The probes pass on their native instruments' hard releases ([`Probe::native`]).
+    native: bool,
 }
 
 impl Rig {
@@ -146,7 +155,26 @@ impl Rig {
 
     fn with_limits(p: &Project, max_frames: usize, limits: EngineLimits) -> Self {
         let (engine, handle) = Engine::new(SR, max_frames, &limits);
-        let mut rig = Rig { engine, handle, log: Arc::default(), at: Arc::default(), live: HashMap::new(), revision: 0, max_frames, left: Vec::new(), limits };
+        let mut rig = Rig { engine, handle, log: Arc::default(), at: Arc::default(), live: HashMap::new(), revision: 0, max_frames, left: Vec::new(), limits, native: false };
+        rig.install(p);
+        rig
+    }
+
+    /// A rig whose probes pass on their native instruments' hard releases.
+    fn native(p: &Project, max_frames: usize) -> Self {
+        let (engine, handle) = Engine::new(SR, max_frames, &EngineLimits::DEFAULT);
+        let mut rig = Rig {
+            engine,
+            handle,
+            log: Arc::default(),
+            at: Arc::default(),
+            live: HashMap::new(),
+            revision: 0,
+            max_frames,
+            left: Vec::new(),
+            limits: EngineLimits::DEFAULT,
+            native: true,
+        };
         rig.install(p);
         rig
     }
@@ -160,7 +188,7 @@ impl Rig {
         for (ci, ch) in self.engine.plan_mut().channels.iter_mut().enumerate() {
             if !ch.processor.as_any_mut().is::<Probe>() {
                 let inner = std::mem::replace(&mut ch.processor, Box::new(Placeholder));
-                ch.processor = Box::new(Probe { inner, channel: ci, log: self.log.clone(), at: self.at.clone(), takes_cc_123: false });
+                ch.processor = Box::new(Probe { inner, channel: ci, log: self.log.clone(), at: self.at.clone(), takes_cc_123: false, native: self.native });
             }
         }
     }
@@ -1483,8 +1511,9 @@ fn a_notes_owed_choke_comes_at_its_time_whatever_release_came_between() {
     // the transport, at tick 100 ends its key, but an arpeggiator may keep it (the pedal), or the
     // instrument never got that release (a hosted plugin): the choke still comes, at its time
     use rawdawg_project::{ControllerEvent, ControllerKind};
-    for between in ["CC 120", "CC 123", "cancellation"] {
-        let mut p = project(&[(0, 10, 60)]);
+    // (the key up before the release, at tick 10, or still down at it, to tick 200)
+    for (between, key_up) in [("CC 120", 10), ("CC 123", 10), ("cancellation", 10), ("CC 120", 200), ("cancellation", 200)] {
+        let mut p = project(&[(0, key_up, 60)]);
         p.patterns[0].lanes[0].notes[0].choke = Some(Tick(400));
         let cc = match between {
             "CC 120" => Some(120u8),
@@ -1496,8 +1525,12 @@ fn a_notes_owed_choke_comes_at_its_time_whatever_release_came_between() {
             .into_iter()
             .collect();
         rawdawg_project::validate(&p).unwrap();
-        for block in [256, 64] {
-            let mut rig = Rig::new(&p, block);
+        // a hosted instrument (which may never get the release) keeps the choke; a native one,
+        // which All Sound Off silences, needs it after All Notes Off (the pedal keeps the key)
+        // and after a cancellation (which releases the voice: the choke cuts its tail), reviews
+        // 6415820971 and its adversarial pass
+        for (native, block) in [(false, 256), (false, 64), (true, 256), (true, 64)] {
+            let mut rig = if native { Rig::native(&p, block) } else { Rig::new(&p, block) };
             rig.send(EngineCommand::Play);
             if cc.is_none() {
                 rig.run_to(2500, &mut || block);
@@ -1505,7 +1538,11 @@ fn a_notes_owed_choke_comes_at_its_time_whatever_release_came_between() {
             }
             rig.run_to(20_000, &mut || block);
             let chokes: Vec<u64> = rig.events(0).into_iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteChoke { .. })).map(|(t, _)| t).collect();
-            assert_eq!(chokes, [10_000], "{between}, blocks of {block}");
+            let kept = !native || between != "CC 120";
+            assert_eq!(chokes, if kept { vec![10_000] } else { vec![] }, "{between}, key-up at {key_up}, native {native}, blocks of {block}");
+            // one release of the key, from the schedule or the stage, never a second
+            let offs = rig.events(0).iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. })).count();
+            assert_eq!(offs, 1, "{between}, key-up at {key_up}, native {native}, blocks of {block}: one release");
         }
     }
 }
@@ -1531,4 +1568,43 @@ fn a_note_ended_early_gets_its_key_up_and_its_choke() {
     rig.send(EngineCommand::Stop);
     rig.run_to(20_000, &mut || 256);
     assert_eq!(ends(&rig), [(2560, false), (2560, true)], "at the stop: the key-up, then the choke");
+}
+
+#[test]
+fn notes_a_native_all_sound_off_silenced_free_their_places_whatever_chokes_they_owed() {
+    // review 6415820971 (2): 2048 long notes on four native racks, each released at tick 1012
+    // and to be choked at tick 3000, fill the pool; All Sound Off (CC 120) on every MIDI channel
+    // of those racks at tick 1500 silences them: their places are free, and the fifth rack's long
+    // note at tick 2000 plays. On instruments that may never get it (hosted), the notes keep
+    // their chokes and places: the fifth note finds none
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    let mut p = five_racks();
+    for lane in 0..4 {
+        for n in p.patterns[0].lanes[lane].notes.iter_mut() {
+            n.duration_ticks = Tick(1000);
+            n.choke = Some(Tick(2988));
+        }
+        p.patterns[0].lanes[lane].controllers = (0..16u8)
+            .map(|ch| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(1500), channel: ch, kind: ControllerKind::Cc { cc: 120, value: 0.0 } })
+            .collect();
+    }
+    let fifth = p.patterns[0].lanes[4].notes[0].id;
+    for n in p.patterns[0].lanes[4].notes.iter_mut().filter(|n| n.id == fifth) {
+        n.tick = Tick(2000);
+        n.duration_ticks = Tick(500);
+    }
+    rawdawg_project::validate(&p).unwrap();
+    for native in [true, false] {
+        let mut rig = if native { Rig::native(&p, 256) } else { Rig::new(&p, 256) };
+        rig.send(EngineCommand::Play);
+        rig.run_to(70_000, &mut || 256);
+        assert_eq!((0..4).map(|c| rig.ons(c).len()).sum::<usize>(), 2048, "native {native}: every place taken");
+        let fifth = rig.ons(4);
+        if native {
+            assert_eq!(fifth.len(), 1, "native: the fifth rack's note finds a place the silenced notes left: {fifth:?}");
+            assert!((50_000..50_256).contains(&fifth[0].0), "at its time: {fifth:?}");
+        } else {
+            assert!(fifth.is_empty(), "hosted: the notes keep their chokes and places: {fifth:?}");
+        }
+    }
 }

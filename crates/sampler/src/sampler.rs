@@ -632,6 +632,10 @@ impl Processor for Sampler {
     fn takes_note_wildcards(&self) -> bool {
         true
     }
+    /// All Sound Off and a reset silence its notes, latched ones too.
+    fn silences_at_hard_releases(&self) -> bool {
+        true
+    }
     fn active_voices(&self) -> u32 {
         self.active_voice_count() as u32
     }
