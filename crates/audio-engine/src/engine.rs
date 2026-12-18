@@ -2515,14 +2515,13 @@ impl Engine {
                 return false;
             }
             // its key has had its release there: only a choke is still owed
-            let choke = match n.owes {
-                Owes::Choke => Some(n.off_frame),
-                Owes::ReleaseThenChoke(c) => Some(c),
-                Owes::Release => None,
+            let after = match n.owes {
+                Owes::Choke | Owes::Unlatch => Some((n.off_frame, n.owes)),
+                other => other.later(),
             };
-            match choke {
-                Some(at) => {
-                    *n = ScheduledNote { off_frame: at, owes: Owes::Choke, ..*n };
+            match after {
+                Some((at, owes)) => {
+                    *n = ScheduledNote { off_frame: at, owes, ..*n };
                     true
                 }
                 None => false,
@@ -2569,21 +2568,21 @@ impl Engine {
 
     /// Count the notes in `active` that owe a later choke ([`Self::later_chokes`]).
     fn recount_later_chokes(&mut self) {
-        self.later_chokes = self.active.iter().filter(|n| matches!(n.owes, Owes::ReleaseThenChoke(_))).count();
+        self.later_chokes = self.active.iter().filter(|n| n.owes.later().is_some()).count();
     }
 
     /// A scheduled note reached its end at `at`, in the span of project frames `span` that starts
     /// at block offset `offset`: it gets what it owes there ([`Owes`]), and one choked after its
     /// end gets its choke in this span when it falls there, or is kept to it (review 6405732212).
     fn end_scheduled(&mut self, n: ScheduledNote, at: u32, span: std::ops::Range<i64>, offset: usize) {
-        let later = if let Owes::ReleaseThenChoke(c) = n.owes { Some(c) } else { None };
+        let later = n.owes.later();
         self.release_scheduled(ScheduledNote { owes: if later.is_some() { Owes::Release } else { n.owes }, ..n }, at);
-        if let Some(choke) = later {
+        if let Some((choke, then)) = later {
             if choke < span.end {
                 let choke_at = ((choke - span.start).max(0) as u32 + offset as u32).max(at);
-                self.release_scheduled(ScheduledNote { owes: Owes::Choke, ..n }, choke_at);
+                self.release_scheduled(ScheduledNote { owes: then, ..n }, choke_at);
             } else if self.active.len() < self.active.capacity() {
-                self.active.push(ScheduledNote { off_frame: choke, owes: Owes::Choke, ..n });
+                self.active.push(ScheduledNote { off_frame: choke, owes: then, ..n });
             } else {
                 // (no place to keep it: the choke is lost, counted)
                 self.status.dropped_events.incr();
@@ -2623,11 +2622,11 @@ impl Engine {
     /// room for, if any.
     fn stage_owed(&mut self, n: ScheduledNote, at: u32) -> Option<ScheduledNote> {
         let ci = n.channel_index as usize;
-        let n = if let Owes::ReleaseThenChoke(_) = n.owes {
+        let n = if let Some((_, then)) = n.owes.later() {
             if !self.stage.push(ci, ScheduledNote { owes: Owes::Release, ..n }.end_event(at)) {
                 return Some(n);
             }
-            ScheduledNote { owes: Owes::Choke, ..n }
+            ScheduledNote { owes: then, ..n }
         } else {
             n
         };
@@ -2663,7 +2662,7 @@ impl Engine {
                 if n.off_frame < end {
                     let off_at = (n.off_frame - start).max(0) as u32 + block_offset as u32;
                     self.active.swap_remove(i);
-                    if matches!(n.owes, Owes::ReleaseThenChoke(_)) {
+                    if n.owes.later().is_some() {
                         self.later_chokes -= 1;
                     }
                     self.end_scheduled(n, off_at, start..end, block_offset);
@@ -2859,7 +2858,7 @@ impl Engine {
                 // each of them kept in `releasing` when the stage is full (review 6406164792: a
                 // choke the pool had no place for was dropped, and Latch played on)
                 let (ends, choke_later) = match n.owes {
-                    Owes::ReleaseThenChoke(c) => (2, c >= end),
+                    Owes::ReleaseThenChoke(c) | Owes::ReleaseThenUnlatch(c) => (2, c >= end),
                     _ => (1, false),
                 };
                 let owned = |e: &Self| {
@@ -2891,7 +2890,7 @@ impl Engine {
                     let off_at = (n.off_frame - start) as u32 + block_offset as u32;
                     self.end_scheduled(n, off_at.max(on_at), start..end, block_offset);
                 } else {
-                    self.later_chokes += usize::from(matches!(n.owes, Owes::ReleaseThenChoke(_)));
+                    self.later_chokes += usize::from(n.owes.later().is_some());
                     self.active.push(n);
                 }
             }
@@ -3418,7 +3417,7 @@ impl Engine {
         self.prepared = None;
         // 3. transport schedule
         self.schedule_block(frames);
-        debug_assert_eq!(self.later_chokes, self.active.iter().filter(|n| matches!(n.owes, Owes::ReleaseThenChoke(_))).count(), "the notes kept to a later choke, counted");
+        debug_assert_eq!(self.later_chokes, self.active.iter().filter(|n| n.owes.later().is_some()).count(), "the notes kept to a later choke, counted");
         // the block's events are final: a panic of one channel still staged lets the schedule go
         // of the notes it ends
         self.retire_panicked();
@@ -3787,6 +3786,8 @@ mod tests {
         let mut p = rawdawg_project::Project::new_default("t", serde_json::json!({}));
         p.patterns[0].lanes[0].notes = (0..3u8)
             .map(|k| rawdawg_project::Note {
+                unlatch: None,
+                order: None,
                 choke: None,
                 id: rawdawg_types::NoteId::new(),
                 tick: rawdawg_types::units::Tick(0),

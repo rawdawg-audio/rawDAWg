@@ -15,6 +15,8 @@ use rawdawg_types::{ChannelId, ControllerEventId, NoteId, PatternId};
 /// velocity and MIDI channel.
 #[derive(Clone, Copy, Debug)]
 struct HeldNote {
+    /// The take's count of presses when it was pressed (`Note::order`).
+    order: u32,
     source: EventSource,
     note_id: u32,
     frame: i64,
@@ -47,6 +49,11 @@ pub struct Take {
     /// (its release still sounding, or an arpeggiator's Latch keeping it) is saved with it
     /// (`Note::choke`, review 6405732212).
     ended: Vec<(HeldNote, usize)>,
+    /// Presses so far ([`HeldNote::order`]).
+    presses: u32,
+    /// The first press of the chord an arpeggiator's Latch would hold now: a press with no key
+    /// down starts a new one, and Latch lets go of the one before.
+    chord_from: u32,
     pub notes: Vec<Note>,
     pub controllers: Vec<ControllerEvent>,
     pub late_events: u32,
@@ -70,6 +77,8 @@ impl Take {
             offset_frames,
             open: Vec::new(),
             ended: Vec::new(),
+            presses: 0,
+            chord_from: 0,
             notes: Vec::new(),
             controllers: Vec::new(),
             late_events: 0,
@@ -94,7 +103,13 @@ impl Take {
         }
         match e.kind {
             EventKind::NoteOn { note_id, pitch, velocity } => {
-                self.open.push(HeldNote { source: e.source, note_id, frame, clock: ev.clock, pitch, velocity, channel: e.channel & 15 });
+                self.presses = self.presses.wrapping_add(1);
+                // (the pedal keeps an arpeggiator's released keys over a new chord: none starts
+                // while one is down, review 6417011446's adversarial pass)
+                if self.open.is_empty() && self.pedals.iter().all(Option::is_none) {
+                    self.chord_from = self.presses;
+                }
+                self.open.push(HeldNote { order: self.presses, source: e.source, note_id, frame, clock: ev.clock, pitch, velocity, channel: e.channel & 15 });
                 true
             }
             // a release or a choke ends the notes the rack ends, as it addresses them: the
@@ -148,7 +163,19 @@ impl Take {
             // holds them in playback as it held them live). The message itself is not kept: a
             // take replays with one source, so it would also end the notes another device played
             // on that channel, which it never addressed (review 6163609630)
-            EventKind::Control { cc: 123, .. } => self.close_all(ev.clock, |n| n.source == e.source && n.channel == e.channel & 15),
+            EventKind::Control { cc: 123, .. } => {
+                let ch = e.channel & 15;
+                let mine = |n: &HeldNote| n.source == e.source && n.channel == ch;
+                let closed = self.close_all(ev.clock, mine);
+                // with the pedal up it also takes its sender's presses on the channel from an
+                // arpeggiator's latch, those it just ended and those of the chord still latched:
+                // each note keeps that (`Note::unlatch`), not the message (review 6417011446)
+                if self.pedals[usize::from(ch)].is_none() {
+                    let from = self.chord_from;
+                    return self.unlatch_ended(ev.clock, |n| mine(n) && n.order >= from) || closed;
+                }
+                closed
+            }
             // the sustain pedal, one per MIDI channel as the instruments keep it (ADR 0012; a
             // Reset All Controllers lifts it): kept as played, with who pressed it
             EventKind::Control { cc: cc @ (64 | 121), value } => {
@@ -194,6 +221,8 @@ impl Take {
             self.ended.push((n, self.notes.len()));
         }
         let note = Note {
+            unlatch: None,
+            order: Some(n.order),
             choke: choke.then_some(Tick(dur)),
             id: NoteId::new(),
             tick: Tick(on_tick),
@@ -208,6 +237,26 @@ impl Take {
     /// The held note `n` ends at transport clock `off_clock` by its key-up.
     fn close(&mut self, n: HeldNote, off_clock: i64) {
         self.end(n, off_clock, false);
+    }
+
+    /// The presses of the notes `which` selects among those ended by their key-up leave an
+    /// arpeggiator's latch at transport clock `clock` (`Note::unlatch`; when the take wraps, not
+    /// past the pattern's end). Whether any did.
+    fn unlatch_ended(&mut self, clock: i64, which: impl Fn(&HeldNote) -> bool) -> bool {
+        let mut any = false;
+        for i in 0..self.ended.len() {
+            let (n, at) = self.ended[i];
+            if !which(&n) {
+                continue;
+            }
+            let after = (self.tick_of_unwrapped(n.frame + (clock - n.clock).max(0)) - self.tick_of_unwrapped(n.frame)).max(1);
+            let fits = !self.wrap || self.tick_of(n.frame) + after <= self.length_ticks;
+            if fits && let Some(note) = self.notes.get_mut(at).filter(|note| note.unlatch.is_none()) {
+                note.unlatch = Some(Tick(after.max(note.duration_ticks.0)));
+                any = true;
+            }
+        }
+        any
     }
 
     /// A choke at transport clock `clock` of the notes `which` selects among those ended by their

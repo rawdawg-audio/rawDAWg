@@ -54,6 +54,23 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   rebuilt instrument an empty one otherwise), and with the command boundary of its releases: a
   key-up or pedal lift sent before the rebuild, still queued, reaches it (review 6404702383),
   while an attack or a parameter write sent before it stays the old patch's (review 6404863106).
+- **A take keeps what the arpeggiator hears** (review 6417011446). Notes pressed within one tick
+  keep the order they were pressed in (`Note::order`), and the transport attacks them in that
+  order, so As Played steps as it did live. A sender's All Notes Off with the pedal up takes that
+  sender's presses on its channel from the latch; the take cannot replay the message (it plays
+  back as one source, and would end other devices' notes), so each note of those presses keeps
+  it (`Note::unlatch`), at its key-up for a held one and at the message for one Latch kept (of
+  the chord Latch held then), and the schedule sends `EventKind::NoteUnlatch` there: the press
+  leaves the latch, its steps end with their gates, nothing is cut. Hosted plugins ignore it (live,
+  they get each key's note-off for All Notes Off, so their latch behaves the same). A Song take's
+  pattern and clip reach its last unlatch; while a hold pedal is down no new chord starts (the
+  pedal keeps the arpeggiator's released keys over it). Recorded notes keep their press order
+  whatever their MIDI channel, and the transport attacks a frame's notes by attack id, before
+  their MIDI channel. Accepted limitations: a take does not see the transport's own keys, so in
+  an overdub a key the song held while a new chord began can leave a chord the recording does
+  not unlatch; a note that owes both an unlatch and a later choke gets the earlier only (no
+  source in the app sends a choke today); attack ids wrap after 16 777 216 attacks, and a chord
+  whose ids straddle the wrap reaches the arpeggiator in another order once.
 - **A take keeps a choke.** A note choked while held, or after its key-up (its release, or Latch
   keeping it), keeps the choke (`Note::choke`), and the schedule plays it as a choke: at the note's
   end in place of its key-up (a note lengthened later is choked at its new end), or at its time
@@ -151,8 +168,9 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
 ## Compatibility
 
 Nothing of ADR 0018 was released. Existing projects and presets load, sound and save as before:
-a note and a clip gain optional fields (`Note::choke`, `Clip::split_from`), absent and not
-written when unused, and clips that meet without a recorded split keep their boundaries.
+a note and a clip gain optional fields (`Note::choke`, `Note::order`, `Note::unlatch`,
+`Clip::split_from`), absent and not written when unused, and clips that meet without a recorded
+split keep their boundaries.
 The exported synth has six more parameters; existing IDs are unchanged.
 
 ## Verification

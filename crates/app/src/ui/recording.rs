@@ -396,8 +396,15 @@ impl App {
                 let origin = take.song_origin(bar);
                 // (a note's choke too: past the pattern's end it would never be sent, review
                 // 6406164792)
-                let last =
-                    take.notes.iter().map(|n| n.tick.0 + n.duration_ticks.0.max(n.choke.map_or(0, |c| c.0))).chain(take.controllers.iter().map(|c| c.tick.0)).max().unwrap_or(0);
+                // (and its unlatch: a recorded All Notes Off stopping a latched arpeggio, review
+                // 6417011446's adversarial pass)
+                let last = take
+                    .notes
+                    .iter()
+                    .map(|n| n.tick.0 + n.duration_ticks.0.max(n.choke.map_or(0, |c| c.0)).max(n.unlatch.map_or(0, |u| u.0)))
+                    .chain(take.controllers.iter().map(|c| c.tick.0))
+                    .max()
+                    .unwrap_or(0);
                 let length = ((last / bar) + 1).max(1) * bar;
                 let steps = (length / (PPQ / 4)).clamp(1, 1024) as u16;
                 let pattern = Pattern {

@@ -20,6 +20,9 @@ pub struct ScheduledNote {
     pub attacked: u64,
     /// What it owes its instrument at `off_frame` (a choke recorded with it, review 6405732212).
     pub owes: Owes,
+    /// Its press order among the notes starting on its frame (`Note::order`; 0: none), before
+    /// pitch.
+    pub order: u32,
 }
 
 /// What a scheduled note owes its instrument next, at its `off_frame`.
@@ -33,25 +36,51 @@ pub enum Owes {
     /// A choke: in place of its key-up (choked at or before its end), or after the key-up it
     /// already got.
     Choke,
+    /// Its key-up, then its press leaves an arpeggiator's latch at this project frame (a
+    /// recorded All Notes Off: `Note::unlatch`, review 6417011446).
+    ReleaseThenUnlatch(i64),
+    /// Its press leaves an arpeggiator's latch, after the key-up it already got.
+    Unlatch,
+}
+
+impl Owes {
+    /// What it owes after its key-up, and when (a choke or an unlatch), if anything.
+    pub fn later(self) -> Option<(i64, Owes)> {
+        match self {
+            Owes::ReleaseThenChoke(c) => Some((c, Owes::Choke)),
+            Owes::ReleaseThenUnlatch(u) => Some((u, Owes::Unlatch)),
+            _ => None,
+        }
+    }
 }
 
 impl ScheduledNote {
-    /// A note that sounds from `on` to `off`, choked at `choke` (`None`: not choked): its end and
-    /// what it owes there. A choke at or before its end makes the end a choke (the note lasts
-    /// to its end: lengthened, it is choked at its new end); a later one comes after the key-up.
-    pub fn ends(on: i64, off: i64, choke: Option<i64>) -> (i64, Owes) {
+    /// A note that sounds from `on` to `off`, choked at `choke` and its press unlatched at
+    /// `unlatch` (`None`: not): its end and what it owes there. A choke at or before its end
+    /// makes the end a choke (the note lasts to its end: lengthened, it is choked at its new
+    /// end), and nothing follows (the choke takes the press from the latch too); otherwise the
+    /// earlier of a later choke and the unlatch comes after the key-up (a choke on a tie), and
+    /// the other is not sent: either takes the press from the latch.
+    pub fn ends(on: i64, off: i64, choke: Option<i64>, unlatch: Option<i64>) -> (i64, Owes) {
         let off = off.max(on + 1);
-        match choke {
-            Some(c) if c <= off => (off, Owes::Choke),
-            Some(c) => (off, Owes::ReleaseThenChoke(c)),
-            None => (off, Owes::Release),
+        match (choke, unlatch.map(|u| u.max(off))) {
+            (Some(c), _) if c <= off => (off, Owes::Choke),
+            (Some(c), Some(u)) if u < c => (off, Owes::ReleaseThenUnlatch(u)),
+            (Some(c), _) => (off, Owes::ReleaseThenChoke(c)),
+            (None, Some(u)) => (off, Owes::ReleaseThenUnlatch(u)),
+            (None, None) => (off, Owes::Release),
         }
     }
 
-    /// The event it owes at `at`: its release, or its choke.
+    /// The event it owes at `at`: its release, its choke, or its unlatch.
     pub fn end_event(&self, at: u32) -> rawdawg_types::events::TimedEvent {
         use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
-        let kind = if self.owes == Owes::Choke { EventKind::NoteChoke { note_id: self.id, pitch: self.pitch } } else { EventKind::NoteOff { note_id: self.id, pitch: self.pitch } };
+        let (note_id, pitch) = (self.id, self.pitch);
+        let kind = match self.owes {
+            Owes::Choke => EventKind::NoteChoke { note_id, pitch },
+            Owes::Unlatch => EventKind::NoteUnlatch { note_id, pitch },
+            _ => EventKind::NoteOff { note_id, pitch },
+        };
         TimedEvent::new(at, EventSource::Transport, self.midi_channel, kind)
     }
 }
@@ -269,8 +298,9 @@ impl Schedule {
             for n in &lane.notes {
                 let on = constant.tick_to_frame(n.tick, rate);
                 // (a choke past the pattern's end is never sent: the loop cuts the note there)
-                let choke = n.choke.filter(|c| n.tick.0 + c.0 <= pat.length_ticks.0).map(|c| constant.tick_to_frame(Tick(n.tick.0 + c.0), rate));
-                let (off, owes) = ScheduledNote::ends(on, constant.tick_to_frame(n.end_tick(), rate), choke);
+                // (one past the pattern's end is never sent, as a choke there)
+                let at = |t: Option<Tick>| t.filter(|t| n.tick.0 + t.0 <= pat.length_ticks.0).map(|t| constant.tick_to_frame(Tick(n.tick.0 + t.0), rate));
+                let (off, owes) = ScheduledNote::ends(on, constant.tick_to_frame(n.end_tick(), rate), at(n.choke), at(n.unlatch));
                 notes.push(ScheduledNote {
                     on_frame: on,
                     off_frame: off,
@@ -281,6 +311,7 @@ impl Schedule {
                     id: 0,
                     attacked: 0,
                     owes,
+                    order: n.order.unwrap_or(0),
                 });
             }
             // the lane's expression, inside the pattern (it loops with it)
@@ -430,9 +461,13 @@ impl Schedule {
                         // one past the end of the clip, and of the clips that carry it on, comes
                         // there, which cuts the note and what still sounds of it: a latched
                         // arpeggio stops with the clip)
-                        let local_choke = n.choke.filter(|c| n.tick.0 + c.0 <= plen).map(|c| (n.tick.0 + c.0 + rep * plen - source_offset_ticks.0).min(reach));
-                        let choke = local_choke.map(|c| tempo.tick_to_frame(Tick(clip.start_tick.0 + c), rate));
-                        let (off, owes) = ScheduledNote::ends(on, tempo.tick_to_frame(off_tick, rate), choke);
+                        let at = |t: Option<Tick>| {
+                            t.filter(|t| n.tick.0 + t.0 <= plen)
+                                .map(|t| (n.tick.0 + t.0 + rep * plen - source_offset_ticks.0).min(reach))
+                                .map(|t| tempo.tick_to_frame(Tick(clip.start_tick.0 + t), rate))
+                        };
+                        // (an unlatch as a choke: past the pattern never, past the clip at its end)
+                        let (off, owes) = ScheduledNote::ends(on, tempo.tick_to_frame(off_tick, rate), at(n.choke), at(n.unlatch));
                         notes.push(ScheduledNote {
                             on_frame: on,
                             off_frame: off,
@@ -443,6 +478,7 @@ impl Schedule {
                             id: 0,
                             attacked: 0,
                             owes,
+                            order: n.order.unwrap_or(0),
                         });
                     }
                     // the lane's expression, placed and repeated as its notes are
@@ -610,27 +646,6 @@ impl SongClips {
         let tracks: std::collections::HashMap<rawdawg_types::TrackId, (usize, bool)> = project.tracks.iter().enumerate().map(|(i, t)| (t.id, (i, t.mute))).collect();
         let clips = &project.clips;
         let plays: Vec<bool> = clips.iter().map(|c| !c.muted && !tracks.get(&c.track_id).is_some_and(|t| t.1)).collect();
-        // where each playing pattern clip stops: in the song, in its source, its pattern and loop
-        let mut stops: std::collections::HashMap<(i64, i64, rawdawg_types::PatternId, bool), usize> = std::collections::HashMap::new();
-        for (i, c) in clips.iter().enumerate() {
-            if let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &c.content
-                && plays[i]
-                && c.length_ticks.0 > 0
-            {
-                stops.entry((c.start_tick.0 + c.length_ticks.0, source_offset_ticks.0 + c.length_ticks.0, *pattern_id, *looped)).or_insert(i);
-            }
-        }
-        let before: Vec<Option<usize>> = clips
-            .iter()
-            .enumerate()
-            .map(|(i, c)| match &c.content {
-                ClipContent::Pattern { pattern_id, source_offset_ticks, looped } if source_offset_ticks.0 > 0 => {
-                    stops.get(&(c.start_tick.0, source_offset_ticks.0, *pattern_id, *looped)).copied().filter(|j| *j != i)
-                }
-                _ => None,
-            })
-            .collect();
-        let precedence = clips.iter().enumerate().map(|(i, c)| (tracks.get(&c.track_id).map_or(usize::MAX, |t| t.0), i)).collect();
         // the clip that carries on each one: Split's right half (`Clip::split_from`), while it
         // still starts where its left half stops, on its track and in its source, and both play.
         // Only Split says so: two clips placed or trimmed to meet stay separate, as before
@@ -659,6 +674,31 @@ impl SongClips {
                 next[i] = Some(j);
             }
         }
+        // where each playing pattern clip stops: in the song, in its source, its pattern and loop.
+        // Not a split's left half: its end is a seam Split made, not an end of a clip, and a clip
+        // of another track entering there keeps its entry state, as before the split (review
+        // 6417011446); the right half is a seam by its link
+        let mut stops: std::collections::HashMap<(i64, i64, rawdawg_types::PatternId, bool), usize> = std::collections::HashMap::new();
+        for (i, c) in clips.iter().enumerate() {
+            if let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &c.content
+                && plays[i]
+                && c.length_ticks.0 > 0
+                && next[i].is_none()
+            {
+                stops.entry((c.start_tick.0 + c.length_ticks.0, source_offset_ticks.0 + c.length_ticks.0, *pattern_id, *looped)).or_insert(i);
+            }
+        }
+        let before: Vec<Option<usize>> = clips
+            .iter()
+            .enumerate()
+            .map(|(i, c)| match &c.content {
+                ClipContent::Pattern { pattern_id, source_offset_ticks, looped } if source_offset_ticks.0 > 0 => {
+                    stops.get(&(c.start_tick.0, source_offset_ticks.0, *pattern_id, *looped)).copied().filter(|j| *j != i)
+                }
+                _ => None,
+            })
+            .collect();
+        let precedence = clips.iter().enumerate().map(|(i, c)| (tracks.get(&c.track_id).map_or(usize::MAX, |t| t.0), i)).collect();
         // from the latest start back: a continuation starts where its clip ends, later, so its
         // reach is known first (one pass)
         let mut order: Vec<usize> = (0..clips.len()).collect();
@@ -670,7 +710,11 @@ impl SongClips {
                 None => clips[i].length_ticks.0,
             };
         }
-        Self { plays, continues: before.iter().map(Option::is_some).collect(), reach, precedence }
+        let mut continues: Vec<bool> = before.iter().map(Option::is_some).collect();
+        for j in next.iter().flatten() {
+            continues[*j] = true;
+        }
+        Self { plays, continues, reach, precedence }
     }
 }
 
@@ -771,7 +815,9 @@ fn emit_curve(curve: &rawdawg_project::AutomationCurve, slot: u16, at: &Placemen
 }
 
 fn finish(notes: &mut [ScheduledNote]) {
-    notes.sort_by_key(|n| (n.on_frame, n.channel_index, n.pitch, n.midi_channel));
+    // (notes starting together in the order they were pressed, then by pitch: the engine attacks
+    // them in this order, with increasing ids, review 6417011446)
+    notes.sort_by_key(|n| (n.on_frame, n.channel_index, n.order, n.pitch, n.midi_channel));
     for (i, n) in notes.iter_mut().enumerate() {
         n.id = i as u32;
     }
@@ -788,8 +834,8 @@ mod tests {
         let mut p = Project::new_default("t", serde_json::json!({}));
         let pid = p.patterns[0].id;
         let lane = &mut p.patterns[0].lanes[0];
-        lane.notes.push(Note { choke: None, id: NoteId::new(), tick: Tick(960), duration_ticks: Tick(480), pitch: 60, velocity: 0.5, channel: 0 });
-        lane.notes.push(Note { choke: None, id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 64, velocity: 0.5, channel: 0 });
+        lane.notes.push(Note { unlatch: None, order: None, choke: None, id: NoteId::new(), tick: Tick(960), duration_ticks: Tick(480), pitch: 60, velocity: 0.5, channel: 0 });
+        lane.notes.push(Note { unlatch: None, order: None, choke: None, id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 64, velocity: 0.5, channel: 0 });
         let s = Schedule::for_pattern(&p, pid, &p.tempo_map().unwrap(), SampleRate(48_000));
         assert_eq!(s.notes.len(), 2);
         assert_eq!(s.notes[0].on_frame, 0);

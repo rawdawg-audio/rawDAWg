@@ -31,8 +31,20 @@ fn patch(arp: ArpSettings) -> serde_json::Value {
 /// The default project (one synth, one bar, looping, 120 BPM) with `notes` (tick, length, pitch).
 fn project(arp: ArpSettings, notes: &[(i64, i64, u8)]) -> Project {
     let mut p = Project::new_default("t", patch(arp));
-    p.patterns[0].lanes[0].notes =
-        notes.iter().map(|&(tick, dur, pitch)| Note { choke: None, id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(dur), pitch, velocity: 0.8, channel: 0 }).collect();
+    p.patterns[0].lanes[0].notes = notes
+        .iter()
+        .map(|&(tick, dur, pitch)| Note {
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(tick),
+            duration_ticks: Tick(dur),
+            pitch,
+            velocity: 0.8,
+            channel: 0,
+        })
+        .collect();
     rawdawg_project::validate(&p).unwrap();
     p
 }
@@ -448,4 +460,158 @@ fn a_recorded_choke_after_all_notes_off_under_the_pedal_stops_the_arpeggio_howev
             assert!(peak(&rig.left[..2000]) > 0.02, "key-up at {key_up}, blocks of {block}: the first step sounds");
         }
     }
+}
+
+/// The pitch (MIDI number) sounding most in each of `n` sixteenth steps of `out`, from frame 0.
+fn step_pitches(out: &[f32], n: usize) -> Vec<u8> {
+    (0..n)
+        .map(|k| {
+            let w = &out[k * 6000 + 300..k * 6000 + 2700];
+            let f = rawdawg_dsp::analysis::dominant_frequency(w, 48_000.0);
+            (69.0 + 12.0 * (f / 440.0).log2()).round() as u8
+        })
+        .collect()
+}
+
+#[test]
+fn a_recorded_chord_pressed_within_a_tick_replays_in_the_order_it_was_pressed() {
+    // (on one MIDI channel, and on three, the last pressed on the lowest: review 6417011446's
+    // adversarial pass)
+    for channels in [[0u8, 0, 0], [2, 1, 0]] {
+        recorded_chord_in_press_order(channels);
+    }
+}
+
+fn recorded_chord_in_press_order(channels: [u8; 3]) {
+    // review 6417011446 (3): As Played, E4, C4 and G4 pressed on frames 0, 1 and 2 (one tick) and
+    // held: live, the steps go E4, C4, G4, E4, ...; the take, played back, goes the same way (the
+    // three attacks on one frame would otherwise reach the synth by pitch)
+    use rawdawg_audio_engine::{Recorded, Take};
+    let arp = on_with(Mode::AsPlayed);
+    let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..Patch::default().amp_env };
+    let state = serde_json::to_value(Patch { amp_env: short, arp, ..Patch::default() }).unwrap();
+    let mut p = project(arp, &[]);
+    p.channels[0].instrument.state = state;
+    let ch = p.channels[0].id;
+    let mut rig = Rig::new(&p);
+    let mut live = rig.handle.take_live_input().expect("live input");
+    let dev = EventSource::MidiDevice(0);
+    rig.send(EngineCommand::SetRecording(true));
+    rig.send(EngineCommand::Play);
+    for ((at, id, pitch), midi) in [(0u64, 1, 64u8), (1, 2, 60), (2, 3, 67)].into_iter().zip(channels) {
+        assert!(live.send_event(ch, TimedEvent::note_on(0, dev, midi, id, pitch, 0.8), at));
+        assert!(live.send_event(ch, TimedEvent::note_off(0, dev, midi, id, pitch), 40_000));
+    }
+    rig.run_to(48_000, 256);
+    let heard = step_pitches(&rig.left, 6);
+    assert_eq!(heard, [64, 60, 67, 64, 60, 67], "live, as pressed");
+    let mut take = Take::new(p.patterns[0].id, ch, p.patterns[0].length_ticks.0, 0, true, p.tempo_map().unwrap(), SR, 0.0);
+    for r in std::iter::from_fn(|| rig.handle.poll_record()) {
+        if let Recorded::Event(ev) = r {
+            take.push(ev);
+        }
+    }
+    take.finish(48_000);
+    assert!(take.notes.iter().all(|n| n.tick.0 == 0 && n.order.is_some()), "{:?}", take.notes);
+    let mut q = p.clone();
+    q.patterns[0].lanes[0].notes = take.notes.clone();
+    rawdawg_project::validate(&q).unwrap();
+    let mut replay = Rig::new(&q);
+    replay.send(EngineCommand::Play);
+    replay.run_to(48_000, 256);
+    assert_eq!(step_pitches(&replay.left, 6), heard, "the take, as pressed");
+}
+
+#[test]
+fn a_recorded_all_notes_off_stops_its_senders_latched_press_and_another_senders_plays_on() {
+    // review 6417011446 (1): Up, Latch on, the pedal up. Device A presses C4 at 0, device B E4
+    // at 100; A's key comes up at 5000 and B's at 6500 (Latch keeps both); A's All Notes Off at
+    // 15 000 takes A's C4 from the latch, not B's E4: from the step at 18 000 on only E4 plays.
+    // The take, played back, does the same (with a key-up alone in its place, C4 would play on)
+    use rawdawg_audio_engine::{Recorded, Take};
+    let arp = ArpSettings { latch: true, ..on_with(Mode::Up) };
+    let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..Patch::default().amp_env };
+    let mut p = project(arp, &[]);
+    p.channels[0].instrument.state = serde_json::to_value(Patch { amp_env: short, arp, ..Patch::default() }).unwrap();
+    let ch = p.channels[0].id;
+    let mut rig = Rig::new(&p);
+    let mut live = rig.handle.take_live_input().expect("live input");
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    rig.send(EngineCommand::SetRecording(true));
+    rig.send(EngineCommand::Play);
+    for (at, ev) in [
+        (0u64, TimedEvent::note_on(0, a, 0, 1, 60, 0.8)),
+        (100, TimedEvent::note_on(0, b, 0, 1, 64, 0.8)),
+        (5000, TimedEvent::note_off(0, a, 0, 1, 60)),
+        (6500, TimedEvent::note_off(0, b, 0, 1, 64)),
+        (15_000, TimedEvent::new(0, a, 0, EventKind::Control { cc: 123, value: 0.0 })),
+    ] {
+        assert!(live.send_event(ch, ev, at));
+    }
+    rig.run_to(48_000, 256);
+    let heard = step_pitches(&rig.left, 7);
+    assert_eq!(heard, [60, 64, 60, 64, 64, 64, 64], "live: C4 leaves at A's All Notes Off");
+    let mut take = Take::new(p.patterns[0].id, ch, p.patterns[0].length_ticks.0, 0, true, p.tempo_map().unwrap(), SR, 0.0);
+    for r in std::iter::from_fn(|| rig.handle.poll_record()) {
+        if let Recorded::Event(ev) = r {
+            take.push(ev);
+        }
+    }
+    take.finish(48_000);
+    let mut q = p.clone();
+    q.patterns[0].lanes[0].notes = take.notes.clone();
+    rawdawg_project::validate(&q).unwrap();
+    let mut replay = Rig::new(&q);
+    replay.send(EngineCommand::Play);
+    replay.run_to(48_000, 256);
+    assert_eq!(step_pitches(&replay.left, 7), heard, "the take: C4 leaves there too, E4 plays on");
+}
+
+#[test]
+fn a_recorded_all_notes_off_after_the_pedal_kept_a_chord_stops_it_too() {
+    // review 6417011446's adversarial pass: Up, Latch on. The pedal down at 0; C4 from 100 to
+    // 5000 (the pedal keeps it); E4 from 10 000 to 12 000 (a new chord, but the pedal still keeps
+    // C4); the pedal up at 14 000; All Notes Off at 15 000 takes both from the latch: silent from
+    // the next step on, live and in the take
+    use rawdawg_audio_engine::{Recorded, Take};
+    let arp = ArpSettings { latch: true, ..on_with(Mode::Up) };
+    let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..Patch::default().amp_env };
+    let mut p = project(arp, &[]);
+    p.channels[0].instrument.state = serde_json::to_value(Patch { amp_env: short, arp, ..Patch::default() }).unwrap();
+    let ch = p.channels[0].id;
+    let mut rig = Rig::new(&p);
+    let mut live = rig.handle.take_live_input().expect("live input");
+    let a = EventSource::MidiDevice(0);
+    let cc = |cc: u8, value: f32| TimedEvent::new(0, a, 0, EventKind::Control { cc, value });
+    rig.send(EngineCommand::SetRecording(true));
+    rig.send(EngineCommand::Play);
+    for (at, ev) in [
+        (0u64, cc(64, 1.0)),
+        (100, TimedEvent::note_on(0, a, 0, 1, 60, 0.8)),
+        (5000, TimedEvent::note_off(0, a, 0, 1, 60)),
+        (10_000, TimedEvent::note_on(0, a, 0, 2, 64, 0.8)),
+        (12_000, TimedEvent::note_off(0, a, 0, 2, 64)),
+        (14_000, cc(64, 0.0)),
+        (15_000, cc(123, 0.0)),
+    ] {
+        assert!(live.send_event(ch, ev, at));
+    }
+    rig.run_to(48_000, 256);
+    assert_eq!(peak(&rig.left[18_000..48_000]), 0.0, "live: silent after the All Notes Off");
+    let mut take = Take::new(p.patterns[0].id, ch, p.patterns[0].length_ticks.0, 0, true, p.tempo_map().unwrap(), SR, 0.0);
+    for r in std::iter::from_fn(|| rig.handle.poll_record()) {
+        if let Recorded::Event(ev) = r {
+            take.push(ev);
+        }
+    }
+    take.finish(48_000);
+    let mut q = p.clone();
+    q.patterns[0].lanes[0].notes = take.notes.clone();
+    q.patterns[0].lanes[0].controllers = take.controllers.clone();
+    rawdawg_project::validate(&q).unwrap();
+    let mut replay = Rig::new(&q);
+    replay.send(EngineCommand::Play);
+    replay.run_to(48_000, 256);
+    assert!(peak(&replay.left[..12_000]) > 0.02, "the take arpeggiates");
+    assert_eq!(peak(&replay.left[18_000..48_000]), 0.0, "and is silent after the All Notes Off, both presses taken from the latch");
 }

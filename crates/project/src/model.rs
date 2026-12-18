@@ -262,6 +262,18 @@ pub struct Note {
     /// records it where the player choked the note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choke: Option<Tick>,
+    /// Among notes that start on the same tick, the order they were pressed in (lower first),
+    /// as a take records it (review 6417011446: an arpeggiator playing As Played steps through
+    /// them in that order). `None`: by pitch, as before. Saved only where it tells notes apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<u32>,
+    /// When its press, its key up, leaves an arpeggiator's latch, in ticks from its start (at or
+    /// after its end): a take keeps it where its sender's All Notes Off, with the pedal up,
+    /// stopped the latched arpeggio of it (review 6417011446). Its steps end with their gates;
+    /// nothing is cut, and an instrument without an arpeggiator hears nothing. `None`: the latch
+    /// keeps it until the next chord or Latch off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlatch: Option<Tick>,
 }
 
 impl Note {

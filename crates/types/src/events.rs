@@ -44,6 +44,14 @@ pub enum EventKind {
         note_id: u32,
         pitch: u8,
     },
+    /// A press whose key is up already leaves an arpeggiator's latch, as its sender's All Notes
+    /// Off takes it with the pedal up: its steps end with their gates, nothing is cut, and
+    /// nothing else hears it (review 6417011446: a take keeps it where a recorded All Notes Off
+    /// stopped a latched arpeggio). Addressed by the press's note id and key.
+    NoteUnlatch {
+        note_id: u32,
+        pitch: u8,
+    },
     /// Controller change, value normalized to [0,1] (MIDI 0..127 maps linearly).
     Control {
         cc: u8,
@@ -204,7 +212,8 @@ impl EventKind {
             EventKind::Reset => 0,
             EventKind::AllNotesOff { .. } => 1,
             EventKind::NoteOff { .. } | EventKind::NoteChoke { .. } => 2,
-            EventKind::Control { .. }
+            EventKind::NoteUnlatch { .. }
+            | EventKind::Control { .. }
             | EventKind::PitchBend { .. }
             | EventKind::ChannelPressure { .. }
             | EventKind::NotePressure { .. }
@@ -229,6 +238,7 @@ impl EventKind {
         match self {
             EventKind::Reset | EventKind::AllNotesOff { .. } => true,
             EventKind::NoteOff { pitch, .. } | EventKind::NoteChoke { pitch, .. } => *pitch <= 127 || *pitch == ANY_KEY,
+            EventKind::NoteUnlatch { pitch, .. } => *pitch <= 127,
             // velocity 0 is an attack (CLAP defines a note-on of velocity 0 as one, review
             // 6385876717); a MIDI note-on of velocity 0, a release, is a note-off by then
             // ([`midi_message_to_kind`])
@@ -274,12 +284,17 @@ impl TimedEvent {
     /// channel at one frame are equal under it, so they reach the processor as they were sent
     /// or recorded: an (N)RPN select before its data entry, a pedal lift before a press.
     pub fn schedule_cmp(&self, other: &Self) -> Ordering {
+        // (the transport's attacks of a frame by attack id alone, whatever their MIDI channel: the
+        // order the schedule made them in, press order first, review 6417011446)
+        let transport_attack = |e: &Self| e.source == EventSource::Transport && matches!(e.kind, EventKind::NoteOn { .. });
+        let channel = |e: &Self| if transport_attack(e) { 0 } else { e.channel };
         self.frame
             .cmp(&other.frame)
             .then_with(|| self.kind.rank().cmp(&other.kind.rank()))
             .then_with(|| self.source.cmp(&other.source))
-            .then_with(|| self.channel.cmp(&other.channel))
+            .then_with(|| channel(self).cmp(&channel(other)))
             .then_with(|| self.secondary_key().cmp(&other.secondary_key()))
+            .then_with(|| self.channel.cmp(&other.channel))
     }
 
     /// Delivery order, what an exported plugin plays a host's events in: by frame, parameter
@@ -296,6 +311,10 @@ impl TimedEvent {
 
     fn secondary_key(&self) -> u64 {
         match self.kind {
+            // the transport's attacks in the order the schedule made them (their ids increase in
+            // its order, press order first: an arpeggiator playing As Played hears them so,
+            // review 6417011446)
+            EventKind::NoteOn { note_id, .. } if self.source == EventSource::Transport => u64::from(note_id),
             EventKind::NoteOn { note_id, pitch, .. } | EventKind::NoteOff { note_id, pitch } | EventKind::NoteChoke { note_id, pitch } => {
                 (u64::from(pitch) << 32) | u64::from(note_id)
             }

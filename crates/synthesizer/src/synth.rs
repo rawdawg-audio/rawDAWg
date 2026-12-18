@@ -810,7 +810,8 @@ impl Synth {
                     }
                 });
             }
-            EventKind::ParamMod { .. } => {}
+            // (an arpeggiator's latch only: no voice is played for it)
+            EventKind::ParamMod { .. } | EventKind::NoteUnlatch { .. } => {}
         }
     }
 

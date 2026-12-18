@@ -90,6 +90,8 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
         let mut p = rawdawg_project::Project::new_default("a4", serde_json::to_value(rawdawg_synthesizer::Patch::default())?);
         let ch = p.channels[0].id;
         p.patterns[0].lanes[0].notes.push(rawdawg_project::Note {
+            unlatch: None,
+            order: None,
             choke: None,
             id: rawdawg_types::NoteId::new(),
             tick: rawdawg_types::units::Tick(0),
@@ -149,7 +151,17 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
         oracle.patterns[0].lanes[0].notes = steps
             .iter()
             .enumerate()
-            .map(|(k, &pitch)| Note { choke: None, id: NoteId::new(), tick: Tick(k as i64 * 480), duration_ticks: Tick(240), pitch, velocity: 0.8, channel: 0 })
+            .map(|(k, &pitch)| Note {
+                unlatch: None,
+                order: None,
+                choke: None,
+                id: NoteId::new(),
+                tick: Tick(k as i64 * 480),
+                duration_ticks: Tick(240),
+                pitch,
+                velocity: 0.8,
+                channel: 0,
+            })
             .collect();
         let written = render_project(&oracle, &OfflineOptions { tail_seconds: 0.5, ..Default::default() })?;
         if arpeggiated.0 != written.0 || arpeggiated.1 != written.1 {
@@ -340,7 +352,17 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
                     Command::AddNotes {
                         pattern_id: drums,
                         channel_id: ch,
-                        notes: vec![Note { choke: None, id: NoteId::new(), tick: Tick(step * 240), duration_ticks: Tick(240), pitch: 36, velocity: 0.9, channel: 0 }],
+                        notes: vec![Note {
+                            unlatch: None,
+                            order: None,
+                            choke: None,
+                            id: NoteId::new(),
+                            tick: Tick(step * 240),
+                            duration_ticks: Tick(240),
+                            pitch: 36,
+                            velocity: 0.9,
+                            channel: 0,
+                        }],
                     },
                 )?;
             }
@@ -354,9 +376,9 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
             )?;
             let chord: Vec<Note> = [60u8, 64, 67]
                 .iter()
-                .map(|p| Note { choke: None, id: NoteId::new(), tick: Tick(PPQ * 2), duration_ticks: Tick(PPQ), pitch: *p, velocity: 0.6, channel: 0 })
+                .map(|p| Note { unlatch: None, order: None, choke: None, id: NoteId::new(), tick: Tick(PPQ * 2), duration_ticks: Tick(PPQ), pitch: *p, velocity: 0.6, channel: 0 })
                 .collect();
-            let lead = Note { choke: None, id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(PPQ), pitch: 72, velocity: 0.5, channel: 0 };
+            let lead = Note { unlatch: None, order: None, choke: None, id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(PPQ), pitch: 72, velocity: 0.5, channel: 0 };
             history.apply(&mut project, Command::AddNotes { pattern_id: melody, channel_id: ch, notes: vec![lead] })?;
             history.apply(&mut project, Command::AddNotes { pattern_id: melody, channel_id: ch, notes: chord.clone() })?;
             history.apply(&mut project, Command::UpdateNotes { pattern_id: melody, channel_id: ch, notes: vec![Note { velocity: 1.0, ..lead }] })?;
@@ -703,11 +725,11 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
                 &mut project,
                 Command::AddChannel { channel: Channel { id: ch_b, name: "B".into(), color: None, instrument: inst_b, gain_db: Db(0.0), pan: Pan(0.0), mute: false, solo: false, mixer_id: mix_b }, index: None },
             )?;
-            let eighths: Vec<Note> = (0..8).map(|k| Note { choke: None, id: NoteId::new(), tick: Tick(k * PPQ / 2), duration_ticks: Tick(PPQ / 4), pitch: 72, velocity: 0.9, channel: 0 }).collect();
+            let eighths: Vec<Note> = (0..8).map(|k| Note { unlatch: None, order: None, choke: None, id: NoteId::new(), tick: Tick(k * PPQ / 2), duration_ticks: Tick(PPQ / 4), pitch: 72, velocity: 0.9, channel: 0 }).collect();
             history.apply(&mut project, Command::AddNotes { pattern_id: pattern, channel_id: ch_a, notes: eighths })?;
             history.apply(
                 &mut project,
-                Command::AddNotes { pattern_id: pattern, channel_id: ch_b, notes: vec![Note { choke: None, id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(PPQ * 4), pitch: 36, velocity: 0.8, channel: 0 }] },
+                Command::AddNotes { pattern_id: pattern, channel_id: ch_b, notes: vec![Note { unlatch: None, order: None, choke: None, id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(PPQ * 4), pitch: 36, velocity: 0.8, channel: 0 }] },
             )?;
             // 1. insert chain on A: EQ (band 0 "dragged" to 300 Hz / +6 dB) then a latency-bearing effect (1 000 frames)
             let mut eq_inst = Instance::native(eq::TYPE_ID, fx_state(eq::TYPE_ID, &[("band0.on", 1.0), ("band0.freq", 300.0), ("band0.gain", 6.0)])?);

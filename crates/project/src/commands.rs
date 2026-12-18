@@ -649,7 +649,7 @@ impl Command {
                     }
                 }
                 lane.notes.extend(notes);
-                lane.notes.sort_by_key(|n| (n.tick, n.pitch, n.id));
+                lane.notes.sort_by_key(|n| (n.tick, n.order, n.pitch, n.id));
                 Ok(Command::RemoveNotes { pattern_id, channel_id, note_ids: ids })
             }
             Command::RemoveNotes { pattern_id, channel_id, note_ids } => {
@@ -676,7 +676,7 @@ impl Command {
                     let slot = lane.notes.iter_mut().find(|e| e.id == n.id).ok_or_else(|| unknown("note", n.id))?;
                     old.push(std::mem::replace(slot, *n));
                 }
-                lane.notes.sort_by_key(|n| (n.tick, n.pitch, n.id));
+                lane.notes.sort_by_key(|n| (n.tick, n.order, n.pitch, n.id));
                 Ok(Command::UpdateNotes { pattern_id, channel_id, notes: old })
             }
             Command::AddTrack { track, index } => {
@@ -1445,7 +1445,7 @@ mod tests {
     }
 
     fn note(tick: i64, pitch: u8) -> Note {
-        Note { choke: None, id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(240), pitch, velocity: 0.8, channel: 0 }
+        Note { unlatch: None, order: None, choke: None, id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(240), pitch, velocity: 0.8, channel: 0 }
     }
 
     #[test]

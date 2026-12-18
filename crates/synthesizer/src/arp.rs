@@ -645,6 +645,15 @@ impl Arp {
                     out(f, Out::Pass(ev));
                 }
             }
+            EventKind::NoteUnlatch { note_id, pitch } => {
+                // the press, its key up, leaves the latch as its sender's All Notes Off takes it
+                // with the pedal up: the notes of it end with their gates (review 6417011446)
+                if self.pedal[ch].is_none() {
+                    let gone = |k: &Press| !k.held && addressed(k, ev.source, ev.channel, note_id, pitch);
+                    self.keys.retain(|k| !gone(k));
+                    self.end_notes(f, |p| p.source == ev.source && p.channel == ev.channel && p.key_id == note_id && p.key == pitch, out);
+                }
+            }
             EventKind::NoteOff { note_id, pitch } if is_any_note_id(note_id) => {
                 // every press of the key comes up (a CLAP host's note-off without a note id)
                 for i in (0..self.keys.len()).rev() {

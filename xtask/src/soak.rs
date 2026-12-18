@@ -250,6 +250,8 @@ pub fn run(root: &Path, minutes: f64, seed: u64) -> anyhow::Result<()> {
                             let dur = PPQ / 4 * (1 + rng.below(8) as i64);
                             let tick = (rng.below(((len - dur) / (PPQ / 4)).max(1) as usize) as i64) * (PPQ / 4);
                             Note {
+                                unlatch: None,
+                                order: None,
                                 choke: None,
                                 id: NoteId::new(),
                                 tick: Tick(tick),
@@ -349,7 +351,17 @@ pub fn run(root: &Path, minutes: f64, seed: u64) -> anyhow::Result<()> {
                         pattern_id: pattern,
                         channel_id: id,
                         notes: (0..4)
-                            .map(|b| Note { choke: None, id: NoteId::new(), tick: Tick(b * PPQ * 2), duration_ticks: Tick(PPQ / 2), pitch: 60, velocity: 0.7, channel: 0 })
+                            .map(|b| Note {
+                                unlatch: None,
+                                order: None,
+                                choke: None,
+                                id: NoteId::new(),
+                                tick: Tick(b * PPQ * 2),
+                                duration_ticks: Tick(PPQ / 2),
+                                pitch: 60,
+                                velocity: 0.7,
+                                channel: 0,
+                            })
                             .collect(),
                     });
                     cmd = Some(Command::Batch { commands: cmds });
