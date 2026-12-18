@@ -44,6 +44,15 @@ pub struct SynthStats {
 
 pub struct Synth {
     patch: Patch,
+    /// The voice count asked for (by the patch set, or a write within the voice pool). The patch
+    /// plays this many, or fewer when its layers' unison leaves the oscillator budget fewer
+    /// ([`Patch::voice_limit`]): the patch stays valid whatever writes come, and in any order,
+    /// so two synths given the same last write of each parameter end on the same patch.
+    asked_voices: u32,
+    /// A write changed the voice count or the oscillators per note: the voices playing and
+    /// fading are checked against it before the next sample renders (or a note takes a voice),
+    /// so writes at the same sample count as one change ([`Self::keep_voices_within_the_count`]).
+    voices_to_check: bool,
     layers: [LayerEngine; MAX_LAYERS],
     inbox: Option<TableInbox>,
     /// Boxed on purpose: unboxing would free the `Box` allocation on the audio thread.
@@ -96,6 +105,8 @@ impl Synth {
     pub fn new(patch: Patch) -> Self {
         let layers = std::array::from_fn(|_| LayerEngine::disabled());
         Self {
+            asked_voices: patch.max_voices,
+            voices_to_check: false,
             patch,
             layers,
             inbox: None,
@@ -169,6 +180,7 @@ impl Synth {
     /// Non-RT: replace the whole patch (rebuilds tables when prepared).
     pub fn set_patch(&mut self, patch: Patch) -> Result<(), String> {
         patch.validate()?;
+        self.asked_voices = patch.max_voices;
         self.patch = patch;
         if self.prepared {
             self.rebuild_engines();
@@ -329,6 +341,9 @@ impl Synth {
                 v.set_controllers(mw, at);
                 v.set_timbre(timbre);
                 v.note_on(key, velocity, age, target, self.patch.portamento_s, true, layers);
+                // a retrigger of a voice fading out, or a steal, adds a voice or a fade: what
+                // renders stays within the count
+                self.keep_voices_within_the_count();
             }
             VoiceMode::MonoRetrigger | VoiceMode::MonoLegato => {
                 let was_sounding = self.mono_active.is_some_and(|k| self.voices[0].key == Some(k) && !self.voices[0].released);
@@ -693,6 +708,7 @@ impl Synth {
         let Some(block) = params::decode(id.0) else { return false };
         let mut env_changed = false;
         let mut mode_changed = false;
+        let mut voices_changed = false;
         match block {
             ParamBlock::Global => {
                 let p = &mut self.patch;
@@ -752,7 +768,9 @@ impl Synth {
                     params::MAX_VOICES => {
                         let want = (phys as u32 + 1).clamp(1, 64);
                         let pool_logical = (self.voices.len().saturating_sub(SPARE_VOICES)).max(1) as u32;
-                        p.max_voices = want.min(pool_logical);
+                        self.asked_voices = want.min(pool_logical);
+                        p.max_voices = self.asked_voices.min(p.voice_limit());
+                        voices_changed = true;
                     }
                     params::TRANSPOSE => p.tuning.transpose_semitones = phys as i32 - 48,
                     params::DETUNE => p.tuning.detune_cents = phys as f32,
@@ -802,6 +820,11 @@ impl Synth {
                     _ => return false,
                 }
                 self.layers[li].update_mix(layer);
+                if matches!(offset, params::L_ENABLED | params::L_UNISON) {
+                    // the oscillator budget: as many of the voices asked for as it leaves
+                    self.patch.max_voices = self.asked_voices.min(self.patch.voice_limit());
+                    self.voices_to_check = true;
+                }
                 return true;
             }
             ParamBlock::Gen { layer: li, offset } => {
@@ -892,11 +915,55 @@ impl Synth {
         if mode_changed {
             self.all_notes_off(None);
         }
+        if voices_changed {
+            self.voices_to_check = true;
+        }
         true
+    }
+
+    /// RT: before rendering after the voice count went down (or the unison per note up), and
+    /// after every note a voice was taken for, what renders stays within the count: the voices playing beyond the count fade out as a stolen voice does
+    /// (oldest released first, then oldest), and the voices fading beyond the spare slots end
+    /// now (oldest first). So no more voices play than the count, and no more fade than
+    /// `SPARE_VOICES`: as when notes steal voices. Bounded by the pool's size.
+    fn keep_voices_within_the_count(&mut self) {
+        self.voices_to_check = false;
+        let count = self.logical_voice_count();
+        for _ in 0..self.voices.len() {
+            let playing = self.voices.iter().filter(|v| v.is_active() && !v.is_fading()).count();
+            if playing <= count {
+                break;
+            }
+            let oldest = |released: bool| {
+                self.voices.iter().enumerate().filter(|(_, v)| v.is_active() && !v.is_fading() && (v.released || !released)).min_by_key(|(_, v)| v.age).map(|(i, _)| i)
+            };
+            let Some(i) = oldest(true).or_else(|| oldest(false)) else { break };
+            self.stats.stolen_voices += 1;
+            self.voices[i].steal();
+        }
+        for _ in 0..self.voices.len() {
+            let fading = self.voices.iter().filter(|v| v.is_active() && v.is_fading()).count();
+            if fading <= SPARE_VOICES {
+                break;
+            }
+            let Some(i) = self.voices.iter().enumerate().filter(|(_, v)| v.is_active() && v.is_fading()).min_by_key(|(_, v)| v.age).map(|(i, _)| i) else { break };
+            self.voices[i].kill();
+        }
+    }
+
+    /// The voices rendering now: playing, and fading out (stolen).
+    pub fn rendering_voices(&self) -> (usize, usize) {
+        let fading = self.voices.iter().filter(|v| v.is_active() && v.is_fading()).count();
+        (self.voices.iter().filter(|v| v.is_active()).count() - fading, fading)
     }
 
     /// Render a span in control-interval chunks: global LFOs and crossfades advance per chunk.
     fn render_span(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
+        // the writes since the last sample, together (an edit that lowers the voices and one
+        // that raises them back at the same sample end no note)
+        if self.voices_to_check {
+            self.keep_voices_within_the_count();
+        }
         if self.tables.is_none() {
             return;
         }

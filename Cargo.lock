@@ -3692,6 +3692,7 @@ dependencies = [
  "rawdawg-dsp",
  "rawdawg-effects",
  "rawdawg-plugin-api",
+ "rawdawg-rt",
  "rawdawg-synthesizer",
  "rawdawg-types",
  "rawdawg-ui",
