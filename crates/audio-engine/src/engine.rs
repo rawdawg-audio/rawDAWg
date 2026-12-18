@@ -527,6 +527,13 @@ fn survives_cancel(ev: &TimedEvent, source: Option<EventSource>) -> bool {
         || crate::note_stage::lifts_hold_pedal(&ev.kind)
 }
 
+/// Whether an event ends notes or lets go of them: a note-off, a choke, an all-notes-off, All
+/// Sound Off or All Notes Off, Reset All Controllers or a hold pedal's lift.
+fn ends_notes(kind: &EventKind) -> bool {
+    matches!(kind, EventKind::NoteOff { .. } | EventKind::NoteChoke { .. } | EventKind::AllNotesOff { .. } | EventKind::Control { cc: 120 | 121 | 123, .. })
+        || crate::note_stage::lifts_hold_pedal(kind)
+}
+
 /// Whether an event ends the notes of every source on its rack: an all-notes-off of every
 /// source, or All Sound Off (CC 120, on its MIDI channel there). The input a cancellation of a
 /// source keeps one of waits for it ([`Engine::fence_held_releases`]), and one owed to a rack
@@ -1824,7 +1831,7 @@ impl Engine {
                 self.purge_fenced_ended_by(channel, &ev, seq);
             }
             match self.plan.channel_index(channel) {
-                Some(ci) if seq < self.plan.notes_from(ci) => {}
+                Some(ci) if seq < self.plan.releases_from(ci) => {}
                 Some(ci) if self.stage.push(ci, ev) => {
                     // (the schedule's own is no live input: not recorded)
                     if ev.source != EventSource::Transport {
@@ -2032,9 +2039,11 @@ impl Engine {
         // was current when it was sent or nothing (review 6185093348). The new processor has
         // the parameter's state, a key would start an old note on it, and a release or pedal
         // lift has no voice there to end (the old processor took its voices when it was retired)
-        // (a note event by the boundary of the notes the instrument plays: a synth that took its
-        // predecessor's held keys takes their releases queued before it, review 6404702383)
-        let boundary = if param { self.plan.built_at(ci) } else { self.plan.notes_from(ci) };
+        // (a release by the boundary of the releases the instrument takes: a synth that took its
+        // predecessor's held keys takes their releases and pedal lifts queued before it, review
+        // 6404702383. An attack queued for the old preset never reaches the new one, review
+        // 6404863106)
+        let boundary = if ends_notes(&event.kind) { self.plan.releases_from(ci) } else { self.plan.built_at(ci) };
         if sent.seq < boundary {
             self.report(sent.report_for(&event), false);
             return;
@@ -3355,6 +3364,7 @@ impl Engine {
                 // the instrument gets its events from the channel's note stage, which owns every
                 // release (an instrument that takes a sender's All Notes Off is passed it: it
                 // releases those notes together; another gets their note-offs, review 6359260330)
+                ch.notes.set_receiver_keeps_note_ids(ch.processor.addresses_notes_by_id());
                 ch.notes.run_into(input, ch.processor.takes_sender_all_notes_off(), note_out);
                 let events: &[TimedEvent] = note_out;
                 let mut outs: [&mut [f32]; 2] = [sl, sr];

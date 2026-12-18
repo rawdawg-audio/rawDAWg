@@ -20,7 +20,7 @@
 //!
 //! Real-time: [`NoteStage::run_into`] allocates nothing, takes no lock and does bounded work.
 
-use rawdawg_types::events::{EventKind, EventSource, PITCH_NOTE_ID, TimedEvent};
+use rawdawg_types::events::{EventKind, EventSource, PITCH_NOTE_ID, TimedEvent, is_any_note_id, release_addresses};
 
 /// The channel's admission limit: keys sounding at once, every source and MIDI channel together.
 pub const LEDGER_KEYS: usize = 512;
@@ -120,6 +120,9 @@ pub struct NoteStage {
     /// (review 6382386841: a refused attack kept its place to its end, so one rack past its
     /// ledger left the whole pool full).
     refused_transport: Vec<u32>,
+    /// The instrument tells notes apart by sender and note id, whatever their key
+    /// ([`NoteStage::set_receiver_keeps_note_ids`]).
+    receiver_keeps_note_ids: bool,
 }
 
 impl Default for NoteStage {
@@ -139,6 +142,7 @@ impl NoteStage {
             refused: 0,
             reported: 0,
             refused_transport: Vec::with_capacity(REFUSED_TRANSPORT_IDS),
+            receiver_keeps_note_ids: false,
         }
     }
 
@@ -196,6 +200,14 @@ impl NoteStage {
     /// lift the stage sends itself in the place of the event that caused it, at its frame (N4).
     /// `sender_all_notes_off` is what the instrument takes
     /// (`Processor::takes_sender_all_notes_off`).
+    /// Whether the instrument behind the stage tells notes apart by sender and note id, whatever
+    /// their key (`Processor::addresses_notes_by_id`): only such a one gets a choke of a note
+    /// whose key is up already. One that takes notes by key alone (MIDI) would take it for
+    /// whatever note sounds on that key, another sender's included (review 6404863106).
+    pub fn set_receiver_keeps_note_ids(&mut self, kept: bool) {
+        self.receiver_keeps_note_ids = kept;
+    }
+
     pub fn run_into(&mut self, input: &[TimedEvent], sender_all_notes_off: bool, out: &mut Vec<TimedEvent>) {
         debug_assert!(input.windows(2).all(|w| w[0].frame <= w[1].frame), "a note stage's input is sorted by frame");
         out.clear();
@@ -219,29 +231,33 @@ impl NoteStage {
                 self.keys.push(Key { source: ev.source, note_id, pitch: pitch & 127, channel: ch, order: self.order });
                 emit(out, ev);
             }
-            EventKind::NoteOff { note_id, pitch } => {
-                // the release of the key it matched, by that key's own id: a key-up known only by
-                // its pitch ends the one key the ledger matched, not every note on that key and
-                // channel (CLAP would take its pitch id as a wildcard, ending another sender's
-                // note there; a VST3 adapter, which releases the id it attacked, would find none:
-                // review 6378680775)
-                if let Some(i) = self.find(ev.source, ch, note_id, pitch) {
+            EventKind::NoteOff { note_id, pitch } | EventKind::NoteChoke { note_id, pitch } => {
+                // the release (or choke: it ends the key as a release does, at once, and reaches
+                // the instrument as the choke it is, release and all) of the keys it addresses,
+                // each by its own id. A key-up known only by its pitch ends the one key the ledger
+                // matched, not every note on that key and channel (CLAP would take its pitch id
+                // as a wildcard, ending another sender's note there; a VST3 adapter, which
+                // releases the id it attacked, would find none: review 6378680775). One with an
+                // id ends the key of that id on its key, as the instrument would take it; one of
+                // every note on a key (`any_note_id`) every press there (review 6404863106)
+                let choke = matches!(ev.kind, EventKind::NoteChoke { .. });
+                let end = |k: &Key| {
+                    let kind = if choke { EventKind::NoteChoke { note_id: k.note_id, pitch: k.pitch } } else { EventKind::NoteOff { note_id: k.note_id, pitch: k.pitch } };
+                    TimedEvent::new(ev.frame, k.source, k.channel, kind)
+                };
+                if is_any_note_id(note_id) {
+                    let every = |k: &Key| k.source == ev.source && k.channel == ch && release_addresses(note_id, pitch, k.note_id, k.pitch);
+                    self.end_group(every, end, out);
+                } else if let Some(i) = self.find(ev.source, ch, note_id, pitch) {
                     let k = self.keys.swap_remove(i);
-                    emit(out, TimedEvent::note_off(ev.frame, k.source, k.channel, k.note_id, k.pitch));
-                }
-            }
-            EventKind::NoteChoke { note_id, pitch } => {
-                // a choke ends the key as a note-off does, at once, and reaches the instrument by
-                // that key's own id as the choke it is (it silences the voice, release and all)
-                if let Some(i) = self.find(ev.source, ch, note_id, pitch) {
-                    let k = self.keys.swap_remove(i);
-                    emit(out, TimedEvent::new(ev.frame, k.source, k.channel, EventKind::NoteChoke { note_id: k.note_id, pitch: k.pitch }));
-                } else if note_id & PITCH_NOTE_ID == 0 {
+                    emit(out, end(&k));
+                } else if choke && note_id & PITCH_NOTE_ID == 0 && self.receiver_keeps_note_ids {
                     // its key is up already: the note may still sound (its release) or play on
                     // (an arpeggiator's latched key). A note id of its own names that note alone,
-                    // whatever has happened to its key, so the choke goes as it came. One known
-                    // only by its pitch could name another attack on that key: it goes nowhere
-                    // (review 6404702383)
+                    // whatever has happened to its key, for an instrument that keeps ids: the
+                    // choke goes as it came (review 6404702383). One known only by its pitch could
+                    // name another attack on that key, and an instrument that takes notes by key
+                    // would cut whatever sounds there: it goes nowhere (review 6404863106)
                     emit(out, ev);
                 }
             }
@@ -306,9 +322,12 @@ impl NoteStage {
     /// The earliest key a note-off of `source` on MIDI `channel` addresses: by its note id, or by
     /// its pitch for a note known only by its pitch. A note is its channel's, as the instrument
     /// that plays it has it: C4 released on channel 2 never ends channel 1's (review 6365021479).
+    /// The key a release `(note_id, pitch)` ends, the earliest pressed of those it addresses: by
+    /// its pitch for a pitch id; by its id, on its key (unless it gives `ANY_KEY`), otherwise, as
+    /// the instrument takes it (`release_addresses`).
     fn find(&self, source: EventSource, channel: u8, note_id: u32, pitch: u8) -> Option<usize> {
         let by_pitch = note_id & PITCH_NOTE_ID != 0;
-        let addressed = |k: &Key| k.source == source && k.channel == channel && if by_pitch { k.pitch == pitch } else { k.note_id == note_id };
+        let addressed = |k: &Key| k.source == source && k.channel == channel && if by_pitch { k.pitch == pitch } else { release_addresses(note_id, pitch, k.note_id, k.pitch) };
         self.keys.iter().enumerate().filter(|(_, k)| addressed(k)).min_by_key(|(_, k)| k.order).map(|(i, _)| i)
     }
 
@@ -316,13 +335,17 @@ impl NoteStage {
     /// would have come up together (a mono instrument, which plays the last key still held, then
     /// ends where one release of them all leaves it, review 6359260330).
     fn give_up(&mut self, frame: u32, which: impl Fn(&Key) -> bool, out: &mut Vec<TimedEvent>) {
+        self.end_group(which, |k| TimedEvent::note_off(frame, k.source, k.channel, k.note_id, k.pitch), out);
+    }
+
+    /// End every key `which` selects with `end` (its release or choke), oldest press first.
+    fn end_group(&mut self, which: impl Fn(&Key) -> bool, end: impl Fn(&Key) -> TimedEvent, out: &mut Vec<TimedEvent>) {
         self.group.clear();
         // (the ledger never holds more than `group` has room for)
         self.group.extend(self.keys.iter().enumerate().filter(|(_, k)| which(k)).map(|(i, k)| (k.order, i as u16)));
         self.group.sort_unstable();
         for &(_, i) in &self.group {
-            let k = self.keys[usize::from(i)];
-            emit(out, TimedEvent::note_off(frame, k.source, k.channel, k.note_id, k.pitch));
+            emit(out, end(&self.keys[usize::from(i)]));
         }
         self.keys.retain(|k| !which(k));
     }

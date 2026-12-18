@@ -360,3 +360,51 @@ fn a_midi_note_off_ends_the_midi_attack_alone_not_a_note_with_an_id_on_its_key()
     render(&mut s, 0, 6000, 256, false, &[midi_on, clap_on, any]);
     assert_eq!(s.active_voices(), 0, "the wildcard ends both");
 }
+
+#[test]
+fn a_rate_change_between_blocks_keeps_the_stopped_clocks_time_as_one_inside_a_block() {
+    // review 6404863106 (4): stopped, eighths at 120 BPM, a short gate; 240 BPM from frame 1000;
+    // sixteenths from frame 2000, written into the synth between two blocks (an editor's write)
+    // or sent as an event at that frame (a host's): an eighth of a beat has passed since the first
+    // step, so the next sounds an eighth of a beat at 240 BPM later, at frame 3500, in both
+    let sixteenths = ArpSettings { rate: Rate::Sixteenth, ..ArpSettings::default() }.normalized(P_RATE).unwrap();
+    let arp = ArpSettings { rate: Rate::Eighth, gate: 0.1, ..on_with(Mode::Up) };
+    let patch = Patch { amp_env: rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.0, ..Patch::default().amp_env }, ..with(arp) };
+    let block = |s: &mut Synth, from: u32, n: usize, events: &[TimedEvent]| -> Vec<f32> {
+        // stopped, at 120 BPM to frame 1000 and 240 BPM after
+        let segments: Vec<TransportSegment> =
+            [(0u32, 120.0), (1000, 240.0)].iter().filter(|(at, _)| *at < from + n as u32).map(|&(at, bpm)| TransportSegment::still(at.saturating_sub(from), bpm)).collect();
+        let view = TransportView { segments: &segments, tempo_bpm: segments[0].tempo_bpm, ..TransportView::stopped(SR) };
+        let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
+        let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+        s.process(&mut ProcessContext { audio: AudioBlock::output_only(n, &mut outs), events, transport: &view });
+        l
+    };
+    let onsets = |out: &[f32]| -> Vec<usize> {
+        let mut quiet = 400;
+        let mut found = Vec::new();
+        for (i, v) in out.iter().enumerate() {
+            if v.abs() > 1e-6 {
+                if quiet >= 400 {
+                    found.push(i.saturating_sub(1));
+                }
+                quiet = 0;
+            } else {
+                quiet += 1;
+            }
+        }
+        found
+    };
+    let key = TimedEvent::note_on(0, KB, 0, 1, 69, 0.8);
+    // a host's event at frame 2000
+    let mut host = prepared(patch.clone());
+    let rate = TimedEvent::new(2000, EventSource::Host, 0, EventKind::Param { id: ParamId(P_RATE), value: sixteenths });
+    let by_host = block(&mut host, 0, 5000, &[key, rate]);
+    // an editor's write before the block that starts at frame 2000
+    let mut editor = prepared(patch);
+    let mut by_editor = block(&mut editor, 0, 2000, &[key]);
+    editor.set_param(ParamId(P_RATE), sixteenths);
+    by_editor.extend(block(&mut editor, 2000, 3000, &[]));
+    assert_eq!(onsets(&by_host)[..2], [0, 3500]);
+    assert_eq!(onsets(&by_editor)[..2], [0, 3500]);
+}

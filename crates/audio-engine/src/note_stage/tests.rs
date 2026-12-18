@@ -519,6 +519,7 @@ fn a_key_known_only_by_its_pitch_is_released_on_its_own_midi_channel() {
 fn a_choke_ends_its_key_as_a_note_off_does_and_one_after_its_key_is_up_goes_by_its_own_id() {
     let choke = |at: i64, pitch: u8| (at, TimedEvent::new(0, KB, 0, EventKind::NoteChoke { note_id: u32::from(pitch), pitch }));
     let mut stage = NoteStage::new();
+    stage.set_receiver_keeps_note_ids(true);
     let out = render(&mut stage, &[key(0, KB, 60), choke(100, 60), key_up(200, KB, 60), choke(300, 62)], true, 1000, 512);
     let ends: Vec<(i64, EventKind)> = out.iter().filter(|(_, e)| !e.kind.is_note_on()).map(|(t, e)| (*t, e.kind)).collect();
     // the key-up after the choke reaches nothing; a choke of a key that is up goes on under its
@@ -530,4 +531,57 @@ fn a_choke_ends_its_key_as_a_note_off_does_and_one_after_its_key_is_up_goes_by_i
     let mut stage = NoteStage::new();
     let out = render(&mut stage, &[key(0, KB, 60), key_up(200, KB, 60), by_pitch], true, 1000, 512);
     assert!(!out.iter().any(|(_, e)| matches!(e.kind, EventKind::NoteChoke { .. })), "{out:?}");
+}
+
+#[test]
+fn a_choke_after_its_key_is_up_reaches_only_an_instrument_that_keeps_note_ids() {
+    // review 6404863106 (2): A's C4 (id 7) up, then B's C4; a late choke of A's id 7. An
+    // instrument that takes notes by key (MIDI) would cut B's C4 with it: it gets nothing
+    let b = EventSource::MidiDevice(2);
+    let input = [
+        (0, TimedEvent::note_on(0, KB, 0, 7, 60, 0.8)),
+        (100, TimedEvent::note_off(0, KB, 0, 7, 60)),
+        (200, TimedEvent::note_on(0, b, 0, 7, 60, 0.8)),
+        (300, TimedEvent::new(0, KB, 0, EventKind::NoteChoke { note_id: 7, pitch: 60 })),
+    ];
+    for keeps in [false, true] {
+        let mut stage = NoteStage::new();
+        stage.set_receiver_keeps_note_ids(keeps);
+        let out = render(&mut stage, &input, true, 1000, 512);
+        let chokes: Vec<EventSource> = out.iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteChoke { .. })).map(|(_, e)| e.source).collect();
+        assert_eq!(chokes, if keeps { vec![KB] } else { vec![] }, "keeps ids {keeps}");
+        assert_eq!(stage.keys_held(), 1, "B's C4 is held");
+    }
+}
+
+#[test]
+fn a_release_is_addressed_at_the_rack_as_at_the_instrument() {
+    // review 6404863106 (3): C4 with id 42; a choke of D4 with id 42 names no note: C4 stays
+    // held, and the choke is not made one of C4
+    let c4 = (0, TimedEvent::note_on(0, KB, 0, 42, 60, 0.8));
+    for kind in [EventKind::NoteChoke { note_id: 42, pitch: 62 }, EventKind::NoteOff { note_id: 42, pitch: 62 }] {
+        let mut stage = NoteStage::new();
+        stage.set_receiver_keeps_note_ids(true);
+        let out = render(&mut stage, &[c4, (100, TimedEvent::new(0, KB, 0, kind))], true, 1000, 512);
+        assert_eq!(stage.keys_held(), 1, "{kind:?}: C4 is still held");
+        assert!(!out.iter().any(|(_, e)| matches!(e.kind, EventKind::NoteChoke { pitch: 60, .. } | EventKind::NoteOff { pitch: 60, .. })), "{kind:?}: {out:?}");
+    }
+    // one of every note on C4 (a CLAP host's wildcard) ends both presses there, each by its id;
+    // a pitch id (MIDI) the earliest
+    let any = rawdawg_types::events::any_note_id(60);
+    let presses = [(0, TimedEvent::note_on(0, KB, 0, 1, 60, 0.8)), (10, TimedEvent::note_on(0, KB, 0, 2, 60, 0.8)), (20, TimedEvent::note_on(0, KB, 0, 3, 62, 0.8))];
+    for choke in [true, false] {
+        let kind = if choke { EventKind::NoteChoke { note_id: any, pitch: 60 } } else { EventKind::NoteOff { note_id: any, pitch: 60 } };
+        let mut stage = NoteStage::new();
+        let out = render(&mut stage, &[presses[0], presses[1], presses[2], (100, TimedEvent::new(0, KB, 0, kind))], true, 1000, 512);
+        let ends: Vec<EventKind> = out.iter().filter(|(t, _)| *t == 100).map(|(_, e)| e.kind).collect();
+        let want = |id| if choke { EventKind::NoteChoke { note_id: id, pitch: 60 } } else { EventKind::NoteOff { note_id: id, pitch: 60 } };
+        assert_eq!(ends, [want(1), want(2)], "choke {choke}");
+        assert_eq!(stage.keys_held(), 1, "D4 stays");
+    }
+    let mut stage = NoteStage::new();
+    let pid = rawdawg_types::events::pitch_note_id(60);
+    let out = render(&mut stage, &[presses[0], presses[1], (100, TimedEvent::note_off(0, KB, 0, pid, 60))], true, 1000, 512);
+    let ends: Vec<EventKind> = out.iter().filter(|(t, _)| *t == 100).map(|(_, e)| e.kind).collect();
+    assert_eq!(ends, [EventKind::NoteOff { note_id: 1, pitch: 60 }]);
 }

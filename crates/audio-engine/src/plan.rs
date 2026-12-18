@@ -46,12 +46,13 @@ pub struct ChannelNode {
     /// ([`crate::engine::EngineHandle::publish_plan`]) and kept from the previous plan when the
     /// processor carries over ([`Plan::migrate_from`]).
     pub built_at: u64,
-    /// Where in the command stream the notes this instrument plays begin: note events (keys,
-    /// releases, pedals) sent before it are for an instrument that is gone. `built_at`, except
-    /// for a synth rebuilt from silence that took its predecessor's held keys
-    /// ([`Processor::keep_playing_from`]): their releases, queued before the rebuild, are its own
-    /// (review 6404702383).
-    pub notes_from: u64,
+    /// Where in the command stream the releases this instrument takes begin (note-offs, chokes,
+    /// all-notes-off, All Sound Off, hold pedal lifts): those sent before it end notes of an
+    /// instrument that is gone. `built_at`, except for a synth rebuilt from silence that took its
+    /// predecessor's held keys ([`Processor::keep_playing_from`]): their releases, queued before
+    /// the rebuild, are its own (review 6404702383). Attacks and everything else sent before
+    /// `built_at` stay the old instrument's (review 6404863106).
+    pub releases_from: u64,
     pub gain: Smoother,
     pub pan_l: f32,
     pub pan_r: f32,
@@ -697,7 +698,7 @@ pub fn compile_with(
             fingerprint,
             carry_over,
             built_at: 0,
-            notes_from: 0,
+            releases_from: 0,
             gain: Smoother::new(c.gain_db.to_linear() as f32, 0.01, sr as f32),
             pan_l: pl,
             pan_r: pr,
@@ -913,7 +914,7 @@ impl Plan {
         self.commands_before = commands_before;
         for c in &mut self.channels {
             c.built_at = commands_before;
-            c.notes_from = commands_before;
+            c.releases_from = commands_before;
         }
         for i in self.mixer.iter_mut().flat_map(|m| m.inserts.iter_mut()) {
             i.built_at = commands_before;
@@ -929,11 +930,11 @@ impl Plan {
         }
     }
 
-    /// Command-stream boundary of the notes a slot's processor plays ([`ChannelNode::notes_from`];
+    /// Command-stream boundary of the releases a slot's processor takes ([`ChannelNode::releases_from`];
     /// an insert's is its `built_at`).
-    pub fn notes_from(&self, slot: usize) -> u64 {
+    pub fn releases_from(&self, slot: usize) -> u64 {
         match self.slots.get(slot) {
-            Some(Slot::Channel(ci)) => self.channels.get(*ci).map_or(0, |c| c.notes_from),
+            Some(Slot::Channel(ci)) => self.channels.get(*ci).map_or(0, |c| c.releases_from),
             _ => self.built_at(slot),
         }
     }
@@ -988,7 +989,7 @@ impl Plan {
             if node.carry_over {
                 carry_processor(&mut node.processor, &mut prev.processor);
                 node.built_at = prev.built_at;
-                node.notes_from = prev.notes_from;
+                node.releases_from = prev.releases_from;
                 // the ledger is the instrument's that got the attacks: it goes on with it. A
                 // rebuilt or replaced instrument starts with an empty one, so no release of a
                 // note it never got reaches it (a plugin that takes only MIDI would end its own
@@ -1002,7 +1003,7 @@ impl Plan {
                 // on with the attacks: their releases must reach it, or the arpeggio never ends,
                 // those sent before the rebuild included (its parameters keep the new boundary)
                 node.notes.migrate_from(&mut prev.notes);
-                node.notes_from = prev.notes_from;
+                node.releases_from = prev.releases_from;
                 prev.moved_to = ni as u16;
             }
             node.gain.continue_from(&prev.gain);

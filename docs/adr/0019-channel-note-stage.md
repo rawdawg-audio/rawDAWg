@@ -42,11 +42,18 @@ attack of (512 a channel, every source and MIDI channel together).
   one-shot sample); a hosted CLAP plugin gets a CLAP choke, or a MIDI note-off if it takes MIDI
   only; a hosted VST3 plugin, which has no choke, a note-off (its release plays). The engine
   treats a choke as a release where it owes or keeps one, and a take records it as the note's end.
-  A choke of a key that is up already (its note in its release, or kept playing by an
-  arpeggiator's Latch) goes as it came when it names its note by an id of its own, whatever has
-  happened to the key; one known only by its pitch could name another attack on that key, and
-  goes nowhere (review 6404702383). The note it names has had its one release; the choke only
-  cuts what still sounds of it.
+  A release or a choke addresses keys in the ledger as the instrument addresses notes
+  (`release_addresses`, review 6404863106): one with a note id of its own ends the key of that
+  id on its key (a choke of D4 under C4's id names no note, and is not made one of C4); one of
+  every note on a key (`any_note_id`, a CLAP host's) ends every press there, each by its own id;
+  a key-up known only by its pitch ends the earliest press of that pitch. A choke of a key that
+  is up already (its note in its release, or kept playing by an arpeggiator's Latch) goes as it
+  came when it names its note by an id of its own and the instrument tells notes apart by sender
+  and id (`Processor::addresses_notes_by_id`: the native instruments, a hosted CLAP plugin taking
+  CLAP notes). One known only by its pitch could name another attack on that key, and an
+  instrument that takes notes by key (MIDI) would cut whatever sounds there, another sender's
+  note included: neither gets it (reviews 6404702383, 6404863106). The note it names has had its
+  one release; the choke only cuts what still sounds of it.
   Keys given up together go oldest press first, where a mono instrument
   ends as one release of them all leaves it. The stage lifts the hold pedals it passed down
   (sustain CC 64, sostenuto CC 66, hold 2 CC 69: each holds a released note in an instrument that
@@ -123,9 +130,11 @@ attack of (512 a channel, every source and MIDI channel together).
   reach it, and a plugin that takes only MIDI would end its own note on that key and channel
   (review 6365105478). One exception: a native synth rebuilt from silence that takes its
   predecessor's held keys (`Processor::keep_playing_from`, its arpeggiator's keys, ADR 0020) goes
-  on with them, so it keeps the ledger, the scheduled notes and the command boundary of its notes
-  (`ChannelNode::notes_from`): their releases reach it, also those queued before the rebuild,
-  while parameter writes sent before it stay superseded (`built_at`, review 6404702383).
+  on with them, so it keeps the ledger, the scheduled notes and the command boundary of its
+  releases (`ChannelNode::releases_from`): note-offs, chokes, all-notes-offs, CC 120/121/123 and
+  hold pedal lifts queued before the rebuild reach it (review 6404702383). Everything else sent
+  before it, attacks and parameter writes included, stays the old instrument's (`built_at`,
+  review 6404863106).
 
 **The scheduler owns its releases too.** It attacks a note only when it can keep or stage its
 release, gives each attack an id of its own for as long as it sounds, moves its sounding notes

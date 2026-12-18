@@ -2305,7 +2305,8 @@ fn a_burst_of_direct_input_is_rendered_without_allocating_and_in_bounded_batches
         let pitch = 36 + (k % 48) as u8;
         let event = match k % 3 {
             0 => TimedEvent::note_on(0, src, 0, k, pitch, 0.5),
-            1 => TimedEvent::note_off(0, src, 0, k - 1, pitch),
+            // (the release of the note before, on its key)
+            1 => TimedEvent::note_off(0, src, 0, k - 1, 36 + ((k - 1) % 48) as u8),
             _ => TimedEvent::new(0, src, 0, rawdawg_types::events::EventKind::Control { cc: 1, value: (k % 128) as f32 / 127.0 }),
         };
         // a device's timestamps only move forward: spread over the next block in order

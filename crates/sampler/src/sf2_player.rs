@@ -602,6 +602,10 @@ impl Processor for Sf2Player {
     fn takes_sender_all_notes_off(&self) -> bool {
         true
     }
+    /// A note is its sender's and note id's, whatever its key.
+    fn addresses_notes_by_id(&self) -> bool {
+        true
+    }
     fn active_voices(&self) -> u32 {
         self.active_voice_count() as u32
     }

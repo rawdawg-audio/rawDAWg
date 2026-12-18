@@ -262,7 +262,7 @@ fn keys_held_through_a_preset_load_end_the_arpeggio_when_they_come_up() {
 }
 
 #[test]
-fn a_key_up_queued_before_a_preset_load_ends_the_arpeggio_of_the_key_it_inherits() {
+fn a_key_up_queued_before_a_preset_load_ends_the_arpeggio_of_the_key_it_inherits_and_a_queued_attack_stays_out() {
     // review 6404702383 (1): the key-up is in the queue when another preset is published; the
     // rebuilt synth takes the held key and its release, which was sent before it. A parameter
     // write sent before it is the old patch's, and the new one supersedes it
@@ -278,10 +278,12 @@ fn a_key_up_queued_before_a_preset_load_ends_the_arpeggio_of_the_key_it_inherits
     rig.send(key(true));
     rig.run_to(12_032, 256);
     assert!(peak(&rig.left[6000..9000]) > 0.02, "the arpeggio plays");
-    // switched off by a write the new preset supersedes, then the key comes up
+    // switched off by a write the new preset supersedes, then the key comes up, and another key
+    // is pressed for the old preset: it never reaches the new one (review 6404863106)
     rig.send(EngineCommand::Param { instance: synth, id: rawdawg_types::ParamId(P_ON), value: 0.0 });
     rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Param { id: rawdawg_types::ParamId(P_ON), value: 0.0 }) });
     rig.send(key(false));
+    rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, EventSource::Mouse, 0, 2, 79, 0.8) });
     let short = rawdawg_dsp::envelope::AdsrParams { release_s: 0.001, ..Patch::default().amp_env };
     p.channels[0].instrument.state = serde_json::to_value(Patch { master_db: -14.0, amp_env: short, arp: on_with(Mode::Down), ..Patch::default() }).unwrap();
     rig.publish(&p);
@@ -315,4 +317,28 @@ fn a_choke_after_the_key_is_up_reaches_the_synth_through_the_rack() {
         rig.run_to(BAR, 256);
         assert_eq!(peak(&rig.left[20_000..BAR]), 0.0, "on {}: the choke ended it", arp.on);
     }
+}
+
+#[test]
+fn a_pedal_lift_queued_before_a_preset_load_ends_the_arpeggio_the_pedal_kept() {
+    // review 6404863106 (1): C4 up under the pedal keeps arpeggiating; its lift is queued when
+    // another preset is published: the synth that took the key takes the lift
+    let mut p = project(on_with(Mode::Up), &[]);
+    let ch = p.channels[0].id;
+    let mut rig = Rig::new(&p);
+    let live = |event| EngineCommand::Live { channel: ch, event };
+    let pedal = |down: bool| TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Control { cc: 64, value: if down { 1.0 } else { 0.0 } });
+    rig.send(EngineCommand::Play);
+    rig.send(live(pedal(true)));
+    rig.send(live(TimedEvent::note_on(0, EventSource::Mouse, 0, 1, 72, 0.8)));
+    rig.run_to(2560, 256);
+    rig.send(live(TimedEvent::note_off(0, EventSource::Mouse, 0, 1, 72)));
+    rig.run_to(12_032, 256);
+    assert!(peak(&rig.left[6000..9000]) > 0.02, "the pedal keeps it");
+    rig.send(live(pedal(false)));
+    let short = rawdawg_dsp::envelope::AdsrParams { release_s: 0.001, ..Patch::default().amp_env };
+    p.channels[0].instrument.state = serde_json::to_value(Patch { master_db: -14.0, amp_env: short, arp: on_with(Mode::Down), ..Patch::default() }).unwrap();
+    rig.publish(&p);
+    rig.run_to(BAR, 256);
+    assert_eq!(peak(&rig.left[20_000..BAR]), 0.0, "the lift reached the synth that took the key");
 }

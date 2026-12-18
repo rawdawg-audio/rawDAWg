@@ -814,9 +814,17 @@ impl Arp {
         let old = self.settings;
         self.change(s, f, out);
         if s.rate != old.rate {
-            // (the grid is found again at the first span; the free clock counts on from there)
+            // the grid is found again at the first span. The free clock goes on from the time it
+            // has counted (each stretch at its own tempo), as a change inside `process` does: the
+            // next step is one new step after the last (review 6404863106: rebuilt from the last
+            // step at the tempo of now, a write outside `process` moved the step a host's
+            // change at the same sample does not)
             self.grid = None;
-            self.free = None;
+            if let Some(mut fr) = self.free {
+                let now = fr.pos;
+                fr.next = fr.last.map_or(now + self.step_quarters(), |l| (l + self.step_quarters()).max(now));
+                self.free = Some(fr);
+            }
         }
         if s.on && !old.on && !self.keys.is_empty() {
             self.chord_start_now = true;

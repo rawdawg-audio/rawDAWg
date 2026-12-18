@@ -41,9 +41,13 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   from silence. `Processor::keep_playing_from` hands the new one the keys held or latched, and they
   play on with the new patch's arpeggiator. The plugins do the same for a state loaded while active.
   A synth that took them goes on with its rack's note stage and scheduled notes (ADR 0019 gives a
-  rebuilt instrument an empty one otherwise), and with the command boundary of its notes: a
-  key-up or pedal lift sent before the rebuild, still queued, reaches it, while parameter writes
-  sent before it stay superseded by the new patch (review 6404702383).
+  rebuilt instrument an empty one otherwise), and with the command boundary of its releases: a
+  key-up or pedal lift sent before the rebuild, still queued, reaches it (review 6404702383),
+  while an attack or a parameter write sent before it stays the old patch's (review 6404863106).
+- **A Rate change keeps the clock's time.** Inside a block (a host's event) or between blocks (an
+  editor's write, a host's flush), the next step is one new step after the last: on the song's
+  grid while it moves, and on the free clock's time while it stands still, which counted each
+  stretch at its own tempo (review 6404863106).
 - **A note is ended as the host addresses it** (reviews 6365021479, 6365867980, 6366749168). A
   release or a choke from a sender ends its notes on its MIDI channel, in the arpeggiator and the
   synth alike (`release_addresses`): the notes started under its note id (a pitch id is an id too),

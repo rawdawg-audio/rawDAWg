@@ -1123,6 +1123,10 @@ impl Processor for ClapProcessor {
     fn type_id(&self) -> &'static str {
         self.type_id
     }
+    /// CLAP notes carry the sender's note id (`note_target`); MIDI only a key.
+    fn addresses_notes_by_id(&self) -> bool {
+        self.layout.accepts_clap_notes
+    }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }

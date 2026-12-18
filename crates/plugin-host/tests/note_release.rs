@@ -1476,3 +1476,57 @@ fn vst3_a_choke_through_a_note_stage_ends_the_hosted_note() {
         false,
     );
 }
+
+/// Review 6404863106 (2): A's C4 (id 7) and its key-up, then B's C4, then a late choke of A's id
+/// 7, through a note stage told what the plugin keeps. With CLAP notes the choke names A's note
+/// alone; with MIDI only it would be a note-off of C4, which ends B's note: it is not sent. B's C4
+/// sounds on to its own key-up either way.
+#[test]
+fn clap_a_late_choke_never_ends_another_senders_note_on_its_key() {
+    let module = built_module("rawdawg-plugin-clap", "rawdawg_clap");
+    // SAFETY: our own freshly built module.
+    let library = unsafe { rawdawg_plugin_host::describe::describe_clap_library(&module) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.plugin_id == "rawdawg.synth").expect("synth").clone();
+    let mut cache = ModuleCache::default();
+    // SAFETY: the module passed the description above.
+    let loaded = unsafe { cache.load(&library.path) }.expect("load");
+    let transport = TransportView::stopped(SR);
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    for midi_only in [false, true] {
+        let mut synth = ClapInstance::new(loaded.clone(), &desc).expect("instantiate");
+        if midi_only {
+            assert!(synth.use_midi_dialect());
+        } else {
+            assert!(synth.use_clap_dialect_only());
+        }
+        let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+        assert_eq!(rt.addresses_notes_by_id(), !midi_only);
+        let mut stage = NoteStage::new();
+        stage.set_receiver_keeps_note_ids(rt.addresses_notes_by_id());
+        let mut out = Vec::with_capacity(NoteStage::delivery_bound(8));
+        let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+        let mut run = |rt: &mut dyn Processor, input: &[TimedEvent]| {
+            stage.run_into(input, false, &mut out);
+            let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+            rt.process(&mut ProcessContext { audio: AudioBlock::output_only(BLOCK, &mut outs), events: &out, transport: &transport });
+            l.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+        };
+        run(&mut rt, &[TimedEvent::note_on(0, a, 0, 7, 60, 0.8)]);
+        run(&mut rt, &[TimedEvent::note_off(0, a, 0, 7, 60)]);
+        for _ in 0..80 {
+            run(&mut rt, &[]);
+        }
+        run(&mut rt, &[TimedEvent::note_on(0, b, 0, 9, 60, 0.8)]);
+        run(&mut rt, &[TimedEvent::new(0, a, 0, EventKind::NoteChoke { note_id: 7, pitch: 60 })]);
+        let mut heard = 0.0f32;
+        for _ in 0..40 {
+            heard = run(&mut rt, &[]);
+        }
+        assert!(heard > 0.01, "MIDI only {midi_only}: B's C4 sounds on");
+        run(&mut rt, &[TimedEvent::note_off(0, b, 0, 9, 60)]);
+        for _ in 0..80 {
+            heard = run(&mut rt, &[]);
+        }
+        assert!(heard < 1e-4, "MIDI only {midi_only}: and ends at its key-up: {heard}");
+    }
+}

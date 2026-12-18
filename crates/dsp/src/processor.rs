@@ -232,6 +232,14 @@ pub trait Processor: Send + std::any::Any {
     fn takes_sender_all_notes_off(&self) -> bool {
         false
     }
+    /// `true` when the instrument tells notes apart by sender and note id, whatever their key: a
+    /// choke of a note whose key is up already reaches that note alone (the native instruments,
+    /// a hosted CLAP plugin that takes CLAP notes). `false` (one that takes notes by key, MIDI):
+    /// the channel's note stage sends it no such choke, which would end whatever sounds on that
+    /// key. Default: `false`.
+    fn addresses_notes_by_id(&self) -> bool {
+        false
+    }
     /// Number of currently sounding voices (instruments), for status display.
     fn active_voices(&self) -> u32 {
         0
