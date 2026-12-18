@@ -39,7 +39,10 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   line is the first from there.
 - **Keys are the player's, not the sound's.** Another preset or a structural edit rebuilds the synth
   from silence. `Processor::keep_playing_from` hands the new one the keys held or latched, and they
-  play on with the new patch's arpeggiator. The plugins do the same for a state loaded while active.
+  play on with the new patch's arpeggiator. The plugins do the same for a state loaded while active:
+  the CLAP plugin through its mailbox (ADR 0021); the VST3 plugin prepares the new processor off
+  its audio lock and holds the lock only to swap it in, and a block that finds the lock taken
+  keeps its events (a key-up among them) for the next block it plays (review 6405504064).
   A synth that took them goes on with its rack's note stage and scheduled notes (ADR 0019 gives a
   rebuilt instrument an empty one otherwise), and with the command boundary of its releases: a
   key-up or pedal lift sent before the rebuild, still queued, reaches it (review 6404702383),

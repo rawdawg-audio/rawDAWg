@@ -3365,6 +3365,7 @@ impl Engine {
                 // release (an instrument that takes a sender's All Notes Off is passed it: it
                 // releases those notes together; another gets their note-offs, review 6359260330)
                 ch.notes.set_receiver_keeps_note_ids(ch.processor.addresses_notes_by_id());
+                ch.notes.set_receiver_takes_wildcards(ch.processor.takes_note_wildcards());
                 ch.notes.run_into(input, ch.processor.takes_sender_all_notes_off(), note_out);
                 let events: &[TimedEvent] = note_out;
                 let mut outs: [&mut [f32]; 2] = [sl, sr];

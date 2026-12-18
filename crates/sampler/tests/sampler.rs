@@ -524,4 +524,11 @@ fn a_choke_ends_a_note_the_pedal_holds() {
     assert!(rms(&held[20_000..24_000]) > 0.05, "the pedal holds a SoundFont note-off");
     let cut = run(&mut sf2(), 48_000, 256, &[pedal(0), (0, on(1, 69)), (2000, choke)]);
     assert!(rms(&cut[40_000..]) < rms(&held[40_000..]) * 0.1, "a choke ends the SoundFont note");
+    // a choke of every note on the key (they take it whole, review 6405504064) ends it too
+    let any = TimedEvent::new(0, EventSource::TypingKeyboard, 0, EventKind::NoteChoke { note_id: rawdawg_types::events::any_note_id(69), pitch: 69 });
+    let looped = SamplerPatch { root_pitch: 69, loop_mode: rawdawg_sampler::sampler::LoopMode::Forward, loop_start: 0.1, loop_end: 0.9, ..SamplerPatch::default() };
+    let cut = run(&mut sampler(looped, sine_asset()), 24_000, 256, &[pedal(0), (0, on(1, 69)), (2000, any)]);
+    assert_eq!(peak(&cut[12_000..]), 0.0, "a wildcard choke ends the sample note");
+    let cut = run(&mut sf2(), 48_000, 256, &[pedal(0), (0, on(1, 69)), (2000, any)]);
+    assert!(rms(&cut[40_000..]) < rms(&held[40_000..]) * 0.1, "a wildcard choke ends the SoundFont note");
 }

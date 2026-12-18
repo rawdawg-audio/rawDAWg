@@ -1299,6 +1299,10 @@ impl Processor for Synth {
     fn addresses_notes_by_id(&self) -> bool {
         true
     }
+    /// A release of every note on a key ends its sender's there (`NoteKey::ended_by`).
+    fn takes_note_wildcards(&self) -> bool {
+        true
+    }
     fn active_voices(&self) -> u32 {
         self.voices.iter().filter(|v| v.is_active()).count() as u32
     }

@@ -53,7 +53,14 @@ attack of (512 a channel, every source and MIDI channel together).
   CLAP notes). One known only by its pitch could name another attack on that key, and an
   instrument that takes notes by key (MIDI) would cut whatever sounds there, another sender's
   note included: neither gets it (reviews 6404702383, 6404863106). The note it names has had its
-  one release; the choke only cuts what still sounds of it.
+  one release; the choke only cuts what still sounds of it. A release or choke of every note on a
+  key goes whole to an instrument that takes it for its sender's notes there, held or not
+  (`Processor::takes_note_wildcards`: the native instruments), so it also ends a latched
+  arpeggio's key or a sounding release; the stage retires its keys there. Any other instrument
+  gets one for each key the stage holds (review 6405504064). A take ends its notes by the same
+  rule (`note_stage::release_reaches`): the notes it records last as long as the rack plays them.
+  A hosted CLAP plugin gets a release of a note by its id on any key (`ANY_KEY`) as CLAP's key
+  wildcard (-1).
   Keys given up together go oldest press first, where a mono instrument
   ends as one release of them all leaves it. The stage lifts the hold pedals it passed down
   (sustain CC 64, sostenuto CC 66, hold 2 CC 69: each holds a released note in an instrument that

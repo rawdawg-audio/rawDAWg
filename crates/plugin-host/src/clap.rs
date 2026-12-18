@@ -830,10 +830,13 @@ pub struct ClapProcessor {
 /// A note on `pitch`: with its id (one per source: `host_note_id`), or (a pitch id: the note
 /// has none) with "any id", as CLAP expects for notes without ids.
 fn note_target(ch: u16, pitch: u8, source: rawdawg_types::events::EventSource, note_id: u32) -> Pckn {
+    // a release of a note by its id on any key (`ANY_KEY`) is CLAP's key wildcard, -1, not key
+    // 255 (review 6405504064)
+    let key = if pitch == rawdawg_types::events::ANY_KEY { Match::<u16>::All } else { Match::Specific(u16::from(pitch & 0x7F)) };
     if note_id & rawdawg_types::events::PITCH_NOTE_ID != 0 {
-        Pckn::new(0u16, ch, u16::from(pitch), Match::<u32>::All)
+        Pckn::new(0u16, ch, key, Match::<u32>::All)
     } else {
-        Pckn::new(0u16, ch, u16::from(pitch), rawdawg_types::events::host_note_id(source, note_id))
+        Pckn::new(0u16, ch, key, rawdawg_types::events::host_note_id(source, note_id))
     }
 }
 

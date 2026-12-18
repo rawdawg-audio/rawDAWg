@@ -300,8 +300,9 @@ fn a_key_up_queued_before_a_preset_load_ends_the_arpeggio_of_the_key_it_inherits
 fn a_choke_after_the_key_is_up_reaches_the_synth_through_the_rack() {
     // review 6404702383 (3): the key-up took the rack's ledger entry; the choke of its note id
     // still reaches the synth. A latched arpeggio of it stops, and a direct note's release is cut
+    // the same for a choke of every note on its key (a CLAP host's wildcard), review 6405504064
     let long = rawdawg_dsp::envelope::AdsrParams { release_s: 2.0, ..Patch::default().amp_env };
-    for arp in [ArpSettings { latch: true, ..on_with(Mode::Up) }, ArpSettings::default()] {
+    for (arp, id) in [ArpSettings { latch: true, ..on_with(Mode::Up) }, ArpSettings::default()].into_iter().flat_map(|a| [(a, 7), (a, rawdawg_types::events::any_note_id(60))]) {
         let mut p = project(arp, &[]);
         p.channels[0].instrument.state = serde_json::to_value(Patch { amp_env: long, arp, ..Patch::default() }).unwrap();
         let ch = p.channels[0].id;
@@ -313,9 +314,9 @@ fn a_choke_after_the_key_is_up_reaches_the_synth_through_the_rack() {
         rig.send(live(TimedEvent::note_off(0, EventSource::Mouse, 0, 7, 60)));
         rig.run_to(14_080, 256);
         assert!(peak(&rig.left[13_000..14_000]) > 0.01, "on {}: it sounds after the key-up", arp.on);
-        rig.send(live(TimedEvent::new(0, EventSource::Mouse, 0, EventKind::NoteChoke { note_id: 7, pitch: 60 })));
+        rig.send(live(TimedEvent::new(0, EventSource::Mouse, 0, EventKind::NoteChoke { note_id: id, pitch: 60 })));
         rig.run_to(BAR, 256);
-        assert_eq!(peak(&rig.left[20_000..BAR]), 0.0, "on {}: the choke ended it", arp.on);
+        assert_eq!(peak(&rig.left[20_000..BAR]), 0.0, "on {}, id {id:#x}: the choke ended it", arp.on);
     }
 }
 

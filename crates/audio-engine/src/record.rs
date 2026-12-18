@@ -10,10 +10,19 @@ use rawdawg_transport::TempoMap;
 use rawdawg_types::events::{EventKind, EventSource};
 use rawdawg_types::units::{SampleRate, Tick};
 use rawdawg_types::{ChannelId, ControllerEventId, NoteId, PatternId};
-use std::collections::HashMap;
 
-/// A note held in a take: its frame, its transport clock, pitch, velocity and MIDI channel.
-type HeldNote = (i64, i64, u8, f32, u8);
+/// A note held in a take: who played it and its note id, its frame, its transport clock, pitch,
+/// velocity and MIDI channel.
+#[derive(Clone, Copy, Debug)]
+struct HeldNote {
+    source: EventSource,
+    note_id: u32,
+    frame: i64,
+    clock: i64,
+    pitch: u8,
+    velocity: f32,
+    channel: u8,
+}
 
 /// A recording in progress.
 #[derive(Debug)]
@@ -31,8 +40,9 @@ pub struct Take {
     rate: SampleRate,
     /// Latency compensation subtracted from every event (frames).
     offset_frames: i64,
-    /// Notes held, by (source, note id).
-    open: HashMap<(EventSource, u32), HeldNote>,
+    /// Notes held, in the order they were pressed (a release ends the notes the rack's note
+    /// stage ends: `note_stage::release_reaches`).
+    open: Vec<HeldNote>,
     pub notes: Vec<Note>,
     pub controllers: Vec<ControllerEvent>,
     pub late_events: u32,
@@ -54,7 +64,7 @@ impl Take {
             tempo,
             rate,
             offset_frames,
-            open: HashMap::new(),
+            open: Vec::new(),
             notes: Vec::new(),
             controllers: Vec::new(),
             late_events: 0,
@@ -79,25 +89,26 @@ impl Take {
         }
         match e.kind {
             EventKind::NoteOn { note_id, pitch, velocity } => {
-                self.open.insert((e.source, note_id), (frame, ev.clock, pitch, velocity, e.channel));
+                self.open.push(HeldNote { source: e.source, note_id, frame, clock: ev.clock, pitch, velocity, channel: e.channel & 15 });
                 true
             }
-            // (a choke ends the take's note as a release does)
+            // a release or a choke ends the notes the rack ends, as it addresses them: the
+            // earliest it reaches, or every one for a release of every note on a key. One the
+            // rack takes for no note (a choke of another key under a note's id) ends none here
+            // either, and the note lasts to its own key-up (review 6405504064)
             EventKind::NoteOff { note_id, pitch } | EventKind::NoteChoke { note_id, pitch } => {
-                let key = (e.source, note_id);
-                let Some((on_frame, on_clock, on_pitch, velocity, channel)) = self.open.remove(&key) else { return false };
-                // the note-on pitch is authoritative (a note-off always targets the id)
-                let _ = pitch;
-                self.close(on_frame, on_clock, ev.clock, on_pitch, velocity, channel);
-                true
+                let reaches = |n: &HeldNote| n.source == e.source && n.channel == e.channel & 15 && crate::note_stage::release_reaches(note_id, pitch, n.note_id, n.pitch);
+                if rawdawg_types::events::is_any_note_id(note_id) {
+                    self.close_all(ev.clock, reaches)
+                } else {
+                    let Some(i) = self.open.iter().position(reaches) else { return false };
+                    let n = self.open.remove(i);
+                    self.close(n, ev.clock);
+                    true
+                }
             }
             EventKind::AllNotesOff { source } => {
-                let keys: Vec<_> = self.open.keys().filter(|(s, _)| source.is_none_or(|src| src == *s)).copied().collect();
-                for k in keys {
-                    if let Some((on_frame, on_clock, pitch, velocity, channel)) = self.open.remove(&k) {
-                        self.close(on_frame, on_clock, ev.clock, pitch, velocity, channel);
-                    }
-                }
+                self.close_all(ev.clock, |n| source.is_none_or(|src| src == n.source));
                 // the engine's cancellation lifts the pedals the source pressed in the instruments
                 // too: the take keeps that lift as a pedal-up, or its pedal-down would hold the
                 // notes played after it in replay (review 6164276117). A take records only live
@@ -115,15 +126,7 @@ impl Take {
             // holds them in playback as it held them live). The message itself is not kept: a
             // take replays with one source, so it would also end the notes another device played
             // on that channel, which it never addressed (review 6163609630)
-            EventKind::Control { cc: 123, .. } => {
-                let keys: Vec<_> = self.open.iter().filter(|(k, n)| k.0 == e.source && n.4 == e.channel).map(|(k, _)| *k).collect();
-                for k in &keys {
-                    if let Some((on_frame, on_clock, pitch, velocity, channel)) = self.open.remove(k) {
-                        self.close(on_frame, on_clock, ev.clock, pitch, velocity, channel);
-                    }
-                }
-                !keys.is_empty()
-            }
+            EventKind::Control { cc: 123, .. } => self.close_all(ev.clock, |n| n.source == e.source && n.channel == e.channel & 15),
             // the sustain pedal, one per MIDI channel as the instruments keep it (ADR 0012; a
             // Reset All Controllers lifts it): kept as played, with who pressed it
             EventKind::Control { cc: cc @ (64 | 121), value } => {
@@ -161,11 +164,35 @@ impl Take {
 
     /// A note that began at `on_frame` (transport clock `on_clock`) and ended at clock
     /// `off_clock` (the playhead's frames jump back at a loop wrap; the clock does not).
-    fn close(&mut self, on_frame: i64, on_clock: i64, off_clock: i64, pitch: u8, velocity: f32, channel: u8) {
-        let ch = channel.min(15);
-        let on_tick = self.tick_of(on_frame);
-        let dur = self.duration(on_frame, off_clock - on_clock);
-        self.notes.push(Note { id: NoteId::new(), tick: Tick(on_tick), duration_ticks: Tick(dur), pitch, velocity: velocity.clamp(0.01, 1.0), channel: ch });
+    /// The held note `n` ends at transport clock `off_clock`.
+    fn close(&mut self, n: HeldNote, off_clock: i64) {
+        let on_tick = self.tick_of(n.frame);
+        let dur = self.duration(n.frame, off_clock - n.clock);
+        self.notes.push(Note {
+            id: NoteId::new(),
+            tick: Tick(on_tick),
+            duration_ticks: Tick(dur),
+            pitch: n.pitch,
+            velocity: n.velocity.clamp(0.01, 1.0),
+            channel: n.channel.min(15),
+        });
+    }
+
+    /// Every held note `which` selects ends at `off_clock`, in the order they were pressed.
+    /// Whether any did.
+    fn close_all(&mut self, off_clock: i64, which: impl Fn(&HeldNote) -> bool) -> bool {
+        let mut closed = false;
+        let mut i = 0;
+        while i < self.open.len() {
+            if which(&self.open[i]) {
+                let n = self.open.remove(i);
+                self.close(n, off_clock);
+                closed = true;
+            } else {
+                i += 1;
+            }
+        }
+        closed
     }
 
     /// The length in ticks of a note that began at `on_frame` and lasted `held` frames of the
@@ -183,18 +210,13 @@ impl Take {
 
     /// Notes still held, as (tick, pitch) for display.
     pub fn open_notes(&self) -> Vec<(i64, u8)> {
-        self.open.values().map(|(f, _, p, _, _)| (self.tick_of(*f), *p)).collect()
+        self.open.iter().map(|n| (self.tick_of(n.frame), n.pitch)).collect()
     }
 
     /// Close everything still open at transport clock `clock` (recording stopped; the
     /// clock the engine published with its last block, [`crate::EngineStatus::transport_clock`]).
     pub fn finish(&mut self, clock: i64) {
-        let keys: Vec<_> = self.open.keys().copied().collect();
-        for k in keys {
-            if let Some((on_frame, on_clock, pitch, velocity, channel)) = self.open.remove(&k) {
-                self.close(on_frame, on_clock, clock, pitch, velocity, channel);
-            }
-        }
+        self.close_all(clock, |_| true);
     }
 
     /// Song mode, once finished: make the take's ticks relative to the start of the clip that
@@ -426,5 +448,67 @@ mod tests {
             t.controllers.iter().map(|c| (c.tick.0, c.channel, c.kind)).collect::<Vec<_>>(),
             vec![(0, 0, k(64, 1.0)), (40, 0, k(64, 1.0)), (200, 1, k(64, 1.0)), (240, 0, k(64, 0.0)), (280, 1, k(121, 0.0))],
         );
+    }
+
+    /// A note as (start frame, pitch, end frame).
+    type Span = (i64, u8, i64);
+
+    /// The notes a take keeps of `played` (frame, event) and the ends the rack's note stage
+    /// gives the same performance, by start.
+    fn take_and_rack(played: &[(i64, TimedEvent)]) -> (Vec<Span>, Vec<Span>) {
+        let mut t = take(false, 0.0);
+        for &(frame, event) in played {
+            t.push(RecordedEvent { frame, clock: frame, event });
+        }
+        t.finish(48_000);
+        let mut took: Vec<Span> = t.notes.iter().map(|n| (n.tick.0 * 25, n.pitch, (n.tick.0 + n.duration_ticks.0) * 25)).collect();
+        took.sort_by_key(|n| (n.0, n.1));
+        let mut stage = crate::note_stage::NoteStage::new();
+        let input: Vec<TimedEvent> = played.iter().map(|&(f, e)| TimedEvent { frame: f as u32, ..e }).collect();
+        let mut out = Vec::with_capacity(crate::note_stage::NoteStage::delivery_bound(input.len()));
+        stage.run_into(&input, true, &mut out);
+        let mut starts: Vec<(u32, i64, u8)> = Vec::new();
+        let mut played_out = Vec::new();
+        for e in &out {
+            match e.kind {
+                EventKind::NoteOn { note_id, pitch, .. } => starts.push((note_id, i64::from(e.frame), pitch)),
+                EventKind::NoteOff { note_id, pitch } | EventKind::NoteChoke { note_id, pitch } => {
+                    if let Some(i) = starts.iter().position(|s| s.0 == note_id && s.2 == pitch) {
+                        let s = starts.remove(i);
+                        played_out.push((s.1, s.2, i64::from(e.frame)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        played_out.extend(starts.iter().map(|s| (s.1, s.2, 48_000)));
+        played_out.sort_by_key(|n| (n.0, n.1));
+        (took, played_out)
+    }
+
+    #[test]
+    fn a_take_ends_its_notes_where_the_rack_ends_them() {
+        // review 6405504064 (4): a choke of D4 under C4's id ends nothing, C4 lasts to its key-up;
+        // a choke of every note on C4 ends both presses there; a repeated MIDI key keeps both
+        // presses, and its key-up ends the earliest
+        let src = EventSource::MidiDevice(0);
+        let at = |f: i64, kind: EventKind| (f, TimedEvent::new(0, src, 0, kind));
+        let on = |f: i64, id: u32, pitch: u8| (f, TimedEvent::note_on(0, src, 0, id, pitch, 0.9));
+        let off = |f: i64, id: u32, pitch: u8| (f, TimedEvent::note_off(0, src, 0, id, pitch));
+        let wrong_key = [on(0, 42, 60), at(1000, EventKind::NoteChoke { note_id: 42, pitch: 62 }), off(5000, 42, 60)];
+        let any = rawdawg_types::events::any_note_id(60);
+        let wildcard =
+            [on(0, 1, 60), on(100, 2, 60), on(200, 3, 62), at(1000, EventKind::NoteChoke { note_id: any, pitch: 60 }), off(5000, 1, 60), off(5000, 2, 60), off(5000, 3, 62)];
+        let pid = rawdawg_types::events::pitch_note_id(60);
+        let repeated = [on(0, pid, 60), on(100, pid, 60), off(1000, pid, 60), off(5000, pid, 60)];
+        for (name, played, want) in [
+            ("wrong key", &wrong_key[..], vec![(0, 60, 5000)]),
+            ("wildcard", &wildcard[..], vec![(0, 60, 1000), (100, 60, 1000), (200, 62, 5000)]),
+            ("repeated", &repeated[..], vec![(0, 60, 1000), (100, 60, 5000)]),
+        ] {
+            let (took, rack) = take_and_rack(played);
+            assert_eq!(rack, want, "{name}: the rack");
+            assert_eq!(took, want, "{name}: the take");
+        }
     }
 }

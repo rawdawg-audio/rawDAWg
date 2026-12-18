@@ -47,6 +47,17 @@ pub fn lifts_hold_pedal(kind: &EventKind) -> bool {
     matches!(kind, EventKind::Control { cc, value } if HOLD_PEDALS.contains(cc) && *value < 0.5)
 }
 
+/// Whether a release or choke `(note_id, pitch)` from a key's own sender on its own MIDI channel
+/// reaches the key pressed as `(key_id, key_pitch)`, as a rack takes it (the stage, and a take
+/// recording what the rack plays, read this one definition, review 6405504064): a key-up known
+/// only by its pitch (MIDI) by its pitch, whatever id the key has; any other as the instrument
+/// takes it (`release_addresses`: by its id, on its key unless it gives `ANY_KEY`; every note on
+/// its key for `any_note_id`). Of the keys it reaches, a release of every note on a key
+/// ([`is_any_note_id`]) ends them all, any other the earliest pressed.
+pub fn release_reaches(note_id: u32, pitch: u8, key_id: u32, key_pitch: u8) -> bool {
+    if note_id & PITCH_NOTE_ID != 0 && !is_any_note_id(note_id) { key_pitch == pitch } else { release_addresses(note_id, pitch, key_id, key_pitch) }
+}
+
 /// The keys an event releases all of in a channel's ledger: the stage's give-up and the
 /// scheduler's retirement of the notes it ends read this one definition (review 6381624428: the
 /// scheduler kept the notes a recorded All Notes Off ended).
@@ -123,6 +134,9 @@ pub struct NoteStage {
     /// The instrument tells notes apart by sender and note id, whatever their key
     /// ([`NoteStage::set_receiver_keeps_note_ids`]).
     receiver_keeps_note_ids: bool,
+    /// The instrument takes a release of every note on a key itself
+    /// ([`NoteStage::set_receiver_takes_wildcards`]).
+    receiver_takes_wildcards: bool,
 }
 
 impl Default for NoteStage {
@@ -143,6 +157,7 @@ impl NoteStage {
             reported: 0,
             refused_transport: Vec::with_capacity(REFUSED_TRANSPORT_IDS),
             receiver_keeps_note_ids: false,
+            receiver_takes_wildcards: false,
         }
     }
 
@@ -208,6 +223,15 @@ impl NoteStage {
         self.receiver_keeps_note_ids = kept;
     }
 
+    /// Whether the instrument behind the stage takes a release of every note on a key
+    /// (`any_note_id`) for its sender's notes there, held or not (`Processor::takes_note_wildcards`):
+    /// such a one gets it whole, also for notes whose keys are up (an arpeggiator's latched key, a
+    /// release still sounding); any other gets one for each key the stage holds there
+    /// (review 6405504064).
+    pub fn set_receiver_takes_wildcards(&mut self, takes: bool) {
+        self.receiver_takes_wildcards = takes;
+    }
+
     pub fn run_into(&mut self, input: &[TimedEvent], sender_all_notes_off: bool, out: &mut Vec<TimedEvent>) {
         debug_assert!(input.windows(2).all(|w| w[0].frame <= w[1].frame), "a note stage's input is sorted by frame");
         out.clear();
@@ -246,8 +270,14 @@ impl NoteStage {
                     TimedEvent::new(ev.frame, k.source, k.channel, kind)
                 };
                 if is_any_note_id(note_id) {
-                    let every = |k: &Key| k.source == ev.source && k.channel == ch && release_addresses(note_id, pitch, k.note_id, k.pitch);
-                    self.end_group(every, end, out);
+                    let every = |k: &Key| k.source == ev.source && k.channel == ch && release_reaches(note_id, pitch, k.note_id, k.pitch);
+                    if self.receiver_takes_wildcards {
+                        // the instrument ends them all, and its notes there whose keys are up
+                        self.keys.retain(|k| !every(k));
+                        emit(out, ev);
+                    } else {
+                        self.end_group(every, end, out);
+                    }
                 } else if let Some(i) = self.find(ev.source, ch, note_id, pitch) {
                     let k = self.keys.swap_remove(i);
                     emit(out, end(&k));
@@ -322,12 +352,10 @@ impl NoteStage {
     /// The earliest key a note-off of `source` on MIDI `channel` addresses: by its note id, or by
     /// its pitch for a note known only by its pitch. A note is its channel's, as the instrument
     /// that plays it has it: C4 released on channel 2 never ends channel 1's (review 6365021479).
-    /// The key a release `(note_id, pitch)` ends, the earliest pressed of those it addresses: by
-    /// its pitch for a pitch id; by its id, on its key (unless it gives `ANY_KEY`), otherwise, as
-    /// the instrument takes it (`release_addresses`).
+    /// The key a release `(note_id, pitch)` ends, the earliest pressed of those it addresses
+    /// ([`release_reaches`]).
     fn find(&self, source: EventSource, channel: u8, note_id: u32, pitch: u8) -> Option<usize> {
-        let by_pitch = note_id & PITCH_NOTE_ID != 0;
-        let addressed = |k: &Key| k.source == source && k.channel == channel && if by_pitch { k.pitch == pitch } else { release_addresses(note_id, pitch, k.note_id, k.pitch) };
+        let addressed = |k: &Key| k.source == source && k.channel == channel && release_reaches(note_id, pitch, k.note_id, k.pitch);
         self.keys.iter().enumerate().filter(|(_, k)| addressed(k)).min_by_key(|(_, k)| k.order).map(|(i, _)| i)
     }
 

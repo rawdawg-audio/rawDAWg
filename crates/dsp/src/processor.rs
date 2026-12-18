@@ -240,6 +240,13 @@ pub trait Processor: Send + std::any::Any {
     fn addresses_notes_by_id(&self) -> bool {
         false
     }
+    /// `true` when the instrument takes a release of every note on a key (`any_note_id`) for its
+    /// sender's notes on that key and MIDI channel, whether their keys are down or not (the
+    /// native instruments). The channel's note stage then passes such a release on whole;
+    /// otherwise it sends one for each key it holds there. Default: `false`.
+    fn takes_note_wildcards(&self) -> bool {
+        false
+    }
     /// Number of currently sounding voices (instruments), for status display.
     fn active_voices(&self) -> u32 {
         0

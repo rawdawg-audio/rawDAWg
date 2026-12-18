@@ -321,7 +321,7 @@ impl Sampler {
         let pedal = !choke && self.sustain.is_down(key.channel);
         let looped = self.patch.loop_mode == LoopMode::Forward;
         for v in &mut self.voices {
-            if v.key == Some(key) && !v.released && (choke || !v.one_shot || looped) {
+            if v.key.is_some_and(|k| k.ended_by(&key)) && !v.released && (choke || !v.one_shot || looped) {
                 if pedal {
                     v.sustained = true;
                 } else {
@@ -626,6 +626,10 @@ impl Processor for Sampler {
     }
     /// A note is its sender's and note id's, whatever its key.
     fn addresses_notes_by_id(&self) -> bool {
+        true
+    }
+    /// A release of every note on a key ends its sender's there (`NoteKey::ended_by`).
+    fn takes_note_wildcards(&self) -> bool {
         true
     }
     fn active_voices(&self) -> u32 {

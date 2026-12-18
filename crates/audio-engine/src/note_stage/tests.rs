@@ -585,3 +585,29 @@ fn a_release_is_addressed_at_the_rack_as_at_the_instrument() {
     let ends: Vec<EventKind> = out.iter().filter(|(t, _)| *t == 100).map(|(_, e)| e.kind).collect();
     assert_eq!(ends, [EventKind::NoteOff { note_id: 1, pitch: 60 }]);
 }
+
+#[test]
+fn a_release_of_every_note_on_a_key_goes_whole_to_an_instrument_that_takes_it() {
+    // review 6405504064 (3): the instrument ends its sender's notes on the key itself, those
+    // whose keys are up too (a latched arpeggio): the stage retires its keys there and passes it
+    // on once. Another key, or another sender's C4, stays
+    let any = rawdawg_types::events::any_note_id(60);
+    let input = [
+        (0, TimedEvent::note_on(0, KB, 0, 1, 60, 0.8)),
+        (10, TimedEvent::note_on(0, KB, 0, 2, 60, 0.8)),
+        (20, TimedEvent::note_on(0, KB, 0, 3, 62, 0.8)),
+        (30, TimedEvent::note_on(0, EventSource::MidiDevice(2), 0, 4, 60, 0.8)),
+        (100, TimedEvent::new(0, KB, 0, EventKind::NoteChoke { note_id: any, pitch: 60 })),
+    ];
+    let mut stage = NoteStage::new();
+    stage.set_receiver_takes_wildcards(true);
+    let out = render(&mut stage, &input, true, 1000, 512);
+    let at_100: Vec<EventKind> = out.iter().filter(|(t, _)| *t == 100).map(|(_, e)| e.kind).collect();
+    assert_eq!(at_100, [EventKind::NoteChoke { note_id: any, pitch: 60 }]);
+    assert_eq!(stage.keys_held(), 2, "D4 and the other sender's C4");
+    // with no key held there it still goes: the instrument may sound notes of it
+    let mut stage = NoteStage::new();
+    stage.set_receiver_takes_wildcards(true);
+    let out = render(&mut stage, &[input[0], (50, TimedEvent::note_off(0, KB, 0, 1, 60)), input[4]], true, 1000, 512);
+    assert!(out.iter().any(|(t, e)| *t == 100 && e.kind == EventKind::NoteChoke { note_id: any, pitch: 60 }), "{out:?}");
+}
