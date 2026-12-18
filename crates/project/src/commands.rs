@@ -1445,7 +1445,7 @@ mod tests {
     }
 
     fn note(tick: i64, pitch: u8) -> Note {
-        Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(240), pitch, velocity: 0.8, channel: 0 }
+        Note { choke: None, id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(240), pitch, velocity: 0.8, channel: 0 }
     }
 
     #[test]

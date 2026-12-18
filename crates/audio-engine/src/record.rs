@@ -43,6 +43,10 @@ pub struct Take {
     /// Notes held, in the order they were pressed (a release ends the notes the rack's note
     /// stage ends: `note_stage::release_reaches`).
     open: Vec<HeldNote>,
+    /// Notes ended by their key-up, with their place in `notes`: a choke of one that comes later
+    /// (its release still sounding, or an arpeggiator's Latch keeping it) is saved with it
+    /// (`Note::choke`, review 6405732212).
+    ended: Vec<(HeldNote, usize)>,
     pub notes: Vec<Note>,
     pub controllers: Vec<ControllerEvent>,
     pub late_events: u32,
@@ -65,6 +69,7 @@ impl Take {
             rate,
             offset_frames,
             open: Vec::new(),
+            ended: Vec::new(),
             notes: Vec::new(),
             controllers: Vec::new(),
             late_events: 0,
@@ -97,15 +102,32 @@ impl Take {
             // rack takes for no note (a choke of another key under a note's id) ends none here
             // either, and the note lasts to its own key-up (review 6405504064)
             EventKind::NoteOff { note_id, pitch } | EventKind::NoteChoke { note_id, pitch } => {
+                let choke = matches!(e.kind, EventKind::NoteChoke { .. });
                 let reaches = |n: &HeldNote| n.source == e.source && n.channel == e.channel & 15 && crate::note_stage::release_reaches(note_id, pitch, n.note_id, n.pitch);
-                if rawdawg_types::events::is_any_note_id(note_id) {
-                    self.close_all(ev.clock, reaches)
-                } else {
-                    let Some(i) = self.open.iter().position(reaches) else { return false };
-                    let n = self.open.remove(i);
-                    self.close(n, ev.clock);
-                    true
+                let wildcard = rawdawg_types::events::is_any_note_id(note_id);
+                let mut ended = false;
+                let mut i = 0;
+                while i < self.open.len() {
+                    if reaches(&self.open[i]) {
+                        let n = self.open.remove(i);
+                        self.end(n, ev.clock, choke);
+                        ended = true;
+                        if !wildcard {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
                 }
+                // a choke of a note whose key is up already cuts what still sounds of it, as the
+                // rack passes it to a native instrument (by a note id of its own when no held
+                // note took it; every note on its key, held or not): the note keeps it (review
+                // 6405732212)
+                if choke && ((!ended && note_id & rawdawg_types::events::PITCH_NOTE_ID == 0) || wildcard) {
+                    let by = |n: &HeldNote| n.source == e.source && n.channel == e.channel & 15 && rawdawg_types::events::release_addresses(note_id, pitch, n.note_id, n.pitch);
+                    return self.choke_ended(ev.clock, by) || ended;
+                }
+                ended
             }
             EventKind::AllNotesOff { source } => {
                 self.close_all(ev.clock, |n| source.is_none_or(|src| src == n.source));
@@ -162,20 +184,55 @@ impl Take {
         true
     }
 
-    /// A note that began at `on_frame` (transport clock `on_clock`) and ended at clock
-    /// `off_clock` (the playhead's frames jump back at a loop wrap; the clock does not).
-    /// The held note `n` ends at transport clock `off_clock`.
-    fn close(&mut self, n: HeldNote, off_clock: i64) {
+    /// The held note `n` ends at transport clock `off_clock` (the playhead's frames jump back at
+    /// a loop wrap; the clock does not): by its key-up, or (`choke`) by a choke, which the note
+    /// keeps (at its end).
+    fn end(&mut self, n: HeldNote, off_clock: i64, choke: bool) {
         let on_tick = self.tick_of(n.frame);
         let dur = self.duration(n.frame, off_clock - n.clock);
-        self.notes.push(Note {
+        if !choke {
+            self.ended.push((n, self.notes.len()));
+        }
+        let note = Note {
+            choke: choke.then_some(Tick(dur)),
             id: NoteId::new(),
             tick: Tick(on_tick),
             duration_ticks: Tick(dur),
             pitch: n.pitch,
             velocity: n.velocity.clamp(0.01, 1.0),
             channel: n.channel.min(15),
-        });
+        };
+        self.notes.push(note);
+    }
+
+    /// The held note `n` ends at transport clock `off_clock` by its key-up.
+    fn close(&mut self, n: HeldNote, off_clock: i64) {
+        self.end(n, off_clock, false);
+    }
+
+    /// A choke at transport clock `clock` of the notes `which` selects among those ended by their
+    /// key-up: each keeps it, after its end (within the pattern when the take wraps). Whether any
+    /// did.
+    fn choke_ended(&mut self, clock: i64, which: impl Fn(&HeldNote) -> bool) -> bool {
+        let mut any = false;
+        let mut i = 0;
+        while i < self.ended.len() {
+            let (n, at) = self.ended[i];
+            if which(&n) {
+                // (when the take wraps, a choke past the pattern's end, a later pass, cannot be
+                // told: the note keeps none, and goes from the list)
+                let after = (self.tick_of_unwrapped(n.frame + (clock - n.clock).max(0)) - self.tick_of_unwrapped(n.frame)).max(1);
+                let fits = !self.wrap || self.tick_of(n.frame) + after <= self.length_ticks;
+                if fits && let Some(note) = self.notes.get_mut(at) {
+                    note.choke = Some(Tick(after.max(note.duration_ticks.0)));
+                    any = true;
+                }
+                self.ended.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        any
     }
 
     /// Every held note `which` selects ends at `off_clock`, in the order they were pressed.
@@ -510,5 +567,35 @@ mod tests {
             assert_eq!(rack, want, "{name}: the rack");
             assert_eq!(took, want, "{name}: the take");
         }
+    }
+
+    #[test]
+    fn a_choke_is_saved_with_the_notes_it_cut() {
+        // the adversarial pass on review 6405732212: a choke of every note on C4 ends the held C4
+        // (id 1) and cuts the released one (id 2) too, as a native instrument does
+        let src = EventSource::MidiDevice(0);
+        let any = rawdawg_types::events::any_note_id(60);
+        let choke = |frame: i64, note_id: u32| RecordedEvent { frame, clock: frame, event: TimedEvent::new(0, src, 0, EventKind::NoteChoke { note_id, pitch: 60 }) };
+        let mut t = take(false, 0.0);
+        t.push(on(0, 2, 60));
+        t.push(off(1000, 2, 60));
+        t.push(on(2000, 1, 60));
+        t.push(choke(5000, any));
+        t.finish(48_000);
+        let mut notes: Vec<(i64, i64, Option<i64>)> = t.notes.iter().map(|n| (n.tick.0, n.duration_ticks.0, n.choke.map(|c| c.0))).collect();
+        notes.sort();
+        assert_eq!(notes, [(0, 40, Some(200)), (80, 120, Some(120))]);
+        // a take that wraps cannot tell a choke on a later pass: the note keeps none
+        let mut t = take(true, 0.0);
+        t.push(on(0, 3, 60));
+        t.push(off(1000, 3, 60));
+        t.push(choke(100_000, 3));
+        assert_eq!(t.notes[0].choke, None);
+        // within the pass it is kept
+        let mut t = take(true, 0.0);
+        t.push(on(0, 3, 60));
+        t.push(off(1000, 3, 60));
+        t.push(choke(5000, 3));
+        assert_eq!(t.notes[0].choke, Some(Tick(200)));
     }
 }

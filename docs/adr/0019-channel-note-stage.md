@@ -58,7 +58,11 @@ attack of (512 a channel, every source and MIDI channel together).
   (`Processor::takes_note_wildcards`: the native instruments), so it also ends a latched
   arpeggio's key or a sounding release; the stage retires its keys there. Any other instrument
   gets one for each key the stage holds (review 6405504064). A take ends its notes by the same
-  rule (`note_stage::release_reaches`): the notes it records last as long as the rack plays them.
+  rule (`note_stage::release_reaches`): the notes it records last as long as the rack plays them,
+  and a choke is saved with its note (`Note::choke`): the scheduler sends it as a choke, at the
+  note's end or after its key-up (`schedule::Owes`), keeping the note in its pool until then; a
+  note the schedule ends early (a stop, a seek, the loop's end) gets what it owes next there
+  (review 6405732212).
   A hosted CLAP plugin gets a release of a note by its id on any key (`ANY_KEY`) as CLAP's key
   wildcard (-1).
   Keys given up together go oldest press first, where a mono instrument

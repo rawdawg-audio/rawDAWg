@@ -42,11 +42,26 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   play on with the new patch's arpeggiator. The plugins do the same for a state loaded while active:
   the CLAP plugin through its mailbox (ADR 0021); the VST3 plugin prepares the new processor off
   its audio lock and holds the lock only to swap it in, and a block that finds the lock taken
-  keeps its events (a key-up among them) for the next block it plays (review 6405504064).
+  keeps its events (a key-up among them) for the next block it plays, before that block's own
+  and in their own order (reviews 6405504064, 6405732212); when it takes settings changed outside
+  `process` at that block's start, only the parameter values that lead the block join them. An
+  effect's state still loads into the running effect, and the limiter's lookahead, which sets its
+  latency, takes effect at the next prepare, as a write's does: its latency and bypass delay stay
+  what the host was told at activation. (An effect whose latency follows a parameter as it moves,
+  the distortion's oversampling and mode, the delay's mode, changes it without a VST3 host being
+  told, through a write as through a state load: as before, an accepted limitation.)
   A synth that took them goes on with its rack's note stage and scheduled notes (ADR 0019 gives a
   rebuilt instrument an empty one otherwise), and with the command boundary of its releases: a
   key-up or pedal lift sent before the rebuild, still queued, reaches it (review 6404702383),
   while an attack or a parameter write sent before it stays the old patch's (review 6404863106).
+- **A take keeps a choke.** A note choked while held, or after its key-up (its release, or Latch
+  keeping it), keeps the choke (`Note::choke`), and the schedule plays it as a choke: at the note's
+  end in place of its key-up (a note lengthened later is choked at its new end), or at its time
+  after the key-up. The arpeggio a take replays stops where it stopped live (review 6405732212).
+  A choke past its pattern's end (a note moved or pasted there) is kept and never sent. A take
+  that wraps keeps no choke from a later pass. A take does not know the instrument: a choke of
+  every note on a key cuts released notes as the native instruments do, also when a hosted CLAP
+  plugin, which took it only for its held keys, played the take live (accepted limitation).
 - **A Rate change keeps the clock's time.** Inside a block (a host's event) or between blocks (an
   editor's write, a host's flush), the next step is one new step after the last: on the song's
   grid while it moves, and on the free clock's time while it stands still, which counted each

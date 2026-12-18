@@ -107,7 +107,15 @@ pub fn reference_project(root: &Path, dir: &Path, bars: i64) -> anyhow::Result<P
         });
         let notes = (0..4i64)
             .flat_map(|b| {
-                (0..8u8).map(move |k| Note { id: NoteId::new(), tick: Tick(b * bar), duration_ticks: Tick(bar - PPQ / 8), pitch: 36 + s * 7 + k * 4, velocity: 0.7, channel: 0 })
+                (0..8u8).map(move |k| Note {
+                    choke: None,
+                    id: NoteId::new(),
+                    tick: Tick(b * bar),
+                    duration_ticks: Tick(bar - PPQ / 8),
+                    pitch: 36 + s * 7 + k * 4,
+                    velocity: 0.7,
+                    channel: 0,
+                })
             })
             .collect();
         p.patterns[0].lanes.push(Lane { channel_id: id, notes, controllers: vec![] });
@@ -133,7 +141,8 @@ pub fn reference_project(root: &Path, dir: &Path, bars: i64) -> anyhow::Result<P
             solo: false,
             mixer_id: mix,
         });
-        let notes = (0..16i64).map(|beat| Note { id: NoteId::new(), tick: Tick(beat * PPQ), duration_ticks: Tick(PPQ / 2), pitch: 60, velocity: 0.8, channel: 0 }).collect();
+        let notes =
+            (0..16i64).map(|beat| Note { choke: None, id: NoteId::new(), tick: Tick(beat * PPQ), duration_ticks: Tick(PPQ / 2), pitch: 60, velocity: 0.8, channel: 0 }).collect();
         p.patterns[0].lanes.push(Lane { channel_id: id, notes, controllers: vec![] });
     }
     // master limiter
@@ -650,7 +659,8 @@ fn release_saturation_costs(runs: usize) -> anyhow::Result<Vec<UnitCost>> {
             p.patterns[0].lanes.push(Lane { channel_id: c.id, notes: vec![], controllers: vec![] });
             p.channels.push(c);
         }
-        let note = |tick: i64, dur: i64, pitch: u8, channel: u8| Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(dur), pitch, velocity: 0.8, channel };
+        let note =
+            |tick: i64, dur: i64, pitch: u8, channel: u8| Note { choke: None, id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(dur), pitch, velocity: 0.8, channel };
         for k in 0..2048usize {
             p.patterns[0].lanes[64 + k % 4].notes.push(note(12, 3000, (k % 128) as u8, ((k / 128) % 16) as u8));
         }

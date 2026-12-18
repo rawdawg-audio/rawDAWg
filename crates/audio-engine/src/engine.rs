@@ -4,7 +4,7 @@
 use crate::commands::{EngineCommand, LiveInput, PanicEpoch, ParamReport, Recorded, RecordedEvent, TransportMode};
 use crate::note_stage::NoteStage;
 use crate::plan::Plan;
-use crate::schedule::{Schedule, ScheduledNote};
+use crate::schedule::{Owes, Schedule, ScheduledNote};
 use rawdawg_dsp::AudioBlock;
 use rawdawg_dsp::AudioBuffer;
 use rawdawg_dsp::math::sanitize;
@@ -2498,11 +2498,31 @@ impl Engine {
         }
     }
 
-    /// Stage a scheduled note's release at `at`. When its channel's stage is full the note is
-    /// kept (`releasing`) and its release staged first in the next block, where the stage is
-    /// still empty: a transport note is never left sounding for lack of room.
+    /// A scheduled note reached its end at `at`, in the span of project frames `span` that starts
+    /// at block offset `offset`: it gets what it owes there ([`Owes`]), and one choked after its
+    /// end gets its choke in this span when it falls there, or is kept to it (review 6405732212).
+    fn end_scheduled(&mut self, n: ScheduledNote, at: u32, span: std::ops::Range<i64>, offset: usize) {
+        let later = if let Owes::ReleaseThenChoke(c) = n.owes { Some(c) } else { None };
+        self.release_scheduled(ScheduledNote { owes: if later.is_some() { Owes::Release } else { n.owes }, ..n }, at);
+        if let Some(choke) = later {
+            if choke < span.end {
+                let choke_at = ((choke - span.start).max(0) as u32 + offset as u32).max(at);
+                self.release_scheduled(ScheduledNote { owes: Owes::Choke, ..n }, choke_at);
+            } else if self.active.len() < self.active.capacity() {
+                self.active.push(ScheduledNote { off_frame: choke, owes: Owes::Choke, ..n });
+            } else {
+                // (no place to keep it: the choke is lost, counted)
+                self.status.dropped_events.incr();
+            }
+        }
+    }
+
+    /// Stage what a scheduled note owes at `at` (its release, or its choke; a choke still to come
+    /// after a release is dropped: the schedule ends the note early). When its channel's stage is
+    /// full the note is kept (`releasing`) and its release staged first in the next block, where
+    /// the stage is still empty: a transport note is never left sounding for lack of room.
     fn release_scheduled(&mut self, n: ScheduledNote, at: u32) {
-        let ev = TimedEvent::note_off(at, EventSource::Transport, n.midi_channel, n.id, n.pitch);
+        let ev = n.end_event(at);
         if self.stage.push(n.channel_index as usize, ev) {
             return;
         }
@@ -2518,7 +2538,7 @@ impl Engine {
         let mut keep = 0;
         for i in 0..self.releasing.len() {
             let n = self.releasing[i];
-            let ev = TimedEvent::note_off(0, EventSource::Transport, n.midi_channel, n.id, n.pitch);
+            let ev = n.end_event(0);
             if !self.stage.push(n.channel_index as usize, ev) {
                 self.releasing[keep] = n;
                 keep += 1;
@@ -2555,8 +2575,8 @@ impl Engine {
                 let n = self.active[i];
                 if n.off_frame < end {
                     let off_at = (n.off_frame - start).max(0) as u32 + block_offset as u32;
-                    self.release_scheduled(n, off_at);
                     self.active.swap_remove(i);
+                    self.end_scheduled(n, off_at, start..end, block_offset);
                 } else {
                     i += 1;
                 }
@@ -2773,7 +2793,7 @@ impl Engine {
                 if ends_here {
                     // note ends within this span as well
                     let off_at = (n.off_frame - start) as u32 + block_offset as u32;
-                    self.release_scheduled(n, off_at.max(on_at));
+                    self.end_scheduled(n, off_at.max(on_at), start..end, block_offset);
                 } else {
                     self.active.push(n);
                 }
@@ -3666,6 +3686,7 @@ mod tests {
         let mut p = rawdawg_project::Project::new_default("t", serde_json::json!({}));
         p.patterns[0].lanes[0].notes = (0..3u8)
             .map(|k| rawdawg_project::Note {
+                choke: None,
                 id: rawdawg_types::NoteId::new(),
                 tick: rawdawg_types::units::Tick(0),
                 duration_ticks: rawdawg_types::units::Tick(3000),

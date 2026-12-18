@@ -20,7 +20,7 @@ fn project_with_notes(notes: &[(i64, i64, u8)]) -> Project {
     let mut p = Project::new_default("t", serde_json::json!({}));
     let lane = &mut p.patterns[0].lanes[0];
     for (tick, dur, pitch) in notes {
-        lane.notes.push(Note { id: NoteId::new(), tick: Tick(*tick), duration_ticks: Tick(*dur), pitch: *pitch, velocity: 0.9, channel: 0 });
+        lane.notes.push(Note { choke: None, id: NoteId::new(), tick: Tick(*tick), duration_ticks: Tick(*dur), pitch: *pitch, velocity: 0.9, channel: 0 });
     }
     p
 }
@@ -429,7 +429,7 @@ fn editing_notes_while_playing_keeps_note_offs_and_picks_up_new_notes() {
     // edit: the sounding note is deleted, a new note starts at beat 3 (tick 1920 = frame 48000)
     let mut p2 = p.clone();
     p2.patterns[0].lanes[0].notes.clear();
-    p2.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(1920), duration_ticks: Tick(480), pitch: 72, velocity: 0.9, channel: 0 });
+    p2.patterns[0].lanes[0].notes.push(Note { choke: None, id: NoteId::new(), tick: Tick(1920), duration_ticks: Tick(480), pitch: 72, velocity: 0.9, channel: 0 });
     let second = compile(&p2, 2, 256, &limits, &live, &rawdawg_audio_engine::NoAssets).unwrap();
     assert!(second.plan.channels[0].carry_over, "instrument untouched: voices carry over");
     assert!(handle.publish_plan(second.plan).is_ok());
@@ -1328,7 +1328,8 @@ fn swap_test_project() -> Project {
     second.instrument.id = rawdawg_types::InstanceId::new();
     second.name = "Second".into();
     second.mixer_id = plain;
-    let notes = [(480, 1440, 48), (2400, 1200, 55)].map(|(t, d, k)| Note { id: NoteId::new(), tick: Tick(t), duration_ticks: Tick(d), pitch: k, velocity: 0.8, channel: 0 });
+    let notes =
+        [(480, 1440, 48), (2400, 1200, 55)].map(|(t, d, k)| Note { choke: None, id: NoteId::new(), tick: Tick(t), duration_ticks: Tick(d), pitch: k, velocity: 0.8, channel: 0 });
     p.patterns[0].lanes.push(Lane { channel_id: second.id, notes: notes.to_vec(), controllers: vec![] });
     p.channels.push(second);
     rawdawg_project::validate(&p).unwrap();
@@ -1442,7 +1443,7 @@ fn gain_test_project() -> Project {
     second.instrument.id = rawdawg_types::InstanceId::new();
     second.name = "Second".into();
     second.mixer_id = strip_b;
-    let note = Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(3600), pitch: 55, velocity: 0.8, channel: 0 };
+    let note = Note { choke: None, id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(3600), pitch: 55, velocity: 0.8, channel: 0 };
     p.patterns[0].lanes.push(Lane { channel_id: second.id, notes: vec![note], controllers: vec![] });
     p.channels.push(second);
     rawdawg_project::validate(&p).unwrap();
@@ -4007,7 +4008,7 @@ fn a_late_clip_entry_carries_in_states_but_not_commands() {
     let mut held = p.patterns[0].clone();
     held.id = rawdawg_types::PatternId::new();
     held.lanes[0].controllers.clear();
-    held.lanes[0].notes = vec![Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3000), pitch: 48, velocity: 0.9, channel: 0 }];
+    held.lanes[0].notes = vec![Note { choke: None, id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3000), pitch: 48, velocity: 0.9, channel: 0 }];
     let held_id = held.id;
     p.patterns.push(held);
     let track = rawdawg_types::TrackId::new();
@@ -6215,4 +6216,62 @@ fn the_latest_direct_install_wins_over_one_deferred_by_the_preflight() {
         engine.render_block(&mut l, &mut r);
         assert_eq!(engine.plan().revision, 3, "the blocks after play the latest install");
     }
+}
+
+#[test]
+fn a_choke_is_placed_in_song_clips_with_their_offset_and_repeats_and_cut_with_the_clip() {
+    // the adversarial pass on review 6405732212: a note at tick 960 (480 long) choked 1440 ticks
+    // from its start, in a looped clip at bar 3 entering 480 ticks into the pattern. 25 frames a
+    // tick (120 BPM, 48 kHz)
+    use rawdawg_audio_engine::schedule::{Owes, Schedule};
+    use rawdawg_project::{Clip, ClipContent, Track};
+    use rawdawg_types::{ClipId, TrackId};
+    let mut p = Project::new_default("t", serde_json::json!({}));
+    let pid = p.patterns[0].id;
+    p.patterns[0].lanes[0].notes = vec![Note { choke: Some(Tick(1440)), id: NoteId::new(), tick: Tick(960), duration_ticks: Tick(480), pitch: 60, velocity: 0.8, channel: 0 }];
+    let tid = TrackId::new();
+    p.tracks.push(Track { id: tid, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    let clip = |length: i64| Clip {
+        id: ClipId::new(),
+        track_id: tid,
+        start_tick: Tick(7680),
+        length_ticks: Tick(length),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(480), looped: true },
+    };
+    let ends = |p: &Project| -> Vec<(i64, i64, Owes)> {
+        let s = Schedule::for_song(p, &p.tempo_map().unwrap(), SampleRate(48_000)).unwrap();
+        s.notes.iter().map(|n| (n.on_frame, n.off_frame, n.owes)).collect()
+    };
+    // two passes: each choke after its key-up, placed as its note is
+    p.clips.push(clip(7680));
+    assert_eq!(ends(&p), [(8160 * 25, 8640 * 25, Owes::ReleaseThenChoke(9600 * 25)), (12_000 * 25, 12_480 * 25, Owes::ReleaseThenChoke(13_440 * 25))]);
+    // a clip that ends before the second pass's choke cuts it with the note: a key-up there
+    p.clips[0] = clip(4500);
+    assert_eq!(ends(&p), [(8160 * 25, 8640 * 25, Owes::ReleaseThenChoke(9600 * 25)), (12_000 * 25, 12_180 * 25, Owes::Release)]);
+    // a note lengthened past its choke is choked at its new end (a choke at or before the end
+    // makes the end a choke, wherever it was recorded)
+    use rawdawg_audio_engine::schedule::ScheduledNote;
+    assert_eq!(ScheduledNote::ends(0, 1000, Some(500)), (1000, Owes::Choke));
+    assert_eq!(ScheduledNote::ends(0, 1000, Some(1500)), (1000, Owes::ReleaseThenChoke(1500)));
+    // the pattern on its own: the choke after the key-up, within the pattern
+    let s = Schedule::for_pattern(&p, pid, &p.tempo_map().unwrap(), SampleRate(48_000));
+    assert_eq!(s.notes.iter().map(|n| n.owes).collect::<Vec<_>>(), [Owes::ReleaseThenChoke(2400 * 25)]);
+}
+
+#[test]
+fn an_edit_that_moves_a_choke_past_its_pattern_leaves_a_project_that_saves() {
+    // the adversarial pass on review 6405732212: a note choked at its end, pasted near the
+    // pattern's end with its length cut there: its choke falls past the end. The project stays
+    // valid (it saves), and the choke is never sent
+    use rawdawg_audio_engine::schedule::{Owes, Schedule};
+    let mut p = Project::new_default("t", serde_json::json!({}));
+    let pid = p.patterns[0].id;
+    let ch = p.channels[0].id;
+    let pasted = Note { choke: Some(Tick(480)), id: NoteId::new(), tick: Tick(3600), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0 };
+    let mut h = rawdawg_project::History::new();
+    h.apply(&mut p, rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: ch, notes: vec![pasted] }).unwrap();
+    assert_eq!(rawdawg_project::validate(&p), Ok(()));
+    let s = Schedule::for_pattern(&p, pid, &p.tempo_map().unwrap(), SampleRate(48_000));
+    assert_eq!(s.notes[0].owes, Owes::Release, "the choke past the pattern's end is never sent");
 }

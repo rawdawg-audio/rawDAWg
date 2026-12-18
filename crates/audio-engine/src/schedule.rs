@@ -18,6 +18,42 @@ pub struct ScheduledNote {
     /// The engine's: the stream frame its attack was staged at, once attacked (0 in a
     /// schedule). A panic of its channel staged after it ends it (`Engine::retire_panicked`).
     pub attacked: u64,
+    /// What it owes its instrument at `off_frame` (a choke recorded with it, review 6405732212).
+    pub owes: Owes,
+}
+
+/// What a scheduled note owes its instrument next, at its `off_frame`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owes {
+    /// Its key-up.
+    Release,
+    /// Its key-up, then a choke at this project frame (a note choked after its end:
+    /// `Note::choke`). The schedule keeps the note until then.
+    ReleaseThenChoke(i64),
+    /// A choke: in place of its key-up (choked at or before its end), or after the key-up it
+    /// already got.
+    Choke,
+}
+
+impl ScheduledNote {
+    /// A note that sounds from `on` to `off`, choked at `choke` (`None`: not choked): its end and
+    /// what it owes there. A choke at or before its end makes the end a choke (the note lasts
+    /// to its end: lengthened, it is choked at its new end); a later one comes after the key-up.
+    pub fn ends(on: i64, off: i64, choke: Option<i64>) -> (i64, Owes) {
+        let off = off.max(on + 1);
+        match choke {
+            Some(c) if c <= off => (off, Owes::Choke),
+            Some(c) => (off, Owes::ReleaseThenChoke(c)),
+            None => (off, Owes::Release),
+        }
+    }
+
+    /// The event it owes at `at`: its release, or its choke.
+    pub fn end_event(&self, at: u32) -> rawdawg_types::events::TimedEvent {
+        use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+        let kind = if self.owes == Owes::Choke { EventKind::NoteChoke { note_id: self.id, pitch: self.pitch } } else { EventKind::NoteOff { note_id: self.id, pitch: self.pitch } };
+        TimedEvent::new(at, EventSource::Transport, self.midi_channel, kind)
+    }
 }
 
 /// A recorded controller (CC, pitch bend, channel pressure of a pattern's expression lane) to
@@ -232,7 +268,9 @@ impl Schedule {
             let Some(ci) = project.channels.iter().position(|c| c.id == lane.channel_id) else { continue };
             for n in &lane.notes {
                 let on = constant.tick_to_frame(n.tick, rate);
-                let off = constant.tick_to_frame(n.end_tick(), rate).max(on + 1);
+                // (a choke past the pattern's end is never sent: the loop cuts the note there)
+                let choke = n.choke.filter(|c| n.tick.0 + c.0 <= pat.length_ticks.0).map(|c| constant.tick_to_frame(Tick(n.tick.0 + c.0), rate));
+                let (off, owes) = ScheduledNote::ends(on, constant.tick_to_frame(n.end_tick(), rate), choke);
                 notes.push(ScheduledNote {
                     on_frame: on,
                     off_frame: off,
@@ -242,6 +280,7 @@ impl Schedule {
                     midi_channel: n.channel,
                     id: 0,
                     attacked: 0,
+                    owes,
                 });
             }
             // the lane's expression, inside the pattern (it loops with it)
@@ -384,7 +423,10 @@ impl Schedule {
                         let on_tick = Tick(clip.start_tick.0 + local_on);
                         let off_tick = Tick(clip.start_tick.0 + local_off);
                         let on = tempo.tick_to_frame(on_tick, rate);
-                        let off = tempo.tick_to_frame(off_tick, rate).max(on + 1);
+                        // (a choke past the clip's end is cut with it: the note ends there)
+                        let local_choke = n.choke.map(|c| n.tick.0 + c.0 + rep * plen - source_offset_ticks.0).filter(|&c| c <= clip.length_ticks.0);
+                        let choke = local_choke.map(|c| tempo.tick_to_frame(Tick(clip.start_tick.0 + c), rate));
+                        let (off, owes) = ScheduledNote::ends(on, tempo.tick_to_frame(off_tick, rate), choke);
                         notes.push(ScheduledNote {
                             on_frame: on,
                             off_frame: off,
@@ -394,6 +436,7 @@ impl Schedule {
                             midi_channel: n.channel,
                             id: 0,
                             attacked: 0,
+                            owes,
                         });
                     }
                     // the lane's expression, placed and repeated as its notes are
@@ -695,8 +738,8 @@ mod tests {
         let mut p = Project::new_default("t", serde_json::json!({}));
         let pid = p.patterns[0].id;
         let lane = &mut p.patterns[0].lanes[0];
-        lane.notes.push(Note { id: NoteId::new(), tick: Tick(960), duration_ticks: Tick(480), pitch: 60, velocity: 0.5, channel: 0 });
-        lane.notes.push(Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 64, velocity: 0.5, channel: 0 });
+        lane.notes.push(Note { choke: None, id: NoteId::new(), tick: Tick(960), duration_ticks: Tick(480), pitch: 60, velocity: 0.5, channel: 0 });
+        lane.notes.push(Note { choke: None, id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 64, velocity: 0.5, channel: 0 });
         let s = Schedule::for_pattern(&p, pid, &p.tempo_map().unwrap(), SampleRate(48_000));
         assert_eq!(s.notes.len(), 2);
         assert_eq!(s.notes[0].on_frame, 0);

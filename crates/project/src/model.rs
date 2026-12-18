@@ -253,6 +253,15 @@ pub struct Note {
     pub velocity: f32,
     #[serde(default)]
     pub channel: u8,
+    /// A choke of the note, in ticks from its start (review 6405732212): it cuts what still
+    /// sounds of it, release and all, and drops its key from an arpeggiator that holds it
+    /// (Latch). At or before the note's end the note ends with a choke at its end, in place of
+    /// its key-up (a note lengthened is choked at its new end); after it, the key-up comes first
+    /// and the choke later (the note sounding its release, or kept by Latch). One past its
+    /// pattern's end is never sent. `None` for a note that ends with its key-up alone. A take
+    /// records it where the player choked the note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choke: Option<Tick>,
 }
 
 impl Note {

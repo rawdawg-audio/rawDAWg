@@ -454,10 +454,12 @@ impl Arp {
         }
         if settings != self.settings {
             // set outside `process` (a host's flush, another patch): as changes at the first
-            // frame, together with the block's own there (an edit while automation holds the
-            // arpeggiator on brings the stored Off and the automated On at once: no switch)
+            // frame, together with the block's own parameter values that lead it (an edit while
+            // automation holds the arpeggiator on brings the stored Off and the automated On at
+            // once: no switch). Not one after a note there: a note a plugin kept from a skipped
+            // block, played first, goes before it (review 6405732212)
             let mut s = settings;
-            for e in events.iter().take_while(|e| e.frame == 0) {
+            for e in events.iter().take_while(|e| e.frame == 0 && matches!(e.kind, EventKind::Param { .. })) {
                 if let EventKind::Param { id, value } = e.kind {
                     s.set_normalized(id.0, value);
                 }

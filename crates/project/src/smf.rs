@@ -180,7 +180,15 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
                 MidiMessage::NoteOn { key, .. } | MidiMessage::NoteOff { key, .. } => {
                     if let Some((on, vel)) = open[*ch as usize * 128 + key.as_int() as usize].pop_front() {
                         let dur = (*tick - on).max(1);
-                        notes.push(Note { id: NoteId::new(), tick: Tick(on), duration_ticks: Tick(dur), pitch: key.as_int(), velocity: vel.max(1.0 / 127.0), channel: *ch });
+                        notes.push(Note {
+                            choke: None,
+                            id: NoteId::new(),
+                            tick: Tick(on),
+                            duration_ticks: Tick(dur),
+                            pitch: key.as_int(),
+                            velocity: vel.max(1.0 / 127.0),
+                            channel: *ch,
+                        });
                         end_tick = end_tick.max(on + dur);
                     }
                 }
@@ -194,7 +202,15 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
                             while q.front().is_some_and(|(on, _)| on < tick) {
                                 let (on, vel) = q.pop_front().expect("just checked");
                                 let dur = *tick - on;
-                                notes.push(Note { id: NoteId::new(), tick: Tick(on), duration_ticks: Tick(dur), pitch: key as u8, velocity: vel.max(1.0 / 127.0), channel: *ch });
+                                notes.push(Note {
+                                    choke: None,
+                                    id: NoteId::new(),
+                                    tick: Tick(on),
+                                    duration_ticks: Tick(dur),
+                                    pitch: key as u8,
+                                    velocity: vel.max(1.0 / 127.0),
+                                    channel: *ch,
+                                });
                                 end_tick = end_tick.max(on + dur);
                             }
                         }
@@ -231,7 +247,15 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
         for (slot, q) in open.iter_mut().enumerate() {
             while let Some((on, vel)) = q.pop_front() {
                 let dur = (end_tick - on).max(PPQ / 4);
-                notes.push(Note { id: NoteId::new(), tick: Tick(on), duration_ticks: Tick(dur), pitch: (slot % 128) as u8, velocity: vel, channel: (slot / 128) as u8 });
+                notes.push(Note {
+                    choke: None,
+                    id: NoteId::new(),
+                    tick: Tick(on),
+                    duration_ticks: Tick(dur),
+                    pitch: (slot % 128) as u8,
+                    velocity: vel,
+                    channel: (slot / 128) as u8,
+                });
                 warnings.push(format!("note {} without note-off closed at the end", slot % 128));
             }
         }

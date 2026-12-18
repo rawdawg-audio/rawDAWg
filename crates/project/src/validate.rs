@@ -246,6 +246,12 @@ pub fn validate_with(p: &Project, lim: &Limits) -> Result<(), ValidationError> {
                 {
                     return Err(ValidationError::InvalidValue(format!("note {} in pattern {}", n.id, pat.name)));
                 }
+                // (a choke past the pattern's end is allowed, and never sent: the loop cuts every
+                // note there. An edit that moves or pastes a note keeps its choke, and must never
+                // leave a project that cannot be saved)
+                if n.choke.is_some_and(|c| !tick_ok(c)) {
+                    return Err(ValidationError::InvalidValue(format!("note {} has an invalid choke in pattern {}", n.id, pat.name)));
+                }
                 if n.end_tick().0 > pat.length_ticks.0 {
                     return Err(ValidationError::InvalidValue(format!("note {} extends past pattern {} end", n.id, pat.name)));
                 }
@@ -455,16 +461,37 @@ mod tests {
     }
 
     #[test]
+    fn a_notes_choke_saves_and_loads_and_a_choke_past_the_pattern_is_kept() {
+        // review 6405732212 (3): a choke comes with the note; a note without one saves as before
+        let plain = Note { choke: None, id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(100), pitch: 60, velocity: 0.5, channel: 0 };
+        assert!(!serde_json::to_string(&plain).unwrap().contains("choke"), "a note without a choke saves as before");
+        let choked = Note { choke: Some(Tick(400)), ..plain };
+        let back: Note = serde_json::from_str(&serde_json::to_string(&choked).unwrap()).unwrap();
+        assert_eq!(back, choked);
+        let mut p = base();
+        p.patterns[0].lanes[0].notes.push(choked);
+        assert_eq!(validate(&p), Ok(()));
+        // past the pattern's end (3840) it is kept, and the schedule drops it (an edit that moves
+        // the note never leaves a project that cannot be saved); a negative one is refused
+        let mut p = base();
+        p.patterns[0].lanes[0].notes.push(Note { choke: Some(Tick(3841)), ..plain });
+        assert_eq!(validate(&p), Ok(()));
+        let mut p = base();
+        p.patterns[0].lanes[0].notes.push(Note { choke: Some(Tick(-1)), ..plain });
+        assert!(matches!(validate(&p), Err(ValidationError::InvalidValue(_))));
+    }
+
+    #[test]
     fn rejects_bad_notes() {
         let mut p = base();
         let pat = &mut p.patterns[0];
-        pat.lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(0), pitch: 60, velocity: 0.5, channel: 0 });
+        pat.lanes[0].notes.push(Note { choke: None, id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(0), pitch: 60, velocity: 0.5, channel: 0 });
         assert!(matches!(validate(&p), Err(ValidationError::InvalidValue(_))));
         let mut p = base();
-        p.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(3800), duration_ticks: Tick(100), pitch: 60, velocity: 0.5, channel: 0 });
+        p.patterns[0].lanes[0].notes.push(Note { choke: None, id: NoteId::new(), tick: Tick(3800), duration_ticks: Tick(100), pitch: 60, velocity: 0.5, channel: 0 });
         assert!(matches!(validate(&p), Err(ValidationError::InvalidValue(_))));
         let mut p = base();
-        p.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(100), pitch: 60, velocity: 0.0, channel: 0 });
+        p.patterns[0].lanes[0].notes.push(Note { choke: None, id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(100), pitch: 60, velocity: 0.0, channel: 0 });
         assert!(validate(&p).is_err());
         let mut p = base();
         let ch = p.channels[0].id;

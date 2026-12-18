@@ -32,7 +32,7 @@ fn patch(arp: ArpSettings) -> serde_json::Value {
 fn project(arp: ArpSettings, notes: &[(i64, i64, u8)]) -> Project {
     let mut p = Project::new_default("t", patch(arp));
     p.patterns[0].lanes[0].notes =
-        notes.iter().map(|&(tick, dur, pitch)| Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(dur), pitch, velocity: 0.8, channel: 0 }).collect();
+        notes.iter().map(|&(tick, dur, pitch)| Note { choke: None, id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(dur), pitch, velocity: 0.8, channel: 0 }).collect();
     rawdawg_project::validate(&p).unwrap();
     p
 }
@@ -342,4 +342,74 @@ fn a_pedal_lift_queued_before_a_preset_load_ends_the_arpeggio_the_pedal_kept() {
     rig.publish(&p);
     rig.run_to(BAR, 256);
     assert_eq!(peak(&rig.left[20_000..BAR]), 0.0, "the lift reached the synth that took the key");
+}
+
+/// The last frame of `out` that sounds.
+fn last_sound(out: &[f32]) -> usize {
+    out.iter().rposition(|v| v.abs() > 1e-4).unwrap_or(0)
+}
+
+#[test]
+fn a_recorded_choke_stops_the_arpeggio_where_it_stopped_live() {
+    // review 6405732212 (3): Arp and Latch on, a short release. C4 choked while held, and E4
+    // choked after its key-up (Latch keeps it): live, each stops there; the take, played back,
+    // stops at the same frames (a key-up in its place would leave Latch playing on)
+    use rawdawg_audio_engine::{Recorded, Take};
+    let arp = ArpSettings { latch: true, ..on_with(Mode::Up) };
+    let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..Patch::default().amp_env };
+    let state = serde_json::to_value(Patch { amp_env: short, arp, ..Patch::default() }).unwrap();
+    let dev = EventSource::MidiDevice(0);
+    let choke = |id: u32, pitch: u8| TimedEvent::new(0, dev, 0, EventKind::NoteChoke { note_id: id, pitch });
+    for (name, played, stops) in [
+        ("choked while held", vec![(0u64, TimedEvent::note_on(0, dev, 0, 1, 60, 0.8)), (31_000, choke(1, 60))], 31_000usize),
+        ("choked after its key-up", vec![(0, TimedEvent::note_on(0, dev, 0, 2, 64, 0.8)), (10_000, TimedEvent::note_off(0, dev, 0, 2, 64)), (43_000, choke(2, 64))], 43_000),
+    ] {
+        let mut p = project(arp, &[]);
+        p.channels[0].instrument.state = state.clone();
+        let ch = p.channels[0].id;
+        let mut rig = Rig::new(&p);
+        let mut live = rig.handle.take_live_input().expect("live input");
+        rig.send(EngineCommand::SetRecording(true));
+        rig.send(EngineCommand::Play);
+        for &(at, ev) in &played {
+            assert!(live.send_event(ch, ev, at));
+        }
+        rig.run_to(80_000, 256);
+        let heard = last_sound(&rig.left);
+        assert!((stops..stops + 600).contains(&heard), "{name}: live it stops at {stops}: {heard}");
+        let mut take = Take::new(p.patterns[0].id, ch, p.patterns[0].length_ticks.0, 0, true, p.tempo_map().unwrap(), SR, 0.0);
+        for r in std::iter::from_fn(|| rig.handle.poll_record()) {
+            if let Recorded::Event(ev) = r {
+                take.push(ev);
+            }
+        }
+        take.finish(80_000);
+        assert!(!take.notes.is_empty() && take.notes.iter().all(|n| n.choke.is_some()), "{name}: the take keeps the choke: {:?}", take.notes);
+        // played back from the start
+        let mut q = p.clone();
+        q.patterns[0].lanes[0].notes = take.notes.clone();
+        rawdawg_project::validate(&q).unwrap();
+        let mut replay = Rig::new(&q);
+        replay.send(EngineCommand::Play);
+        replay.run_to(80_000, 256);
+        let replayed = last_sound(&replay.left);
+        assert!(replayed.abs_diff(heard) < 64, "{name}: the take stops where it stopped live: {replayed} against {heard}");
+    }
+}
+
+#[test]
+fn a_choke_in_the_block_its_note_starts_and_ends_in_plays_at_its_frame() {
+    // the adversarial pass on review 6405732212: a short note with a choke after its key-up, all
+    // in one 4096-frame block, Latch on: the arpeggio stops at the choke (tick 40, frame 1000),
+    // not at the next block
+    let arp = ArpSettings { latch: true, ..on_with(Mode::Up) };
+    let mut p = project(arp, &[(0, 10, 60)]);
+    let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..Patch::default().amp_env };
+    p.channels[0].instrument.state = serde_json::to_value(Patch { amp_env: short, arp, ..Patch::default() }).unwrap();
+    p.patterns[0].lanes[0].notes[0].choke = Some(rawdawg_types::units::Tick(40));
+    let mut rig = Rig::new(&p);
+    rig.send(EngineCommand::Play);
+    rig.run_to(3 * 4096, 4096);
+    let stop = last_sound(&rig.left);
+    assert!((1000..1300).contains(&stop), "it stops at the choke: {stop}");
 }
