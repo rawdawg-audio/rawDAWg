@@ -68,7 +68,8 @@ enum Cmd {
     BenchAudio {
         #[arg(long, default_value_t = 60.0)]
         seconds: f64,
-        /// Only the single-unit measurements (effects, voices, convolution, morph).
+        /// Only the single-unit measurements (effects, voices, convolution, morph, note stage,
+        /// release saturation).
         #[arg(long)]
         units_only: bool,
     },

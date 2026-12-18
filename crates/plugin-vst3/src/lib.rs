@@ -20,7 +20,7 @@ use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, TransportVi
 use rawdawg_dsp::{AudioBlock, BusLayout};
 use rawdawg_plugin_api::wrap::{EffectWrapper, parse_state, save_envelope, wrapper_descriptors};
 use rawdawg_plugin_api::{ExportedPlugin, WRAP_BYPASS, WRAP_MIX};
-use rawdawg_types::events::{EventKind, EventSource, NoteExpression, TimedEvent, sort_events};
+use rawdawg_types::events::{EventKind, EventSource, NoteExpression, PITCH_NOTE_ID, TimedEvent, pitch_attack_id, pitch_note_id, sort_delivery_with};
 use rawdawg_types::{ParamDescriptor, ParamId, ParamMapping, ParamUnit};
 use std::cell::{Cell, RefCell};
 use std::ffi::{CString, c_char, c_void};
@@ -39,8 +39,10 @@ pub use rawdawg_plugin_api::wrap::{WRAP_BYPASS as WRAP_BYPASS_ID, WRAP_MIX as WR
 pub const SDK_VERSION: &str = "VST 3.7.9";
 /// Maximum frames per process call we prepare for; larger host blocks are split.
 const MAX_FRAMES: usize = 8192;
-/// Maximum events accepted per process call (bounded, preallocated).
-const MAX_EVENTS: usize = 4096;
+/// Maximum events accepted per process call (bounded, preallocated): other events and
+/// releases, each within its own allowance, and the volume each silent note-on brings, at most
+/// one per other event and apart from the host's allowance ([`admit_event`]).
+const MAX_EVENTS: usize = 2 * rawdawg_types::limits::MAX_BLOCK_EVENTS + rawdawg_types::limits::RELEASE_ALLOWANCE;
 /// Hard cap for host-provided state blobs.
 const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -161,6 +163,9 @@ struct AudioState {
     processor: Box<dyn Processor>,
     wrapper: EffectWrapper,
     events: Vec<TimedEvent>,
+    /// Scratch of the events' sort, as large as they can be: sorting allocates nothing on the
+    /// audio thread (review 6323958831).
+    sort_scratch: Vec<TimedEvent>,
     in_l: Vec<f32>,
     in_r: Vec<f32>,
     sc_l: Vec<f32>,
@@ -172,6 +177,66 @@ struct AudioState {
     prepared: bool,
     /// Pending state from `setState` while inactive (applied on the next prepare).
     steady_frame: i64,
+    /// The host's attacks without a note id still open ([`UnnamedAttacks`]).
+    unnamed: UnnamedAttacks,
+}
+
+/// Attacks without a host note id open at once, at most (`noteId` -1).
+const UNNAMED_ATTACKS: usize = 512;
+
+/// The host's attacks without a note id (`noteId` -1) still open, by MIDI channel and key, oldest
+/// first, with the id each was given: a silent one (velocity 0) gets an id of its own
+/// ([`pitch_attack_id`]), so the volume of 0 the plugin sends with it reaches that voice alone
+/// (review 6403223557: under the plain pitch id it reached every voice at the pitch, and muted a
+/// held note with an id of its own); an audible one keeps the plain pitch id (a repeated key
+/// takes its own voice again, as before). A note-off without an id ends the oldest open attack
+/// at its key, under the id that attack was given. Preallocated, bounded; past
+/// [`UNNAMED_ATTACKS`] open ones a silent attack keeps the plain pitch id.
+struct UnnamedAttacks {
+    open: Vec<(u8, u8, u32)>,
+    serial: u32,
+}
+
+impl UnnamedAttacks {
+    /// Off the audio thread: allocates.
+    fn new() -> Self {
+        Self { open: Vec::with_capacity(UNNAMED_ATTACKS), serial: 0 }
+    }
+
+    /// The id of a new attack without a host id on `channel` and `pitch`.
+    fn attack(&mut self, channel: u8, pitch: u8, silent: bool) -> u32 {
+        if self.open.len() >= UNNAMED_ATTACKS {
+            return pitch_note_id(pitch);
+        }
+        let id = if silent {
+            // (at most `UNNAMED_ATTACKS` ids are open: one of the next `UNNAMED_ATTACKS + 1` is free)
+            loop {
+                self.serial = (self.serial % 0xFF_FFFF) + 1;
+                let id = pitch_attack_id(pitch, self.serial);
+                if !self.open.iter().any(|a| a.2 == id) {
+                    break id;
+                }
+            }
+        } else {
+            pitch_note_id(pitch)
+        };
+        self.open.push((channel, pitch, id));
+        id
+    }
+
+    /// The id a note-off without a host id on `channel` and `pitch` ends: the oldest open attack
+    /// there (it leaves the table), or the plain pitch id.
+    fn release(&mut self, channel: u8, pitch: u8) -> u32 {
+        match self.open.iter().position(|a| a.0 == channel && a.1 == pitch) {
+            Some(i) => self.open.remove(i).2,
+            None => pitch_note_id(pitch),
+        }
+    }
+
+    /// Every note ended (a reset, or a block that ended every note).
+    fn clear(&mut self) {
+        self.open.clear();
+    }
 }
 
 /// Audio component + processor for one exported plugin.
@@ -181,6 +246,9 @@ pub struct Component {
     latency: AtomicU32,
     active: AtomicBool,
     processing: AtomicBool,
+    /// Processing was switched off while a state operation held the audio state: the next block
+    /// resets the processor first.
+    reset_due: AtomicBool,
     /// Mix target as f32 bits (shared with state save while active).
     mix_bits: AtomicU32,
     bypass: AtomicBool,
@@ -200,7 +268,9 @@ impl Component {
         let state = AudioState {
             processor,
             wrapper: EffectWrapper::new(plugin.has_mix),
-            events: Vec::with_capacity(MAX_EVENTS),
+            events: Vec::with_capacity(MAX_EVENTS + 1),
+            sort_scratch: Vec::with_capacity(MAX_EVENTS + 1),
+            unnamed: UnnamedAttacks::new(),
             in_l: Vec::new(),
             in_r: Vec::new(),
             sc_l: Vec::new(),
@@ -218,6 +288,7 @@ impl Component {
             latency: AtomicU32::new(latency),
             active: AtomicBool::new(false),
             processing: AtomicBool::new(false),
+            reset_due: AtomicBool::new(false),
             mix_bits: AtomicU32::new(1.0f32.to_bits()),
             bypass: AtomicBool::new(false),
             skipped_blocks: AtomicU64::new(0),
@@ -232,6 +303,13 @@ impl Component {
         f32::from_bits(self.mix_bits.load(Ordering::Relaxed))
     }
 
+    /// Silence every voice and tail; the parameters keep their values. Allocates nothing.
+    fn reset_processor(&self, st: &mut AudioState) {
+        st.processor.reset();
+        st.wrapper.reset(self.mix());
+        st.unnamed.clear();
+    }
+
     fn audio_bus_count(&self, dir: BusDirection) -> i32 {
         if dir as BusDirections == BusDirections_::kInput { if self.plugin.is_synth() { 0 } else { 1 + i32::from(self.plugin.has_sidechain) } } else { 1 }
     }
@@ -240,74 +318,74 @@ impl Component {
     fn collect_events(&self, pd: &ProcessData, st: &mut AudioState, frames: u32) {
         st.events.clear();
         let clamp_t = |t: i32| (t.max(0) as u32).min(frames.saturating_sub(1));
+        // a bounded look at the host's lists (events, parameter queues and their points): past
+        // `MAX_INSPECTED_EVENTS` the rest is not read, and the block ends every note instead (a
+        // release there would be missed), review 6322210675
+        let mut budget = rawdawg_types::limits::MAX_INSPECTED_EVENTS;
+        let mut over = false;
+        let (mut others, mut releases) = (0usize, 0usize);
         if let Some(list) = unsafe { ComRef::from_raw(pd.inputEvents) } {
             let n = unsafe { list.getEventCount() };
-            for i in 0..n {
-                if st.events.len() >= MAX_EVENTS {
+            for i in 0..n.max(0) {
+                if budget == 0 {
+                    over = true;
                     break;
                 }
+                budget -= 1;
                 let mut e: Event = unsafe { std::mem::zeroed() };
                 if unsafe { list.getEvent(i, &mut e) } != kResultOk {
                     continue;
                 }
-                let t = clamp_t(e.sampleOffset);
-                match e.r#type as Event_::EventTypes {
-                    Event_::EventTypes_::kNoteOnEvent => {
-                        let n = unsafe { e.__field0.noteOn };
-                        let pitch = n.pitch.clamp(0, 127) as u8;
-                        let note_id = if n.noteId < 0 { u32::from(pitch) | 0x8000_0000 } else { n.noteId as u32 };
-                        let velocity = n.velocity.clamp(0.0, 1.0);
-                        let ch = n.channel.clamp(0, 15) as u8;
-                        if velocity > 0.0 {
-                            st.events.push(TimedEvent::note_on(t, EventSource::Host, ch, note_id, pitch, velocity));
-                        } else {
-                            st.events.push(TimedEvent::note_off(t, EventSource::Host, ch, note_id, pitch));
-                        }
-                    }
-                    Event_::EventTypes_::kNoteOffEvent => {
-                        let n = unsafe { e.__field0.noteOff };
-                        let pitch = n.pitch.clamp(0, 127) as u8;
-                        let note_id = if n.noteId < 0 { u32::from(pitch) | 0x8000_0000 } else { n.noteId as u32 };
-                        st.events.push(TimedEvent::note_off(t, EventSource::Host, n.channel.clamp(0, 15) as u8, note_id, pitch));
-                    }
-                    Event_::EventTypes_::kPolyPressureEvent => {
-                        let n = unsafe { e.__field0.polyPressure };
-                        let pitch = n.pitch.clamp(0, 127) as u8;
-                        let note_id = if n.noteId < 0 { u32::from(pitch) | 0x8000_0000 } else { n.noteId as u32 };
-                        st.events.push(TimedEvent::new(t, EventSource::Host, n.channel.clamp(0, 15) as u8, EventKind::NotePressure { note_id, value: n.pressure.clamp(0.0, 1.0) }));
-                    }
-                    Event_::EventTypes_::kNoteExpressionValueEvent => {
-                        let x = unsafe { e.__field0.noteExpressionValue };
-                        // VST3 addresses note expressions by note id only
-                        if x.noteId >= 0
-                            && let Some((expression, value)) = note_expression_from_vst3(x.typeId, x.value)
-                        {
-                            st.events.push(TimedEvent::new(t, EventSource::Host, 0, EventKind::NoteExpression { note_id: x.noteId as u32, expression, value }));
-                        }
-                    }
-                    _ => {}
+                // one reading of the event, for admission and delivery alike: a release with no
+                // room ends every note at the end of the block instead
+                if !admit_event(&e, clamp_t(e.sampleOffset), &mut others, &mut releases, &mut st.events) {
+                    over = true;
                 }
             }
         }
         if let Some(changes) = unsafe { ComRef::from_raw(pd.inputParameterChanges) } {
             let n = unsafe { changes.getParameterCount() };
-            for i in 0..n {
+            'queues: for i in 0..n.max(0) {
+                if budget == 0 {
+                    over = true;
+                    break;
+                }
+                budget -= 1;
                 let Some(q) = (unsafe { ComRef::from_raw(changes.getParameterData(i)) }) else { continue };
                 let id = unsafe { q.getParameterId() };
                 let points = unsafe { q.getPointCount() };
-                for p in 0..points {
-                    if st.events.len() >= MAX_EVENTS {
-                        break;
+                for p in 0..points.max(0) {
+                    if others >= rawdawg_types::limits::MAX_BLOCK_EVENTS {
+                        // parameter points past the allowance are dropped unread
+                        continue 'queues;
                     }
+                    if budget == 0 {
+                        over = true;
+                        break 'queues;
+                    }
+                    budget -= 1;
                     let mut off = 0;
                     let mut v = 0.0;
                     if unsafe { q.getPoint(p, &mut off, &mut v) } == kResultTrue && v.is_finite() {
+                        others += 1;
                         st.events.push(TimedEvent::new(clamp_t(off), EventSource::Host, 0, EventKind::Param { id: ParamId(id), value: (v as f32).clamp(0.0, 1.0) }));
                     }
                 }
             }
         }
-        sort_events(&mut st.events);
+        // in time, keeping the host's order within a frame (parameter values first): a mono
+        // patch lets the notes of a frame go in the order they come, not by key
+        sort_delivery_with(&mut st.events, &mut st.sort_scratch);
+        // then, in that order, the notes without a host id resolved and the silent ones expanded,
+        // through the scratch (as large as the list can grow: no allocation)
+        resolve_notes(&st.events, &mut st.unnamed, &mut st.sort_scratch);
+        std::mem::swap(&mut st.events, &mut st.sort_scratch);
+        if over {
+            // its own room past `MAX_EVENTS`: always taken, and last, after every event of the
+            // final frame (an attack there would otherwise outlive it)
+            st.events.push(TimedEvent::new(frames.saturating_sub(1), EventSource::Host, 0, EventKind::AllNotesOff { source: None }));
+            st.unnamed.clear();
+        }
     }
 
     fn transport(&self, pd: &ProcessData, st: &AudioState) -> TransportView {
@@ -416,6 +494,7 @@ impl IComponentTrait for Component {
             st.prepared = true;
         } else if let Ok(mut st) = self.audio.lock() {
             st.processor.reset();
+            st.unnamed.clear();
             st.prepared = false;
         }
         self.active.store(on, Ordering::Relaxed);
@@ -512,12 +591,13 @@ impl IAudioProcessorTrait for Component {
     }
     unsafe fn setProcessing(&self, state: TBool) -> tresult {
         self.processing.store(state != 0, Ordering::Relaxed);
-        if state == 0
-            && let Ok(mut st) = self.audio.lock()
-        {
-            st.processor.reset();
-            let mix = self.mix();
-            st.wrapper.reset(mix);
+        if state == 0 {
+            // a host may call this on its processing thread (rawDAWg does at a panic): never wait
+            // for a state operation there
+            match self.audio.try_lock() {
+                Ok(mut st) => self.reset_processor(&mut st),
+                Err(_) => self.reset_due.store(true, Ordering::Release),
+            }
         }
         kResultOk
     }
@@ -563,6 +643,9 @@ impl IAudioProcessorTrait for Component {
             return kResultOk;
         };
         let st = &mut *st;
+        if self.reset_due.swap(false, Ordering::AcqRel) {
+            self.reset_processor(st);
+        }
         if !st.prepared {
             // the host skipped setActive(true): prepare lazily (allocates once, off the hot path)
             let spec = PrepareSpec::new(st.sample_rate, st.max_frames, BusLayout::Stereo);
@@ -722,6 +805,109 @@ const NOTE_EXPRESSIONS: [(u32, &str, &str, &str, bool, f64); 6] = [
     (NoteExpressionTypeIDs_::kExpressionTypeID, "Expression", "Expr", "", false, 1.0),
     (NoteExpressionTypeIDs_::kBrightnessTypeID, "Brightness", "Bright", "", true, 0.5),
 ];
+
+/// One host event as the instrument gets it, at `t`; `None` for an event it takes nothing from.
+/// A note-on is an attack whatever its velocity: VST3 defines a note-on of velocity 0 as one (a
+/// host sends a MIDI note-on of velocity 0 as a note-off), review 6386162187.
+fn translate_event(e: &Event, t: u32) -> Option<TimedEvent> {
+    let note_id = |id: i32, pitch: u8| if id < 0 { u32::from(pitch) | 0x8000_0000 } else { id as u32 };
+    match e.r#type as Event_::EventTypes {
+        Event_::EventTypes_::kNoteOnEvent => {
+            // SAFETY: the event's type says `noteOn` holds it.
+            let n = unsafe { e.__field0.noteOn };
+            let pitch = n.pitch.clamp(0, 127) as u8;
+            n.velocity.is_finite().then(|| TimedEvent::note_on(t, EventSource::Host, n.channel.clamp(0, 15) as u8, note_id(n.noteId, pitch), pitch, n.velocity.clamp(0.0, 1.0)))
+        }
+        Event_::EventTypes_::kNoteOffEvent => {
+            // SAFETY: the event's type says `noteOff` holds it.
+            let n = unsafe { e.__field0.noteOff };
+            let pitch = n.pitch.clamp(0, 127) as u8;
+            Some(TimedEvent::note_off(t, EventSource::Host, n.channel.clamp(0, 15) as u8, note_id(n.noteId, pitch), pitch))
+        }
+        Event_::EventTypes_::kPolyPressureEvent => {
+            // SAFETY: the event's type says `polyPressure` holds it.
+            let n = unsafe { e.__field0.polyPressure };
+            let pitch = n.pitch.clamp(0, 127) as u8;
+            Some(TimedEvent::new(
+                t,
+                EventSource::Host,
+                n.channel.clamp(0, 15) as u8,
+                EventKind::NotePressure { note_id: note_id(n.noteId, pitch), value: n.pressure.clamp(0.0, 1.0) },
+            ))
+        }
+        Event_::EventTypes_::kNoteExpressionValueEvent => {
+            // SAFETY: the event's type says `noteExpressionValue` holds it.
+            let x = unsafe { e.__field0.noteExpressionValue };
+            // VST3 addresses note expressions by note id only
+            if x.noteId < 0 {
+                return None;
+            }
+            let (expression, value) = note_expression_from_vst3(x.typeId, x.value)?;
+            Some(TimedEvent::new(t, EventSource::Host, 0, EventKind::NoteExpression { note_id: x.noteId as u32, expression, value }))
+        }
+        _ => None,
+    }
+}
+
+/// Admit one host event into `out`: a release (a note-off) in the releases' allowance, any
+/// other event in the other events' (review 6324340546: the note-offs a host adds at a panic
+/// never take the room of an attack after them), each read as [`translate_event`] gives it (review
+/// 6386162187: a note-on of velocity 0, an attack, took a release's place and was delivered as a
+/// note-off). Past what rawDAWg's host sends, only the end of a note: a note that sounds is never
+/// left without its release. `false` for a release with no room left (the block then ends every
+/// note).
+fn admit_event(e: &Event, t: u32, others: &mut usize, releases: &mut usize, out: &mut Vec<TimedEvent>) -> bool {
+    let Some(event) = translate_event(e, t) else { return true };
+    if matches!(event.kind, EventKind::NoteOff { .. }) {
+        if *releases >= rawdawg_types::limits::RELEASE_ALLOWANCE {
+            return false;
+        }
+        *releases += 1;
+    } else {
+        if *others >= rawdawg_types::limits::MAX_BLOCK_EVENTS {
+            return true;
+        }
+        *others += 1;
+    }
+    out.push(event);
+    true
+}
+
+/// The block's notes as the synth plays them, `events` sorted in time (the host's order within a
+/// frame), into `out`: each note without a host id resolved in the order the notes play
+/// ([`UnnamedAttacks`]: review 6403857368, resolved in the order the host listed them, a release
+/// listed before an attack it came after took the wrong attack's id, and a note sounded on), and
+/// each silent note-on (velocity 0) expanded. A note-on of velocity 0 is a silent note-on
+/// (Steinberg): the voice starts in silence and a volume note expression raises it. The synth
+/// plays it as an attack at full velocity (its loudness then the volume's, whatever the
+/// velocity sensitivity) with a volume of 0 right after it, under the attack's own id, which
+/// applies before the voice sounds. That volume is the attack's own: it takes no place of the
+/// host's allowance (review 6386807115), and is bounded by the attacks admitted (owner decision
+/// 2026-12-17: a CLAP note-on of velocity 0 follows the velocity curve instead, and a MIDI one is
+/// a note-off). `out` has room for `events` and one volume each.
+fn resolve_notes(events: &[TimedEvent], unnamed: &mut UnnamedAttacks, out: &mut Vec<TimedEvent>) {
+    // (a plain pitch id here is a host event without a note id)
+    let unnamed_id = |id: u32| id & PITCH_NOTE_ID != 0;
+    out.clear();
+    for &event in events {
+        match event.kind {
+            EventKind::NoteOff { note_id, pitch } if unnamed_id(note_id) => {
+                out.push(TimedEvent { kind: EventKind::NoteOff { note_id: unnamed.release(event.channel, pitch), pitch }, ..event });
+            }
+            EventKind::NoteOn { note_id, pitch, velocity } => {
+                let silent = velocity <= 0.0;
+                let note_id = if unnamed_id(note_id) { unnamed.attack(event.channel, pitch, silent) } else { note_id };
+                if silent {
+                    out.push(TimedEvent { kind: EventKind::NoteOn { note_id, pitch, velocity: 1.0 }, ..event });
+                    out.push(TimedEvent { kind: EventKind::NoteExpression { note_id, expression: NoteExpression::Volume, value: 0.0 }, ..event });
+                } else {
+                    out.push(TimedEvent { kind: EventKind::NoteOn { note_id, pitch, velocity }, ..event });
+                }
+            }
+            _ => out.push(event),
+        }
+    }
+}
 
 /// A VST3 note expression value (normalized) as rawDAWg's expression in CLAP ranges: volume
 /// `4·v` (0.25 = 0 dB), tuning `240·(v − 0.5)` semitones, the others unchanged.
@@ -1100,6 +1286,106 @@ pub extern "system" fn GetPluginFactory() -> *mut IPluginFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn note(on: bool, pitch: i16, id: i32, velocity: f32) -> Event {
+        // SAFETY: a plain C struct; every field the event type uses is written below.
+        let mut e: Event = unsafe { std::mem::zeroed() };
+        e.r#type = if on { Event_::EventTypes_::kNoteOnEvent } else { Event_::EventTypes_::kNoteOffEvent } as u16;
+        if on {
+            e.__field0.noteOn = NoteOnEvent { channel: 0, pitch, tuning: 0.0, velocity, length: 0, noteId: id };
+        } else {
+            e.__field0.noteOff = NoteOffEvent { channel: 0, pitch, velocity: 0.0, noteId: id, tuning: 0.0 };
+        }
+        e
+    }
+
+    /// The host's events of one block, `(sample offset, event)` in list order, as the plugin
+    /// takes them (`collect_events`): admitted, sorted in time, then resolved. With the places
+    /// taken of the other events' and the releases' allowances.
+    fn intake(events: &[(u32, Event)], unnamed: &mut UnnamedAttacks) -> (Vec<TimedEvent>, usize, usize) {
+        let (mut others, mut releases) = (0, 0);
+        let mut admitted = Vec::with_capacity(MAX_EVENTS + 1);
+        for (t, e) in events {
+            assert!(admit_event(e, *t, &mut others, &mut releases, &mut admitted), "no release goes without room");
+        }
+        let mut scratch = Vec::with_capacity(MAX_EVENTS + 1);
+        sort_delivery_with(&mut admitted, &mut scratch);
+        resolve_notes(&admitted, unnamed, &mut scratch);
+        (scratch, others, releases)
+    }
+
+    fn note_id_of(e: &TimedEvent) -> u32 {
+        match e.kind {
+            EventKind::NoteOn { note_id, .. } | EventKind::NoteOff { note_id, .. } | EventKind::NoteExpression { note_id, .. } => note_id,
+            _ => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn a_note_on_of_velocity_zero_is_an_attack() {
+        // review 6386162187: VST3 defines a note-on of velocity 0 as an attack (it went in as a
+        // note-off, admitted as a release); a note-off stays a release. Reviews 6386547410,
+        // 6386807115: a silent one (Steinberg), played as an attack at full velocity with a volume
+        // of 0 right after it, taking one place of the host's allowance
+        let mut unnamed = UnnamedAttacks::new();
+        let (out, others, releases) = intake(&[(0, note(true, 60, 1, 0.0)), (1, note(false, 62, 2, 0.0))], &mut unnamed);
+        assert!(matches!(out[0].kind, EventKind::NoteOn { pitch: 60, velocity: 1.0, note_id: 1 }), "{out:?}");
+        assert!(matches!(out[1].kind, EventKind::NoteExpression { note_id: 1, expression: NoteExpression::Volume, value: 0.0 }), "{out:?}");
+        assert!(matches!(out[2].kind, EventKind::NoteOff { pitch: 62, .. }), "{out:?}");
+        assert_eq!((others, releases), (1, 1), "one place for the attack, one release");
+        // an audible attack goes on as it came
+        let (out, _, _) = intake(&[(0, note(true, 60, 3, 0.5))], &mut unnamed);
+        assert!(matches!(out[..], [TimedEvent { kind: EventKind::NoteOn { velocity: 0.5, .. }, .. }]), "{out:?}");
+    }
+
+    #[test]
+    fn a_silent_attack_without_a_host_id_is_addressed_alone_and_released_in_order() {
+        // review 6403223557: a silent note-on without a host id (-1) gets an id of its own, its
+        // volume of 0 under it (under the plain pitch id it reached every voice at the pitch);
+        // an audible one keeps the plain pitch id; a note-off without an id ends the oldest open
+        // attack at its key, under that attack's id, and one with an id ends that note
+        let mut unnamed = UnnamedAttacks::new();
+        let (out, _, _) = intake(&[(0, note(true, 69, -1, 0.0))], &mut unnamed);
+        let silent = note_id_of(&out[0]);
+        assert!(matches!(out[0].kind, EventKind::NoteOn { velocity: 1.0, .. }), "{out:?}");
+        assert!(matches!(out[1].kind, EventKind::NoteExpression { expression: NoteExpression::Volume, value: 0.0, .. }), "{out:?}");
+        assert_eq!(note_id_of(&out[1]), silent, "its volume goes to the silent attack itself");
+        assert_ne!(silent, pitch_note_id(69), "an id of its own, not the plain pitch id");
+        assert_eq!(silent & 0x7F, 69, "still at its pitch");
+        let (out, _, _) = intake(&[(0, note(true, 69, -1, 0.8))], &mut unnamed);
+        assert_eq!(out.iter().map(note_id_of).collect::<Vec<_>>(), [pitch_note_id(69)], "an audible one keeps the plain pitch id");
+        let (out, _, _) = intake(&[(0, note(false, 69, -1, 0.0)), (0, note(false, 69, -1, 0.0)), (0, note(false, 69, 17, 0.0))], &mut unnamed);
+        assert_eq!(out.iter().map(note_id_of).collect::<Vec<_>>(), [silent, pitch_note_id(69), 17], "the oldest open attack first, each under its id; an id ends its own note");
+    }
+
+    #[test]
+    fn notes_without_a_host_id_are_resolved_in_the_order_they_play() {
+        // review 6403857368: a silent A4 without an id held from the last block, then three A4
+        // events without an id listed `off@64, on@32 (audible), off@0`: in time the held note
+        // ends at 0 and the new one plays 32 to 64. Each release takes the attack it ends (they
+        // were resolved in list order: the release at 64 took the held note's id and the one at
+        // 0 the new note's, before its attack, and the new note sounded on)
+        let mut unnamed = UnnamedAttacks::new();
+        let (held, _, _) = intake(&[(0, note(true, 69, -1, 0.0))], &mut unnamed);
+        let held = note_id_of(&held[0]);
+        let (out, _, _) = intake(&[(64, note(false, 69, -1, 0.0)), (32, note(true, 69, -1, 0.9)), (0, note(false, 69, -1, 0.0))], &mut unnamed);
+        let played: Vec<(u32, bool, u32)> = out.iter().map(|e| (e.frame, matches!(e.kind, EventKind::NoteOn { .. }), note_id_of(e))).collect();
+        assert_eq!(played, [(0, false, held), (32, true, pitch_note_id(69)), (64, false, pitch_note_id(69))], "in time, each release ending the attack before it");
+    }
+
+    #[test]
+    fn a_batch_of_attacks_past_the_release_allowance_ends_no_note() {
+        // review 6386162187: more note-ons of velocity 0 than the releases' allowance, with
+        // distinct ids and no release: attacks, taken up to the other events' allowance, and no
+        // release found the reserve full (they took its room, and the block ended every note)
+        let batch: Vec<(u32, Event)> = (0..rawdawg_types::limits::RELEASE_ALLOWANCE + 1).map(|k| (0, note(true, (k % 128) as i16, k as i32, 0.0))).collect();
+        let (out, others, releases) = intake(&batch, &mut UnnamedAttacks::new());
+        assert_eq!(releases, 0);
+        assert_eq!(others, rawdawg_types::limits::MAX_BLOCK_EVENTS, "the attacks the other events' allowance takes, one place each");
+        assert_eq!(out.len(), 2 * rawdawg_types::limits::MAX_BLOCK_EVENTS, "each with its volume, apart from the allowance");
+        assert!(out.len() < MAX_EVENTS, "within the room the plugin keeps");
+        assert!(out.iter().all(|e| matches!(e.kind, EventKind::NoteOn { .. } | EventKind::NoteExpression { expression: NoteExpression::Volume, .. })));
+    }
 
     fn controller(synth: bool) -> Controller {
         let plugin = exported_plugins().iter().find(|p| p.is_synth() == synth).expect("an exported plugin of that kind");

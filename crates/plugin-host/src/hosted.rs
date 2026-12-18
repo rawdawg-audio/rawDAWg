@@ -4,8 +4,129 @@
 use crate::clap::ClapInstance;
 use crate::vst3::Vst3Instance;
 use rawdawg_dsp::processor::{PrepareSpec, Processor};
+use rawdawg_types::events::{EventKind, EventSource, PITCH_HOST_TAG, TimedEvent};
 use std::cell::RefCell;
 use std::collections::HashMap;
+
+/// The next panic (an all-notes-off of every source, or a reset) in a block's events, sorted by
+/// frame: the frame of the first one at a frame after `after` (any frame when `None`), and the
+/// index to look from next. `from` is where the last call left off, so a block's panics are found
+/// in one pass. The adapters split the block and reset the plugin at each one (ADR 0019: several
+/// panics in a block each stop what sounds at their own frame, review 6365105478).
+pub(crate) fn next_panic(events: &[TimedEvent], from: usize, after: Option<usize>, frames: usize) -> Option<(usize, usize)> {
+    let last = frames.saturating_sub(1);
+    events.iter().enumerate().skip(from).find_map(|(i, e)| {
+        let at = (e.frame as usize).min(last);
+        (matches!(e.kind, EventKind::AllNotesOff { source: None } | EventKind::Reset) && after.is_none_or(|a| at > a)).then_some((at, i + 1))
+    })
+}
+
+/// Parameter writes made to a running plugin between blocks (`Processor::set_param`: a bypassed
+/// insert's automation, the UI), delivered at the start of the next block, all at its first
+/// frame: so only each parameter's latest value matters, and that is what is kept. One slot a
+/// parameter, preallocated: every write is admitted (none refused), a later one replacing an
+/// earlier one's value, so the plugin gets the value the host reads back (review 6385555528: a
+/// queue of writes refused those past its length while the host took them as the plugin's
+/// values). In the order the parameters were first written.
+pub(crate) struct QueuedParams {
+    values: Vec<Option<f32>>,
+    order: Vec<u32>,
+}
+
+impl QueuedParams {
+    /// Off the audio thread: allocates a slot for each of `params` parameters.
+    pub(crate) fn new(params: usize) -> Self {
+        Self { values: vec![None; params], order: Vec::with_capacity(params) }
+    }
+
+    /// Queue `value` for the parameter at descriptor `index` (its earlier queued value goes).
+    pub(crate) fn set(&mut self, index: usize, value: f32) {
+        let Some(slot) = self.values.get_mut(index) else { return };
+        if slot.is_none() {
+            self.order.push(index as u32);
+        }
+        *slot = Some(value);
+    }
+
+    /// The parameters queued (at most one entry each).
+    pub(crate) fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    /// The `k`th queued parameter: (descriptor index, latest value).
+    pub(crate) fn get(&self, k: usize) -> Option<(usize, f32)> {
+        let i = *self.order.get(k)? as usize;
+        Some((i, self.values[i]?))
+    }
+
+    pub(crate) fn clear(&mut self) {
+        for &i in &self.order {
+            self.values[i as usize] = None;
+        }
+        self.order.clear();
+    }
+}
+
+/// Attacks known only by their pitch a hosted plugin may hold at once: a channel's note stage
+/// holds at most `LEDGER_KEYS` (512) keys.
+pub(crate) const PITCH_KEYS: usize = 512;
+
+/// The ids an adapter gave the attacks known only by their pitch (a pitch id is a wildcard in a
+/// plugin that addresses notes by id, review 6379441534): each attack gets an id of its own under
+/// [`PITCH_HOST_TAG`], kept with its input address (source, MIDI channel, key) until its release,
+/// which goes out under that id. A release addresses the oldest attack of its address, as the
+/// note stage's ledger does, so the two agree on which attack it ends. Preallocated, bounded
+/// ([`PITCH_KEYS`]), no allocation on the audio thread.
+pub(crate) struct PitchIds {
+    keys: Vec<(EventSource, u8, u8, u32)>,
+    serial: u32,
+}
+
+impl PitchIds {
+    /// Off the audio thread: allocates.
+    pub(crate) fn new() -> Self {
+        Self { keys: Vec::with_capacity(PITCH_KEYS), serial: 0 }
+    }
+
+    /// The id of a new attack of `source` on MIDI `channel` and `pitch`; `None` when the table is
+    /// full (the attack is refused). An id still held is never given again.
+    pub(crate) fn attack(&mut self, source: EventSource, channel: u8, pitch: u8) -> Option<u32> {
+        if self.keys.len() >= PITCH_KEYS.min(self.keys.capacity()) {
+            return None;
+        }
+        // (at most `PITCH_KEYS` ids are held: one of the next `PITCH_KEYS + 1` is free)
+        let id = loop {
+            let id = (PITCH_HOST_TAG << 24) | self.serial;
+            self.serial = (self.serial + 1) & 0x00FF_FFFF;
+            if !self.keys.iter().any(|k| k.3 == id) {
+                break id;
+            }
+        };
+        self.keys.push((source, channel, pitch, id));
+        Some(id)
+    }
+
+    /// The id of the oldest attack of `source` on MIDI `channel` and `pitch`, which the release
+    /// ends (it leaves the table); `None` when there is none.
+    pub(crate) fn release(&mut self, source: EventSource, channel: u8, pitch: u8) -> Option<u32> {
+        let i = self.keys.iter().position(|k| k.0 == source && k.1 == channel && k.2 == pitch)?;
+        // (in order: the oldest stays first)
+        Some(self.keys.remove(i).3)
+    }
+
+    /// A panic ended every note the plugin holds: their ids go with them, so a release after it
+    /// finds none (a retrigger gets an id of its own, its key-up that id), and the table is never
+    /// held full by notes no longer sounding (review 6381333743).
+    pub(crate) fn clear(&mut self) {
+        self.keys.clear();
+    }
+}
+
+/// The events of frames `start..end` of a block, sorted by frame.
+pub(crate) fn span_events(events: &[TimedEvent], start: usize, end: usize) -> &[TimedEvent] {
+    let at = |frame: usize| events.partition_point(|e| (e.frame as usize) < frame);
+    &events[at(start)..at(end)]
+}
 
 /// Longest readout taken from a plugin's own value text (characters).
 pub const MAX_PARAM_TEXT_CHARS: usize = 48;

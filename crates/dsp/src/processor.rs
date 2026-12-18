@@ -13,11 +13,21 @@ pub struct PrepareSpec {
     /// Maximum `frames` any later `process` call will pass.
     pub max_frames: usize,
     pub layout: BusLayout,
+    /// Maximum events any later `process` call passes (`ProcessContext::events`): what the
+    /// engine's stage delivers to one processor in a block for its configured event budget
+    /// (`rawdawg_audio_engine::engine::delivery_bound`, ADR 0019). A processor that translates
+    /// events for another format sizes its lists to it, so none is cut off (review 6384937060).
+    pub max_events: usize,
 }
 
 impl PrepareSpec {
+    /// A spec for the default event budget ([`rawdawg_types::limits::MAX_BLOCK_EVENTS`]).
     pub fn new(sample_rate: f64, max_frames: usize, layout: BusLayout) -> Self {
-        Self { sample_rate, max_frames, layout }
+        Self { sample_rate, max_frames, layout, max_events: rawdawg_types::limits::MAX_BLOCK_EVENTS }
+    }
+    /// The same spec for a block of at most `max_events` events.
+    pub fn with_max_events(self, max_events: usize) -> Self {
+        Self { max_events, ..self }
     }
     pub fn is_valid(&self) -> bool {
         self.sample_rate.is_finite() && self.sample_rate >= 8000.0 && self.sample_rate <= 384_000.0 && self.max_frames >= 1 && self.max_frames <= 65_536
@@ -53,6 +63,17 @@ pub struct TransportView {
 }
 
 impl TransportView {
+    /// The view `frames` later in the block (the tempo going on as it is): what a block split
+    /// into several `process` calls gives each of them.
+    pub fn advanced(&self, frames: usize) -> Self {
+        let mut t = *self;
+        if self.playing && self.sample_rate > 0.0 {
+            t.block_start_frame += frames as i64;
+            t.position_quarters += frames as f64 * self.tempo_bpm / (60.0 * self.sample_rate);
+        }
+        t
+    }
+
     pub fn stopped(sample_rate: f64) -> Self {
         Self { playing: false, block_start_frame: 0, tempo_bpm: 120.0, position_quarters: 0.0, meter_numerator: 4, meter_denominator: 4, sample_rate }
     }
@@ -108,6 +129,15 @@ pub trait Processor: Send + std::any::Any {
     }
     fn tail(&self) -> Tail {
         Tail::None
+    }
+    /// `true` when the instrument takes All Notes Off (CC 123) as the release of the notes its
+    /// sender plays on that MIDI channel, all at once (the native instruments). The channel's
+    /// note stage then passes it, so the instrument lets the notes go together, as one release
+    /// (a mono patch keeps the pitch it would). `false` (hosted plugins: CLAP and VST3 take it
+    /// for every source's notes on the channel, or not at all): the stage sends each of those
+    /// notes its own note-off instead. Default: `false`.
+    fn takes_sender_all_notes_off(&self) -> bool {
+        false
     }
     /// Number of currently sounding voices (instruments), for status display.
     fn active_voices(&self) -> u32 {

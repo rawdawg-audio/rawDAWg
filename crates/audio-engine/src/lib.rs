@@ -6,6 +6,7 @@ pub mod assets;
 pub mod commands;
 pub mod engine;
 pub mod externals;
+pub mod note_stage;
 pub mod offline;
 pub mod plan;
 pub mod record;

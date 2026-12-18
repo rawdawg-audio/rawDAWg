@@ -2668,7 +2668,15 @@ fn a_cancel_releases_its_notes_even_when_its_block_is_full() {
         assert!(live.send_cancel(a));
         render_peak(&mut engine, 256, 4);
         let controls: Vec<EventKind> = seen.lock().unwrap().iter().map(|(_, k)| *k).filter(|k| matches!(k, EventKind::Control { cc: 64 | 121, .. })).collect();
-        assert_eq!(controls, vec![EventKind::Control { cc: 64, value: 1.0 }, EventKind::Control { cc: 64, value: 0.0 }], "{:?}: the pedal lifts after the cancellation", lift.kind);
+        // (the channel's note stage lifts the device's pedal at the cancellation itself, review
+        // 6337249090; the lift owed from the full block follows as the device sent it)
+        assert_eq!(
+            controls[..2],
+            [EventKind::Control { cc: 64, value: 1.0 }, EventKind::Control { cc: 64, value: 0.0 }],
+            "{:?}: the pedal lifts after the cancellation",
+            lift.kind
+        );
+        assert!(controls[2..].iter().all(|k| *k == EventKind::Control { cc: 64, value: 0.0 }), "{:?}: nothing presses it again: {controls:?}", lift.kind);
     }
     // in the instrument: the cancellation itself lifts the device's pedal, so its next note,
     // played with the pedal up, ends
@@ -3826,8 +3834,15 @@ fn dense_recorded_controllers_leave_room_for_notes_and_bounded_work_per_block() 
     let (events, dropped) = play(&p, 12);
     let block_of_note: Vec<&(i64, EventKind)> = events.iter().filter(|(f, _)| (2_304..2_560).contains(f)).collect();
     assert!(block_of_note.iter().any(|(_, k)| matches!(k, EventKind::NoteOn { pitch: 60, .. })), "the note plays");
-    let staged = block_of_note.iter().filter(|(_, k)| matches!(k, EventKind::Control { .. })).count();
-    assert!(staged <= rawdawg_audio_engine::engine::MAX_CONTROLLERS_PER_BLOCK, "{staged} controllers staged in one block");
+    // (the channel's note stage keeps the two CC 123s among them, on MIDI channels 0 and 1, which
+    // address its sender's notes alone: it sends their releases instead, review 6355865288)
+    let staged = block_of_note.iter().filter(|(_, k)| matches!(k, EventKind::Control { .. })).count() + 2;
+    assert!(block_of_note.iter().all(|(_, k)| !matches!(k, EventKind::Control { cc: 123, .. })), "CC 123 stays in the note stage");
+    // All Sound Off (CC 120) on every MIDI channel plays all the same, past the budget too: it
+    // ends every source's notes there, and no restore brings an action back (review 6378680775)
+    let sound_offs = block_of_note.iter().filter(|(_, k)| matches!(k, EventKind::Control { cc: 120, .. })).count();
+    assert_eq!(sound_offs, 16, "every CC 120 plays in its block");
+    assert!(staged - sound_offs <= rawdawg_audio_engine::engine::MAX_CONTROLLERS_PER_BLOCK, "{staged} controllers staged in one block");
     assert!(dropped >= (2048 - staged) as u64, "the rest counted: {dropped}");
     // the next block restores the state of the first 256 restorable controllers, one write each,
     // at most 256 writes (the resets of all controllers among them, CC 121 on MIDI channels 0
@@ -5128,6 +5143,79 @@ fn a_panic_keeps_the_releases_waiting_for_their_plan() {
     let off = kinds.iter().position(|k| matches!(k, EventKind::NoteOff { note_id: 1, .. }));
     let panic = kinds.iter().position(|k| matches!(k, EventKind::AllNotesOff { .. }));
     assert!(matches!((panic, off), (Some(a), Some(b)) if a < b), "the panic's release, then the waiting note-off: {kinds:?}");
+}
+
+/// Review 6378680775 (2): device A holds C4 on a rack; a plan is published and cannot be
+/// installed yet, and the commands sent after it fill the queue of commands waiting for it.
+/// Device B then sends All Sound Off (CC 120) on C4's MIDI channel: the full queue has no room for
+/// it, and the CC 120 is owed to its rack instead, for the plan it was sent after. It waits for
+/// that plan, then ends A's C4 (it was dropped: C4 sounded on). Device C's E4, queued for the plan
+/// before the CC 120, is one it ends: it never starts.
+/// Review 6379441534 (2): A also holds the sustain pedal down, and A's Reset All Controllers (CC
+/// 121) is queued for the plan before the CC 120. The CC 120 ends notes, not controller state: the
+/// reset stays queued and lifts the pedal (it was dropped with E4, and a note A played after the
+/// swap sustained past its key-up). Review 6381333743 (2): the same with the reset sent by B, the
+/// sender of the CC 120: the CC 120 is owed, not dropped, so B is not cancelled, and its reset stays
+/// queued too (the cancellation of B dropped it, and lifted only B's pedals: A's held on).
+/// Review 6381624428 (2): A's F4, queued for the plan before the CC 120 but timed for stream frame
+/// 130 000, long after the plan is in and the CC 120 has played, is not one it ends: it plays at
+/// its time (it was dropped with E4 for its place in the queue).
+#[test]
+fn all_sound_off_refused_by_a_full_plan_fence_ends_its_channels_notes_with_that_plan() {
+    use rawdawg_types::events::EventKind;
+    let p = project_with_notes(&[]);
+    let key = p.channels[0].id;
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    for reset_by in [a, b] {
+        let what = format!("the reset sent by {reset_by:?}");
+        let a_pedal = EngineCommand::Live { channel: key, event: TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: 1.0 }) };
+        let a_on = EngineCommand::Live { channel: key, event: TimedEvent::note_on(0, a, 0, 1, 60, 0.9) };
+        let (mut engine, mut handle, _) = engine_with_a_waiting_plan_that_adds_a_channel(&p, vec![a_pedal, a_on]);
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        // (the helper rendered five blocks)
+        let rendered = std::cell::Cell::new(5 * 256u64);
+        let mut block = |engine: &mut Engine| {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+            rendered.set(rendered.get() + 256);
+            rms(&l)
+        };
+        // the queue of commands waiting for the plan, filled (parameter changes: they end no note)
+        let fence = EngineLimits::DEFAULT.max_control_messages_per_queue as usize;
+        let change = TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Param { id: rawdawg_types::ParamId(rawdawg_synthesizer::params::VOICE_MODE), value: 0.0 });
+        assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::note_on(0, EventSource::MidiDevice(2), 0, 1, 64, 0.9) }).is_ok());
+        assert!(handle.send(EngineCommand::LiveAt { channel: key, event: TimedEvent::note_on(0, a, 0, 3, 65, 0.9), stream_frame: 130_000 }).is_ok());
+        assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::new(0, reset_by, 0, EventKind::Control { cc: 121, value: 0.0 }) }).is_ok());
+        for i in 0..fence / 1024 {
+            for _ in 0..1024 - 3 * usize::from(i == 0) {
+                assert!(handle.send(EngineCommand::Live { channel: key, event: change }).is_ok());
+            }
+            block(&mut engine);
+        }
+        assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::new(0, b, 0, EventKind::Control { cc: 120, value: 0.0 }) }).is_ok());
+        let dropped = engine.status().dropped_events.get();
+        let waiting: Vec<f32> = (0..8).map(|_| block(&mut engine)).collect();
+        assert_eq!(engine.status().dropped_events.get(), dropped, "{what}: the CC 120 is owed, not dropped");
+        assert!(waiting.iter().all(|&x| x > 0.02), "{what}: it waits for its plan: C4 sounds on until then: {waiting:?}");
+        // the app collects retired plans: the plan goes in, and the CC 120 with it
+        assert!(handle.collect_retired() > 0);
+        let tail: Vec<f32> = (0..20).map(|_| block(&mut engine)).collect();
+        assert!(tail[10..].iter().all(|&x| x < 1e-4), "{what}: the CC 120 ended A's C4, and C's E4 never started: {:?}", &tail[10..]);
+        // a note A plays now ends at its key-up: the reset lifted the pedal
+        assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::note_on(0, a, 0, 2, 62, 0.9) }).is_ok());
+        let played: Vec<f32> = (0..20).map(|_| block(&mut engine)).collect();
+        assert!(played.iter().any(|&x| x > 0.02), "{what}: D4 plays");
+        assert!(handle.send(EngineCommand::Live { channel: key, event: TimedEvent::note_off(0, a, 0, 2, 62) }).is_ok());
+        let after: Vec<f32> = (0..400).map(|_| block(&mut engine)).collect();
+        assert!(after[380..].iter().all(|&x| x < 1e-4), "{what}: D4 ends after its key-up, no pedal holding it: {:?}", &after[380..]);
+        assert!(rendered.get() < 129_000, "{what}: (F4 is still to come: {})", rendered.get());
+        while rendered.get() < 130_048 {
+            block(&mut engine);
+        }
+        let f4: Vec<f32> = (0..20).map(|_| block(&mut engine)).collect();
+        assert!(f4.iter().any(|&x| x > 0.02), "{what}: A's F4, due after the CC 120, plays at its time: {f4:?}");
+    }
 }
 
 /// Issue 38, review 6185093348: a live event reaches the graph that was current when it was

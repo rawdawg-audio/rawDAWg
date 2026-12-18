@@ -13,6 +13,9 @@ use rawdawg_clap::{RawdawgEntry, SYNTH_CLAP_ID, WRAP_BYPASS, WRAP_MIX, exported_
 use rawdawg_dsp::analysis::dominant_frequency;
 use rawdawg_dsp::math::{peak, rms};
 
+#[global_allocator]
+static GLOBAL: rawdawg_rt::alloc_guard::GuardAllocator = rawdawg_rt::alloc_guard::GuardAllocator;
+
 struct Shared;
 impl<'a> SharedHandler<'a> for Shared {
     fn request_restart(&self) {}
@@ -167,6 +170,11 @@ fn exercise_synth(entry: &PluginEntry) {
             in_events_buf.push(&note_on);
         }
         if block == 60 {
+            // a host sending more than rawDAWg's does in one block (review 6318754212): past
+            // what the synth takes it keeps the release, so the note still ends
+            for _ in 0..rawdawg_types::limits::MAX_BLOCK_EVENTS + 100 {
+                in_events_buf.push(&ParamValueEvent::new(0, cutoff, Pckn::match_all(), v));
+            }
             in_events_buf.push(&note_off);
         }
         let in_events = InputEvents::from_buffer(&in_events_buf);
@@ -177,6 +185,126 @@ fn exercise_synth(entry: &PluginEntry) {
         processor.process(&input_audio, &mut output_audio, &in_events, &mut out_events, None, None).expect("process");
         rendered.extend_from_slice(&out_l);
     }
+    // review 6322210675 (3, 4): a voice the pedal holds, then a full block whose pedal-up comes
+    // past what the synth takes (the reserve keeps it); and a key held, then a list longer than
+    // the synth looks at, with no release in it (the block ends every note instead)
+    // each block's processing measured: the plugin (in process here) allocates nothing on the
+    // audio thread, dense blocks included (review 6323958831: their sort)
+    let mut render = |events: &dyn Fn(usize, &mut EventBuffer), blocks: usize| {
+        let mut out = Vec::new();
+        let mut allocs = 0;
+        for block in 0..blocks {
+            let mut in_events_buf = EventBuffer::new();
+            events(block, &mut in_events_buf);
+            let in_events = InputEvents::from_buffer(&in_events_buf);
+            let mut out_events = OutputEvents::from_buffer(&mut out_events_buf);
+            let input_audio = in_ports.with_input_buffers::<[AudioPortBuffer<std::iter::Empty<InputChannel<f32>>, std::iter::Empty<InputChannel<f64>>>; 0], _, _, _>([]);
+            let mut output_audio = ports
+                .with_output_buffers([AudioPortBuffer { latency: 0, channels: AudioPortBufferType::f32_output_only([out_l.as_mut_slice(), out_r.as_mut_slice()].into_iter()) }]);
+            let (done, a) = rawdawg_rt::alloc_guard::measure_rt(|| processor.process(&input_audio, &mut output_audio, &in_events, &mut out_events, None, None));
+            done.expect("process");
+            allocs += a;
+            out.extend_from_slice(&out_l);
+        }
+        assert_eq!(allocs, 0, "the plugin's processing allocates nothing");
+        out
+    };
+    let sustained = render(
+        &|block, buf| match block {
+            0 => {
+                buf.push(&MidiEvent::new(0, 0, [0xB0, 64, 127]));
+                buf.push(&NoteOnEvent::new(1, Pckn::new(0u16, 0u16, 69u16, 8u32), 0.9));
+                buf.push(&NoteOffEvent::new(2, Pckn::new(0u16, 0u16, 69u16, 8u32), 0.0));
+            }
+            20 => {
+                for _ in 0..rawdawg_types::limits::MAX_BLOCK_EVENTS {
+                    buf.push(&ParamValueEvent::new(0, cutoff, Pckn::match_all(), v));
+                }
+                buf.push(&MidiEvent::new(0, 0, [0xB0, 64, 0]));
+            }
+            _ => {}
+        },
+        80,
+    );
+    assert!(rms(&sustained[4096..20 * 512]) > 0.02, "the pedal holds the voice");
+    assert_eq!(peak(&sustained[20 * 512 + 10_000..]), 0.0, "the pedal-up past a full block ends it");
+    let flooded = render(
+        &|block, buf| match block {
+            0 => buf.push(&NoteOnEvent::new(0, Pckn::new(0u16, 0u16, 69u16, 9u32), 0.9)),
+            20 => {
+                for _ in 0..rawdawg_types::limits::MAX_INSPECTED_EVENTS + 10 {
+                    buf.push(&ParamValueEvent::new(0, cutoff, Pckn::match_all(), v));
+                }
+            }
+            _ => {}
+        },
+        80,
+    );
+    assert!(rms(&flooded[4096..20 * 512]) > 0.02, "the key sounds");
+    assert_eq!(peak(&flooded[20 * 512 + 10_000..]), 0.0, "a list longer than the synth reads ends every note");
+    // review 6323692355 (2): a voice held under the pedal on MIDI channel 1, then a full block,
+    // pedal lifts on channel 0 that fill the releases' allowance, and the lift on channel 1: the
+    // block could not take that release, so it ends every note
+    let reserve_full = render(
+        &|block, buf| match block {
+            0 => {
+                buf.push(&MidiEvent::new(0, 0, [0xB1, 64, 127]));
+                buf.push(&NoteOnEvent::new(1, Pckn::new(0u16, 1u16, 69u16, 10u32), 0.9));
+                buf.push(&NoteOffEvent::new(2, Pckn::new(0u16, 1u16, 69u16, 10u32), 0.0));
+            }
+            20 => {
+                for _ in 0..rawdawg_types::limits::MAX_BLOCK_EVENTS {
+                    buf.push(&ParamValueEvent::new(0, cutoff, Pckn::match_all(), v));
+                }
+                for _ in 0..rawdawg_types::limits::RELEASE_ALLOWANCE {
+                    buf.push(&MidiEvent::new(0, 0, [0xB0, 64, 0]));
+                }
+                buf.push(&MidiEvent::new(0, 0, [0xB1, 64, 0]));
+            }
+            _ => {}
+        },
+        80,
+    );
+    assert!(rms(&reserve_full[4096..20 * 512]) > 0.02, "the pedal holds the voice");
+    assert_eq!(peak(&reserve_full[20 * 512 + 10_000..]), 0.0, "a release the reserve had no room for ends every note");
+    // review 6323692355 (3): a key on the last sample of an oversized block: the block's ending
+    // of every note comes after it
+    let last_sample = render(
+        &|block, buf| {
+            if block == 0 {
+                buf.push(&NoteOnEvent::new(511, Pckn::new(0u16, 0u16, 69u16, 11u32), 0.9));
+                for _ in 0..rawdawg_types::limits::MAX_INSPECTED_EVENTS + 10 {
+                    buf.push(&ParamValueEvent::new(511, cutoff, Pckn::match_all(), v));
+                }
+            }
+        },
+        60,
+    );
+    assert_eq!(peak(&last_sample[512 + 10_000..]), 0.0, "the key on the last sample ends with the block's recovery");
+    // review 6385876717: a native CLAP note-on of velocity 0 is an attack (CLAP defines it so: it
+    // went in as a note-off), its level the velocity curve's (owner decision 2026-12-17: 0.3 of
+    // full velocity at the default Velocity, 70 %): A4 sounds until its note-off. A raw MIDI
+    // note-on of velocity 0 is a release, as MIDI defines it: A4 played by MIDI ends there
+    let native_zero = render(
+        &|block, buf| match block {
+            0 => buf.push(&NoteOnEvent::new(0, Pckn::new(0u16, 0u16, 69u16, 12u32), 0.0)),
+            20 => buf.push(&NoteOffEvent::new(0, Pckn::new(0u16, 0u16, 69u16, 12u32), 0.0)),
+            _ => {}
+        },
+        60,
+    );
+    assert!(rms(&native_zero[4096..20 * 512]) > 0.005, "a native note-on of velocity 0 sounds, at the velocity curve's level");
+    assert_eq!(peak(&native_zero[20 * 512 + 10_000..]), 0.0, "and its note-off ends it");
+    let midi_zero = render(
+        &|block, buf| match block {
+            0 => buf.push(&MidiEvent::new(0, 0, [0x90, 69, 100])),
+            20 => buf.push(&MidiEvent::new(0, 0, [0x90, 69, 0])),
+            _ => {}
+        },
+        60,
+    );
+    assert!(rms(&midi_zero[4096..20 * 512]) > 0.02, "a MIDI note-on sounds");
+    assert_eq!(peak(&midi_zero[20 * 512 + 10_000..]), 0.0, "a MIDI note-on of velocity 0 ends it");
     let processor = processor.stop_processing();
     instance.deactivate(processor);
     let sounding = &rendered[4096..30_000];

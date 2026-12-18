@@ -35,8 +35,22 @@ use vst3::Steinberg::Vst::*;
 use vst3::Steinberg::*;
 use vst3::{Class, ComPtr, ComWrapper, Interface};
 
-/// Maximum events forwarded per block (bounded, preallocated).
-pub const MAX_EVENTS: usize = 4096;
+/// Events a plugin's output list keeps in one block (bounded, preallocated). The input list is
+/// sized at activation for the plan's event budget instead ([`Vst3Processor::event_capacity`]).
+const MAX_OUTPUT_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS;
+/// Notes passed to a plugin and not yet ended that the adapter keeps (channel, pitch, note id):
+/// VST3 has no all-notes-off, so a global panic ends each with its own note-off (review
+/// 6322210675).
+const SOUNDING_NOTES: usize = 512;
+/// The adapter's event list for a block of at most `max_events` events (`PrepareSpec::max_events`,
+/// the plan's event budget: review 6384937060, a list sized for the default budget cut off a
+/// larger one's release): the events passed on, and the note-offs the block's panics add,
+/// counted apart (review 6323958831: a panic never takes the room of a later release). Those end
+/// the notes kept from earlier blocks ([`SOUNDING_NOTES`] at most) and the note-ons passed on in
+/// this one: so the list never grows on the audio thread.
+const fn event_list(max_events: usize) -> usize {
+    2 * max_events + SOUNDING_NOTES
+}
 /// Maximum parameter points queued per block.
 const MAX_POINTS: usize = 4096;
 /// Opaque state larger than this is refused (PROJECT_FORMAT.md: 64 MiB per instance).
@@ -457,10 +471,22 @@ impl IBStreamTrait for MemStream {
 // ---------------------------------------------------------------------------------------------
 // realtime host objects (preallocated; touched only by the audio thread while processing)
 
-/// One parameter's queue for the current block.
+/// A block's parameter points, every parameter's in one pool (preallocated for the plan's event
+/// budget and the writes queued between blocks, one a parameter): (descriptor index, arrival, sample offset,
+/// value), sorted by parameter and arrival before the plugin reads them, so each queue reads one
+/// run of it in time order. Every point a block of the budget carries reaches the plugin (review
+/// 6384937060 (2): a queue kept 64 points, and a dense curve's later points, its last value
+/// included, were dropped while the host took them as the plugin's values).
+pub struct PointPool(UnsafeCell<Vec<(u32, u32, i32, f64)>>);
+// SAFETY: see HostQueue.
+unsafe impl Sync for PointPool {}
+unsafe impl Send for PointPool {}
+
+/// One parameter's queue for the current block: its run of the [`PointPool`] (start, length).
 pub struct HostQueue {
     id: u32,
-    points: UnsafeCell<Vec<(i32, f64)>>,
+    pool: Arc<PointPool>,
+    run: std::cell::Cell<(usize, usize)>,
 }
 // SAFETY: the audio thread is the only user while `process` runs; the main thread only
 // creates/destroys queues (never concurrently with a block).
@@ -474,11 +500,14 @@ impl IParamValueQueueTrait for HostQueue {
         self.id
     }
     unsafe fn getPointCount(&self) -> int32 {
-        unsafe { (*self.points.get()).len() as int32 }
+        self.run.get().1 as int32
     }
     unsafe fn getPoint(&self, index: int32, sample_offset: *mut int32, value: *mut ParamValue) -> tresult {
-        let points = unsafe { &*self.points.get() };
-        let Some((o, v)) = usize::try_from(index).ok().and_then(|i| points.get(i)) else { return kResultFalse };
+        let (start, len) = self.run.get();
+        // SAFETY: the pool is written only inside `process`, before the plugin is called; the
+        // plugin reads it during the call, on the same thread.
+        let points = unsafe { &*self.pool.0.get() };
+        let Some((_, _, o, v)) = usize::try_from(index).ok().filter(|&i| i < len).and_then(|i| points.get(start + i)) else { return kResultFalse };
         unsafe {
             *sample_offset = *o;
             *value = *v;
@@ -554,7 +583,7 @@ impl IEventListTrait for HostEvents {
     unsafe fn addEvent(&self, e: *mut Event) -> tresult {
         // output events from the plugin: kept bounded, otherwise ignored
         let events = unsafe { &mut *self.events.get() };
-        if e.is_null() || events.len() >= MAX_EVENTS {
+        if e.is_null() || events.len() >= MAX_OUTPUT_EVENTS {
             return kResultFalse;
         }
         events.push(unsafe { *e });
@@ -1255,8 +1284,9 @@ impl Vst3Instance {
             return;
         }
         let Some(m) = self.cell.get() else { return };
+        let pool = Arc::new(PointPool(UnsafeCell::new(self.pending.iter().enumerate().map(|(k, &(_, v))| (k as u32, k as u32, 0, f64::from(v))).collect())));
         let wrappers: Vec<ComWrapper<HostQueue>> =
-            self.pending.iter().map(|&(id, v)| ComWrapper::new(HostQueue { id, points: UnsafeCell::new(vec![(0, f64::from(v))]) })).collect();
+            self.pending.iter().enumerate().map(|(k, &(id, _))| ComWrapper::new(HostQueue { id, pool: pool.clone(), run: std::cell::Cell::new((k, 1)) })).collect();
         let queues: Vec<ComPtr<IParamValueQueue>> = wrappers.iter().filter_map(|w| w.to_com_ptr::<IParamValueQueue>()).collect();
         let active: Vec<usize> = (0..queues.len()).collect();
         let changes = ComWrapper::new(HostChanges { queues, wrappers, active: UnsafeCell::new(active) });
@@ -1387,9 +1417,12 @@ impl Processor for Vst3Instance {
         if let Some(m) = self.cell.get() {
             unsafe { m.controller.setParamNormalized(id.0, f64::from(v)) };
         }
-        if self.active.is_none() && self.pending.len() < MAX_POINTS {
+        if self.active.is_none() {
+            // one entry a parameter (at most `MAX_PARAMS`, so there is always room for it)
             self.pending.retain(|(pid, _)| *pid != id.0);
-            self.pending.push((id.0, v));
+            if self.pending.len() < MAX_POINTS {
+                self.pending.push((id.0, v));
+            }
         }
         true
     }
@@ -1447,17 +1480,26 @@ pub struct Vst3Processor {
     in_buses: Vec<AudioBusBuffers>,
     out_buses: Vec<AudioBusBuffers>,
     events_in: ComWrapper<HostEvents>,
+    /// The events of a block passed on at most (`PrepareSpec::max_events`), a panic's
+    /// note-offs apart ([`event_list`]).
+    max_events: usize,
     events_out: ComWrapper<HostEvents>,
     changes: ComWrapper<HostChanges>,
     sink: ComWrapper<SinkChanges>,
-    /// Descriptor index → queue index (same order).
-    pending: Vec<(u32, f32)>,
+    /// Parameter writes made between blocks, the latest a parameter (`hosted::QueuedParams`).
+    pending: crate::hosted::QueuedParams,
     values: Vec<f32>,
     steady_frame: i64,
     latency: u32,
     sample_rate: f64,
     max_frames: usize,
     problems: Arc<std::sync::atomic::AtomicU32>,
+    /// The notes passed on and not ended (channel, pitch, note id), at most [`SOUNDING_NOTES`]:
+    /// what a global panic ends. Preallocated.
+    sounding: Vec<(i16, i16, i32)>,
+    /// The ids given the attacks known only by their pitch ([`crate::hosted::PitchIds`]): a VST3
+    /// note id of -1 leaves the plugin to pick a note on the key, maybe another sender's.
+    pitch_ids: crate::hosted::PitchIds,
 }
 
 // SAFETY: raw channel pointers point into our own scratch vectors (owned by this struct) and
@@ -1465,6 +1507,18 @@ pub struct Vst3Processor {
 unsafe impl Send for Vst3Processor {}
 
 impl Vst3Processor {
+    /// The events of a block the adapter passes the plugin, a panic's note-offs apart: the plan's
+    /// event budget (`PrepareSpec::max_events`).
+    pub fn event_capacity(&self) -> usize {
+        self.max_events
+    }
+
+    /// Pass the plugin no events from now on, as to an instrument with no event input: for
+    /// tests, where a note it was given before plays on as a plugin's own sequencer would.
+    pub fn ignore_note_input(&mut self) {
+        self.layout.event_input = false;
+    }
+
     fn new(inst: &Vst3Instance, spec: &PrepareSpec, processor: Option<ComPtr<IAudioProcessor>>) -> Self {
         let n = spec.max_frames;
         let mk = |layout: &[u32]| -> (Vec<Vec<f32>>, Vec<Vec<*mut f32>>) {
@@ -1484,8 +1538,9 @@ impl Vst3Processor {
         let (out_bufs, out_ptrs) = mk(&inst.layout.outputs);
         let in_buses: Vec<AudioBusBuffers> = inst.layout.inputs.iter().map(|_| unsafe { std::mem::zeroed() }).collect();
         let out_buses: Vec<AudioBusBuffers> = inst.layout.outputs.iter().map(|_| unsafe { std::mem::zeroed() }).collect();
+        let pool = Arc::new(PointPool(UnsafeCell::new(Vec::with_capacity(spec.max_events + inst.descriptors.len()))));
         let wrappers: Vec<ComWrapper<HostQueue>> =
-            inst.descriptors.iter().map(|d| ComWrapper::new(HostQueue { id: d.id.0, points: UnsafeCell::new(Vec::with_capacity(64)) })).collect();
+            inst.descriptors.iter().map(|d| ComWrapper::new(HostQueue { id: d.id.0, pool: pool.clone(), run: std::cell::Cell::new((0, 0)) })).collect();
         let queues: Vec<ComPtr<IParamValueQueue>> = wrappers.iter().filter_map(|w| w.to_com_ptr::<IParamValueQueue>()).collect();
         let mut p = Self {
             processor,
@@ -1499,17 +1554,20 @@ impl Vst3Processor {
             out_ptrs,
             in_buses,
             out_buses,
-            events_in: ComWrapper::new(HostEvents { events: UnsafeCell::new(Vec::with_capacity(MAX_EVENTS)) }),
-            events_out: ComWrapper::new(HostEvents { events: UnsafeCell::new(Vec::with_capacity(MAX_EVENTS)) }),
+            events_in: ComWrapper::new(HostEvents { events: UnsafeCell::new(Vec::with_capacity(event_list(spec.max_events))) }),
+            events_out: ComWrapper::new(HostEvents { events: UnsafeCell::new(Vec::with_capacity(MAX_OUTPUT_EVENTS)) }),
+            max_events: spec.max_events,
             changes: ComWrapper::new(HostChanges { queues, wrappers, active: UnsafeCell::new(Vec::with_capacity(inst.descriptors.len().max(1))) }),
             sink: ComWrapper::new(SinkChanges),
-            pending: Vec::with_capacity(MAX_POINTS),
+            pending: crate::hosted::QueuedParams::new(inst.descriptors.len()),
             values: inst.values.clone(),
             steady_frame: 0,
             latency: inst.latency,
             sample_rate: spec.sample_rate,
             max_frames: n,
             problems: inst.problems.clone(),
+            sounding: Vec::with_capacity(SOUNDING_NOTES),
+            pitch_ids: crate::hosted::PitchIds::new(),
         };
         p.rewire(n);
         p
@@ -1539,49 +1597,113 @@ impl Vst3Processor {
         }
     }
 
-    fn push_events(&mut self, events: &[TimedEvent], frames: usize) {
+    /// The note-ons and note-offs (type, channel, pitch, note id) the plugin got in the last block,
+    /// in order: what the adapter delivered, for tests of its release rule.
+    pub fn delivered_notes(&self) -> Vec<(u16, i16, i16, i32)> {
+        // SAFETY: the list is written only inside `process`, on the thread that called it, which
+        // is the one calling this between blocks (no other reference to it is alive here).
+        let list = unsafe { &*self.events_in.events.get() };
+        list.iter()
+            .filter_map(|e| {
+                let t = e.r#type;
+                if t == Event_::EventTypes_::kNoteOnEvent as u16 {
+                    // SAFETY: a note-on event holds its fields in `noteOn`
+                    let n = unsafe { e.__field0.noteOn };
+                    Some((t, n.channel, n.pitch, n.noteId))
+                } else if t == Event_::EventTypes_::kNoteOffEvent as u16 {
+                    // SAFETY: a note-off event holds its fields in `noteOff`
+                    let n = unsafe { e.__field0.noteOff };
+                    Some((t, n.channel, n.pitch, n.noteId))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn push_events(&mut self, events: &[TimedEvent], start: usize, frames: usize) {
         // SAFETY: only the audio thread touches these cells, and only inside `process`.
         let list = unsafe { &mut *self.events_in.events.get() };
         list.clear();
         let active = unsafe { &mut *self.changes.active.get() };
         active.clear();
         for q in &self.changes.wrappers {
-            unsafe { (*q.points.get()).clear() };
+            q.run.set((0, 0));
         }
-        let push_point = |this: &Self, active: &mut Vec<usize>, id: u32, offset: i32, value: f64| {
-            if let Some(i) = this.descriptors.iter().position(|d| d.id.0 == id) {
-                let points = unsafe { &mut *this.changes.wrappers[i].points.get() };
-                if points.len() < 64 {
-                    if points.is_empty() {
-                        active.push(i);
-                    }
-                    points.push((offset, value));
+        // the block's points, every parameter's, in arrival order (sorted into runs below); room
+        // for the plan's budget and the queued sets, so none is dropped
+        let pool = self.changes.wrappers.first().map(|q| q.pool.clone());
+        // SAFETY: only the audio thread touches the pool, and only inside `process`, before the
+        // plugin is called.
+        let mut points = pool.as_ref().map(|p| unsafe { &mut *p.0.get() });
+        if let Some(points) = points.as_deref_mut() {
+            points.clear();
+        }
+        let push_point = |this: &Self, points: &mut Option<&mut Vec<(u32, u32, i32, f64)>>, id: u32, offset: i32, value: f64| {
+            if let (Some(i), Some(points)) = (this.descriptors.iter().position(|d| d.id.0 == id), points.as_deref_mut()) {
+                if points.len() < points.capacity() {
+                    points.push((i as u32, points.len() as u32, offset, value));
+                } else {
+                    this.problems.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
         };
-        for &(id, v) in &self.pending {
-            push_point(self, active, id, 0, f64::from(v));
+        for k in 0..self.pending.len() {
+            if let Some((i, v)) = self.pending.get(k) {
+                push_point(self, &mut points, self.descriptors[i].id.0, 0, f64::from(v));
+            }
         }
         self.pending.clear();
+        // the note-offs the block's panics added: counted apart from the allowance
+        let mut expanded = 0usize;
         for e in events {
-            let t = (e.frame as usize).min(frames.saturating_sub(1)) as i32;
+            let t = (e.frame as usize - start).min(frames.saturating_sub(1)) as i32;
             let ch = i16::from(e.channel & 0x0F);
             match e.kind {
                 EventKind::NoteOn { note_id, pitch, velocity } if self.layout.event_input => {
-                    if list.len() >= MAX_EVENTS {
+                    // an attack goes on only with its release kept for a panic (review
+                    // 6323692355): beyond `SOUNDING_NOTES` notes sounding it is refused (counted)
+                    if list.len() - expanded >= self.max_events || self.sounding.len() >= SOUNDING_NOTES {
+                        if self.sounding.len() >= SOUNDING_NOTES {
+                            self.problems.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         continue;
                     }
+                    // an attack known only by its pitch gets an id of its own (review 6379441534),
+                    // or is refused (counted) with none left
+                    let id = if note_id & PITCH_NOTE_ID != 0 {
+                        match self.pitch_ids.attack(e.source, ch as u8, pitch & 0x7F) {
+                            Some(id) => id as i32,
+                            None => {
+                                self.problems.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                continue;
+                            }
+                        }
+                    } else {
+                        vst3_note_id(e.source, note_id)
+                    };
                     // SAFETY: `Event` is a plain C struct with a union of plain C structs (integers,
                     // floats, pointers): all-zero bytes are a valid value, and every field the
                     // event type uses is written before the event is handed to the plugin.
                     let mut ev: Event = unsafe { std::mem::zeroed() };
                     ev.sampleOffset = t;
                     ev.r#type = Event_::EventTypes_::kNoteOnEvent as u16;
-                    ev.__field0.noteOn = NoteOnEvent { channel: ch, pitch: i16::from(pitch), tuning: 0.0, velocity, length: 0, noteId: vst3_note_id(e.source, note_id) };
+                    ev.__field0.noteOn = NoteOnEvent { channel: ch, pitch: i16::from(pitch), tuning: 0.0, velocity, length: 0, noteId: id };
                     list.push(ev);
+                    self.sounding.push((ch, i16::from(pitch), id));
                 }
                 EventKind::NoteOff { note_id, pitch } if self.layout.event_input => {
-                    if list.len() >= MAX_EVENTS {
+                    // (an attack known only by its pitch: the id it was given, which its release
+                    // takes out of the table whether or not the note-off fits)
+                    let id = if note_id & PITCH_NOTE_ID != 0 {
+                        match self.pitch_ids.release(e.source, ch as u8, pitch & 0x7F) {
+                            Some(id) => id as i32,
+                            None => continue,
+                        }
+                    } else {
+                        vst3_note_id(e.source, note_id)
+                    };
+                    if list.len() - expanded >= self.max_events {
                         continue;
                     }
                     // SAFETY: `Event` is a plain C struct with a union of plain C structs (integers,
@@ -1590,11 +1712,36 @@ impl Vst3Processor {
                     let mut ev: Event = unsafe { std::mem::zeroed() };
                     ev.sampleOffset = t;
                     ev.r#type = Event_::EventTypes_::kNoteOffEvent as u16;
-                    ev.__field0.noteOff = NoteOffEvent { channel: ch, pitch: i16::from(pitch), velocity: 0.0, noteId: vst3_note_id(e.source, note_id), tuning: 0.0 };
+                    // one release for each attack passed on: a note-off goes only for a note
+                    // still sounding here, which it consumes (a panic's note-offs may have ended
+                    // it already, review 6337249090; every attack passed on is kept, so none
+                    // goes without)
+                    let Some(k) = self.sounding.iter().position(|n| *n == (ch, i16::from(pitch), id)) else { continue };
+                    self.sounding.swap_remove(k);
+                    ev.__field0.noteOff = NoteOffEvent { channel: ch, pitch: i16::from(pitch), velocity: 0.0, noteId: id, tuning: 0.0 };
                     list.push(ev);
                 }
+                // a panic ends every note passed on with its own note-off (VST3 has no
+                // all-notes-off; a live key held has no note-off coming). Counted apart from the
+                // allowance, within [`event_list`]: only the notes kept from before and those passed
+                // on since the last panic are left to end
+                EventKind::AllNotesOff { source: None } | EventKind::Reset if self.layout.event_input => {
+                    expanded += self.sounding.len();
+                    for &(channel, pitch, id) in &self.sounding {
+                        // SAFETY: as above, a plain C struct; every field the type uses is written.
+                        let mut ev: Event = unsafe { std::mem::zeroed() };
+                        ev.sampleOffset = t;
+                        ev.r#type = Event_::EventTypes_::kNoteOffEvent as u16;
+                        ev.__field0.noteOff = NoteOffEvent { channel, pitch, velocity: 0.0, noteId: id, tuning: 0.0 };
+                        list.push(ev);
+                    }
+                    self.sounding.clear();
+                    // (one lifetime: the ids of the attacks known by their pitch end with them,
+                    // review 6381333743)
+                    self.pitch_ids.clear();
+                }
                 EventKind::NotePressure { note_id, value } | EventKind::NoteExpression { note_id, expression: NoteExpression::Pressure, value } if self.layout.event_input => {
-                    if list.len() >= MAX_EVENTS {
+                    if list.len() - expanded >= self.max_events {
                         continue;
                     }
                     // a note without an id is addressed by its pitch
@@ -1610,7 +1757,7 @@ impl Vst3Processor {
                 }
                 // VST3 addresses note expressions by note id only
                 EventKind::NoteExpression { note_id, expression, value } if self.layout.event_input && note_id & PITCH_NOTE_ID == 0 => {
-                    if list.len() >= MAX_EVENTS {
+                    if list.len() - expanded >= self.max_events {
                         continue;
                     }
                     let Some((type_id, normalized)) = note_expression_to_vst3(expression, value) else { continue };
@@ -1628,61 +1775,37 @@ impl Vst3Processor {
                     if let Some(i) = self.descriptors.iter().position(|d| d.id == id) {
                         self.values[i] = value.clamp(0.0, 1.0);
                     }
-                    push_point(self, active, id.0, t, f64::from(value.clamp(0.0, 1.0)));
+                    push_point(self, &mut points, id.0, t, f64::from(value.clamp(0.0, 1.0)));
                 }
                 _ => {}
             }
         }
+        // each parameter's points in one run, in the order they came (their time order: events
+        // come sorted, the queued sets first at offset 0); in place, no allocation
+        if let Some(points) = points {
+            points.sort_unstable_by_key(|p| (p.0, p.1));
+            let mut start = 0;
+            while start < points.len() {
+                let i = points[start].0;
+                let len = points[start..].iter().take_while(|p| p.0 == i).count();
+                self.changes.wrappers[i as usize].run.set((start, len));
+                active.push(i as usize);
+                start += len;
+            }
+        }
     }
-}
 
-impl Processor for Vst3Processor {
-    fn type_id(&self) -> &'static str {
-        self.type_id
-    }
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-        self
-    }
-    fn carries_live_state(&self) -> bool {
-        true
-    }
-    fn migrate_from(&mut self, old: &mut dyn Processor) {
-        if let Some(prev) = old.as_any_mut().downcast_mut::<Vst3Processor>()
-            && self.processor.is_none()
-            && prev.sample_rate == self.sample_rate
-            && prev.max_frames == self.max_frames
-        {
-            self.processor = prev.processor.take();
-            self.steady_frame = prev.steady_frame;
-            self.latency = prev.latency;
-        }
-    }
-    fn descriptors(&self) -> &'static [ParamDescriptor] {
-        self.descriptors
-    }
-    fn prepare(&mut self, spec: &PrepareSpec) -> Result<(), PrepareError> {
-        if spec.sample_rate != self.sample_rate {
-            return Err(PrepareError::UnsupportedSampleRate);
-        }
-        if spec.max_frames > self.max_frames {
-            return Err(PrepareError::BlockTooLarge { max: self.max_frames });
-        }
-        Ok(())
-    }
-    fn process(&mut self, ctx: &mut ProcessContext<'_>) {
-        let frames = ctx.audio.frames.min(self.max_frames);
-        if self.processor.is_none() {
-            ctx.audio.copy_input_to_output();
-            return;
-        }
-        self.push_events(ctx.events, frames);
+    /// Play frames `start..end` of the block: one `process` call of the plugin.
+    fn process_span(&mut self, ctx: &mut ProcessContext<'_>, start: usize, end: usize) {
+        let frames = end - start;
+        self.push_events(crate::hosted::span_events(ctx.events, start, end), start, frames);
         // inputs: main bus ← chain, bus 1 ← sidechain when fed, others silence
         let mut k = 0usize;
         for (bi, &chans) in self.layout.inputs.iter().enumerate() {
             let src: Option<(&[f32], &[f32])> = match bi {
-                0 if ctx.audio.inputs.len() >= 2 => Some((&ctx.audio.inputs[0][..frames], &ctx.audio.inputs[1][..frames])),
-                0 if ctx.audio.inputs.len() == 1 => Some((&ctx.audio.inputs[0][..frames], &ctx.audio.inputs[0][..frames])),
-                1 if ctx.audio.sidechain.len() >= 2 => Some((&ctx.audio.sidechain[0][..frames], &ctx.audio.sidechain[1][..frames])),
+                0 if ctx.audio.inputs.len() >= 2 => Some((&ctx.audio.inputs[0][start..end], &ctx.audio.inputs[1][start..end])),
+                0 if ctx.audio.inputs.len() == 1 => Some((&ctx.audio.inputs[0][start..end], &ctx.audio.inputs[0][start..end])),
+                1 if ctx.audio.sidechain.len() >= 2 => Some((&ctx.audio.sidechain[0][start..end], &ctx.audio.sidechain[1][start..end])),
                 _ => None,
             };
             for c in 0..chans as usize {
@@ -1703,7 +1826,7 @@ impl Processor for Vst3Processor {
         for b in &mut self.out_bufs {
             b[..frames].fill(0.0);
         }
-        let t = ctx.transport;
+        let t = ctx.transport.advanced(start);
         let mut pc: vst3::Steinberg::Vst::ProcessContext = unsafe { std::mem::zeroed() };
         // the binding's enum constants are `i32` on MSVC and `u32` elsewhere: cast to the field type
         use vst3::Steinberg::Vst::ProcessContext_::StatesAndFlags_ as F;
@@ -1743,19 +1866,91 @@ impl Processor for Vst3Processor {
         for (oi, out) in ctx.audio.outputs.iter_mut().enumerate() {
             let src = if main_out == 0 { None } else { Some(&self.out_bufs[oi.min(main_out - 1)][..frames]) };
             match src {
-                Some(s) if !bad => out[..frames].copy_from_slice(s),
-                _ => out[..frames].fill(0.0),
+                Some(s) if !bad => out[start..end].copy_from_slice(s),
+                _ => out[start..end].fill(0.0),
             }
         }
-        if !bad && ctx.audio.outputs.iter().any(|o| o[..frames].iter().any(|v| !v.is_finite())) {
+        if !bad && ctx.audio.outputs.iter().any(|o| o[start..end].iter().any(|v| !v.is_finite())) {
             bad = true;
             for o in ctx.audio.outputs.iter_mut() {
-                o[..frames].fill(0.0);
+                o[start..end].fill(0.0);
             }
         }
         if bad {
             self.problems.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+}
+
+impl Processor for Vst3Processor {
+    fn type_id(&self) -> &'static str {
+        self.type_id
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+    fn carries_live_state(&self) -> bool {
+        true
+    }
+    fn migrate_from(&mut self, old: &mut dyn Processor) {
+        if let Some(prev) = old.as_any_mut().downcast_mut::<Vst3Processor>()
+            && self.processor.is_none()
+            && prev.sample_rate == self.sample_rate
+            && prev.max_frames == self.max_frames
+        {
+            self.processor = prev.processor.take();
+            self.steady_frame = prev.steady_frame;
+            self.latency = prev.latency;
+            // (both preallocated to the same capacity: no allocation)
+            std::mem::swap(&mut self.sounding, &mut prev.sounding);
+            std::mem::swap(&mut self.pitch_ids, &mut prev.pitch_ids);
+            // the parameter writes queued for its next block, and the values the host reads back
+            // with them, go on with the plugin (review 6385706150, as for CLAP)
+            std::mem::swap(&mut self.pending, &mut prev.pending);
+            std::mem::swap(&mut self.values, &mut prev.values);
+        }
+    }
+    fn descriptors(&self) -> &'static [ParamDescriptor] {
+        self.descriptors
+    }
+    fn prepare(&mut self, spec: &PrepareSpec) -> Result<(), PrepareError> {
+        if spec.sample_rate != self.sample_rate {
+            return Err(PrepareError::UnsupportedSampleRate);
+        }
+        if spec.max_frames > self.max_frames {
+            return Err(PrepareError::BlockTooLarge { max: self.max_frames });
+        }
+        Ok(())
+    }
+    fn process(&mut self, ctx: &mut ProcessContext<'_>) {
+        let frames = ctx.audio.frames.min(self.max_frames);
+        if self.processor.is_none() {
+            ctx.audio.copy_input_to_output();
+            return;
+        }
+        let (mut start, mut from, mut last) = (0, 0, None);
+        while let Some((at, next)) = crate::hosted::next_panic(ctx.events, from, last, frames) {
+            // a panic: every note rawDAWg sent has its note-off (the note stage's, and this
+            // adapter's at the panic), and processing is switched off and on, at each panic's own
+            // frame. VST3 defines no reset a host can call while processing: the SDK allows
+            // `setProcessing` on the processing thread and lets a plugin clear its buffers there,
+            // but does not require it, so a plugin's own latch or sequencer may play on (best
+            // effort, ADR 0019, review 6365105478; CLAP's `reset` is specified). Whatever its
+            // event input: an instrument with none can still play by itself (review 6365889652)
+            if at > start {
+                self.process_span(ctx, start, at);
+            }
+            if let Some(p) = self.processor.as_ref() {
+                // SAFETY: the component is active and this thread is the one processing it; the
+                // answer is ignored (many plugins return `kNotImplemented`)
+                unsafe {
+                    p.setProcessing(0);
+                    p.setProcessing(1);
+                }
+            }
+            (start, from, last) = (at, next, Some(at));
+        }
+        self.process_span(ctx, start, frames);
     }
     fn reset(&mut self) {
         self.pending.clear();
@@ -1772,9 +1967,8 @@ impl Processor for Vst3Processor {
     fn set_param(&mut self, id: ParamId, normalized: f32) -> bool {
         let Some(i) = self.descriptors.iter().position(|d| d.id == id) else { return false };
         self.values[i] = normalized.clamp(0.0, 1.0);
-        if self.pending.len() < MAX_POINTS {
-            self.pending.push((id.0, self.values[i]));
-        }
+        // always admitted: one slot a parameter, the latest value (review 6385555528)
+        self.pending.set(i, self.values[i]);
         true
     }
     fn save_state(&self) -> Vec<u8> {

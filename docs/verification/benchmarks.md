@@ -141,6 +141,71 @@ Default synth patch, one instance:
 
 The default patch's polyphony is 32 voices per instance, so 64 requested notes sound as 32.
 
+## Channel note stage (CORE-09, ADR 0019, 2026-12-15)
+
+Every rack channel runs its note stage. `cargo run --release -p xtask -- bench-audio --seconds 60`
+on the machine above (WSL2, ordinary thread). The reference workload with it: 256 frames p50
+0.735 ms, p99 1.222 ms, max 2.717 ms; 128 frames p50 0.370 ms, p99 0.656 ms, max 1.802 ms; no block
+over its deadline.
+
+| The stage alone, 48 kHz | Block | mean µs | p99 µs | p99 / deadline |
+|---|---|---|---|---|
+| Idle | 256 | 0.0 | 0.0 | 0.0% |
+| 128 keys held, 32 key events a block | 256 | 1.5 | 1.5 | 0.0% |
+| Ledger full (512 keys), 4096 key events a block | 8192 | 577 | 801 | 0.5% |
+
+Memory: 20 616 B a channel, and one pair of output and sort buffers an engine (418 560 B). The
+shared event capacity `MAX_BLOCK_EVENTS` grew from 4096 to 8720 events, and the hosting adapters'
+and exported plugins' event lists with it.
+
+Review 6365105478 (2026-12-16): the stage no longer sorts its output and keeps three hold pedals.
+Memory, from the same command: 20 744 B a channel, one output buffer an engine (210 048 B);
+`MAX_BLOCK_EVENTS` is 8754 (review 6365889652: a rack's stage keeps one more place, for a panic of
+the whole graph; one output buffer an engine of 8754 events, 210 096 B). Timings not re-measured: the run on 2026-12-16 shared the machine
+with another build (load average 20–29 on 16 cores; 108 reference blocks over their deadline),
+so its figures are not evidence. The stage figures above stand until a run on an idle machine.
+
+### Release saturation (review 6382076486, 2026-12-16)
+
+The schedule's release bookkeeping at its worst in one callback: 69 racks, 2048 long notes filling
+every place of the scheduler on four of them; in one 2048-frame block, recorded All Sound Off (CC
+120) on 64 racks with no notes at its first tick and on one of them at each of the next 63 ticks,
+and an attack on a fifth rack after each of those 64 release frames, refused (the pool stays
+full). `cargo run --release -p xtask -- bench-audio --units-only`, "release saturation": that block
+timed alone, 40 runs, a new engine each, against the same block with no release. The whole block
+is timed: the synth voices of 2048 notes are most of it.
+
+| One 2048-frame block (deadline 42.7 ms) | before the fix (`b0d60bb`) mean / p99 | after mean / p99 |
+|---|---|---|
+| No release | 12.9 ms / 15.3 ms | 12.9 ms / 16.5 ms |
+| 127 CC 120 at 64 frames on 64 racks | 19.4 ms / 26.2 ms | 13.1 ms / 14.5 ms |
+
+The releases cost 6.5 ms of that block before (each refused attack walked the pool once per rack:
+64 × 64 × 2048 notes) and 0.2 ms after (the block's releases indexed once, the pool walked once per
+release frame). Same machine; not an idle one (load average 6–10 on 16 cores during the runs), so
+the figures show the difference, not reference times.
+
+Review 6382386841 (2026-12-16): a stage also remembers the transport's attacks it refuses (2048
+ids): 28 960 B a channel (`bench-audio --units-only`, memory line). The release saturation block
+on the same run: 12.7 ms mean without the releases, 13.0 ms with them (load average about 5 on 16
+cores). The stage timings were not re-measured.
+
+Review 6384937060 (2026-12-17): a hosting adapter's input event list is sized at activation for
+the plan's event budget (`PrepareSpec::max_events`) instead of the default's: 8754 events for
+the default budget as before (a CLAP list now also keeps room for its queued parameter writes),
+and proportionally more per hosted plugin for a larger one, allocated off the audio thread. Not
+re-measured.
+
+Review 6385370290 (2026-12-17): a hosted VST3 plugin's parameter points share one pool sized for
+the plan's budget and 4096 queued writes, 24 B a point (308 400 B for the default budget) in place
+of 64 points of 16 B for each parameter (1 KiB a parameter). A hosted CLAP plugin keeps no output
+event list (its 8754-event reservation is gone). Not re-measured.
+
+Review 6385555528 (2026-12-17): parameter writes queued between blocks keep one slot a parameter
+(12 B: the latest value and its place in the order) in place of a queue of 512 writes (CLAP) or
+4096 (VST3). The CLAP list and the VST3 pool keep room for one queued write a parameter: the VST3
+pool is 210 096 B plus 24 B a parameter for the default budget. Not re-measured.
+
 ## Not measured yet
 
 - UI frame times, dense-playlist frame rate, waveform mouse-to-audible latency (need a display

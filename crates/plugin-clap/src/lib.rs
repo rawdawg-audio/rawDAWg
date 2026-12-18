@@ -30,7 +30,7 @@ use rawdawg_dsp::{AudioBlock, BusLayout};
 use rawdawg_plugin_api::ExportedPlugin;
 use rawdawg_plugin_api::wrap::{EffectWrapper, parse_state, save_envelope, wrapper_descriptors};
 use rawdawg_rt::mailbox::{Mailbox, MailboxReceiver, MailboxSender};
-use rawdawg_types::events::{EventKind, EventSource, TimedEvent, sort_events};
+use rawdawg_types::events::{EventKind, EventSource, TimedEvent, sort_delivery_with};
 use rawdawg_types::{ParamDescriptor, ParamId, ParamMapping};
 use std::ffi::{CStr, CString};
 use std::io::{Read, Write};
@@ -40,8 +40,9 @@ use std::sync::{Arc, Mutex};
 pub use rawdawg_plugin_api::exported::{FX_CLAP_ID_PREFIX, SYNTH_CLAP_ID, URL, VENDOR, clap_id_for_native, native_type_id_for_clap};
 pub use rawdawg_plugin_api::wrap::{WRAP_BYPASS, WRAP_MIX};
 
-/// Maximum events translated per process call (bounded, preallocated).
-const MAX_EVENTS: usize = 4096;
+/// Maximum events translated per process call (bounded, preallocated): other events and
+/// releases, each within its own allowance.
+const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS + rawdawg_types::limits::RELEASE_ALLOWANCE;
 /// Maximum frames per process call we prepare for; larger host blocks are split.
 const MAX_FRAMES: usize = 8192;
 /// Hard cap for host-provided state blobs.
@@ -547,6 +548,9 @@ pub struct AudioProcessor<'a> {
     /// States loaded while active ([`Shared::load_state`]).
     link: AudioLink,
     events: Vec<TimedEvent>,
+    /// Scratch of the events' sort, as large as they can be: sorting allocates nothing on the
+    /// audio thread (review 6323958831).
+    sort_scratch: Vec<TimedEvent>,
     /// Scratch copies of the host inputs (handles in-place and mono hosts uniformly).
     in_l: Vec<f32>,
     in_r: Vec<f32>,
@@ -726,67 +730,106 @@ fn note_expression_of(t: clack_plugin::events::event_types::NoteExpressionType) 
     })
 }
 
-fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, frames: u32, discrete: &[(u32, f64, f64)]) {
+/// Whether a translated host event ends a voice (a note-off or choke, a hold pedal lifted, All
+/// Sound Off, Reset All Controllers, All Notes Off): what the release allowance admits. Read from
+/// the event as [`translate_one`] gives it, so admission and delivery agree on what an event is
+/// (review 6385876717: a native note-on of velocity 0, which CLAP defines as an attack, was
+/// admitted as a release and delivered as a note-off).
+fn is_release(kind: &EventKind) -> bool {
+    match *kind {
+        EventKind::NoteOff { .. } | EventKind::AllNotesOff { .. } => true,
+        EventKind::Control { cc: 64 | 66 | 69, value } => value < 0.5,
+        EventKind::Control { cc, .. } => matches!(cc, 120 | 121 | 123),
+        _ => false,
+    }
+}
+
+/// One host event as the instrument gets it, at `time`; `None` for an event it takes nothing
+/// from. A native CLAP note-on is an attack whatever its velocity (CLAP: velocity 0 is a valid
+/// note-on, not a note-off); a raw MIDI note-on of velocity 0 is a release, as MIDI defines it.
+fn translate_one(ev: &clack_plugin::events::UnknownEvent, time: u32, discrete: &[(u32, f64, f64)]) -> Option<TimedEvent> {
     use clack_plugin::events::Match;
     use clack_plugin::events::event_types::{MidiEvent, NoteChokeEvent, NoteExpressionEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent};
-    out.clear();
-    for ev in input.iter() {
-        if out.len() >= MAX_EVENTS {
-            break;
+    if let Some(n) = ev.as_event::<NoteOnEvent>() {
+        let raw = n.as_raw();
+        let pitch = raw.key.clamp(0, 127) as u8;
+        let velocity = raw.velocity as f32;
+        if !velocity.is_finite() {
+            return None;
         }
-        let time = ev.header().time().min(frames.saturating_sub(1));
-        if let Some(n) = ev.as_event::<NoteOnEvent>() {
-            let raw = n.as_raw();
-            let pitch = raw.key.clamp(0, 127) as u8;
-            let velocity = (raw.velocity as f32).clamp(0.0, 1.0);
-            let channel = raw.channel.clamp(0, 15) as u8;
-            let note_id = note_id_of(raw.note_id, pitch);
-            if velocity > 0.0 {
-                out.push(TimedEvent::note_on(time, EventSource::Host, channel, note_id, pitch, velocity));
-            } else {
-                out.push(TimedEvent::note_off(time, EventSource::Host, channel, note_id, pitch));
-            }
-        } else if let Some(n) = ev.as_event::<NoteOffEvent>() {
-            let raw = n.as_raw();
-            let pitch = raw.key.clamp(0, 127) as u8;
-            out.push(TimedEvent::note_off(time, EventSource::Host, raw.channel.clamp(0, 15) as u8, note_id_of(raw.note_id, pitch), pitch));
-        } else if let Some(n) = ev.as_event::<NoteChokeEvent>() {
-            let raw = n.as_raw();
-            let pitch = raw.key.clamp(0, 127) as u8;
-            out.push(TimedEvent::note_off(time, EventSource::Host, raw.channel.clamp(0, 15) as u8, note_id_of(raw.note_id, pitch), pitch));
-        } else if let Some(x) = ev.as_event::<NoteExpressionEvent>() {
-            // a note by its id, or (no id) by its key on its channel; whole-channel wildcards are ignored
-            let channel = match x.channel() {
-                Match::Specific(c) => c.min(15) as u8,
-                Match::All => 0,
-            };
-            let note_id = match (x.note_id(), x.key()) {
-                (Match::Specific(id), _) => id,
-                (Match::All, Match::Specific(key)) if matches!(x.channel(), Match::Specific(_)) => rawdawg_types::events::pitch_note_id(key.min(127) as u8),
-                _ => continue,
-            };
-            if let Some(expression) = x.expression_type().and_then(note_expression_of).or_else(|| raw_expression(ev))
-                && x.value().is_finite()
-            {
-                out.push(TimedEvent::new(time, EventSource::Host, channel, EventKind::NoteExpression { note_id, expression, value: x.value() as f32 }));
-            }
-        } else if let Some(p) = ev.as_event::<ParamValueEvent>() {
-            if let Some(id) = p.param_id()
-                && let Some(v) = from_plain_rt(discrete, id.get(), p.value())
-            {
-                out.push(TimedEvent::new(time, EventSource::Host, 0, EventKind::Param { id: ParamId(id.get()), value: v }));
-            }
-        } else if let Some(m) = ev.as_event::<MidiEvent>() {
-            let data = m.data();
-            let status = data[0];
-            let channel = status & 0x0F;
-            let note_id = u32::from(data[1] & 0x7F) | 0x8000_0000;
-            if let Some(kind) = rawdawg_types::events::midi_message_to_kind(status, data[1], data[2], note_id) {
-                out.push(TimedEvent::new(time, EventSource::Host, channel, kind));
-            }
-        }
+        Some(TimedEvent::note_on(time, EventSource::Host, raw.channel.clamp(0, 15) as u8, note_id_of(raw.note_id, pitch), pitch, velocity.clamp(0.0, 1.0)))
+    } else if let Some(n) = ev.as_event::<NoteOffEvent>() {
+        let raw = n.as_raw();
+        let pitch = raw.key.clamp(0, 127) as u8;
+        Some(TimedEvent::note_off(time, EventSource::Host, raw.channel.clamp(0, 15) as u8, note_id_of(raw.note_id, pitch), pitch))
+    } else if let Some(n) = ev.as_event::<NoteChokeEvent>() {
+        let raw = n.as_raw();
+        let pitch = raw.key.clamp(0, 127) as u8;
+        Some(TimedEvent::note_off(time, EventSource::Host, raw.channel.clamp(0, 15) as u8, note_id_of(raw.note_id, pitch), pitch))
+    } else if let Some(x) = ev.as_event::<NoteExpressionEvent>() {
+        // a note by its id, or (no id) by its key on its channel; whole-channel wildcards are ignored
+        let channel = match x.channel() {
+            Match::Specific(c) => c.min(15) as u8,
+            Match::All => 0,
+        };
+        let note_id = match (x.note_id(), x.key()) {
+            (Match::Specific(id), _) => id,
+            (Match::All, Match::Specific(key)) if matches!(x.channel(), Match::Specific(_)) => rawdawg_types::events::pitch_note_id(key.min(127) as u8),
+            _ => return None,
+        };
+        let expression = x.expression_type().and_then(note_expression_of).or_else(|| raw_expression(ev))?;
+        x.value().is_finite().then(|| TimedEvent::new(time, EventSource::Host, channel, EventKind::NoteExpression { note_id, expression, value: x.value() as f32 }))
+    } else if let Some(p) = ev.as_event::<ParamValueEvent>() {
+        let id = p.param_id()?;
+        let v = from_plain_rt(discrete, id.get(), p.value())?;
+        Some(TimedEvent::new(time, EventSource::Host, 0, EventKind::Param { id: ParamId(id.get()), value: v }))
+    } else if let Some(m) = ev.as_event::<MidiEvent>() {
+        let data = m.data();
+        let status = data[0];
+        let note_id = u32::from(data[1] & 0x7F) | 0x8000_0000;
+        rawdawg_types::events::midi_message_to_kind(status, data[1], data[2], note_id).map(|kind| TimedEvent::new(time, EventSource::Host, status & 0x0F, kind))
+    } else {
+        None
     }
-    sort_events(out);
+}
+
+fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, scratch: &mut Vec<TimedEvent>, frames: u32, discrete: &[(u32, f64, f64)]) {
+    out.clear();
+    // a bounded look at the host's list: past `MAX_INSPECTED_EVENTS` the rest is not read, and
+    // the block ends every note and lifts every pedal instead (a release there would be missed);
+    // so does a block whose release found the reserve full (review 6323692355)
+    let mut over = input.len() as usize > rawdawg_types::limits::MAX_INSPECTED_EVENTS;
+    // releases and other events each have an allowance of their own (review 6324340546: the
+    // note-offs a host adds at a panic never take the room of an attack after them)
+    let (mut others, mut releases) = (0usize, 0usize);
+    for ev in input.iter().take(rawdawg_types::limits::MAX_INSPECTED_EVENTS) {
+        let time = ev.header().time().min(frames.saturating_sub(1));
+        // one reading of the event, for admission and delivery alike
+        let Some(event) = translate_one(ev, time, discrete) else { continue };
+        if is_release(&event.kind) {
+            if releases >= rawdawg_types::limits::RELEASE_ALLOWANCE {
+                // a release with no room: the block ends every note instead
+                over = true;
+                continue;
+            }
+            releases += 1;
+        } else {
+            if others >= rawdawg_types::limits::MAX_BLOCK_EVENTS {
+                continue;
+            }
+            others += 1;
+        }
+        out.push(event);
+    }
+    // in time, keeping the host's order within a frame (parameter values first): a mono patch
+    // lets the notes of a frame go in the order they come, not by key, and a pedal pressed
+    // before a release holds it, one pressed after does not
+    sort_delivery_with(out, scratch);
+    if over {
+        // its own room past `MAX_EVENTS`: always taken, and last, after every event of the final
+        // frame (an attack or a pedal press there would otherwise outlive it)
+        out.push(TimedEvent::new(frames.saturating_sub(1), EventSource::Host, 0, EventKind::AllNotesOff { source: None }));
+    }
 }
 
 fn transport_view(process: &Process, sample_rate: f64) -> TransportView {
@@ -886,8 +929,10 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
         Ok(Self {
             processor,
             link,
-            // the host's events and one per editor slot (`process`)
-            events: Vec::with_capacity(MAX_EVENTS + shared.edits.len()),
+            // the host's events, the block's ending of every note, and one per editor slot
+            // (`process`)
+            events: Vec::with_capacity(MAX_EVENTS + 1 + shared.edits.len()),
+            sort_scratch: Vec::with_capacity(MAX_EVENTS + 1),
             in_l: scratch(fx_len),
             in_r: scratch(fx_len),
             sc_l: scratch(fx_len),
@@ -913,7 +958,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
         let block = self.begin();
         let frames = audio.frames_count();
         let total = frames as usize;
-        translate_events(events.input, &mut self.events, frames, &self.discrete);
+        translate_events(events.input, &mut self.events, &mut self.sort_scratch, frames, &self.discrete);
         // edits made in the editor (`main` has them): applied at the start of this block, before
         // the host's changes, and reported to the host
         let Self { link, events: evs, processor, discrete, shared, is_synth, .. } = self;
@@ -2031,5 +2076,50 @@ mod host_tests {
             rig.silence();
         }
         assert_eq!((heard(&mut rig), rig.latency()), (before, latency), "heard and reported with the activation's delay");
+    }
+}
+
+#[cfg(test)]
+mod velocity_zero_tests {
+    use super::*;
+    use clack_plugin::events::Pckn;
+    use clack_plugin::events::event_types::{MidiEvent, NoteOnEvent};
+    use clack_plugin::events::io::{EventBuffer, InputEvents};
+    use rawdawg_types::limits::{MAX_BLOCK_EVENTS, RELEASE_ALLOWANCE};
+
+    fn translated(buf: &EventBuffer) -> Vec<TimedEvent> {
+        let room = MAX_BLOCK_EVENTS + RELEASE_ALLOWANCE + 1;
+        let (mut out, mut scratch) = (Vec::with_capacity(room), Vec::with_capacity(room));
+        translate_events(&InputEvents::from_buffer(buf), &mut out, &mut scratch, 512, &[]);
+        out
+    }
+
+    #[test]
+    fn a_native_note_on_of_velocity_zero_is_an_attack_and_a_midi_one_a_release() {
+        // review 6385876717: CLAP defines a note-on of velocity 0 as an attack (it went in as a
+        // note-off); MIDI's note-on of velocity 0 stays a release
+        let mut buf = EventBuffer::new();
+        buf.push(&NoteOnEvent::new(0, Pckn::new(0u16, 0u16, 60u16, 1u32), 0.0));
+        buf.push(&MidiEvent::new(1, 0, [0x90, 62, 0]));
+        let out = translated(&buf);
+        assert!(matches!(out[0].kind, EventKind::NoteOn { pitch: 60, velocity: 0.0, .. }), "{out:?}");
+        assert!(out[0].is_valid(512), "an attack of velocity 0 is a valid event");
+        assert!(matches!(out[1].kind, EventKind::NoteOff { pitch: 62, .. }), "{out:?}");
+        assert_eq!(out.len(), 2, "{out:?}");
+    }
+
+    #[test]
+    fn a_batch_of_attacks_past_the_release_allowance_ends_no_note() {
+        // review 6385876717: more note-ons of velocity 0 than the releases' allowance, and no
+        // release: they are attacks, taken up to the other events' allowance, and the block ends
+        // no note (they were admitted as releases, and the block ended every note)
+        let mut buf = EventBuffer::new();
+        for k in 0..RELEASE_ALLOWANCE + 1 {
+            buf.push(&NoteOnEvent::new(0, Pckn::new(0u16, 1u16, (k % 128) as u16, k as u32), 0.0));
+        }
+        let out = translated(&buf);
+        assert!(!out.iter().any(|e| matches!(e.kind, EventKind::AllNotesOff { .. })), "no note is ended");
+        assert!(out.iter().all(|e| matches!(e.kind, EventKind::NoteOn { .. })), "every event is an attack");
+        assert_eq!(out.len(), MAX_BLOCK_EVENTS, "the attacks the other events' allowance takes");
     }
 }
