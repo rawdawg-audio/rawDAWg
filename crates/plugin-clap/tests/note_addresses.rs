@@ -185,3 +185,23 @@ fn a_choke_after_the_gate_cuts_the_steps_release() {
     assert!(peak(&cut[1000..1500]) > 0.05);
     assert_eq!(peak(&cut[6 * BLOCK..]), 0.0, "the choke cut the release");
 }
+
+#[test]
+fn a_choke_cuts_a_mono_notes_release() {
+    // review 6404702383 (4): Arp off, Mono and Legato, a two-second release: C4 with id 42, its
+    // note-off, then a choke of that key and id in the release: silent soon after. Without the
+    // choke the release rings
+    for mode in [1.0, 2.0] {
+        let mut events = vec![(0, 0, Ev::Param(params::VOICE_MODE, mode)), (0, 0, release(2.0)), (0, 0, Ev::On(0, 60, 42)), (1, 0, Ev::Off(0, 60, 42))];
+        let rings = play(10, &events);
+        assert!(peak(&rings[6 * BLOCK..]) > 0.01, "mode {mode}: the release rings");
+        events.push((3, 0, Ev::Choke(0, 60, 42)));
+        let cut = play(10, &events);
+        assert!(peak(&cut[2 * BLOCK..3 * BLOCK]) > 0.01, "mode {mode}: in its release before the choke");
+        assert_eq!(peak(&cut[6 * BLOCK..]), 0.0, "mode {mode}: the choke cut the release");
+        // a choke of another id on that key leaves it
+        events.pop();
+        events.push((3, 0, Ev::Choke(0, 60, 43)));
+        assert!(peak(&play(10, &events)[6 * BLOCK..]) > 0.01, "mode {mode}: another note's choke");
+    }
+}

@@ -43,8 +43,10 @@ pub use rawdawg_plugin_api::wrap::{WRAP_BYPASS, WRAP_MIX};
 /// Maximum events translated per process call (bounded, preallocated): other events and
 /// releases, each within its own allowance.
 const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS + rawdawg_types::limits::RELEASE_ALLOWANCE;
-/// Transport segments taken from one block: its start and the host's transport events in it.
-const MAX_SEGMENTS: usize = 64;
+/// Transport segments taken from one block: its start and a segment for each transport event
+/// among the events inspected (review 6404702383: a cap of its own below that dropped a stop
+/// after 63 updates). Preallocated at activation.
+const MAX_SEGMENTS: usize = rawdawg_types::limits::MAX_INSPECTED_EVENTS + 1;
 /// Maximum frames per process call we prepare for; larger host blocks are split.
 const MAX_FRAMES: usize = 8192;
 /// Hard cap for host-provided state blobs.
@@ -904,18 +906,27 @@ fn segment_of(tr: &clack_plugin::events::event_types::TransportEvent, offset: u3
 
 /// The block's transport segments into `out`: the host's transport at its start, then every
 /// transport event inside it (a loop wrap, a tempo change or ramp, a stop or a start), at its
-/// sample offset, as many as `out` has room for.
+/// sample offset, among the events the plugin inspects (`out` has room for all of them). The last
+/// update at an offset stands for it: it replaces those before it there.
 fn transport_segments(process: &Process, input: &InputEvents<'_>, out: &mut Vec<TransportSegment>) {
     out.clear();
     out.extend(process.transport.map(|tr| segment_of(tr, 0, 120.0)));
     for ev in input.iter().take(rawdawg_types::limits::MAX_INSPECTED_EVENTS) {
+        let Some(tr) = ev.as_event::<clack_plugin::events::event_types::TransportEvent>() else { continue };
+        let at = ev.header().time();
         let last = out.last().copied();
-        if out.len() < out.capacity()
-            && let Some(tr) = ev.as_event::<clack_plugin::events::event_types::TransportEvent>()
-            && let s = segment_of(tr, ev.header().time(), last.map_or(120.0, |s| s.tempo_after(f64::from(ev.header().time().saturating_sub(s.offset)))))
-            && last.is_none_or(|l| l.offset <= s.offset)
-        {
+        if last.is_some_and(|l| l.offset > at) {
+            // (out of order: the host's events are sorted by time)
+            continue;
+        }
+        let s = segment_of(tr, at, last.map_or(120.0, |l| l.tempo_after(f64::from(at - l.offset))));
+        if let Some(l) = out.last_mut().filter(|l| l.offset == at) {
+            *l = s;
+        } else if out.len() < out.capacity() {
             out.push(s);
+        } else {
+            // (room for one a transport event inspected: never reached)
+            debug_assert!(false, "a transport segment for every inspected event");
         }
     }
 }

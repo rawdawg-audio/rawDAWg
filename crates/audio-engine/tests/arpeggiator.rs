@@ -66,6 +66,14 @@ impl Rig {
         self.live = out.fingerprints;
         drop(self.engine.install_plan(out.plan));
     }
+    /// Compile `p` and publish it through the handle, stamped after the commands sent so far,
+    /// as the app does: it swaps in at the next block, before that block's commands.
+    fn publish(&mut self, p: &Project) {
+        self.revision += 1;
+        let out = compile(p, self.revision, 8192, &EngineLimits::DEFAULT, &self.live, &rawdawg_audio_engine::NoAssets).unwrap();
+        self.live = out.fingerprints;
+        assert!(self.handle.publish_plan(out.plan).is_ok());
+    }
     fn send(&mut self, c: EngineCommand) {
         self.handle.send(c).unwrap();
     }
@@ -251,4 +259,60 @@ fn keys_held_through_a_preset_load_end_the_arpeggio_when_they_come_up() {
     // the pattern's C3 ends at half the bar (48 000): nothing sounds from the next step on
     rig.run_to(BAR - 1, 256);
     assert_eq!(peak(&rig.left[60_000..BAR - 1]), 0.0, "the keys came up: the arpeggio ended");
+}
+
+#[test]
+fn a_key_up_queued_before_a_preset_load_ends_the_arpeggio_of_the_key_it_inherits() {
+    // review 6404702383 (1): the key-up is in the queue when another preset is published; the
+    // rebuilt synth takes the held key and its release, which was sent before it. A parameter
+    // write sent before it is the old patch's, and the new one supersedes it
+    let mut p = project(on_with(Mode::Up), &[]);
+    let ch = p.channels[0].id;
+    let synth = p.channels[0].instrument.id;
+    let mut rig = Rig::new(&p);
+    let key = |on: bool| EngineCommand::Live {
+        channel: ch,
+        event: if on { TimedEvent::note_on(0, EventSource::Mouse, 0, 1, 72, 0.8) } else { TimedEvent::note_off(0, EventSource::Mouse, 0, 1, 72) },
+    };
+    rig.send(EngineCommand::Play);
+    rig.send(key(true));
+    rig.run_to(12_032, 256);
+    assert!(peak(&rig.left[6000..9000]) > 0.02, "the arpeggio plays");
+    // switched off by a write the new preset supersedes, then the key comes up
+    rig.send(EngineCommand::Param { instance: synth, id: rawdawg_types::ParamId(P_ON), value: 0.0 });
+    rig.send(EngineCommand::Live { channel: ch, event: TimedEvent::new(0, EventSource::Mouse, 0, EventKind::Param { id: rawdawg_types::ParamId(P_ON), value: 0.0 }) });
+    rig.send(key(false));
+    let short = rawdawg_dsp::envelope::AdsrParams { release_s: 0.001, ..Patch::default().amp_env };
+    p.channels[0].instrument.state = serde_json::to_value(Patch { master_db: -14.0, amp_env: short, arp: on_with(Mode::Down), ..Patch::default() }).unwrap();
+    rig.publish(&p);
+    rig.run_to(BAR, 256);
+    assert_eq!(peak(&rig.left[24_000..BAR]), 0.0, "the key-up reached the synth that took the key");
+    // the new patch is on: a key pressed now arpeggiates (the old write did not switch it off)
+    rig.send(key(true));
+    rig.run_to(BAR + 24_000, 256);
+    assert!(peak(&rig.left[BAR + 6000..BAR + 9000]) > 0.02, "the key sounds");
+    assert!(peak(&rig.left[BAR + 4000..BAR + 5900]) < 1e-3, "in steps, with silence between: the preset's arpeggiator is on");
+}
+
+#[test]
+fn a_choke_after_the_key_is_up_reaches_the_synth_through_the_rack() {
+    // review 6404702383 (3): the key-up took the rack's ledger entry; the choke of its note id
+    // still reaches the synth. A latched arpeggio of it stops, and a direct note's release is cut
+    let long = rawdawg_dsp::envelope::AdsrParams { release_s: 2.0, ..Patch::default().amp_env };
+    for arp in [ArpSettings { latch: true, ..on_with(Mode::Up) }, ArpSettings::default()] {
+        let mut p = project(arp, &[]);
+        p.channels[0].instrument.state = serde_json::to_value(Patch { amp_env: long, arp, ..Patch::default() }).unwrap();
+        let ch = p.channels[0].id;
+        let mut rig = Rig::new(&p);
+        let live = |event| EngineCommand::Live { channel: ch, event };
+        rig.send(EngineCommand::Play);
+        rig.send(live(TimedEvent::note_on(0, EventSource::Mouse, 0, 7, 60, 0.8)));
+        rig.run_to(2560, 256);
+        rig.send(live(TimedEvent::note_off(0, EventSource::Mouse, 0, 7, 60)));
+        rig.run_to(14_080, 256);
+        assert!(peak(&rig.left[13_000..14_000]) > 0.01, "on {}: it sounds after the key-up", arp.on);
+        rig.send(live(TimedEvent::new(0, EventSource::Mouse, 0, EventKind::NoteChoke { note_id: 7, pitch: 60 })));
+        rig.run_to(BAR, 256);
+        assert_eq!(peak(&rig.left[20_000..BAR]), 0.0, "on {}: the choke ended it", arp.on);
+    }
 }

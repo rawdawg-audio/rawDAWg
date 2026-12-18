@@ -516,11 +516,18 @@ fn a_key_known_only_by_its_pitch_is_released_on_its_own_midi_channel() {
 }
 
 #[test]
-fn a_choke_ends_its_key_as_a_note_off_does_and_one_of_no_key_goes_nowhere() {
+fn a_choke_ends_its_key_as_a_note_off_does_and_one_after_its_key_is_up_goes_by_its_own_id() {
     let choke = |at: i64, pitch: u8| (at, TimedEvent::new(0, KB, 0, EventKind::NoteChoke { note_id: u32::from(pitch), pitch }));
     let mut stage = NoteStage::new();
     let out = render(&mut stage, &[key(0, KB, 60), choke(100, 60), key_up(200, KB, 60), choke(300, 62)], true, 1000, 512);
     let ends: Vec<(i64, EventKind)> = out.iter().filter(|(_, e)| !e.kind.is_note_on()).map(|(t, e)| (*t, e.kind)).collect();
-    assert_eq!(ends, [(100, EventKind::NoteChoke { note_id: 60, pitch: 60 })]);
+    // the key-up after the choke reaches nothing; a choke of a key that is up goes on under its
+    // own note id (the note may sound its release, or an arpeggiator play on: review 6404702383)
+    assert_eq!(ends, [(100, EventKind::NoteChoke { note_id: 60, pitch: 60 }), (300, EventKind::NoteChoke { note_id: 62, pitch: 62 })]);
     assert_eq!(stage.keys_held(), 0);
+    // one known only by its pitch could name another attack on its key: it goes nowhere
+    let by_pitch = (300, TimedEvent::new(0, KB, 0, EventKind::NoteChoke { note_id: rawdawg_types::events::pitch_note_id(60), pitch: 60 }));
+    let mut stage = NoteStage::new();
+    let out = render(&mut stage, &[key(0, KB, 60), key_up(200, KB, 60), by_pitch], true, 1000, 512);
+    assert!(!out.iter().any(|(_, e)| matches!(e.kind, EventKind::NoteChoke { .. })), "{out:?}");
 }

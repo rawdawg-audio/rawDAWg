@@ -236,6 +236,13 @@ impl NoteStage {
                 if let Some(i) = self.find(ev.source, ch, note_id, pitch) {
                     let k = self.keys.swap_remove(i);
                     emit(out, TimedEvent::new(ev.frame, k.source, k.channel, EventKind::NoteChoke { note_id: k.note_id, pitch: k.pitch }));
+                } else if note_id & PITCH_NOTE_ID == 0 {
+                    // its key is up already: the note may still sound (its release) or play on
+                    // (an arpeggiator's latched key). A note id of its own names that note alone,
+                    // whatever has happened to its key, so the choke goes as it came. One known
+                    // only by its pitch could name another attack on that key: it goes nowhere
+                    // (review 6404702383)
+                    emit(out, ev);
                 }
             }
             EventKind::Control { cc: cc @ (64 | 66 | 69), value } => {

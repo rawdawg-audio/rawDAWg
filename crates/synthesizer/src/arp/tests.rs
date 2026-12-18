@@ -556,12 +556,28 @@ fn a_cancelled_source_loses_its_keys_and_the_others_play_on() {
     let out = render(&mut arp_with(on_with(Mode::Up), SR), &bpm120(), playing(), &input, 5 * STEP, 512);
     assert_eq!(pitches(&out), [60, 67, 60, 60, 60]);
     assert!(offs(&out).contains(&(7000, 67)), "the device's note ends at its cancellation: {:?}", offs(&out));
-    // a sender's All Notes Off and All Sound Off let go of its keys the same way
-    for number in [120, 123] {
-        let out = render(&mut arp_with(on_with(Mode::Up), SR), &bpm120(), playing(), &[key(0, KB, 60), key(0, DEV, 67), cc(7000, DEV, number, 0.0)], 5 * STEP, 512);
-        assert_eq!(pitches(&out), [60, 67, 60, 60, 60], "CC {number}");
-        assert!(offs(&out).contains(&(7000, 67)), "CC {number}");
-    }
+    // a sender's All Notes Off lets go of its keys the same way (All Sound Off is the channel's:
+    // `all_sound_off_ends_every_senders_keys_on_its_channel`)
+    let out = render(&mut arp_with(on_with(Mode::Up), SR), &bpm120(), playing(), &[key(0, KB, 60), key(0, DEV, 67), cc(7000, DEV, 123, 0.0)], 5 * STEP, 512);
+    assert_eq!(pitches(&out), [60, 67, 60, 60, 60]);
+    assert!(offs(&out).contains(&(7000, 67)));
+}
+
+#[test]
+fn all_sound_off_ends_every_senders_keys_on_its_channel() {
+    // review 6404702383 (2): C4 latched by the typing keyboard on MIDI channel 0, E4 held on
+    // channel 1; a device's CC 120 on channel 0 ends C4 (another sender's, latched): it never
+    // starts again, and E4 plays on
+    let latch = ArpSettings { latch: true, ..on_with(Mode::Up) };
+    let e4 = (0, TimedEvent::note_on(0, KB, 1, 65, 64, 0.8));
+    let input = [key(0, KB, 60), e4, key_up(100, KB, 60), cc(7000, DEV, 120, 0.0)];
+    let out = render(&mut arp_with(latch, SR), &bpm120(), playing(), &input, 5 * STEP, 512);
+    assert_eq!(pitches(&out), [60, 64, 64, 64, 64], "{:?}", ons(&out));
+    // C4 kept by the pedal goes too, and the pedal stays down: D4 played after it is kept
+    let input = [cc(0, KB, 64, 1.0), key(0, KB, 60), key_up(100, KB, 60), cc(7000, DEV, 120, 0.0), key(8000, KB, 62), key_up(8100, KB, 62)];
+    let out = render(&mut arp_with(on_with(Mode::Up), SR), &bpm120(), playing(), &input, 5 * STEP, 512);
+    let after: Vec<u8> = ons(&out).into_iter().filter(|&(t, _)| t > 7000).map(|(_, p)| p).collect();
+    assert!(after.len() >= 2 && after.iter().all(|&p| p == 62), "{:?}", ons(&out));
 }
 
 #[test]

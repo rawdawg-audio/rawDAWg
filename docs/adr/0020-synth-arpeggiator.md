@@ -41,7 +41,9 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   from silence. `Processor::keep_playing_from` hands the new one the keys held or latched, and they
   play on with the new patch's arpeggiator. The plugins do the same for a state loaded while active.
   A synth that took them goes on with its rack's note stage and scheduled notes (ADR 0019 gives a
-  rebuilt instrument an empty one otherwise), so the keys' releases reach it.
+  rebuilt instrument an empty one otherwise), and with the command boundary of its notes: a
+  key-up or pedal lift sent before the rebuild, still queued, reaches it, while parameter writes
+  sent before it stay superseded by the new patch (review 6404702383).
 - **A note is ended as the host addresses it** (reviews 6365021479, 6365867980, 6366749168). A
   release or a choke from a sender ends its notes on its MIDI channel, in the arpeggiator and the
   synth alike (`release_addresses`): the notes started under its note id (a pitch id is an id too),
@@ -56,7 +58,14 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   arpeggiator's notes played for that press with no release: those within their gate (the
   arpeggiator's own record), and those past it, sounding their release or held by the pedal (each
   voice the arpeggiator starts keeps the address of the press it plays for, `Voice::origin`, also
-  in a mono patch's held keys, until the voice is gone).
+  in a mono patch's held keys, until the voice is gone). A choke also cuts a mono patch's note in
+  its release, which is no longer the held key (review 6404702383). A choke of a key already up
+  goes through the rack's note stage by its note id (ADR 0019), so it stops a latched key's
+  arpeggio too.
+- **The senders' controllers.** All Notes Off (CC 123) lets go of its sender's keys on its MIDI
+  channel; the pedal keeps them, as it keeps a note played directly. All Sound Off (CC 120)
+  silences the channel: every sender's keys there go, latched or kept by the pedal, and none of
+  their notes starts again; the pedal stays as it is (review 6404702383).
 - **It asks to go on.** While on, the synth's tail is infinite, so a host does not put the plugin to
   sleep between two steps.
 - **The morph rack.** Each renderer plays its own patch's arpeggiator, every block, also without

@@ -156,3 +156,16 @@ fn a_tempo_ramp_while_stopped_moves_the_steps_however_blocks_are_cut() {
     assert_eq!(one, [0, 4971]);
     assert_eq!(onsets(&[(3000, still(120.0), vec![]), (5192, still(150.0), vec![])]), one);
 }
+
+#[test]
+fn a_stop_after_many_transport_updates_in_a_block_still_moves_the_steps() {
+    // review 6404702383 (5): playing from beat 0 at 120 BPM, 63 updates that agree with it at
+    // frames 1 to 63 (and two at frame 500, the last of which stands), then a stop at frame 1000
+    // at 240 BPM: the steps go on from there at the new tempo, in one block as in two
+    let mut inside: Vec<TransportEvent> = (1..64).map(|f| transport(f, f64::from(f) / 24_000.0, 120.0)).collect();
+    inside.extend([transport(500, 0.9, 60.0), transport(500, 500.0 / 24_000.0, 120.0), stopped(1000, 240.0)]);
+    let one = onsets(&[(12_000, transport(0, 0.0, 120.0), inside.clone())]);
+    assert_eq!(one, [0, 3000, 6000, 9000]);
+    let first: Vec<TransportEvent> = inside[..inside.len() - 1].to_vec();
+    assert_eq!(onsets(&[(1000, transport(0, 0.0, 120.0), first), (11_000, stopped(0, 240.0), vec![])]), one);
+}

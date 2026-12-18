@@ -443,6 +443,16 @@ impl Synth {
                         }
                     }
                 }
+                if choke {
+                    // a note it addresses that is no longer the held key sounds on in the voice
+                    // too: its release, or a voice a poly patch left. The choke cuts it (review
+                    // 6404702383); a key the voice went back to is another note
+                    for v in self.voices.iter_mut() {
+                        if v.key.is_some_and(|k| k.ended_by(&key)) {
+                            v.steal();
+                        }
+                    }
+                }
             }
         }
     }

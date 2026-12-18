@@ -1824,7 +1824,7 @@ impl Engine {
                 self.purge_fenced_ended_by(channel, &ev, seq);
             }
             match self.plan.channel_index(channel) {
-                Some(ci) if seq < self.plan.built_at(ci) => {}
+                Some(ci) if seq < self.plan.notes_from(ci) => {}
                 Some(ci) if self.stage.push(ci, ev) => {
                     // (the schedule's own is no live input: not recorded)
                     if ev.source != EventSource::Transport {
@@ -2032,7 +2032,10 @@ impl Engine {
         // was current when it was sent or nothing (review 6185093348). The new processor has
         // the parameter's state, a key would start an old note on it, and a release or pedal
         // lift has no voice there to end (the old processor took its voices when it was retired)
-        if sent.seq < self.plan.built_at(ci) {
+        // (a note event by the boundary of the notes the instrument plays: a synth that took its
+        // predecessor's held keys takes their releases queued before it, review 6404702383)
+        let boundary = if param { self.plan.built_at(ci) } else { self.plan.notes_from(ci) };
+        if sent.seq < boundary {
             self.report(sent.report_for(&event), false);
             return;
         }
