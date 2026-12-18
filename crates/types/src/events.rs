@@ -119,6 +119,19 @@ pub fn pitch_note_id(pitch: u8) -> u32 {
     u32::from(pitch & 0x7F) | PITCH_NOTE_ID
 }
 
+/// The bits of a pitch id ([`PITCH_NOTE_ID`]) that name one attack at that pitch: zero in a
+/// plain pitch id, which names every note at the pitch.
+pub const PITCH_ATTACK_SERIAL: u32 = 0x7FFF_FF80;
+
+/// The id of one attack known only by its pitch, `serial` (1..=0xFF_FFFF) telling it from the
+/// other attacks at that pitch: still a pitch id (the low 7 bits hold the pitch), but an event
+/// under it addresses that attack alone, where a plain pitch id addresses every note at the
+/// pitch (review 6403223557: an exported VST3 plugin's silent note-on without a host id muted
+/// another note at its pitch).
+pub fn pitch_attack_id(pitch: u8, serial: u32) -> u32 {
+    pitch_note_id(pitch) | ((serial << 7) & PITCH_ATTACK_SERIAL)
+}
+
 /// The id a note of `source` gets in a hosted plugin (31 bits), the same for its note-on, its
 /// expressions and its release. A plugin is told no source, and every MIDI device numbers its
 /// notes from 1: two keyboards playing one key would otherwise give the plugin one note, and

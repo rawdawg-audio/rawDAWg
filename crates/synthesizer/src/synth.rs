@@ -27,10 +27,17 @@ const CC_RESET_ALL_CONTROLLERS: u8 = 121;
 const CC_ALL_NOTES_OFF: u8 = 123;
 
 /// Does a per-note event for `note_id` (from `source` on `channel`) address the note `key`?
-/// A real id names one note of that source; a pitch id ([`PITCH_NOTE_ID`]) names the note at
-/// that pitch on that channel.
+/// A real id names one note of that source; a plain pitch id ([`PITCH_NOTE_ID`]) names the notes
+/// at that pitch on that channel; a pitch id with an attack serial
+/// (`rawdawg_types::events::pitch_attack_id`) names that one attack (review 6403223557).
 fn addresses(key: NoteKey, source: u8, channel: u8, note_id: u32) -> bool {
-    key.source == source && if note_id & PITCH_NOTE_ID != 0 { key.channel == channel && u32::from(key.pitch) == note_id & 0x7F } else { key.note_id == note_id }
+    use rawdawg_types::events::PITCH_ATTACK_SERIAL;
+    key.source == source
+        && if note_id & PITCH_NOTE_ID == 0 || note_id & PITCH_ATTACK_SERIAL != 0 {
+            key.note_id == note_id && (note_id & PITCH_NOTE_ID == 0 || key.channel == channel)
+        } else {
+            key.channel == channel && u32::from(key.pitch) == note_id & 0x7F
+        }
 }
 
 /// Health counters readable off-thread after `process` (copied, not shared).

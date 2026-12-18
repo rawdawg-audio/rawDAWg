@@ -558,6 +558,28 @@ fn exercise(factory: ComPtr<IPluginFactory>) {
         let alone = level(21, vec![(0, 1.0)]);
         assert!(alone > 0.01, "the note sounds at gain 1: {alone}");
         assert!((full - alone).abs() <= 0.01 * alone, "the last of the host's points gets through: {full} vs {alone}");
+        // review 6403223557: A4 held with id 17, then a silent A4 without a host id (-1) on the
+        // same channel: the silent note's volume of 0 reaches it alone, and A4 (17) plays on at
+        // its level (it went out under the plain pitch id and muted A4); the note-off without an
+        // id ends the silent note, A4's own ends A4
+        let mut held = note_event(0, 69, true);
+        held.__field0.noteOn.noteId = 17;
+        let mut r = Vec::new();
+        let before = run(&processor, &[], None, vec![], vec![held], 20, false, &mut r);
+        let before = rms(&before[BLOCK * 10..]);
+        assert!(before > 0.02, "A4 (17) sounds");
+        let mut unnamed = note_event(0, 69, true);
+        unnamed.__field0.noteOn.velocity = 0.0;
+        unnamed.__field0.noteOn.noteId = -1;
+        let after = run(&processor, &[], None, vec![], vec![unnamed], 20, false, &mut r);
+        let after = rms(&after[BLOCK * 10..]);
+        assert!((after - before).abs() <= 0.05 * before, "A4 (17) plays on at its level: {after} vs {before}");
+        let mut off = note_event(0, 69, false);
+        off.__field0.noteOff.noteId = -1;
+        let mut off_17 = note_event(0, 69, false);
+        off_17.__field0.noteOff.noteId = 17;
+        let out = run(&processor, &[], None, vec![], vec![off, off_17], 60, false, &mut r);
+        assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "both notes end");
         let stream = MemStream::new(vec![]);
         let stream_ptr: ComPtr<IBStream> = stream.to_com_ptr().unwrap();
         assert_eq!(component.getState(stream_ptr.as_ptr()), kResultOk);

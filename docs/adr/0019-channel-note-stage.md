@@ -216,7 +216,14 @@ note expression raises it; our VST3 plugin plays it as an attack at full velocit
 then the volume's, whatever the velocity sensitivity) with a volume of 0 right after it, which is
 the attack's own: it takes no place of the host's allowance (review 6386807115: an added volume
 counted there took the place of the host's last parameter point) and is bounded by the attacks
-admitted. A MIDI 1.0 note-on of velocity 0 is a note-off. The synth has no rule of its own for
+admitted. That volume reaches the attack alone: a silent note-on without a host id (`noteId`
+-1) gets an id of its own, a pitch id with an attack serial (`pitch_attack_id`), which the synth
+addresses as that one attack where a plain pitch id addresses every note at the pitch; a
+note-off without an id ends the oldest open attack at its key under the id it was given
+(`UnnamedAttacks`, 512 open at most, cleared at every reset; past that a silent attack keeps the
+plain pitch id: accepted limitation). An audible note-on without an id keeps the plain pitch id
+(review 6403223557: the silent attack's volume, under the plain pitch id, muted a held note at
+its pitch with an id of its own). A MIDI 1.0 note-on of velocity 0 is a note-off. The synth has no rule of its own for
 velocity 0, and a note's loudness is its velocity curve's and its volume's for every generator
 (review 6388767501: the Pluck string's excitation was scaled by the velocity as well, so velocity
 set its level twice and a Pluck note of velocity 0 stayed silent whatever its Velocity setting
@@ -390,7 +397,11 @@ sounding until its note-off. Review 6388767501: a Pluck-only patch's note of vel
 following the velocity curve, with a volume at its attack, and a silent start raised at its
 attack (`a_pluck_note_of_velocity_zero_follows_the_velocity_curve`); a legato note's volume sent
 with it applying from its first sample, and a later one gliding
-(`a_legato_notes_volume_sent_with_it_applies_from_its_first_sample`).
+(`a_legato_notes_volume_sent_with_it_applies_from_its_first_sample`). Review 6403223557: A4 held
+with id 17, then a silent A4 without an id: A4 plays on at its level, and the note-offs end both
+(`tests/factory_roundtrip.rs`); the ids given and the order of releases
+(`a_silent_attack_without_a_host_id_is_addressed_alone_and_released_in_order`, the VST3
+plugin's unit tests).
 Cost: `docs/verification/benchmarks.md`. Open: an independent third-party instrument (PL-05),
 including a VST3 plugin whose latch outlives `setProcessing` (not available here: our exported
 VST3 resets in it; what such a plugin gets is the note-off of every note, checked by
