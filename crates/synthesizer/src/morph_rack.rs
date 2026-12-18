@@ -193,11 +193,13 @@ impl Processor for MorphRack {
 
     /// Each corner's arpeggiator goes on with the keys held (a corner the old rack did not render
     /// starts with the next key).
-    fn keep_playing_from(&mut self, old: &mut dyn Processor) {
-        let Some(old) = old.as_any_mut().downcast_mut::<MorphRack>() else { return };
+    fn keep_playing_from(&mut self, old: &mut dyn Processor) -> bool {
+        let Some(old) = old.as_any_mut().downcast_mut::<MorphRack>() else { return false };
+        let mut took = false;
         for (n, o) in self.synths.iter_mut().zip(old.synths.iter_mut()) {
-            n.keep_playing_from(o);
+            took |= n.keep_playing_from(o);
         }
+        took
     }
 
     fn descriptors(&self) -> &'static [ParamDescriptor] {

@@ -599,19 +599,19 @@ fn note_stage_costs(seconds: f64) -> Vec<UnitCost> {
     };
     // (name, block, keys held throughout, keys pressed and released each block)
     let cases = [("idle", 256, 0, 0), ("128 keys held, 32 key events a block", 256, 128, 16), ("ledger full (512 keys), 4096 key events a block", 8192, LEDGER_KEYS as u32, 2048)];
-    let bound = NoteStage::delivery_bound(4096);
-    let (mut out, mut scratch) = (Vec::with_capacity(bound), Vec::with_capacity(bound));
+    let bound = NoteStage::delivery_bound(4096 + 1);
+    let mut out = Vec::with_capacity(bound);
     cases
         .into_iter()
         .map(|(name, block, held, churn)| {
             let mut stage = NoteStage::new();
-            stage.run_into(&(0..held).map(|k| key(k, true, 0)).collect::<Vec<_>>(), true, &mut out, &mut scratch);
+            stage.run_into(&(0..held).map(|k| key(k, true, 0)).collect::<Vec<_>>(), true, &mut out);
             let input: Vec<TimedEvent> = (0..churn).flat_map(|i| [key(600 + i % 64, true, i * 4), key(600 + i % 64, false, i * 4 + 2)]).collect();
             let n = ((seconds * f64::from(SR)) / f64::from(block)).max(20.0) as usize;
             let mut times: Vec<f64> = (0..n)
                 .map(|_| {
                     let t = Instant::now();
-                    stage.run_into(&input, true, &mut out, &mut scratch);
+                    stage.run_into(&input, true, &mut out);
                     std::hint::black_box(&out);
                     t.elapsed().as_secs_f64() * 1e6
                 })
@@ -621,6 +621,84 @@ fn note_stage_costs(seconds: f64) -> Vec<UnitCost> {
             UnitCost { name: format!("{name} ({block} frames)"), mean_us: d.mean_ms, p99_us: d.p99_ms, percent_of_deadline_p99: d.p99_ms / deadline_us * 100.0 }
         })
         .collect()
+}
+
+/// The schedule's release bookkeeping at its worst in one callback (CORE-09, ADR 0019; review
+/// 6381624428): 2048 long notes fill every place of the scheduler on four racks; in one block of
+/// 2048 frames, All Sound Off (CC 120, recorded) reaches 64 racks with no notes at its first tick
+/// and one of them again at each of the next 63 ticks, and an attack on a fifth rack follows each
+/// of those 64 release frames, finding the pool still full (the releases free nothing). Each
+/// refused attack has the admission look at the block's releases up to its frame. Timed: that
+/// block, against the same block with no release (the same notes, the same refused attacks). A
+/// new engine each run, the block timed alone.
+fn release_saturation_costs(runs: usize) -> anyhow::Result<Vec<UnitCost>> {
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    let block = 2048usize;
+    let limits = EngineLimits::DEFAULT;
+    let frames_per_tick = f64::from(SR) * 60.0 / (120.0 * PPQ as f64);
+    let at_block = 6usize;
+    let t0 = ((at_block * block) as f64 / frames_per_tick).ceil() as i64;
+    let project = |releases: bool| -> anyhow::Result<Project> {
+        let mut p = Project::new_default("release saturation", serde_json::json!({}));
+        for _ in 0..68 {
+            let c = Channel {
+                id: ChannelId::new(),
+                name: "rack".into(),
+                instrument: Instance::native(rawdawg_types::ids::native_types::SYNTH, serde_json::json!({})),
+                ..p.channels[0].clone()
+            };
+            p.patterns[0].lanes.push(Lane { channel_id: c.id, notes: vec![], controllers: vec![] });
+            p.channels.push(c);
+        }
+        let note = |tick: i64, dur: i64, pitch: u8, channel: u8| Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(dur), pitch, velocity: 0.8, channel };
+        for k in 0..2048usize {
+            p.patterns[0].lanes[64 + k % 4].notes.push(note(12, 3000, (k % 128) as u8, ((k / 128) % 16) as u8));
+        }
+        for k in 0..64i64 {
+            p.patterns[0].lanes[68].notes.push(note(t0 + k, 2000, 36 + k as u8, 0));
+        }
+        if releases {
+            let sound_off =
+                |tick: i64| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind: ControllerKind::Cc { cc: 120, value: 0.0 } };
+            for lane in &mut p.patterns[0].lanes[..64] {
+                lane.controllers.push(sound_off(t0));
+            }
+            for k in 1..64 {
+                p.patterns[0].lanes[0].controllers.push(sound_off(t0 + k));
+            }
+        }
+        rawdawg_project::validate(&p).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        Ok(p)
+    };
+    let deadline_us = block as f64 * 1e6 / f64::from(SR);
+    let mut out = Vec::new();
+    for (name, releases) in [("2048 notes held, 64 attacks refused, no release", false), ("the same with 127 CC 120 at 64 frames on 64 racks", true)] {
+        let p = project(releases)?;
+        let mut times = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let compiled = rawdawg_audio_engine::compile(&p, 1, block, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets)?;
+            let (mut engine, mut handle) = Engine::new(SampleRate(SR), block, &limits);
+            engine.install_plan(compiled.plan);
+            handle.send(EngineCommand::Play).ok();
+            let (mut l, mut r) = (vec![0.0f32; block], vec![0.0f32; block]);
+            for _ in 0..at_block {
+                l.fill(0.0);
+                r.fill(0.0);
+                engine.render_block(&mut l, &mut r);
+            }
+            let refused = engine.status().dropped_events.get();
+            l.fill(0.0);
+            r.fill(0.0);
+            let t = Instant::now();
+            engine.render_block(&mut l, &mut r);
+            times.push(t.elapsed().as_secs_f64() * 1e6);
+            // (the scenario is the one meant: every attack of the block refused, the pool full)
+            anyhow::ensure!(engine.status().dropped_events.get() - refused == 64, "{name}: the block's 64 attacks are refused");
+        }
+        let d = distribution(&mut times);
+        out.push(UnitCost { name: format!("{name} ({block} frames)"), mean_us: d.mean_ms, p99_us: d.p99_ms, percent_of_deadline_p99: d.p99_ms / deadline_us * 100.0 });
+    }
+    Ok(out)
 }
 
 pub fn run(root: &Path, seconds: f64, units_only: bool) -> anyhow::Result<()> {
@@ -642,6 +720,7 @@ pub fn run(root: &Path, seconds: f64, units_only: bool) -> anyhow::Result<()> {
     let conv = convolution_costs(5.0)?;
     let morph = morph_costs(5.0)?;
     let stage = note_stage_costs(5.0);
+    let saturation = release_saturation_costs(40)?;
     let print_w = |w: &WorkloadResult| {
         println!(
             "reference workload @48 kHz/{} frames: {:.0} s audio in {:.2} s ({:.1}x realtime); block ms p50 {:.3} p95 {:.3} p99 {:.3} max {:.3} (deadline {:.3}; p99 {:.0}%, max {:.0}%); peak voices {}; rms {:.3}; non-finite {}; compile {:.1} ms",
@@ -696,9 +775,13 @@ pub fn run(root: &Path, seconds: f64, units_only: bool) -> anyhow::Result<()> {
         println!("  {:<62} mean {:>7.1} µs  p99 {:>7.1} µs  ({:.1}% of its block's deadline)", c.name, c.mean_us, c.p99_us, c.percent_of_deadline_p99);
     }
     use rawdawg_audio_engine::note_stage::NoteStage;
-    let shared = 2 * NoteStage::delivery_bound(4096) * std::mem::size_of::<rawdawg_types::events::TimedEvent>();
-    println!("  memory: {} B per channel; {} B per engine (shared output and sort buffers)", std::mem::size_of::<NoteStage>() + NoteStage::ledger_bytes(), shared);
-    let report = serde_json::json!({ "machine": machine(), "workload_256": w256, "workload_128": w128, "effects": fx, "synth_voices": voices, "convolution": conv, "morph": morph, "note_stage": stage });
+    let shared = NoteStage::delivery_bound(4096 + 1) * std::mem::size_of::<rawdawg_types::events::TimedEvent>();
+    println!("  memory: {} B per channel; {} B per engine (shared output buffer)", std::mem::size_of::<NoteStage>() + NoteStage::ledger_bytes(), shared);
+    println!("release saturation (one whole engine block, 69 racks):");
+    for c in &saturation {
+        println!("  {:<62} mean {:>7.1} µs  p99 {:>7.1} µs  ({:.1}% of its block's deadline)", c.name, c.mean_us, c.p99_us, c.percent_of_deadline_p99);
+    }
+    let report = serde_json::json!({ "machine": machine(), "workload_256": w256, "workload_128": w128, "effects": fx, "synth_voices": voices, "convolution": conv, "morph": morph, "note_stage": stage, "release_saturation": saturation });
     std::fs::write(out.join("bench-audio.json"), serde_json::to_vec_pretty(&report)?)?;
     println!("report: {}", out.join("bench-audio.json").display());
     Ok(())

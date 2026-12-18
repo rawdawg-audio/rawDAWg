@@ -227,3 +227,28 @@ fn a_preset_loaded_while_a_chord_is_latched_plays_it_with_the_presets_arpeggiato
     rig.run_to(2 * BAR, 256);
     assert_eq!(peak(&rig.left[BAR + 20_000..]), 0.0);
 }
+
+#[test]
+fn keys_held_through_a_preset_load_end_the_arpeggio_when_they_come_up() {
+    // the rack's note stage goes on with the synth that took the keys its arpeggiator holds: the
+    // key-ups after the load reach it (an empty stage would drop them, and the arpeggio would
+    // never end). A pattern's note held through the load ends at its own end too
+    let mut p = project(on_with(Mode::Up), &[(0, 1920, 48)]);
+    let ch = p.channels[0].id;
+    let mut rig = Rig::new(&p);
+    let key = |on: bool| EngineCommand::Live {
+        channel: ch,
+        event: if on { TimedEvent::note_on(0, EventSource::Mouse, 0, 1, 72, 0.8) } else { TimedEvent::note_off(0, EventSource::Mouse, 0, 1, 72) },
+    };
+    rig.send(EngineCommand::Play);
+    rig.send(key(true));
+    rig.run_to(12_032, 256);
+    p.channels[0].instrument.state = serde_json::to_value(Patch { master_db: -14.0, arp: on_with(Mode::Down), ..Patch::default() }).unwrap();
+    rig.install(&p);
+    rig.run_to(30_208, 256);
+    assert!(peak(&rig.left[24_000..30_000]) > 0.02, "the arpeggio goes on after the load");
+    rig.send(key(false));
+    // the pattern's C3 ends at half the bar (48 000): nothing sounds from the next step on
+    rig.run_to(BAR - 1, 256);
+    assert_eq!(peak(&rig.left[60_000..BAR - 1]), 0.0, "the keys came up: the arpeggio ended");
+}

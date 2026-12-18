@@ -152,9 +152,11 @@ fn render_with(
                 }
                 Out::Pedal { channel, source, down } => TimedEvent::new(0, source, channel, EventKind::Control { cc: 64, value: if down { 1.0 } else { 0.0 } }),
                 Out::EndDirect => TimedEvent::new(0, OWN, 0, EventKind::AllNotesOff { source: Some(OWN) }),
-                Out::Start { channel, id, pitch, velocity } => TimedEvent::note_on(0, OWN, channel, id, pitch, velocity),
+                Out::Start { channel, id, pitch, velocity, .. } => TimedEvent::note_on(0, OWN, channel, id, pitch, velocity),
                 Out::End { channel, id, pitch } => TimedEvent::note_off(0, OWN, channel, id, pitch),
                 Out::Choke { channel, id, pitch } => TimedEvent::new(0, OWN, channel, EventKind::NoteChoke { note_id: id, pitch }),
+                // (the synth cuts its notes past their gate: none of them is pending here)
+                Out::CutReleased { .. } => return,
             };
             out.push((at + i64::from(f), TimedEvent { frame: 0, ..e }));
         });
@@ -965,13 +967,14 @@ fn a_release_of_every_note_on_a_key_ends_stacked_presses_and_a_midi_note_off_end
     // C4 pressed twice on one channel by one sender, with two note ids
     let press = |at: i64, id: u32| (at, TimedEvent::note_on(0, KB, 0, id, 60, 0.8));
     let release = |at: i64, id: u32| (at, TimedEvent::note_off(0, KB, 0, id, 60));
-    let any = release(7000, rawdawg_types::events::ANY_NOTE_ID);
+    let any = release(7000, rawdawg_types::events::any_note_id(60));
     let out = render(&mut arp_with(on_with(Mode::Up), SR), &bpm120(), playing(), &[press(0, 1), press(10, 2), any], 5 * STEP, 512);
     assert_eq!(ons(&out), [(0, 60), (6000, 60)], "a host's release of every note on the key ends both presses");
     assert!(Voices::play(&out).silent());
-    // MIDI's note-off (a pitch id) ends one press, the earliest: the other plays on
-    let midi = release(7000, rawdawg_types::events::pitch_note_id(60));
-    let out = render(&mut arp_with(on_with(Mode::Up), SR), &bpm120(), playing(), &[press(0, 1), press(10, 2), midi], 5 * STEP, 512);
+    // MIDI's note-off (a pitch id) ends one MIDI press, the earliest: the other plays on
+    let pid = rawdawg_types::events::pitch_note_id(60);
+    let midi = release(7000, pid);
+    let out = render(&mut arp_with(on_with(Mode::Up), SR), &bpm120(), playing(), &[press(0, pid), press(10, pid), midi], 5 * STEP, 512);
     assert_eq!(ons(&out).len(), 5);
 }
 

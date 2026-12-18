@@ -167,3 +167,21 @@ fn a_choke_after_the_key_is_up_cuts_the_sounding_step() {
     assert!(peak(&out[..200]) > 0.05);
     assert_eq!(peak(&out[2 * BLOCK..]), 0.0);
 }
+
+#[test]
+fn a_choke_after_the_gate_cuts_the_steps_release() {
+    // review 6366749168 (1): a 25% gate at 120 BPM (the step's gate ends at 1500), a long
+    // release, the key up at 100, the choke of its note at 2000, in the release: silent soon
+    // after. Without the choke the release still sounds
+    let gate = params::DESCRIPTORS.iter().find(|d| d.id.0 == P_GATE).unwrap().to_normalized(0.25);
+    let mut events = arpeggio();
+    events[1] = (0, 0, Ev::Param(P_GATE, f64::from(gate)));
+    events[2] = (0, 0, release(2.0));
+    events.push((0, 100, Ev::Off(0, 60, 1)));
+    let rings = play(10, &events);
+    assert!(peak(&rings[1000..1500]) > 0.05 && peak(&rings[6 * BLOCK..]) > 0.01, "the step, then its release");
+    events.push((3, 2000 - 3 * BLOCK as u32, Ev::Choke(0, 60, 1)));
+    let cut = play(10, &events);
+    assert!(peak(&cut[1000..1500]) > 0.05);
+    assert_eq!(peak(&cut[6 * BLOCK..]), 0.0, "the choke cut the release");
+}

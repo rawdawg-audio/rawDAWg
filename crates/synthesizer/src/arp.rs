@@ -16,7 +16,7 @@
 //! Real-time: [`Arp::run`] allocates nothing, takes no lock, and takes at most one step a frame.
 
 use rawdawg_dsp::processor::{TransportSegment, TransportView};
-use rawdawg_types::events::{ANY_NOTE_ID, EventKind, EventSource, PITCH_NOTE_ID, TimedEvent, release_addresses};
+use rawdawg_types::events::{EventKind, EventSource, PITCH_NOTE_ID, TimedEvent, is_any_note_id, release_addresses};
 use rawdawg_types::params::{ParamCategory, ParamDescriptor, ParamMapping, ParamUnit};
 use rawdawg_types::units::PPQ;
 use serde::{Deserialize, Serialize};
@@ -238,12 +238,23 @@ pub(crate) enum Out<'a> {
     Pedal { channel: u8, source: EventSource, down: bool },
     /// It takes over: every note played directly ends.
     EndDirect,
-    /// A note of its own starts.
-    Start { channel: u8, id: u32, pitch: u8, velocity: f32 },
+    /// A note of its own starts, for the press `from` (on the same MIDI channel).
+    Start { channel: u8, id: u32, pitch: u8, velocity: f32, from: Address },
     /// A note of its own ends.
     End { channel: u8, id: u32, pitch: u8 },
     /// A note of its own is cut at once (its key was choked).
     Choke { channel: u8, id: u32, pitch: u8 },
+    /// A choke `by` on MIDI `channel` came: its notes played for the presses it addresses that
+    /// are past their gate, sounding their release, are cut at once too (review 6366749168).
+    CutReleased { channel: u8, by: Address },
+}
+
+/// A press as a release addresses it: its source, note id and key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Address {
+    pub source: EventSource,
+    pub note_id: u32,
+    pub pitch: u8,
 }
 
 /// A key press.
@@ -408,6 +419,11 @@ impl Arp {
     /// still sounds.
     pub(crate) fn is_active(&self) -> bool {
         self.settings.on || self.n_pending > 0
+    }
+
+    /// Whether it holds a key (down, or kept by the pedal or Latch).
+    pub(crate) fn holds_keys(&self) -> bool {
+        !self.keys.is_empty()
     }
 
     /// Presses refused: beyond [`MAX_PRESSES`], or [`MAX_PITCHES`] distinct pitches.
@@ -621,14 +637,16 @@ impl Arp {
                 self.keys.retain(|k| !at(k));
                 // the notes it plays, whether the press is still there or not
                 self.choke_notes(f, |p| p.source == ev.source && p.channel == ev.channel && release_addresses(note_id, pitch, p.key_id, p.key), out);
+                // and those past their gate, still sounding their release
+                out(f, Out::CutReleased { channel: ev.channel, by: Address { source: ev.source, note_id, pitch } });
                 if !on {
                     out(f, Out::Pass(ev));
                 }
             }
-            EventKind::NoteOff { note_id: ANY_NOTE_ID, pitch } => {
+            EventKind::NoteOff { note_id, pitch } if is_any_note_id(note_id) => {
                 // every press of the key comes up (a CLAP host's note-off without a note id)
                 for i in (0..self.keys.len()).rev() {
-                    if self.keys[i].held && addressed(&self.keys[i], ev.source, ev.channel, ANY_NOTE_ID, pitch) {
+                    if self.keys[i].held && addressed(&self.keys[i], ev.source, ev.channel, note_id, pitch) {
                         self.key_up(i);
                     }
                 }
@@ -1053,7 +1071,7 @@ impl Arp {
         }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1) & !PITCH_NOTE_ID;
-        out(f, Out::Start { channel: p.channel, id, pitch: value, velocity: p.velocity });
+        out(f, Out::Start { channel: p.channel, id, pitch: value, velocity: p.velocity, from: Address { source: p.source, note_id: p.note_id, pitch: p.pitch } });
         if let Some(slot) = self.pending.iter_mut().find(|s| s.is_none()) {
             *slot = Some(Pending { at: self.now + i64::from(f) + gate, source: p.source, channel: p.channel, id, pitch: value, key: p.pitch, key_id: p.note_id });
             self.n_pending += 1;

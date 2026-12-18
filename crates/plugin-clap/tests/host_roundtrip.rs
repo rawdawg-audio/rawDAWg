@@ -281,6 +281,30 @@ fn exercise_synth(entry: &PluginEntry) {
         60,
     );
     assert_eq!(peak(&last_sample[512 + 10_000..]), 0.0, "the key on the last sample ends with the block's recovery");
+    // review 6385876717: a native CLAP note-on of velocity 0 is an attack (CLAP defines it so: it
+    // went in as a note-off), its level the velocity curve's (owner decision 2026-12-17: 0.3 of
+    // full velocity at the default Velocity, 70 %): A4 sounds until its note-off. A raw MIDI
+    // note-on of velocity 0 is a release, as MIDI defines it: A4 played by MIDI ends there
+    let native_zero = render(
+        &|block, buf| match block {
+            0 => buf.push(&NoteOnEvent::new(0, Pckn::new(0u16, 0u16, 69u16, 12u32), 0.0)),
+            20 => buf.push(&NoteOffEvent::new(0, Pckn::new(0u16, 0u16, 69u16, 12u32), 0.0)),
+            _ => {}
+        },
+        60,
+    );
+    assert!(rms(&native_zero[4096..20 * 512]) > 0.005, "a native note-on of velocity 0 sounds, at the velocity curve's level");
+    assert_eq!(peak(&native_zero[20 * 512 + 10_000..]), 0.0, "and its note-off ends it");
+    let midi_zero = render(
+        &|block, buf| match block {
+            0 => buf.push(&MidiEvent::new(0, 0, [0x90, 69, 100])),
+            20 => buf.push(&MidiEvent::new(0, 0, [0x90, 69, 0])),
+            _ => {}
+        },
+        60,
+    );
+    assert!(rms(&midi_zero[4096..20 * 512]) > 0.02, "a MIDI note-on sounds");
+    assert_eq!(peak(&midi_zero[20 * 512 + 10_000..]), 0.0, "a MIDI note-on of velocity 0 ends it");
     let processor = processor.stop_processing();
     instance.deactivate(processor);
     let sounding = &rendered[4096..30_000];

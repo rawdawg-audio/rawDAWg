@@ -120,20 +120,33 @@ impl NoteExpression {
 /// no note ids; the low 7 bits hold the pitch.
 pub const PITCH_NOTE_ID: u32 = 0x8000_0000;
 
-/// A release's (or choke's) note id meaning "every note on this key" (a CLAP host's `note_id = -1`
-/// on a note-off or choke): it ends every press of the key on the channel, where a pitch id
-/// (MIDI's note-off) ends one, the earliest. Its top bit is set, so it is a pitch id to code that
-/// tells no difference.
-pub const ANY_NOTE_ID: u32 = u32::MAX;
+/// The serial of [`pitch_attack_id`] that names no attack: under it a release's (or choke's) id
+/// means "every note on this key" ([`any_note_id`]). Attack ids use 1..=0xFF_FFFE.
+pub const ANY_ATTACK_SERIAL: u32 = 0xFF_FFFF;
+
+/// A release's (or choke's) note id meaning "every note on this key", whatever id it started
+/// with (a CLAP host's `note_id = -1` beside a key on a note-off or choke). A MIDI note-off, a
+/// plain pitch id, ends the notes started under that id alone: one press, never a note with an
+/// id of its own on that key (review 6366749168).
+pub fn any_note_id(pitch: u8) -> u32 {
+    pitch_attack_id(pitch, ANY_ATTACK_SERIAL)
+}
+
+/// Whether `note_id` is a release's "every note on this key" ([`any_note_id`]).
+pub fn is_any_note_id(note_id: u32) -> bool {
+    note_id & PITCH_NOTE_ID != 0 && note_id & PITCH_ATTACK_SERIAL == PITCH_ATTACK_SERIAL
+}
 
 /// A release's (or choke's) pitch meaning "on any key" (a CLAP host's `key = -1` beside a note id).
 pub const ANY_KEY: u8 = u8::MAX;
 
 /// Whether a release or choke `(note_id, pitch)` from a note's own source on its own MIDI channel
-/// ends the note started as `(started_id, started_pitch)`: by its key when it gives no id, by its
-/// id (and its key, when it gives one) otherwise.
+/// ends the note started as `(started_id, started_pitch)`: every note on its key for
+/// [`any_note_id`]; otherwise the note started under that very id (a pitch id is an id too: a
+/// MIDI note-off ends a MIDI attack, not a note with an id of its own on that key), on its key
+/// unless the release gives [`ANY_KEY`].
 pub fn release_addresses(note_id: u32, pitch: u8, started_id: u32, started_pitch: u8) -> bool {
-    if note_id & PITCH_NOTE_ID != 0 { started_pitch == pitch } else { started_id == note_id && (pitch == ANY_KEY || started_pitch == pitch) }
+    if is_any_note_id(note_id) { started_pitch == pitch } else { started_id == note_id && (pitch == ANY_KEY || started_pitch == pitch) }
 }
 
 /// The note id for a note known only by its pitch.
@@ -141,12 +154,28 @@ pub fn pitch_note_id(pitch: u8) -> u32 {
     u32::from(pitch & 0x7F) | PITCH_NOTE_ID
 }
 
+/// The bits of a pitch id ([`PITCH_NOTE_ID`]) that name one attack at that pitch: zero in a
+/// plain pitch id, which names every note at the pitch.
+pub const PITCH_ATTACK_SERIAL: u32 = 0x7FFF_FF80;
+
+/// The id of one attack known only by its pitch, `serial` (1..=0xFF_FFFE; 0xFF_FFFF is
+/// [`ANY_ATTACK_SERIAL`]) telling it from the
+/// other attacks at that pitch: still a pitch id (the low 7 bits hold the pitch), but an event
+/// under it addresses that attack alone, where a plain pitch id addresses every note at the
+/// pitch (review 6403223557: an exported VST3 plugin's silent note-on without a host id muted
+/// another note at its pitch).
+pub fn pitch_attack_id(pitch: u8, serial: u32) -> u32 {
+    pitch_note_id(pitch) | ((serial << 7) & PITCH_ATTACK_SERIAL)
+}
+
 /// The id a note of `source` gets in a hosted plugin (31 bits), the same for its note-on, its
 /// expressions and its release. A plugin is told no source, and every MIDI device numbers its
 /// notes from 1: two keyboards playing one key would otherwise give the plugin one note, and
 /// ending one keyboard would release the other's. The source takes the top 7 bits (MIDI
-/// devices beyond 122 share a tag), the note id the low 24 (it wraps after 16 million notes of
-/// one source). A pitch id (a note without an id) is kept as it is: it is addressed by its key.
+/// devices beyond 121 share a tag; tag [`PITCH_HOST_TAG`] is kept for the ids hosting adapters
+/// give attacks known only by their pitch), the note id the low 24 (it wraps after 16 million
+/// notes of one source). A pitch id (a note without an id) is kept as it is: it is addressed by
+/// its key.
 pub fn host_note_id(source: EventSource, note_id: u32) -> u32 {
     if note_id & PITCH_NOTE_ID != 0 {
         return note_id;
@@ -157,10 +186,16 @@ pub fn host_note_id(source: EventSource, note_id: u32) -> u32 {
         EventSource::Mouse => 2,
         EventSource::Preview => 3,
         EventSource::Host => 4,
-        EventSource::MidiDevice(n) => 5 + u32::from(n) % 123,
+        EventSource::MidiDevice(n) => 5 + u32::from(n) % 122,
     };
     (tag << 24) | (note_id & 0x00FF_FFFF)
 }
+
+/// The source tag of [`host_note_id`] that no source has: a hosting adapter gives an attack
+/// known only by its pitch an id of its own under it (`(PITCH_HOST_TAG << 24) | serial`), so a
+/// plugin that addresses notes by id ends that note alone at its release (review 6379441534: a
+/// pitch id is a wildcard there, which ended every note on that key, another sender's too).
+pub const PITCH_HOST_TAG: u32 = 127;
 
 impl EventKind {
     /// Rank used for deterministic tie-breaking at equal frame offsets.
@@ -194,7 +229,10 @@ impl EventKind {
         match self {
             EventKind::Reset | EventKind::AllNotesOff { .. } => true,
             EventKind::NoteOff { pitch, .. } | EventKind::NoteChoke { pitch, .. } => *pitch <= 127 || *pitch == ANY_KEY,
-            EventKind::NoteOn { pitch, velocity, .. } => *pitch <= 127 && velocity.is_finite() && *velocity > 0.0 && *velocity <= 1.0,
+            // velocity 0 is an attack (CLAP defines a note-on of velocity 0 as one, review
+            // 6385876717); a MIDI note-on of velocity 0, a release, is a note-off by then
+            // ([`midi_message_to_kind`])
+            EventKind::NoteOn { pitch, velocity, .. } => *pitch <= 127 && unit(*velocity),
             EventKind::Control { cc, value } => *cc <= 127 && unit(*value),
             EventKind::PitchBend { value } => value.is_finite() && (-1.0..=1.0).contains(value),
             EventKind::ChannelPressure { value } => unit(*value),
@@ -244,13 +282,16 @@ impl TimedEvent {
             .then_with(|| self.secondary_key().cmp(&other.secondary_key()))
     }
 
-    /// Delivery order: by frame, then kind (a reset, all-notes-off, note-offs, controllers and
-    /// parameters, note-ons), and nothing else: with a stable sort, events of one frame and kind
-    /// keep the order they were sent in. A note stage sends in causal order (a cancellation's
-    /// pedal lift, then a press that comes after it): sorting by source as well could deliver
-    /// them the other way round (review 6346498604).
+    /// Delivery order, what an exported plugin plays a host's events in: by frame, parameter
+    /// values first (VST3 hands them over apart from the events, so their place among a frame's
+    /// notes is unknown: a note of that frame starts with the value), and nothing else. With a
+    /// stable sort every other event keeps the host's order: a host sends in causal order (a
+    /// pedal pressed before an All Notes Off holds its notes, one pressed after does not, review
+    /// 6365105478; a pedal lift, then a press, review 6346498604), and sorting by kind or source
+    /// could deliver them the other way round.
     pub fn delivery_cmp(&self, other: &Self) -> Ordering {
-        self.frame.cmp(&other.frame).then_with(|| self.kind.rank().cmp(&other.kind.rank()))
+        let value_first = |e: &Self| !matches!(e.kind, EventKind::Param { .. } | EventKind::ParamMod { .. });
+        self.frame.cmp(&other.frame).then_with(|| value_first(self).cmp(&value_first(other)))
     }
 
     fn secondary_key(&self) -> u64 {
@@ -288,8 +329,8 @@ pub fn sort_events_with(events: &mut [TimedEvent], scratch: &mut Vec<TimedEvent>
     sort_events_by_with(events, scratch, TimedEvent::schedule_cmp);
 }
 
-/// [`sort_events_with`] in delivery order ([`TimedEvent::delivery_cmp`]): by frame and kind,
-/// events equal in both keeping the order they came in (what a stage sent first, first).
+/// [`sort_events_with`] in delivery order ([`TimedEvent::delivery_cmp`]): by frame, parameter
+/// values first, every other event of a frame in the order it came in.
 pub fn sort_delivery_with(events: &mut [TimedEvent], scratch: &mut Vec<TimedEvent>) {
     sort_events_by_with(events, scratch, TimedEvent::delivery_cmp);
 }
@@ -511,7 +552,9 @@ mod tests {
     fn validation_rejects_out_of_range() {
         assert!(!TimedEvent::note_on(0, EventSource::Transport, 16, 0, 60, 0.5).is_valid(64));
         assert!(!TimedEvent::note_on(64, EventSource::Transport, 0, 0, 60, 0.5).is_valid(64));
-        assert!(!TimedEvent::note_on(0, EventSource::Transport, 0, 0, 60, 0.0).is_valid(64));
+        assert!(TimedEvent::note_on(0, EventSource::Transport, 0, 0, 60, 0.0).is_valid(64), "velocity 0 is an attack");
+        assert!(!TimedEvent::note_on(0, EventSource::Transport, 0, 0, 60, -0.1).is_valid(64));
+        assert!(!TimedEvent::note_on(0, EventSource::Transport, 0, 0, 60, f32::NAN).is_valid(64));
         assert!(!TimedEvent::note_on(0, EventSource::Transport, 0, 0, 128, 0.5).is_valid(64));
         assert!(!TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id: ParamId(1), value: f32::NAN }).is_valid(64));
         assert!(TimedEvent::note_on(63, EventSource::Transport, 15, 0, 127, 1.0).is_valid(64));

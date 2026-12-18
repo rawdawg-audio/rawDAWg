@@ -13,11 +13,21 @@ pub struct PrepareSpec {
     /// Maximum `frames` any later `process` call will pass.
     pub max_frames: usize,
     pub layout: BusLayout,
+    /// Maximum events any later `process` call passes (`ProcessContext::events`): what the
+    /// engine's stage delivers to one processor in a block for its configured event budget
+    /// (`rawdawg_audio_engine::engine::delivery_bound`, ADR 0019). A processor that translates
+    /// events for another format sizes its lists to it, so none is cut off (review 6384937060).
+    pub max_events: usize,
 }
 
 impl PrepareSpec {
+    /// A spec for the default event budget ([`rawdawg_types::limits::MAX_BLOCK_EVENTS`]).
     pub fn new(sample_rate: f64, max_frames: usize, layout: BusLayout) -> Self {
-        Self { sample_rate, max_frames, layout }
+        Self { sample_rate, max_frames, layout, max_events: rawdawg_types::limits::MAX_BLOCK_EVENTS }
+    }
+    /// The same spec for a block of at most `max_events` events.
+    pub fn with_max_events(self, max_events: usize) -> Self {
+        Self { max_events, ..self }
     }
     pub fn is_valid(&self) -> bool {
         self.sample_rate.is_finite() && self.sample_rate >= 8000.0 && self.sample_rate <= 384_000.0 && self.max_frames >= 1 && self.max_frames <= 65_536
@@ -190,8 +200,12 @@ pub trait Processor: Send + std::any::Any {
     fn migrate_from(&mut self, _old: &mut dyn Processor) {}
     /// RT-safe, bounded: `old` is this instrument before its sound was replaced (another preset, a
     /// structural edit), and this instance starts silent. Take over what is the player's rather
-    /// than the sound's: the keys an arpeggiator holds. Default: nothing.
-    fn keep_playing_from(&mut self, _old: &mut dyn Processor) {}
+    /// than the sound's: the keys an arpeggiator holds. `true` when it took some: the channel's
+    /// note stage and scheduled notes then go on with this instance, so their releases reach it.
+    /// Default: nothing, `false`.
+    fn keep_playing_from(&mut self, _old: &mut dyn Processor) -> bool {
+        false
+    }
     /// `true` when the live audio state lives outside the plan and follows the main-thread
     /// instance regardless of the project's stored state (hosted plugins): the compiler then
     /// always migrates such a node instead of restarting it. Default: `false`.

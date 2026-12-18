@@ -8,6 +8,7 @@ use rawdawg_dsp::{AudioBlock, BusLayout};
 use rawdawg_effects::distortion::{multiband, single};
 use rawdawg_rt::alloc_guard::{GuardAllocator, measure_rt};
 use rawdawg_types::ParamId;
+use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
 
 #[global_allocator]
 static GLOBAL: GuardAllocator = GuardAllocator;
@@ -41,6 +42,20 @@ fn prepared(type_id: &str) -> Box<dyn Processor> {
 fn set(p: &mut dyn Processor, id: u32, phys: f64) {
     let d = p.descriptors().iter().find(|x| x.id.0 == id).copied().unwrap();
     assert!(p.set_param(ParamId(id), d.to_normalized(phys)), "param {id}");
+}
+
+/// One silent block that brings a parameter change as an event, the way a host's automation
+/// reaches a playing processor (not through `set_param`).
+fn play_change(p: &mut dyn Processor, id: u32, phys: f64) {
+    let d = p.descriptors().iter().find(|x| x.id.0 == id).copied().unwrap();
+    let events = [TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(id), value: d.to_normalized(phys) })];
+    let x = [0.0f32; 64];
+    let inputs: [&[f32]; 2] = [&x, &x];
+    let (mut ol, mut or) = ([0.0f32; 64], [0.0f32; 64]);
+    let mut outputs: [&mut [f32]; 2] = [&mut ol, &mut or];
+    let transport = TransportView::stopped(SR);
+    let mut ctx = ProcessContext { audio: AudioBlock { frames: 64, inputs: &inputs, outputs: &mut outputs, sidechain: &[] }, events: &events, transport: &transport };
+    p.process(&mut ctx);
 }
 
 fn sine(freq: f64, n: usize, amp: f32) -> Vec<f32> {
@@ -158,6 +173,21 @@ fn oversampling_reduces_aliasing_of_a_clipped_high_tone() {
     let mut p = prepared(single::TYPE_ID);
     neutral(p.as_mut(), 3.0, 24.0);
     assert!(p.latency_frames() > 0, "oversampling reports its filter delay");
+}
+
+#[test]
+fn a_reset_keeps_the_oversampling_and_its_latency_until_the_next_preparation() {
+    // reset runs on the audio thread (a plugin host's reset, the engine's after a bad block): it
+    // must not change the latency a host or the engine compensates (review 6366749667)
+    let mut p = prepared(single::TYPE_ID);
+    let latency = p.latency_frames();
+    assert!(latency > 0);
+    play_change(p.as_mut(), single::P_OVERSAMPLE, 2.0);
+    let ((), allocs) = measure_rt(|| p.reset());
+    assert_eq!(allocs, 0, "reset allocates nothing");
+    assert_eq!(p.latency_frames(), latency);
+    p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+    assert_ne!(p.latency_frames(), latency, "the next preparation takes the new factor");
 }
 
 #[test]

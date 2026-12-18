@@ -284,8 +284,12 @@ impl PluckState {
         let period = (self.sample_rate / freq_hz.max(20.0)) as u32;
         self.excite_remaining = period.max(2);
     }
+    /// The next sample. The excitation is at full strength: a note's loudness is its velocity
+    /// curve's and its volume's, as for every other generator (review 6388767501: the burst was
+    /// scaled by the velocity as well, so velocity set the level twice, and a note of velocity 0
+    /// stayed silent whatever its Velocity setting or volume).
     #[inline]
-    pub fn next(&mut self, s: &PluckSettings, freq_hz: f64, velocity: f32) -> f32 {
+    pub fn next(&mut self, s: &PluckSettings, freq_hz: f64) -> f32 {
         let n = self.delay.len();
         // loop filter: one-pole low-pass whose DC group delay is (1-c)/c samples;
         // the delay line is shortened by that amount so the pitch stays in tune
@@ -315,7 +319,7 @@ impl PluckState {
                 }
                 crate::patch::Excitation::Pick => (self.rng.bipolar_f32() * 0.5 + 0.5) * if self.excite_remaining.is_multiple_of(2) { 1.0 } else { -1.0 },
             };
-            v += burst * velocity;
+            v += burst;
         }
         // the loop gain is < 1 so the string decays; clamp as a safety net only
         v = v.clamp(-2.0, 2.0);
@@ -442,7 +446,7 @@ mod tests {
         let s = PluckSettings::default();
         let mut st = PluckState::new(SR, 3);
         st.pluck(&s, 220.0, 1.0);
-        let buf: Vec<f32> = (0..96_000).map(|_| st.next(&s, 220.0, 1.0)).collect();
+        let buf: Vec<f32> = (0..96_000).map(|_| st.next(&s, 220.0)).collect();
         assert!(buf.iter().all(|v| v.is_finite()));
         let early = rawdawg_dsp::math::rms(&buf[2000..12_000]);
         let late = rawdawg_dsp::math::rms(&buf[80_000..]);
@@ -453,7 +457,7 @@ mod tests {
         // fractional delay keeps tuning at a non-integer period
         let mut st2 = PluckState::new(SR, 3);
         st2.pluck(&s, 441.3, 1.0);
-        let b2: Vec<f32> = (0..48_000).map(|_| st2.next(&s, 441.3, 1.0)).collect();
+        let b2: Vec<f32> = (0..48_000).map(|_| st2.next(&s, 441.3)).collect();
         let f2 = fundamental_frequency(&b2[1000..30_000], SR, 0.15);
         assert!((f2 - 441.3).abs() < 2.0, "fractional tuning {f2}");
     }

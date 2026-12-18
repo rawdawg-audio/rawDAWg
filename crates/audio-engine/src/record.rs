@@ -82,7 +82,8 @@ impl Take {
                 self.open.insert((e.source, note_id), (frame, ev.clock, pitch, velocity, e.channel));
                 true
             }
-            EventKind::NoteOff { note_id, pitch } => {
+            // (a choke ends the take's note as a release does)
+            EventKind::NoteOff { note_id, pitch } | EventKind::NoteChoke { note_id, pitch } => {
                 let key = (e.source, note_id);
                 let Some((on_frame, on_clock, on_pitch, velocity, channel)) = self.open.remove(&key) else { return false };
                 // the note-on pitch is authoritative (a note-off always targets the id)

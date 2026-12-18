@@ -268,7 +268,7 @@ pub mod single {
             self.hold = [0.0; 2];
             self.hold_count = 0;
             self.params.snap_all();
-            self.configure();
+            // the oversampling stays: it sets the latency, fixed from one prepare to the next
         }
         fn latency_frames(&self) -> u32 {
             if self.mode() == 5 { 0 } else { self.os[0].latency_frames() }

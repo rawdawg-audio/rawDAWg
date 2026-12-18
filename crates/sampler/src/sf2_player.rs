@@ -322,8 +322,9 @@ impl Sf2Player {
         }
     }
 
-    fn note_off(&mut self, key: NoteKey) {
-        let pedal = self.sustain.is_down(key.channel);
+    /// The note `key` is released; `choke` (a choke): whether the pedal is down or not.
+    fn note_off(&mut self, key: NoteKey, choke: bool) {
+        let pedal = !choke && self.sustain.is_down(key.channel);
         for v in &mut self.voices {
             if v.key == Some(key) && !v.released {
                 if pedal {
@@ -433,7 +434,8 @@ impl Sf2Player {
         let source = source_slot(ev.source);
         match ev.kind {
             EventKind::NoteOn { note_id, pitch, velocity } => self.note_on(NoteKey { source, channel: ev.channel, note_id, pitch }, velocity),
-            EventKind::NoteOff { note_id, pitch } => self.note_off(NoteKey { source, channel: ev.channel, note_id, pitch }),
+            EventKind::NoteOff { note_id, pitch } => self.note_off(NoteKey { source, channel: ev.channel, note_id, pitch }, false),
+            EventKind::NoteChoke { note_id, pitch } => self.note_off(NoteKey { source, channel: ev.channel, note_id, pitch }, true),
             EventKind::Control { cc: 64, value } => {
                 let down = value >= 0.5;
                 self.sustain.set(source, ev.channel, down);

@@ -40,15 +40,23 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
 - **Keys are the player's, not the sound's.** Another preset or a structural edit rebuilds the synth
   from silence. `Processor::keep_playing_from` hands the new one the keys held or latched, and they
   play on with the new patch's arpeggiator. The plugins do the same for a state loaded while active.
-- **A note is ended as the host addresses it** (reviews 6365021479, 6365867980). A release or a
-  choke from a sender ends its notes on its MIDI channel, in the arpeggiator and the synth alike
-  (`release_addresses`): by note id, and by key too when it gives one; without an id, by key. MIDI's
-  note-off ends one press of the key, the earliest; a CLAP host's note-off without an id
-  (`ANY_NOTE_ID`) ends every press of it. The CLAP export keeps the host's wildcards: one on every
-  channel is one on each, a key of -1 beside an id is `ANY_KEY`, and one with neither key nor id ends
-  every note of the channel (All Notes Off for a release, All Sound Off for a choke). A choke
-  (`EventKind::NoteChoke`) drops its key whatever holds it and cuts the arpeggiator's sounding steps
-  of that key's press, also once the key is up, with no release.
+  A synth that took them goes on with its rack's note stage and scheduled notes (ADR 0019 gives a
+  rebuilt instrument an empty one otherwise), so the keys' releases reach it.
+- **A note is ended as the host addresses it** (reviews 6365021479, 6365867980, 6366749168). A
+  release or a choke from a sender ends its notes on its MIDI channel, in the arpeggiator and the
+  synth alike (`release_addresses`): the notes started under its note id (a pitch id is an id too),
+  on its key unless it gives `ANY_KEY`. So MIDI's note-off, a plain pitch id, ends one MIDI press
+  of the key, the earliest, and never a note with an id of its own on that key. A CLAP host's
+  note-off or choke on a key without an id is the one wildcard: `any_note_id(key)`, a pitch id with
+  the reserved attack serial `ANY_ATTACK_SERIAL` (no attack gets it; the VST3 export's attack
+  serials stop one short of it), ends every press of the key. The CLAP export keeps the host's
+  wildcards: one on every channel is one on each, a key of -1 beside an id is `ANY_KEY`, and one
+  with neither key nor id ends every note of the channel (All Notes Off for a release, All Sound
+  Off for a choke). A choke (`EventKind::NoteChoke`) drops its key whatever holds it and cuts the
+  arpeggiator's notes played for that press with no release: those within their gate (the
+  arpeggiator's own record), and those past it, sounding their release or held by the pedal (each
+  voice the arpeggiator starts keeps the address of the press it plays for, `Voice::origin`, also
+  in a mono patch's held keys, until the voice is gone).
 - **It asks to go on.** While on, the synth's tail is infinite, so a host does not put the plugin to
   sleep between two steps.
 - **The morph rack.** Each renderer plays its own patch's arpeggiator, every block, also without
@@ -68,6 +76,9 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
    export and both plugins, however blocks are cut.
 4. A patch keeps its settings exactly through a project, a preset file and a plugin's state.
 5. Nothing allocates or locks on the audio thread; at most one step is taken a frame.
+6. A release or a choke reaches only the notes it addresses (`release_addresses`): MIDI's note-off
+   ends one MIDI press of its key, never a note with an id of its own there; a choke silences every
+   note the arpeggiator played for the press it addresses, its release included.
 
 ## Alternatives
 
@@ -102,6 +113,10 @@ The exported synth has six more parameters; existing IDs are unchanged.
 
 `crates/synthesizer/src/arp/tests.rs`, `crates/synthesizer/tests/arpeggiator.rs` and `morph_rack.rs`,
 `crates/audio-engine/tests/arpeggiator.rs`, `crates/plugin-host/tests/arpeggiator.rs`,
-`crates/plugin-clap/tests/transport.rs`, the synth view's tests in `crates/app/src/ui/tests.rs`, and
+`crates/plugin-clap/tests/transport.rs` and `note_addresses.rs` (review 6366749168: a choke after
+the gate cuts the step's release, `a_choke_after_the_gate_cuts_the_steps_release`, also in the
+synth's tests in every voice mode; a MIDI note-off and a CLAP note with an id on one key,
+`a_midi_note_off_ends_the_midi_attack_alone_not_a_note_with_an_id_on_its_key`; keys held through a
+preset load, `keys_held_through_a_preset_load_end_the_arpeggio_when_they_come_up`), the synth view's tests in `crates/app/src/ui/tests.rs`, and
 HL-ARP. Open: a MIDI keyboard with a pedal (MIDI-01, HW-02), real desktops (GUI-01), third-party hosts
 (PL-03, PL-04, PL-05).

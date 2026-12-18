@@ -417,7 +417,7 @@ pub mod limiter {
             self.gr_db = 0.0;
             self.in_peak_db = -100.0;
             self.params.snap_all();
-            self.configure();
+            // the lookahead stays: it is the latency, fixed from one prepare to the next
         }
         fn latency_frames(&self) -> u32 {
             self.lookahead as u32

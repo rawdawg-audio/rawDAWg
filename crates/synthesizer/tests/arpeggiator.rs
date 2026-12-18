@@ -309,3 +309,54 @@ fn its_parameters_are_the_synths_own() {
         assert!(params::DESCRIPTORS.iter().any(|d| d.id.0 == id && !d.flags.hidden && !d.flags.read_only));
     }
 }
+
+// ---- review 6366749168 ----
+
+#[test]
+fn a_choke_after_the_gate_cuts_the_steps_release() {
+    // a 25% gate (the step's gate ends at 1500), a long release; the key up at 100, Latch off,
+    // and the choke of its note at 2000, in the step's release: silent soon after, in every
+    // voice mode. Without the choke the release still sounds there
+    for mode in [VoiceMode::Poly, VoiceMode::MonoRetrigger, VoiceMode::MonoLegato] {
+        let patch = |arp| Patch { voice_mode: mode, amp_env: rawdawg_dsp::envelope::AdsrParams { release_s: 2.0, ..Patch::default().amp_env }, ..with(arp) };
+        let arp = ArpSettings { gate: 0.25, ..on_with(Mode::Up) };
+        let choke = (2000, TimedEvent::new(0, KB, 0, EventKind::NoteChoke { note_id: 1, pitch: 60 }));
+        let played = [on(0, 1, 60), off(100, 1, 60)];
+        let rings = render(&mut prepared(patch(arp)), 0, 4000, 256, true, &played);
+        assert!(peak(&rings[3000..4000]) > 0.01, "{mode:?}: the release sounds without a choke");
+        let cut = render(&mut prepared(patch(arp)), 0, 4000, 256, true, &[played[0], played[1], choke]);
+        assert!(peak(&cut[1000..1500]) > 0.01, "{mode:?}: the step sounds before the choke");
+        assert_eq!(peak(&cut[3000..4000]), 0.0, "{mode:?}: the choke cut the release");
+        // another key's choke, or another sender's, leaves it
+        for other in
+            [TimedEvent::new(0, KB, 0, EventKind::NoteChoke { note_id: 3, pitch: 62 }), TimedEvent::new(0, EventSource::Host, 0, EventKind::NoteChoke { note_id: 1, pitch: 60 })]
+        {
+            let kept = render(&mut prepared(patch(arp)), 0, 4000, 256, true, &[played[0], played[1], (2000, other)]);
+            assert!(peak(&kept[3000..4000]) > 0.01, "{mode:?}: {other:?} cut it");
+        }
+    }
+}
+
+#[test]
+fn a_midi_note_off_ends_the_midi_attack_alone_not_a_note_with_an_id_on_its_key() {
+    // Arp off, poly: a MIDI C4 (a pitch id) and a CLAP C4 with id 42 from one sender on one
+    // channel are two notes; MIDI's note-off ends the first alone, the second plays on
+    use rawdawg_types::events::pitch_note_id;
+    let host = EventSource::Host;
+    let long = Patch { amp_env: rawdawg_dsp::envelope::AdsrParams { release_s: 0.01, ..Patch::default().amp_env }, ..Patch::default() };
+    let midi_on = (0, TimedEvent::note_on(0, host, 0, pitch_note_id(60), 60, 0.8));
+    let clap_on = (10, TimedEvent::note_on(0, host, 0, 42, 60, 0.8));
+    let midi_off = (2000, TimedEvent::note_off(0, host, 0, pitch_note_id(60), 60));
+    let mut s = prepared(long.clone());
+    render(&mut s, 0, 6000, 256, false, &[midi_on, clap_on, midi_off]);
+    assert_eq!(s.active_voices(), 1, "the CLAP note plays on");
+    // the same for the arpeggiator: the CLAP press is still held and it plays on
+    let mut s = prepared(Patch { arp: on_with(Mode::Up), ..long });
+    let out = render(&mut s, 0, 4 * STEP, 256, true, &[midi_on, clap_on, midi_off]);
+    assert!(peak(&out[3 * STEP..3 * STEP + 1000]) > 0.01, "the arpeggio goes on with the CLAP press");
+    // a release of every note on the key (CLAP's wildcard) ends both
+    let any = (2000, TimedEvent::note_off(0, host, 0, rawdawg_types::events::any_note_id(60), 60));
+    let mut s = prepared(Patch { amp_env: rawdawg_dsp::envelope::AdsrParams { release_s: 0.01, ..Patch::default().amp_env }, ..Patch::default() });
+    render(&mut s, 0, 6000, 256, false, &[midi_on, clap_on, any]);
+    assert_eq!(s.active_voices(), 0, "the wildcard ends both");
+}

@@ -22,7 +22,9 @@ use clack_extensions::latency::PluginLatency;
 use clack_extensions::note_ports::{NoteDialects, NotePortInfoBuffer, PluginNotePorts};
 use clack_extensions::params::{ParamInfoBuffer, ParamInfoFlags, PluginParams};
 use clack_extensions::state::PluginState;
-use clack_host::events::event_types::{MidiEvent, NoteExpressionEvent, NoteExpressionType, NoteOffEvent, NoteOnEvent, ParamValueEvent, TransportEvent, TransportFlags};
+use clack_host::events::event_types::{
+    MidiEvent, NoteChokeEvent, NoteExpressionEvent, NoteExpressionType, NoteOffEvent, NoteOnEvent, ParamValueEvent, TransportEvent, TransportFlags,
+};
 use clack_host::events::{EventFlags, EventHeader, Match};
 use clack_host::prelude::*;
 use clack_host::utils::{BeatTime, SecondsTime};
@@ -51,14 +53,6 @@ impl HostHandlers for RawdawgHost {
     }
 }
 
-/// Maximum events forwarded to a plugin per block (bounded, preallocated): what rawDAWg's own
-/// plugins take ([`rawdawg_types::limits::MAX_BLOCK_EVENTS`]): a channel note stage's delivery
-/// bound (checked in `tests/note_release.rs`). The adapter adds nothing to what the stage sends
-/// (a panic is not expanded: the stage sends every release and pedal lift itself), so the list
-/// never grows on the audio thread.
-pub const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS;
-/// Maximum parameter sets queued from the non-RT `set_param` path between blocks.
-const MAX_PENDING_PARAMS: usize = 512;
 /// Opaque state larger than this is refused (PROJECT_FORMAT.md: 64 MiB per instance).
 pub const MAX_STATE_BYTES: usize = 64 * 1024 * 1024;
 /// Parameters above this count are not exposed as descriptors (the plugin's GUI still works).
@@ -602,15 +596,16 @@ impl ClapInstance {
                 out_bufs: (0..out_ch).map(|_| vec![0.0f32; spec.max_frames]).collect(),
                 in_ports: AudioPorts::with_capacity(in_ch, this.layout.inputs.len()),
                 out_ports: AudioPorts::with_capacity(out_ch, this.layout.outputs.len()),
-                events_in: EventBuffer::with_capacity(MAX_EVENTS),
-                events_out: EventBuffer::with_capacity(MAX_EVENTS),
-                pending: Vec::with_capacity(MAX_PENDING_PARAMS),
+                events_in: EventBuffer::with_capacity(spec.max_events + this.descriptors.len()),
+                max_events_in: spec.max_events + this.descriptors.len(),
+                pending: crate::hosted::QueuedParams::new(this.descriptors.len()),
                 steady_time: 0,
                 latency: this.latency,
                 sample_rate: spec.sample_rate,
                 max_frames: spec.max_frames,
                 problems: this.problems.clone(),
                 values: this.values.clone(),
+                pitch_ids: crate::hosted::PitchIds::new(),
             }
         };
         if self.active.is_some() {
@@ -812,14 +807,24 @@ pub struct ClapProcessor {
     in_ports: AudioPorts,
     out_ports: AudioPorts,
     events_in: EventBuffer,
-    events_out: EventBuffer,
-    pending: Vec<(u32, f32)>,
+    /// The events `events_in` holds (preallocated): every event a block of the plan's budget
+    /// passes (`PrepareSpec::max_events`), after the parameter writes queued before it (one a
+    /// parameter at most). The adapter adds nothing to what the stage sends (a panic is not
+    /// expanded: the stage sends every release and pedal lift itself), so a release is never cut
+    /// off behind other events and the list never grows on the audio thread (review 6384937060: the list was sized for the
+    /// default budget, and a larger one's release behind automation was cut off).
+    max_events_in: usize,
+    /// Parameter writes made between blocks, the latest a parameter (`hosted::QueuedParams`).
+    pending: crate::hosted::QueuedParams,
     steady_time: u64,
     latency: u32,
     sample_rate: f64,
     max_frames: usize,
     problems: Arc<std::sync::atomic::AtomicU32>,
     values: Vec<f32>,
+    /// The ids given the attacks known only by their pitch, sent as CLAP notes
+    /// ([`crate::hosted::PitchIds`]).
+    pitch_ids: crate::hosted::PitchIds,
 }
 
 /// A note on `pitch`: with its id (one per source: `host_note_id`), or (a pitch id: the note
@@ -842,7 +847,39 @@ fn expression_target(ch: u16, source: rawdawg_types::events::EventSource, note_i
 }
 
 impl ClapProcessor {
-    /// The note events the plugin got in the last block, in order: ("on" or "off", MIDI channel,
+    /// CLAP's reset (audio thread): kills every voice the plugin holds and keeps its parameters.
+    /// The notes it ended take their pitch ids with them (review 6381333743), whichever way the
+    /// reset came: a panic in the events, or a direct [`Processor::reset`] (review 6382623717:
+    /// the direct one kept them, and a retrigger's key-up went out under the dead voice's id).
+    fn reset_plugin(&mut self) {
+        if let Some(a) = self.audio.as_mut() {
+            a.reset();
+        }
+        self.pitch_ids.clear();
+    }
+
+    /// Where the plugin's output events go: nowhere. The adapter reads none of them (a parameter
+    /// the plugin changes itself is read from its main thread), and a sink that kept them would
+    /// grow on the audio thread past what it reserved (review 6385370290 (1): an `EventBuffer`
+    /// appends without a capacity check). It takes any number of events and allocates nothing.
+    pub fn output_sink() -> OutputEvents<'static> {
+        OutputEvents::void()
+    }
+
+    /// The events the adapter passes the plugin in one block: the plan's event budget
+    /// (`PrepareSpec::max_events`) and the parameter writes queued between blocks (one a parameter).
+    pub fn event_capacity(&self) -> usize {
+        self.max_events_in
+    }
+
+    /// Pass the plugin no notes from now on, as to an instrument with no note input: for tests,
+    /// where a note it was given before plays on as a plugin's own sequencer would.
+    pub fn ignore_note_input(&mut self) {
+        self.layout.accepts_clap_notes = false;
+        self.layout.accepts_midi = false;
+    }
+
+    /// The note events the plugin got in the last block, in order: ("on", "off" or "choke", MIDI channel,
     /// key, note id; -1 for "any", as CLAP writes a wildcard), from CLAP note events and MIDI
     /// note messages alike. What the adapter delivered, for tests of its release rule.
     pub fn delivered_notes(&self) -> Vec<(&'static str, i16, i16, i32)> {
@@ -855,6 +892,9 @@ impl ClapProcessor {
                 } else if let Some(n) = e.as_event::<NoteOffEvent>() {
                     let r = n.as_raw();
                     Some(("off", r.channel, r.key, r.note_id))
+                } else if let Some(n) = e.as_event::<NoteChokeEvent>() {
+                    let r = n.as_raw();
+                    Some(("choke", r.channel, r.key, r.note_id))
                 } else if let Some(m) = e.as_event::<MidiEvent>() {
                     let d = m.data();
                     match d[0] & 0xF0 {
@@ -870,28 +910,62 @@ impl ClapProcessor {
             .collect()
     }
 
+    /// The parameter values the plugin got in the last block: for tests of the adapter's room.
+    pub fn delivered_params(&self) -> usize {
+        self.events_in.iter().filter(|e| e.as_event::<ParamValueEvent>().is_some()).count()
+    }
+
     fn push_note_events(&mut self, events: &[TimedEvent], start: usize) {
         for e in events {
-            if self.events_in.len() as usize >= MAX_EVENTS {
+            if self.events_in.len() as usize >= self.max_events_in {
                 break;
             }
             let t = e.frame - start as u32;
             let ch = u16::from(e.channel & 0x0F);
             match e.kind {
-                EventKind::NoteOn { note_id, pitch, velocity } => {
-                    if self.layout.accepts_clap_notes || !self.layout.accepts_midi {
-                        self.events_in.push(&NoteOnEvent::new(t, note_target(ch, pitch, e.source, note_id), f64::from(velocity)));
-                    } else {
-                        self.events_in.push(&MidiEvent::new(t, 0, [0x90 | ch as u8, pitch & 0x7F, (velocity * 127.0).round().clamp(1.0, 127.0) as u8]));
+                // an attack known only by its pitch gets an id of its own, its release that id (a
+                // pitch id would be a wildcard: every note on the key, review 6379441534); with
+                // no id left it is refused (counted)
+                EventKind::NoteOn { note_id, pitch, velocity } if self.layout.accepts_clap_notes && note_id & rawdawg_types::events::PITCH_NOTE_ID != 0 => {
+                    match self.pitch_ids.attack(e.source, ch as u8, pitch & 0x7F) {
+                        Some(id) => self.events_in.push(&NoteOnEvent::new(t, Pckn::new(0u16, ch, u16::from(pitch & 0x7F), id), f64::from(velocity))),
+                        None => {
+                            self.problems.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
                 }
-                EventKind::NoteOff { note_id, pitch } => {
-                    if self.layout.accepts_clap_notes || !self.layout.accepts_midi {
-                        self.events_in.push(&NoteOffEvent::new(t, note_target(ch, pitch, e.source, note_id), 0.0));
-                    } else {
-                        self.events_in.push(&MidiEvent::new(t, 0, [0x80 | ch as u8, pitch & 0x7F, 0]));
+                // a choke goes as one to a plugin that takes CLAP notes (it cuts the note, release
+                // and all), and as a note-off in MIDI, which has none (review 6366749168)
+                EventKind::NoteOff { note_id, pitch } | EventKind::NoteChoke { note_id, pitch }
+                    if self.layout.accepts_clap_notes && note_id & rawdawg_types::events::PITCH_NOTE_ID != 0 =>
+                {
+                    if let Some(id) = self.pitch_ids.release(e.source, ch as u8, pitch & 0x7F) {
+                        let at = Pckn::new(0u16, ch, u16::from(pitch & 0x7F), id);
+                        if matches!(e.kind, EventKind::NoteChoke { .. }) {
+                            self.events_in.push(&NoteChokeEvent::new(t, at));
+                        } else {
+                            self.events_in.push(&NoteOffEvent::new(t, at, 0.0));
+                        }
                     }
                 }
+                EventKind::NoteOn { note_id, pitch, velocity } if self.layout.accepts_clap_notes => {
+                    self.events_in.push(&NoteOnEvent::new(t, note_target(ch, pitch, e.source, note_id), f64::from(velocity)));
+                }
+                EventKind::NoteOn { pitch, velocity, .. } if self.layout.accepts_midi => {
+                    self.events_in.push(&MidiEvent::new(t, 0, [0x90 | ch as u8, pitch & 0x7F, (velocity * 127.0).round().clamp(1.0, 127.0) as u8]));
+                }
+                EventKind::NoteOff { note_id, pitch } if self.layout.accepts_clap_notes => {
+                    self.events_in.push(&NoteOffEvent::new(t, note_target(ch, pitch, e.source, note_id), 0.0));
+                }
+                EventKind::NoteChoke { note_id, pitch } if self.layout.accepts_clap_notes => {
+                    self.events_in.push(&NoteChokeEvent::new(t, note_target(ch, pitch, e.source, note_id)));
+                }
+                EventKind::NoteOff { pitch, .. } | EventKind::NoteChoke { pitch, .. } if self.layout.accepts_midi => {
+                    self.events_in.push(&MidiEvent::new(t, 0, [0x80 | ch as u8, pitch & 0x7F, 0]));
+                }
+                // a plugin whose note input takes neither dialect we speak (or that has none)
+                // gets no note: none is addressed to a port it never declared (review 6366759220)
+                EventKind::NoteOn { .. } | EventKind::NoteOff { .. } | EventKind::NoteChoke { .. } => {}
                 // one source's all-notes-off (a MIDI device ended) cannot be told to a plugin:
                 // CLAP addresses notes by channel and key, not by who played them, so passing
                 // it on would also cut the other devices' notes. The device's own note-offs
@@ -943,11 +1017,11 @@ impl ClapProcessor {
     fn process_span(&mut self, ctx: &mut ProcessContext<'_>, start: usize, end: usize) {
         let frames = end - start;
         self.events_in.clear();
-        self.events_out.clear();
         // queued non-RT sets first (bypassed inserts, UI), then this block's events
-        for &(id, v) in &self.pending {
-            if let Some(i) = self.descriptors.iter().position(|d| d.id.0 == id) {
-                self.events_in.push(&ParamValueEvent::new(0, ClapId::new(id), Pckn::match_all(), to_plugin_value(&self.descriptors[i], v)));
+        for k in 0..self.pending.len() {
+            if let Some((i, v)) = self.pending.get(k) {
+                let d = &self.descriptors[i];
+                self.events_in.push(&ParamValueEvent::new(0, ClapId::new(d.id.0), Pckn::match_all(), to_plugin_value(d, v)));
             }
         }
         self.pending.clear();
@@ -981,7 +1055,7 @@ impl ClapProcessor {
             b[..frames].fill(0.0);
         }
         let transport = self.transport_event(ctx, start);
-        let Self { audio, layout, in_bufs, out_bufs, in_ports, out_ports, events_in, events_out, steady_time, .. } = self;
+        let Self { audio, layout, in_bufs, out_bufs, in_ports, out_ports, events_in, steady_time, .. } = self;
         let status = {
             let input_audio = in_ports.with_input_buffers(PortChunks::new(in_bufs, &layout.inputs).map(|chunk| AudioPortBuffer {
                 latency: 0,
@@ -992,7 +1066,7 @@ impl ClapProcessor {
                     .map(|chunk| AudioPortBuffer { latency: 0, channels: AudioPortBufferType::f32_output_only(chunk.iter_mut().map(move |b| &mut b[..frames])) }),
             );
             let in_events = events_in.as_input();
-            let mut out_events = events_out.as_output();
+            let mut out_events = ClapProcessor::output_sink();
             audio.as_mut().expect("checked above").process(&input_audio, &mut output_audio, &in_events, &mut out_events, Some(*steady_time), Some(&transport))
         };
         self.steady_time = self.steady_time.wrapping_add(frames as u64);
@@ -1064,6 +1138,15 @@ impl Processor for ClapProcessor {
             self.audio = prev.audio.take();
             self.steady_time = prev.steady_time;
             self.latency = prev.latency;
+            // (the plugin goes on with the notes it holds: their ids with it; both preallocated
+            // to the same capacity, no allocation)
+            std::mem::swap(&mut self.pitch_ids, &mut prev.pitch_ids);
+            // the parameter writes queued for its next block, and the values the host reads back
+            // with them, go on with the plugin (review 6385706150: they stayed in the retired
+            // plan, and a write made while it was bypassed never reached the plugin; one slot a
+            // parameter and one value a parameter on both sides, swapped: no allocation)
+            std::mem::swap(&mut self.pending, &mut prev.pending);
+            std::mem::swap(&mut self.values, &mut prev.values);
         }
     }
     fn descriptors(&self) -> &'static [ParamDescriptor] {
@@ -1085,26 +1168,24 @@ impl Processor for ClapProcessor {
             ctx.audio.copy_input_to_output();
             return;
         }
-        let takes_notes = self.layout.accepts_clap_notes || self.layout.accepts_midi;
-        let mut start = 0;
-        if let Some(at) = crate::hosted::panic_frame(ctx.events, frames).filter(|_| takes_notes) {
+        let (mut start, mut from, mut last) = (0, 0, None);
+        while let Some((at, next)) = crate::hosted::next_panic(ctx.events, from, last, frames) {
             // a panic stops everything the plugin plays, what its own latch or sequencer holds
             // included, which note-offs do not end: CLAP's reset (audio thread) kills every
-            // voice and keeps the parameters. At the panic's frame, so what comes after it plays
-            if at > 0 {
-                self.process_span(ctx, 0, at);
+            // voice and keeps the parameters. At each panic's own frame, so what comes between
+            // two panics plays, and stops at the second. Whatever its note ports: an instrument
+            // with none can still play by itself (review 6365889652). Panics reach rack
+            // instruments only, so an effect's tail is never cut
+            if at > start {
+                self.process_span(ctx, start, at);
             }
-            if let Some(a) = self.audio.as_mut() {
-                a.reset();
-            }
-            start = at;
+            self.reset_plugin();
+            (start, from, last) = (at, next, Some(at));
         }
         self.process_span(ctx, start, frames);
     }
     fn reset(&mut self) {
-        if let Some(a) = self.audio.as_mut() {
-            a.reset();
-        }
+        self.reset_plugin();
         self.pending.clear();
     }
     fn latency_frames(&self) -> u32 {
@@ -1119,9 +1200,8 @@ impl Processor for ClapProcessor {
     fn set_param(&mut self, id: ParamId, normalized: f32) -> bool {
         let Some(i) = self.descriptors.iter().position(|d| d.id == id) else { return false };
         self.values[i] = normalized.clamp(0.0, 1.0);
-        if self.pending.len() < MAX_PENDING_PARAMS {
-            self.pending.push((id.0, self.values[i]));
-        }
+        // always admitted: one slot a parameter, the latest value (review 6385555528)
+        self.pending.set(i, self.values[i]);
         true
     }
     fn save_state(&self) -> Vec<u8> {

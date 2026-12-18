@@ -508,6 +508,99 @@ fn exercise(factory: ComPtr<IPluginFactory>) {
         let mut r = Vec::new();
         let out = run(&processor, &[], None, vec![], last, 60, false, &mut r);
         assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "the key on the last sample ends with the block's recovery");
+        // review 6386162187: a note-on of velocity 0 is an attack (VST3 defines it so: it went in
+        // as a note-off); review 6386547410: a silent one (Steinberg), whose voice a volume
+        // expression raises. A4 is silent until its volume expression (it sounded at once), then
+        // sounds, and its note-off ends it
+        let mut zero = note_event(0, 69, true);
+        zero.__field0.noteOn.velocity = 0.0;
+        zero.__field0.noteOn.noteId = 12;
+        let mut r = Vec::new();
+        let out = run(&processor, &[], None, vec![], vec![zero], 20, false, &mut r);
+        assert_eq!(peak(&out), 0.0, "a note-on of velocity 0 is silent");
+        let mut volume: Event = std::mem::zeroed();
+        volume.r#type = Event_::EventTypes_::kNoteExpressionValueEvent as uint16;
+        volume.__field0.noteExpressionValue = NoteExpressionValueEvent { typeId: NoteExpressionTypeIDs_::kVolumeTypeID, noteId: 12, value: 0.25 };
+        let mut r = Vec::new();
+        let out = run(&processor, &[], None, vec![], vec![volume], 20, false, &mut r);
+        assert!(rms(&out[4096..]) > 0.005, "its volume expression raises it");
+        let mut off = note_event(0, 69, false);
+        off.__field0.noteOff.noteId = 12;
+        let mut r = Vec::new();
+        let out = run(&processor, &[], None, vec![], vec![off], 60, false, &mut r);
+        assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "and its note-off ends it");
+        // review 6386807115: a silent attack and `MAX_BLOCK_EVENTS - 1` points of the master gain
+        // in one block, the last at 1: what the host may send. The attack takes one place, so the
+        // last point gets through: once a volume raises the note it plays at gain 1, as after the
+        // attack and that point alone (its volume took a place too, and the last point was
+        // dropped: the note played at the default gain, 22 dB lower)
+        let gain = rawdawg_synthesizer::params::MASTER_GAIN;
+        let default_gain = f64::from(50.0f32 / 72.0);
+        let level = |id: i32, points: Vec<(i32, f64)>| {
+            let mut attack = note_event(0, 69, true);
+            attack.__field0.noteOn.velocity = 0.0;
+            attack.__field0.noteOn.noteId = id;
+            let mut r = Vec::new();
+            run(&processor, &[], None, vec![(gain, points)], vec![attack], 4, false, &mut r);
+            let mut volume: Event = std::mem::zeroed();
+            volume.r#type = Event_::EventTypes_::kNoteExpressionValueEvent as uint16;
+            volume.__field0.noteExpressionValue = NoteExpressionValueEvent { typeId: NoteExpressionTypeIDs_::kVolumeTypeID, noteId: id, value: 0.25 };
+            let out = run(&processor, &[], None, vec![], vec![volume], 20, false, &mut r);
+            let level = rms(&out[4096..]);
+            let mut off = note_event(0, 69, false);
+            off.__field0.noteOff.noteId = id;
+            run(&processor, &[], None, vec![(gain, vec![(0, default_gain)])], vec![off], 60, false, &mut r);
+            level
+        };
+        let dense: Vec<(i32, f64)> =
+            (0..rawdawg_types::limits::MAX_BLOCK_EVENTS - 1).map(|k| (0, if k + 2 == rawdawg_types::limits::MAX_BLOCK_EVENTS { 1.0 } else { default_gain })).collect();
+        let full = level(20, dense);
+        let alone = level(21, vec![(0, 1.0)]);
+        assert!(alone > 0.01, "the note sounds at gain 1: {alone}");
+        assert!((full - alone).abs() <= 0.01 * alone, "the last of the host's points gets through: {full} vs {alone}");
+        // review 6403223557: A4 held with id 17, then a silent A4 without a host id (-1) on the
+        // same channel: the silent note's volume of 0 reaches it alone, and A4 (17) plays on at
+        // its level (it went out under the plain pitch id and muted A4); the note-off without an
+        // id ends the silent note, A4's own ends A4
+        let mut held = note_event(0, 69, true);
+        held.__field0.noteOn.noteId = 17;
+        let mut r = Vec::new();
+        let before = run(&processor, &[], None, vec![], vec![held], 20, false, &mut r);
+        let before = rms(&before[BLOCK * 10..]);
+        assert!(before > 0.02, "A4 (17) sounds");
+        let mut unnamed = note_event(0, 69, true);
+        unnamed.__field0.noteOn.velocity = 0.0;
+        unnamed.__field0.noteOn.noteId = -1;
+        let after = run(&processor, &[], None, vec![], vec![unnamed], 20, false, &mut r);
+        let after = rms(&after[BLOCK * 10..]);
+        assert!((after - before).abs() <= 0.05 * before, "A4 (17) plays on at its level: {after} vs {before}");
+        let mut off = note_event(0, 69, false);
+        off.__field0.noteOff.noteId = -1;
+        let mut off_17 = note_event(0, 69, false);
+        off_17.__field0.noteOff.noteId = 17;
+        let out = run(&processor, &[], None, vec![], vec![off, off_17], 60, false, &mut r);
+        assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "both notes end");
+        // review 6403857368: a silent A4 without an id held from an earlier block, then three A4
+        // events without an id listed `off@64, on@32 (audible), off@0`: in time the held note ends
+        // at 0 and the new one plays from 32 and ends at 64 (resolved in list order, the release
+        // at 0 took the new note's id before its attack, and A4 sounded on)
+        let mut held = note_event(0, 69, true);
+        held.__field0.noteOn.velocity = 0.0;
+        held.__field0.noteOn.noteId = -1;
+        let mut r = Vec::new();
+        run(&processor, &[], None, vec![], vec![held], 4, false, &mut r);
+        let unnamed = |offset: i32, on: bool| {
+            let mut e = note_event(offset, 69, on);
+            if on {
+                e.__field0.noteOn.noteId = -1;
+            } else {
+                e.__field0.noteOff.noteId = -1;
+            }
+            e
+        };
+        let out = run(&processor, &[], None, vec![], vec![unnamed(64, false), unnamed(32, true), unnamed(0, false)], 60, false, &mut r);
+        assert!(peak(&out[..BLOCK]) > 0.0, "the new A4 sounds from 32");
+        assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "and ends at its release at 64");
         let stream = MemStream::new(vec![]);
         let stream_ptr: ComPtr<IBStream> = stream.to_com_ptr().unwrap();
         assert_eq!(component.getState(stream_ptr.as_ptr()), kResultOk);

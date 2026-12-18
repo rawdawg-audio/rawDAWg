@@ -42,9 +42,8 @@ fn render_with(stage: &mut NoteStage, input: &[Abs], takes_cc_123: bool, total: 
             fresh.migrate_from(stage);
             *stage = fresh;
         }
-        let bound = NoteStage::delivery_bound(block.len());
-        let (mut sent, mut scratch) = (Vec::with_capacity(bound), Vec::with_capacity(bound));
-        stage.run_into(&block, takes_cc_123, &mut sent, &mut scratch);
+        let mut sent = Vec::with_capacity(NoteStage::delivery_bound(block.len()));
+        stage.run_into(&block, takes_cc_123, &mut sent);
         out.extend(sent.iter().map(|e| (at + i64::from(e.frame), TimedEvent { frame: 0, ..*e })));
         at += n;
     }
@@ -74,10 +73,6 @@ type Sounding = BTreeSet<(EventSource, u8, u32)>;
 struct Instrument {
     sounding: Sounding,
     panicked: Option<(i64, Sounding)>,
-    /// Notes a CC 120 ended here (every source's on its MIDI channel, as a native instrument
-    /// does) whose own release may still come: another source's key-up (the sender's keys got
-    /// theirs from the stage before the controller).
-    controller_ended: Sounding,
     /// It takes a sender's All Notes Off (CC 123) as their release, together (the native
     /// instruments): else one reaching it is a fault (a hosted plugin takes it for every source).
     takes_cc_123: bool,
@@ -90,8 +85,7 @@ impl Instrument {
             EventKind::NoteOff { note_id, .. } => {
                 let key = (e.source, e.channel, note_id);
                 let after_panic = self.panicked.as_mut().is_some_and(|(t, ended)| *t == at && ended.remove(&key));
-                let after_controller = self.controller_ended.remove(&key);
-                assert!(self.sounding.remove(&key) || after_panic || after_controller, "stray note-off {e:?} at {at}");
+                assert!(self.sounding.remove(&key) || after_panic, "stray note-off {e:?} at {at}");
             }
             // All Notes Off stays in the stage, which sends its sender's releases on that MIDI
             // channel instead: a hosted plugin would end every source's notes there (review
@@ -99,12 +93,13 @@ impl Instrument {
             // it, and the stage sends none of those notes another (review 6359260330)
             EventKind::Control { cc: 123, .. } if self.takes_cc_123 => self.sounding.retain(|(s, c, _)| !(*s == e.source && *c == e.channel)),
             EventKind::Control { cc: 123, .. } => panic!("CC 123 reached the instrument at {at}: {e:?}"),
+            // All Sound Off ends every source's notes on its MIDI channel (as the native
+            // instruments and a plugin taking MIDI do): the stage gave each of them its own
+            // note-off before it, so none sounds here, and a later release of one is a stray
+            // (review 6365889652: it would end another note on that key)
             EventKind::Control { cc: 120, .. } => {
-                let ended: Vec<(EventSource, u8, u32)> = self.sounding.iter().copied().filter(|(_, c, _)| *c == e.channel).collect();
-                for k in ended {
-                    self.sounding.remove(&k);
-                    self.controller_ended.insert(k);
-                }
+                let left: Vec<_> = self.sounding.iter().filter(|(_, c, _)| *c == e.channel).collect();
+                assert!(left.is_empty(), "CC 120 at {at} with keys of its channel still sounding: {left:?}");
             }
             EventKind::AllNotesOff { source: Some(src) } => {
                 // the stage's own release of each key it gives up follows at the same frame (it
@@ -320,29 +315,119 @@ fn a_panic_lifts_every_pedal_passed_down() {
 }
 
 #[test]
+fn all_sound_off_from_one_sender_retires_every_key_of_its_channel() {
+    // review 6365889652 (2): A holds C4 on MIDI channel 0; B sends CC 120 there, which ends every
+    // note of the channel in the instrument (the native ones, a plugin taking MIDI), then plays
+    // C4 itself; A's key comes up, then B's. A's C4 leaves the ledger at the CC 120, with its own
+    // note-off (for an instrument taking no controller): its key-up reaches nothing, where a
+    // plugin addressing notes by key would end B's C4. B's C4 ends at B's key-up. Another
+    // channel's key is left alone
+    let a = KB;
+    let b = DEV;
+    let other = (0, TimedEvent::note_on(0, a, 1, 64, 64, 0.8));
+    let input = [key(0, a, 60), other, cc(1000, b, 120, 0.0), key(2000, b, 60), key_up(3000, a, 60), key_up(4000, b, 60)];
+    for takes_cc_123 in [false, true] {
+        let out = render(&mut NoteStage::new(), &input, takes_cc_123, 5000, 256);
+        let c4: Vec<(i64, &str, EventSource)> = out
+            .iter()
+            .filter_map(|(t, e)| match e.kind {
+                EventKind::NoteOn { pitch: 60, .. } => Some((*t, "on", e.source)),
+                EventKind::NoteOff { pitch: 60, .. } => Some((*t, "off", e.source)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(c4, [(0, "on", a), (1000, "off", a), (2000, "on", b), (4000, "off", b)], "takes CC 123 {takes_cc_123}");
+        assert!(!out.iter().any(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. }) && e.channel == 1), "channel 1's key keeps sounding");
+        assert!(out.iter().any(|(t, e)| *t == 1000 && matches!(e.kind, EventKind::Control { cc: 120, .. })), "the controller passes");
+    }
+}
+
+#[test]
+fn a_cancellation_or_a_panic_lifts_every_hold_pedal_its_presser_left_down() {
+    // review 6365105478 (4): C4 held, sostenuto (and hold 2) pressed, C4 released: the pedal
+    // holds it in an instrument that takes it, a hosted plugin taking MIDI included. The device
+    // is then cancelled (or a panic comes) with the pedals down: the stage lifts each one it
+    // passed down, from its presser, at that frame, so C4 ends with no later event
+    for panic in [false, true] {
+        let end = if panic {
+            TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None })
+        } else {
+            TimedEvent::new(0, DEV, 0, EventKind::AllNotesOff { source: Some(DEV) })
+        };
+        let input = [key(0, DEV, 60), cc(10, DEV, 66, 1.0), cc(12, DEV, 69, 1.0), key_up(20, DEV, 60), cc(30, KB, 66, 1.0), (700, end)];
+        let out = render(&mut NoteStage::new(), &input, false, 2000, 512);
+        let lifts: Vec<(i64, EventSource, u8)> = out
+            .iter()
+            .filter_map(|(t, e)| match e.kind {
+                EventKind::Control { cc, value } if value < 0.5 => Some((*t, e.source, cc)),
+                _ => None,
+            })
+            .collect();
+        // the keyboard pressed sostenuto after the device: the pedal is the keyboard's now, which
+        // a cancellation of the device leaves down and a panic lifts
+        let want: Vec<(i64, EventSource, u8)> = if panic { vec![(700, KB, 66), (700, DEV, 69)] } else { vec![(700, DEV, 69)] };
+        assert_eq!(lifts, want, "panic {panic}");
+    }
+    // Reset All Controllers lifts sustain and sostenuto in the instrument (RP-015), not hold 2:
+    // the stage lifts hold 2 only
+    let input =
+        [cc(0, DEV, 64, 1.0), cc(0, DEV, 66, 1.0), cc(0, DEV, 69, 1.0), cc(10, DEV, 121, 0.0), (700, TimedEvent::new(0, DEV, 0, EventKind::AllNotesOff { source: Some(DEV) }))];
+    let out = render(&mut NoteStage::new(), &input, false, 2000, 512);
+    let lifts: Vec<u8> = out
+        .iter()
+        .filter_map(|(t, e)| matches!(e.kind, EventKind::Control { value, .. } if value < 0.5 && *t == 700).then_some(e.kind))
+        .map(|k| if let EventKind::Control { cc, .. } = k { cc } else { 0 })
+        .collect();
+    assert_eq!(lifts, [69]);
+}
+
+#[test]
+fn the_releases_a_controller_gives_take_its_place_among_its_frames_events() {
+    // review 6365105478 (3): C4 held; at one frame its sender presses the pedal and sends CC 123,
+    // in that order or the other. An instrument that takes no CC 123 gets C4's note-off where the
+    // CC 123 stood: after the press (the pedal holds C4), or before it (C4 ends)
+    for pedal_first in [true, false] {
+        let (down, all_off) = (cc(100, KB, 64, 1.0), cc(100, KB, 123, 0.0));
+        let input = if pedal_first { [key(0, KB, 60), down, all_off] } else { [key(0, KB, 60), all_off, down] };
+        let out = render(&mut NoteStage::new(), &input, false, 1000, 512);
+        let at_100: Vec<&str> = out
+            .iter()
+            .filter(|(t, _)| *t == 100)
+            .map(|(_, e)| match e.kind {
+                EventKind::NoteOff { .. } => "C4 off",
+                EventKind::Control { cc: 64, .. } => "pedal down",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(at_100, if pedal_first { ["pedal down", "C4 off"] } else { ["C4 off", "pedal down"] }, "pedal first {pedal_first}");
+    }
+}
+
+#[test]
 fn the_delivery_bound_is_what_hosts_and_plugins_take_and_a_full_block_meets_it() {
-    let input = rawdawg_types::limits::EngineLimits::DEFAULT.max_scheduled_events_per_block as usize;
+    // a rack's stage: its capacity and the place it keeps for a panic of the whole graph
+    let input = rawdawg_types::limits::EngineLimits::DEFAULT.max_scheduled_events_per_block as usize + crate::engine::GLOBAL_PANIC_RESERVE;
     assert_eq!(NoteStage::delivery_bound(input), rawdawg_types::limits::MAX_BLOCK_EVENTS);
-    // the most a block can owe: 512 keys and 16 pedals carried in, given up; then as many attacks
-    // and pedal presses as fit, given up again and again within the block
-    let down = |frame: u32| (0..16u8).map(move |ch| TimedEvent::new(frame, KB, ch, EventKind::Control { cc: 64, value: 1.0 }));
+    // the most a block can owe: 512 keys and every hold pedal on 16 channels carried in, given
+    // up; then as many attacks and pedal presses as fit, given up again and again within the block
+    let down = |frame: u32| HOLD_PEDALS.into_iter().flat_map(move |cc| (0..16u8).map(move |ch| TimedEvent::new(frame, KB, ch, EventKind::Control { cc, value: 1.0 })));
     let chord = |frame: u32, base: u32| (0..LEDGER_KEYS as u32).map(move |k| TimedEvent::note_on(frame, KB, (k / 128) as u8, base + k, (k % 128) as u8, 0.5));
     let panic = |frame: u32| TimedEvent::new(frame, KB, 0, EventKind::AllNotesOff { source: None });
     let mut stage = NoteStage::new();
     let bound = NoteStage::delivery_bound(input);
-    let (mut out, mut scratch) = (Vec::with_capacity(bound), Vec::with_capacity(bound));
-    stage.run_into(&down(0).chain(chord(1, 1)).collect::<Vec<_>>(), false, &mut out, &mut scratch);
+    let mut out = Vec::with_capacity(bound);
+    stage.run_into(&down(0).chain(chord(1, 1)).collect::<Vec<_>>(), false, &mut out);
     let mut block = vec![panic(0)];
     let mut round = 1;
-    while block.len() + 529 <= input {
+    while block.len() + LEDGER_KEYS + 16 * HOLD_PEDALS.len() < input {
         block.extend(down(2 * round - 1).chain(chord(2 * round - 1, 1000 * round)));
         block.push(panic(2 * round));
         round += 1;
     }
-    stage.run_into(&block, false, &mut out, &mut scratch);
+    stage.run_into(&block, false, &mut out);
     // every attack and press twice (itself, its release), the carried ones once, the panics
     let panics = round as usize;
-    assert_eq!(out.len(), 2 * (block.len() - panics) + panics + LEDGER_KEYS + 16);
+    assert_eq!(out.len(), 2 * (block.len() - panics) + panics + LEDGER_KEYS + 16 * HOLD_PEDALS.len());
     assert!(out.len() <= bound && out.len() + 1100 > bound, "{} of {bound}", out.len());
 }
 
