@@ -6246,9 +6246,13 @@ fn a_choke_is_placed_in_song_clips_with_their_offset_and_repeats_and_cut_with_th
     // two passes: each choke after its key-up, placed as its note is
     p.clips.push(clip(7680));
     assert_eq!(ends(&p), [(8160 * 25, 8640 * 25, Owes::ReleaseThenChoke(9600 * 25)), (12_000 * 25, 12_480 * 25, Owes::ReleaseThenChoke(13_440 * 25))]);
-    // a clip that ends before the second pass's choke cuts it with the note: a key-up there
+    // a clip that ends before the second pass's key-up and choke cuts the note there, with its
+    // choke (what still sounds of it stops with the clip)
     p.clips[0] = clip(4500);
-    assert_eq!(ends(&p), [(8160 * 25, 8640 * 25, Owes::ReleaseThenChoke(9600 * 25)), (12_000 * 25, 12_180 * 25, Owes::Release)]);
+    assert_eq!(ends(&p), [(8160 * 25, 8640 * 25, Owes::ReleaseThenChoke(9600 * 25)), (12_000 * 25, 12_180 * 25, Owes::Choke)]);
+    // one that ends after a key-up but before its choke: the choke at the clip's end
+    p.clips[0] = clip(1500);
+    assert_eq!(ends(&p), [(8160 * 25, 8640 * 25, Owes::ReleaseThenChoke(9180 * 25))]);
     // a note lengthened past its choke is choked at its new end (a choke at or before the end
     // makes the end a choke, wherever it was recorded)
     use rawdawg_audio_engine::schedule::ScheduledNote;
@@ -6257,6 +6261,13 @@ fn a_choke_is_placed_in_song_clips_with_their_offset_and_repeats_and_cut_with_th
     // the pattern on its own: the choke after the key-up, within the pattern
     let s = Schedule::for_pattern(&p, pid, &p.tempo_map().unwrap(), SampleRate(48_000));
     assert_eq!(s.notes.iter().map(|n| n.owes).collect::<Vec<_>>(), [Owes::ReleaseThenChoke(2400 * 25)]);
+    // review 6406164792 (4): a choke past its pattern's end (tick 3600, 240 long, choked 480 from
+    // its start: tick 4080) is never sent, in Pattern mode and in every pass of a Song clip
+    p.patterns[0].lanes[0].notes = vec![Note { choke: Some(Tick(480)), id: NoteId::new(), tick: Tick(3600), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0 }];
+    let s = Schedule::for_pattern(&p, pid, &p.tempo_map().unwrap(), SampleRate(48_000));
+    assert_eq!(s.notes.iter().map(|n| n.owes).collect::<Vec<_>>(), [Owes::Release]);
+    p.clips[0] = Clip { content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick::ZERO, looped: true }, ..clip(7680) };
+    assert_eq!(ends(&p).iter().map(|n| n.2).collect::<Vec<_>>(), [Owes::Release, Owes::Release]);
 }
 
 #[test]

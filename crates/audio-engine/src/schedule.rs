@@ -423,8 +423,10 @@ impl Schedule {
                         let on_tick = Tick(clip.start_tick.0 + local_on);
                         let off_tick = Tick(clip.start_tick.0 + local_off);
                         let on = tempo.tick_to_frame(on_tick, rate);
-                        // (a choke past the clip's end is cut with it: the note ends there)
-                        let local_choke = n.choke.map(|c| n.tick.0 + c.0 + rep * plen - source_offset_ticks.0).filter(|&c| c <= clip.length_ticks.0);
+                        // (a choke past its pattern's end is never sent, as in Pattern mode;
+                        // one past the clip's end comes at the clip's end, which cuts the note
+                        // and what still sounds of it: a latched arpeggio stops with the clip)
+                        let local_choke = n.choke.filter(|c| n.tick.0 + c.0 <= plen).map(|c| (n.tick.0 + c.0 + rep * plen - source_offset_ticks.0).min(clip.length_ticks.0));
                         let choke = local_choke.map(|c| tempo.tick_to_frame(Tick(clip.start_tick.0 + c), rate));
                         let (off, owes) = ScheduledNote::ends(on, tempo.tick_to_frame(off_tick, rate), choke);
                         notes.push(ScheduledNote {

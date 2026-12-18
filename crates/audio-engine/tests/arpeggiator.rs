@@ -413,3 +413,38 @@ fn a_choke_in_the_block_its_note_starts_and_ends_in_plays_at_its_frame() {
     let stop = last_sound(&rig.left);
     assert!((1000..1300).contains(&stop), "it stops at the choke: {stop}");
 }
+
+#[test]
+fn a_recorded_choke_after_all_notes_off_under_the_pedal_stops_the_arpeggio_however_blocks_are_cut() {
+    // review 6406164792 (2): the pedal down, C4's key-up at tick 10 (the pedal keeps it), the
+    // sender's All Notes Off at tick 100 (the pedal keeps it again), C4's choke at tick 200
+    // (frame 5000): the step at frame 6000 never sounds, with the three in one block or across
+    // blocks
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    let arp = on_with(Mode::Up);
+    let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..Patch::default().amp_env };
+    let mut p = project(arp, &[(0, 10, 60)]);
+    p.channels[0].instrument.state = serde_json::to_value(Patch { amp_env: short, arp, ..Patch::default() }).unwrap();
+    p.patterns[0].lanes[0].notes[0].choke = Some(rawdawg_types::units::Tick(200));
+    let cc = |tick: i64, cc: u8, value: f32| ControllerEvent {
+        id: rawdawg_types::ControllerEventId::new(),
+        tick: rawdawg_types::units::Tick(tick),
+        channel: 0,
+        kind: ControllerKind::Cc { cc, value },
+    };
+    p.patterns[0].lanes[0].controllers = vec![cc(0, 64, 1.0), cc(100, 123, 0.0)];
+    rawdawg_project::validate(&p).unwrap();
+    for key_up in [10, 150] {
+        // the key-up before the All Notes Off, or after it (the All Notes Off then ends the key,
+        // and the note owes its choke alone)
+        p.patterns[0].lanes[0].notes[0].duration_ticks = rawdawg_types::units::Tick(key_up);
+        for block in [8192, 256, 64] {
+            let mut rig = Rig::new(&p);
+            rig.send(EngineCommand::Play);
+            rig.run_to(20_000, block);
+            let last = last_sound(&rig.left);
+            assert!(last < 6000, "key-up at {key_up}, blocks of {block}: the choke stopped it before the next step: {last}");
+            assert!(peak(&rig.left[..2000]) > 0.02, "key-up at {key_up}, blocks of {block}: the first step sounds");
+        }
+    }
+}

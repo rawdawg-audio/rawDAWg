@@ -71,6 +71,12 @@ impl Processor for Probe {
     fn takes_sender_all_notes_off(&self) -> bool {
         self.takes_cc_123
     }
+    fn addresses_notes_by_id(&self) -> bool {
+        self.inner.addresses_notes_by_id()
+    }
+    fn takes_note_wildcards(&self) -> bool {
+        self.inner.takes_note_wildcards()
+    }
     fn active_voices(&self) -> u32 {
         self.inner.active_voices()
     }
@@ -1435,4 +1441,59 @@ fn a_refused_attacks_put_off_release_never_takes_a_later_attacks_place() {
     }
     rig.run_to(10_496, &mut || 256);
     assert_eq!(sequenced(&rig), [(10_300, 101)], "the attack at tick 412 plays at its frame");
+}
+
+#[test]
+fn a_note_is_admitted_only_with_a_place_for_every_end_it_owes() {
+    // review 6406164792 (3): every place of the pool taken (2048 long notes on four racks); a
+    // short note on the fifth rack whose key-up falls in its attack's block and whose recorded
+    // choke comes 600 ticks later. Its key-up would fit, its choke would not: it is not admitted
+    // (an attack without its choke would leave a Latch playing). With places free it plays, and
+    // its choke comes at its time
+    let mut p = five_racks();
+    let fifth = p.patterns[0].lanes[4].notes[0].id;
+    for n in p.patterns[0].lanes[4].notes.iter_mut().filter(|n| n.id == fifth) {
+        // (tick 1000 is frame 25 000, in the block of frames 24 832 to 25 088: its key-up at
+        // frame 25 050 falls in that block too)
+        n.duration_ticks = Tick(2);
+        n.choke = Some(Tick(600));
+    }
+    rawdawg_project::validate(&p).unwrap();
+    let chokes = |rig: &Rig| rig.events(4).into_iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteChoke { .. })).map(|(t, _)| t).collect::<Vec<u64>>();
+    let mut rig = Rig::new(&p, 256);
+    rig.send(EngineCommand::Play);
+    rig.run_to(60_000, &mut || 256);
+    assert_eq!((0..4).map(|c| rig.ons(c).len()).sum::<usize>(), 2048, "every place taken");
+    assert!(rig.ons(4).is_empty() && chokes(&rig).is_empty(), "the note that could not keep its choke is not played: {:?} {:?}", rig.ons(4), chokes(&rig));
+    // places free: it plays, released in its block, choked at tick 1600 (frame 40 000)
+    for lane in 0..4 {
+        p.patterns[0].lanes[lane].notes.clear();
+    }
+    let mut rig = Rig::new(&p, 256);
+    rig.send(EngineCommand::Play);
+    rig.run_to(60_000, &mut || 256);
+    assert_eq!(rig.ons(4).len(), 1);
+    assert_eq!(chokes(&rig), [40_000], "the choke at its time");
+}
+
+#[test]
+fn a_release_that_ends_every_note_takes_a_notes_owed_choke_and_all_notes_off_does_not() {
+    // the adversarial pass on review 6406164792: C4 released at tick 10 and choked at tick 400; a
+    // recorded All Sound Off (CC 120) at tick 100 ends it for good: no choke comes after it. A
+    // recorded All Notes Off (CC 123) there leaves the choke owed: it comes at its time
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    for (cc, choked) in [(120u8, false), (123, true)] {
+        let mut p = project(&[(0, 10, 60)]);
+        p.patterns[0].lanes[0].notes[0].choke = Some(Tick(400));
+        p.patterns[0].lanes[0].controllers =
+            vec![ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(100), channel: 0, kind: ControllerKind::Cc { cc, value: 0.0 } }];
+        rawdawg_project::validate(&p).unwrap();
+        for block in [256, 64] {
+            let mut rig = Rig::new(&p, block);
+            rig.send(EngineCommand::Play);
+            rig.run_to(20_000, &mut || block);
+            let chokes: Vec<u64> = rig.events(0).into_iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteChoke { .. })).map(|(t, _)| t).collect();
+            assert_eq!(chokes, if choked { vec![10_000] } else { vec![] }, "CC {cc}, blocks of {block}");
+        }
+    }
 }

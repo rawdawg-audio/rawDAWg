@@ -370,7 +370,7 @@ impl App {
     }
 
     /// Finish the MIDI take at transport clock `clock`.
-    fn finish_take(&mut self, clock: i64) {
+    pub(crate) fn finish_take(&mut self, clock: i64) {
         let Some(mut take) = self.record.take.take() else { return };
         take.finish(clock);
         if take.is_empty() {
@@ -394,7 +394,10 @@ impl App {
                 // brought the playhead back before it; the pattern is whole bars covering the take
                 let bar = self.project.meter_map().ok().map(|m| m.bar_start_tick(1).0).filter(|t| *t > 0).unwrap_or(PPQ * 4);
                 let origin = take.song_origin(bar);
-                let last = take.notes.iter().map(|n| n.tick.0 + n.duration_ticks.0).chain(take.controllers.iter().map(|c| c.tick.0)).max().unwrap_or(0);
+                // (a note's choke too: past the pattern's end it would never be sent, review
+                // 6406164792)
+                let last =
+                    take.notes.iter().map(|n| n.tick.0 + n.duration_ticks.0.max(n.choke.map_or(0, |c| c.0))).chain(take.controllers.iter().map(|c| c.tick.0)).max().unwrap_or(0);
                 let length = ((last / bar) + 1).max(1) * bar;
                 let steps = (length / (PPQ / 4)).clamp(1, 1024) as u16;
                 let pattern = Pattern {

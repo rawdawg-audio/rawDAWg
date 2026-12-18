@@ -542,6 +542,30 @@ fn ends_every_sources_notes(kind: &EventKind) -> bool {
     matches!(kind, EventKind::AllNotesOff { source: None } | EventKind::Control { cc: 120, .. })
 }
 
+/// Entries of a rack's release table: 17 for every release, 17 for those that end every note
+/// they reach ([`EventStage::cut`]).
+const CUTS: usize = 34;
+
+/// Whether a release ends every key it reaches whatever holds it: all but All Notes Off (CC 123),
+/// under which an arpeggiator's pedal keeps the key (its sender's release, as a key-up).
+fn hard_release(released: crate::note_stage::Released) -> bool {
+    !matches!(released, crate::note_stage::Released::SourceChannel(..))
+}
+
+/// A release table's code for `released` ([`transport_cut`]'s entry, with 0x80 for a hard one).
+fn cut_code(released: crate::note_stage::Released) -> Option<u8> {
+    transport_cut(released).map(|c| if hard_release(released) { c | 0x80 } else { c })
+}
+
+/// Note a release of code `code` ([`cut_code`]) at `frame` in a rack's release table.
+fn mark_cut(table: &mut [Option<u32>; CUTS], code: u8, frame: u32) {
+    let c = usize::from(code & 0x7F);
+    table[c] = table[c].max(Some(frame));
+    if code & 0x80 != 0 {
+        table[17 + c] = table[17 + c].max(Some(frame));
+    }
+}
+
 /// Where a release of all of some keys ends the transport's notes on its rack: every MIDI channel
 /// (16), or one; `None` when it ends none of them. The release table's column
 /// ([`Engine::retire_panicked`]).
@@ -604,8 +628,10 @@ struct EventStage {
     released: Vec<u16>,
     /// Per channel, the latest frame a release of the transport's notes there was staged at, for
     /// each MIDI channel and (16) the whole rack: the schedule's release table
-    /// ([`Engine::retire_panicked`]), filled for the channels noted.
-    cut: Vec<[Option<u32>; 17]>,
+    /// ([`Engine::retire_panicked`]), filled for the channels noted. Entries 17 to 33 the same for
+    /// the releases that end every note they reach, whatever holds it ([`hard_release`]): not the
+    /// transport's All Notes Off, under which the pedal keeps a key in an arpeggiator.
+    cut: Vec<[Option<u32>; CUTS]>,
 }
 
 impl EventStage {
@@ -619,7 +645,7 @@ impl EventStage {
             panicked: vec![false; channels],
             noted: vec![false; channels],
             released: Vec::with_capacity(channels),
-            cut: vec![[None; 17]; channels],
+            cut: vec![[None; CUTS]; channels],
         }
     }
     fn ensure_channels(&mut self, channels: usize) {
@@ -631,7 +657,7 @@ impl EventStage {
         self.played.resize(self.events.len(), 0);
         self.panicked.resize(self.events.len(), false);
         self.noted.resize(self.events.len(), false);
-        self.cut.resize(self.events.len(), [None; 17]);
+        self.cut.resize(self.events.len(), [None; CUTS]);
         self.released.reserve(self.events.len().saturating_sub(self.released.len()));
     }
     fn clear(&mut self) {
@@ -914,6 +940,11 @@ pub struct Engine {
     /// Scheduled notes whose release did not fit in its block's stage: staged first in the
     /// next block, before anything else can take the room. Preallocated, bounded.
     releasing: Vec<ScheduledNote>,
+    /// Notes in `active` that owe a choke after their key-up (`Owes::ReleaseThenChoke`): each
+    /// can need two places at its end, its key-up and its choke, so admission counts it twice
+    /// (the adversarial pass on review 6406164792). Kept as `active` changes; recounted after
+    /// every walk of it.
+    later_chokes: usize,
     /// Attacks made so far, modulo 2^24: the next attack's id ([`Self::attack_id`]).
     attack_serial: u32,
     /// What a channel's note stage gives its instrument: one for every channel (they render one
@@ -1163,6 +1194,7 @@ impl Engine {
             stage: EventStage::new(limits.max_mixer_channels as usize, limits.max_scheduled_events_per_block as usize),
             active: Vec::with_capacity(MAX_ACTIVE_SCHEDULED),
             releasing: Vec::with_capacity(2 * MAX_ACTIVE_SCHEDULED),
+            later_chokes: 0,
             attack_serial: 0,
             note_out: Vec::with_capacity(delivery_bound(limits)),
             cursor: 0,
@@ -1262,6 +1294,7 @@ impl Engine {
         self.deferred_plan = None;
         plan.migrate_from(&mut self.plan);
         move_scheduled(&self.plan, &mut self.active, &mut self.releasing, &mut self.owed_pedal_lifts);
+        self.recount_later_chokes();
         let old = std::mem::replace(&mut self.plan, plan);
         self.on_plan_changed();
         old
@@ -1702,6 +1735,7 @@ impl Engine {
             // note-off of the schedule's after it would find no key there (N3)
             self.active.clear();
             self.releasing.clear();
+            self.later_chokes = 0;
         } else if source.is_none() {
             // (not staged on every rack: the notes keep their own releases)
             self.release_all_scheduled();
@@ -1864,6 +1898,7 @@ impl Engine {
             if self.release(source) && source.is_none() {
                 self.active.clear();
                 self.releasing.clear();
+                self.later_chokes = 0;
             }
         }
     }
@@ -2361,7 +2396,7 @@ impl Engine {
     /// block's events are final ([`Self::retire_panicked`]). A later purge may still take it
     /// away, so nothing is decided here (review 6360404367).
     fn note_panic(&mut self, ci: usize, released: crate::note_stage::Released, frame: u32) {
-        let Some(cut) = transport_cut(released) else { return };
+        let Some(cut) = cut_code(released) else { return };
         self.stage.note_release(ci);
         if !self.release_frames.contains(&frame) && self.release_frames.len() < self.release_frames.capacity() {
             self.release_frames.push(frame);
@@ -2396,9 +2431,8 @@ impl Engine {
             let ci = usize::from(self.stage.released[i]);
             for j in 0..self.stage.events.get(ci).map_or(0, Vec::len) {
                 let e = self.stage.events[ci][j];
-                if let Some(cut) = crate::note_stage::Released::by(&e).and_then(transport_cut) {
-                    let at = &mut self.stage.cut[ci][usize::from(cut)];
-                    *at = (*at).max(Some(e.frame));
+                if let Some(cut) = crate::note_stage::Released::by(&e).and_then(cut_code) {
+                    mark_cut(&mut self.stage.cut[ci], cut, e.frame);
                 }
             }
         }
@@ -2421,7 +2455,7 @@ impl Engine {
                 let ci = usize::from(self.stage.released[i]);
                 for j in 0..self.stage.events.get(ci).map_or(0, Vec::len) {
                     let e = self.stage.events[ci][j];
-                    if let Some(cut) = crate::note_stage::Released::by(&e).and_then(transport_cut) {
+                    if let Some(cut) = crate::note_stage::Released::by(&e).and_then(cut_code) {
                         if self.cuts.len() == self.cuts.capacity() {
                             break 'racks;
                         }
@@ -2433,8 +2467,7 @@ impl Engine {
         self.clear_cuts();
         for &(ci, cut, frame) in &self.cuts {
             if frame <= limit {
-                let at = &mut self.stage.cut[usize::from(ci)][usize::from(cut)];
-                *at = (*at).max(Some(frame));
+                mark_cut(&mut self.stage.cut[usize::from(ci)], cut, frame);
             }
         }
         self.retire_cut();
@@ -2444,26 +2477,46 @@ impl Engine {
     fn clear_cuts(&mut self) {
         for i in 0..self.stage.released.len() {
             let ci = usize::from(self.stage.released[i]);
-            self.stage.cut[ci] = [None; 17];
+            self.stage.cut[ci] = [None; CUTS];
         }
     }
 
     /// Let go of every scheduled note attacked before the latest release of the transport's
     /// notes on its rack (whole rack, or its MIDI channel) in the release table: one walk of the
-    /// pool, each note looked up in its rack's entry.
+    /// pool, each note looked up in its rack's entry. A note that owes a choke (a recorded one)
+    /// keeps it through All Notes Off, which ended its key as a key-up does: under the pedal an
+    /// arpeggiator keeps the key, and only the choke stops it (review 6406164792). A release
+    /// that ends every note (a panic, All Sound Off, a cancellation) takes the choke too.
     fn retire_cut(&mut self) {
         let (rendered, stage) = (self.rendered, &self.stage);
-        let keep = |n: &ScheduledNote| {
+        let keep = |n: &mut ScheduledNote| {
             let ci = usize::from(n.channel_index);
             if !stage.noted.get(ci).copied().unwrap_or(false) {
                 return true;
             }
             let cut = &stage.cut[ci];
-            let at = cut[16].max(cut[usize::from(n.midi_channel & 15)]);
-            at.is_none_or(|at| n.attacked >= rendered + u64::from(at))
+            let m = usize::from(n.midi_channel & 15);
+            let before = |at: Option<u32>| at.is_some_and(|at| n.attacked < rendered + u64::from(at));
+            if !before(cut[16].max(cut[m])) {
+                return true;
+            }
+            let choke = match n.owes {
+                Owes::Choke => Some(n.off_frame),
+                Owes::ReleaseThenChoke(c) => Some(c),
+                Owes::Release => None,
+            };
+            match choke {
+                // its key has had its release (the All Notes Off): only the choke is owed
+                Some(at) if !before(cut[17 + 16].max(cut[17 + m])) => {
+                    *n = ScheduledNote { off_frame: at, owes: Owes::Choke, ..*n };
+                    true
+                }
+                _ => false,
+            }
         };
-        self.active.retain(keep);
-        self.releasing.retain(keep);
+        self.active.retain_mut(keep);
+        self.releasing.retain_mut(keep);
+        self.recount_later_chokes();
     }
 
     /// Let go of the scheduled notes whose attack a rack's ledger refused (it was full: their
@@ -2486,6 +2539,7 @@ impl Engine {
         let kept = |n: &ScheduledNote| !channels.get(usize::from(n.channel_index)).is_some_and(|c| c.notes.refused_transport_attack(n.id));
         self.active.retain(kept);
         self.releasing.retain(kept);
+        self.recount_later_chokes();
         for ch in self.plan.channels.iter_mut() {
             ch.notes.forget_refused_transport();
         }
@@ -2496,6 +2550,12 @@ impl Engine {
         while let Some(n) = self.active.pop() {
             self.release_scheduled(n, 0);
         }
+        self.later_chokes = 0;
+    }
+
+    /// Count the notes in `active` that owe a later choke ([`Self::later_chokes`]).
+    fn recount_later_chokes(&mut self) {
+        self.later_chokes = self.active.iter().filter(|n| matches!(n.owes, Owes::ReleaseThenChoke(_))).count();
     }
 
     /// A scheduled note reached its end at `at`, in the span of project frames `span` that starts
@@ -2576,6 +2636,9 @@ impl Engine {
                 if n.off_frame < end {
                     let off_at = (n.off_frame - start).max(0) as u32 + block_offset as u32;
                     self.active.swap_remove(i);
+                    if matches!(n.owes, Owes::ReleaseThenChoke(_)) {
+                        self.later_chokes -= 1;
+                    }
                     self.end_scheduled(n, off_at, start..end, block_offset);
                 } else {
                     i += 1;
@@ -2764,13 +2827,19 @@ impl Engine {
                 // kept finds room there when its block's stage is full). Otherwise the attack
                 // is refused and counted, never sent without a release
                 let ends_here = n.off_frame < end;
+                // every end it owes is owned too: a choke after its key-up (a recorded one) is a
+                // second, staged in this span with the key-up, or kept in `active` to its time,
+                // each of them kept in `releasing` when the stage is full (review 6406164792: a
+                // choke the pool had no place for was dropped, and Latch played on)
+                let (ends, choke_later) = match n.owes {
+                    Owes::ReleaseThenChoke(c) => (2, c >= end),
+                    _ => (1, false),
+                };
                 let owned = |e: &Self| {
-                    let owed = e.active.len() + e.releasing.len();
-                    if ends_here {
-                        e.stage.free(n.channel_index as usize) >= 2 || owed < e.releasing.capacity()
-                    } else {
-                        e.active.len() < e.active.capacity() && owed < e.releasing.capacity()
-                    }
+                    // (a note kept to a later choke counts twice: its key-up and its choke)
+                    let owed = e.active.len() + e.later_chokes + e.releasing.len();
+                    let kept = owed + ends <= e.releasing.capacity();
+                    if ends_here && !choke_later { e.stage.free(n.channel_index as usize) > ends || kept } else { e.active.len() < e.active.capacity() && kept }
                 };
                 // no place: the panics staged in this block up to the attack free the places of
                 // the notes they end first (each panic's frame once a block: bounded)
@@ -2795,6 +2864,7 @@ impl Engine {
                     let off_at = (n.off_frame - start) as u32 + block_offset as u32;
                     self.end_scheduled(n, off_at.max(on_at), start..end, block_offset);
                 } else {
+                    self.later_chokes += usize::from(matches!(n.owes, Owes::ReleaseThenChoke(_)));
                     self.active.push(n);
                 }
             }
@@ -2818,6 +2888,7 @@ impl Engine {
                 while let Some(n) = self.active.pop() {
                     self.release_scheduled(n, at.saturating_sub(1));
                 }
+                self.later_chokes = 0;
                 self.position = self.schedule().loop_start_frame;
                 // every later span of the block is a pass of the loop from its start
                 self.block_map.loop_start = self.position;
@@ -3172,6 +3243,7 @@ impl Engine {
         if let Some(mut plan) = self.deferred_plan.take() {
             plan.migrate_from(&mut self.plan);
             move_scheduled(&self.plan, &mut self.active, &mut self.releasing, &mut self.owed_pedal_lifts);
+            self.recount_later_chokes();
             self.replaced_plan = Some(std::mem::replace(&mut self.plan, plan));
             self.on_plan_changed();
         }
@@ -3181,6 +3253,7 @@ impl Engine {
             new.migrate_from(old);
             move_scheduled(old, active, releasing, owed);
         }) {
+            self.recount_later_chokes();
             self.on_plan_changed();
         }
         let refused = self.plans.refused_swaps();
@@ -3318,6 +3391,7 @@ impl Engine {
         self.prepared = None;
         // 3. transport schedule
         self.schedule_block(frames);
+        debug_assert_eq!(self.later_chokes, self.active.iter().filter(|n| matches!(n.owes, Owes::ReleaseThenChoke(_))).count(), "the notes kept to a later choke, counted");
         // the block's events are final: a panic of one channel still staged lets the schedule go
         // of the notes it ends
         self.retire_panicked();

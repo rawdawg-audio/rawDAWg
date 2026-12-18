@@ -58,8 +58,10 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   keeping it), keeps the choke (`Note::choke`), and the schedule plays it as a choke: at the note's
   end in place of its key-up (a note lengthened later is choked at its new end), or at its time
   after the key-up. The arpeggio a take replays stops where it stopped live (review 6405732212).
-  A choke past its pattern's end (a note moved or pasted there) is kept and never sent. A take
-  that wraps keeps no choke from a later pass. A take does not know the instrument: a choke of
+  A choke past its pattern's end (a note moved or pasted there) is kept and never sent, in
+  Pattern mode and in every pass of a Song clip; one past a Song clip's end comes at the clip's
+  end, so a latched arpeggio stops with the clip. A Song take's pattern and clip reach its last
+  choke (review 6406164792). A take that wraps keeps no choke from a later pass. A take does not know the instrument: a choke of
   every note on a key cuts released notes as the native instruments do, also when a hosted CLAP
   plugin, which took it only for its held keys, played the take live (accepted limitation).
 - **A Rate change keeps the clock's time.** Inside a block (a host's event) or between blocks (an

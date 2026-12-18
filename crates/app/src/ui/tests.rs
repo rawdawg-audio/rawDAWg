@@ -17386,3 +17386,46 @@ fn a_take_holds_the_chord_played_and_replays_to_what_the_arpeggiator_played_live
     assert!(live.iter().any(|p| *p > 0.01));
     assert!(live.iter().zip(&replay).all(|(a, b)| (a - b).abs() < 1e-6), "the replay sounds as it did live, block for block");
 }
+
+#[test]
+fn a_song_take_keeps_a_choke_after_its_notes_end_and_plays_it() {
+    // review 6406164792 (1): a latched arpeggio recorded in Song mode, C4's key-up at tick 100 and
+    // its choke at tick 5000, past the first bar: the take's pattern and clip reach the choke, and
+    // the song stops there
+    use rawdawg_audio_engine::commands::RecordedEvent;
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    let mut h = Harness::new(None);
+    let arp = rawdawg_synthesizer::arp::ArpSettings { on: true, latch: true, ..Default::default() };
+    let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..rawdawg_synthesizer::Patch::default().amp_env };
+    h.app.project.channels[0].instrument.state = serde_json::to_value(rawdawg_synthesizer::Patch { amp_env: short, arp, ..Default::default() }).unwrap();
+    let cid = h.app.project.channels[0].id;
+    let tempo = h.app.project.tempo_map().unwrap();
+    let sr = h.app.project.sample_rate_hz;
+    let pid = rawdawg_types::PatternId::new();
+    let mut take = rawdawg_audio_engine::record::Take::new(pid, cid, i64::MAX / 4, 0, false, tempo, sr, 0.0);
+    let dev = EventSource::MidiDevice(0);
+    // 25 frames a tick (120 BPM, 48 kHz)
+    for (frame, event) in [
+        (0, TimedEvent::note_on(0, dev, 0, 1, 60, 0.8)),
+        (2500, TimedEvent::note_off(0, dev, 0, 1, 60)),
+        (125_000, TimedEvent::new(0, dev, 0, EventKind::NoteChoke { note_id: 1, pitch: 60 })),
+    ] {
+        take.push(RecordedEvent { frame, clock: frame, event });
+    }
+    h.app.record.take = Some(take);
+    h.app.record.song_pattern = Some((pid, "Take".into()));
+    h.app.finish_take(200_000);
+    let pattern = h.app.project.pattern(pid).expect("the take's pattern");
+    let clip = h.app.project.clips.iter().find(|c| matches!(c.content, rawdawg_project::ClipContent::Pattern { pattern_id, .. } if pattern_id == pid)).expect("its clip");
+    assert!(pattern.length_ticks.0 >= 5000 && clip.length_ticks.0 >= 5000, "the take reaches its choke: {} {}", pattern.length_ticks.0, clip.length_ticks.0);
+    let opts = rawdawg_audio_engine::offline::OfflineOptions {
+        mode: rawdawg_audio_engine::commands::TransportMode::Song,
+        end_tick: Some(rawdawg_types::units::Tick(12 * 960)),
+        ..Default::default()
+    };
+    let (l, _, _) = rawdawg_audio_engine::offline::render_project(&h.app.project, &opts).unwrap();
+    let last = l.iter().rposition(|v| v.abs() > 1e-4).unwrap_or(0);
+    // (a step every 6000 frames, sounding half of it: the one at 120 000 plays, the one at
+    // 126 000, after the choke at 125 000, does not)
+    assert!((120_000..126_000).contains(&last), "the song stops at the choke: {last}");
+}
