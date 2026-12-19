@@ -465,6 +465,7 @@ mod tests {
         // review 6405732212 (3): a choke comes with the note; a note without one saves as before
         let plain = Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -533,6 +534,7 @@ mod tests {
         let pat = &mut p.patterns[0];
         pat.lanes[0].notes.push(Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -547,6 +549,7 @@ mod tests {
         let mut p = base();
         p.patterns[0].lanes[0].notes.push(Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -561,6 +564,7 @@ mod tests {
         let mut p = base();
         p.patterns[0].lanes[0].notes.push(Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: None,
             choke: None,

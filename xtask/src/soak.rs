@@ -251,6 +251,7 @@ pub fn run(root: &Path, minutes: f64, seed: u64) -> anyhow::Result<()> {
                             let tick = (rng.below(((len - dur) / (PPQ / 4)).max(1) as usize) as i64) * (PPQ / 4);
                             Note {
                                 unlatch_keeps: false,
+                                unlatch_spares_steps: false,
                                 unlatch: None,
                                 order: None,
                                 choke: None,
@@ -354,6 +355,7 @@ pub fn run(root: &Path, minutes: f64, seed: u64) -> anyhow::Result<()> {
                         notes: (0..4)
                             .map(|b| Note {
                                 unlatch_keeps: false,
+                                unlatch_spares_steps: false,
                                 unlatch: None,
                                 order: None,
                                 choke: None,

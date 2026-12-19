@@ -182,6 +182,7 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
                         let dur = (*tick - on).max(1);
                         notes.push(Note {
                             unlatch_keeps: false,
+                            unlatch_spares_steps: false,
                             unlatch: None,
                             order: None,
                             choke: None,
@@ -207,6 +208,7 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
                                 let dur = *tick - on;
                                 notes.push(Note {
                                     unlatch_keeps: false,
+                                    unlatch_spares_steps: false,
                                     unlatch: None,
                                     order: None,
                                     choke: None,
@@ -255,6 +257,7 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
                 let dur = (end_tick - on).max(PPQ / 4);
                 notes.push(Note {
                     unlatch_keeps: false,
+                    unlatch_spares_steps: false,
                     unlatch: None,
                     order: None,
                     choke: None,

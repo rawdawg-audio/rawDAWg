@@ -931,18 +931,29 @@ fn live_performer(source: EventSource) -> bool {
 /// Send the recorder what the arpeggiators of `channels` did to live performers' presses at the
 /// frames `frames` of the block that began at transport clock `block_clock` (each rack's in
 /// order; a press is one rack's), counting in `lost` what does not fit. No allocation.
-fn publish_releases(channels: &[crate::plan::ChannelNode], record: &mut QueueProducer<Recorded>, lost: &Counter, block_clock: i64, frames: std::ops::Range<u32>) {
+/// The live performers' entries of every arpeggiator's release log of the block, in `into`
+/// (cleared first) in frame order, each frame's in log order, rack by rack: one pass over the
+/// racks and one in-place sort, whatever the block's input (review 6426295402: no rescan per
+/// echo frame). What `into` has no room for is counted in `lost` (it could not be pushed to the
+/// record queue either: `into` holds as many as the queue).
+fn collect_releases(channels: &[crate::plan::ChannelNode], block_clock: i64, into: &mut Vec<(u32, u32, Recorded)>, lost: &Counter) {
+    into.clear();
     for c in channels {
         c.processor.arpeggiator_releases(&mut |r| {
             let rawdawg_dsp::processor::ArpRelease { frame, press, key_up, steps, took, kept, .. } = r;
-            if frames.contains(&frame)
-                && live_performer(press.source)
-                && record.push(Recorded::ArpRelease { clock: block_clock + i64::from(frame), press, key_up, steps, took, kept }).is_err()
-            {
+            if !live_performer(press.source) {
+                return;
+            }
+            if into.len() < into.capacity() {
+                let seq = into.len() as u32;
+                into.push((frame, seq, Recorded::ArpRelease { clock: block_clock + i64::from(frame), press, key_up, steps, took, kept }));
+            } else {
                 lost.incr();
             }
         });
     }
+    // (in place: no allocation)
+    into.sort_unstable_by_key(|&(frame, seq, _)| (frame, seq));
 }
 
 /// Panic boundaries an engine keeps at once ([`Engine::release_fences`]). When full, they merge
@@ -1038,6 +1049,9 @@ pub struct Engine {
     /// Scratch for sorting the echo into the order the processors apply it (frame, then kind)
     /// without allocating. Preallocated ([`ECHO_CAPACITY`]).
     echo_scratch: Vec<(usize, TimedEvent)>,
+    /// The block's arpeggiator release entries to record, merged with the echo by frame
+    /// ([`collect_releases`]). Preallocated: as many as the record queue holds.
+    releases_scratch: Vec<(u32, u32, Recorded)>,
     /// Per source, the last offset a live event got in this block: a source's events take
     /// strictly increasing offsets, so a release never sorts before its note (events of one
     /// frame are ordered by kind, releases first). Reset each block; bounded.
@@ -1304,6 +1318,7 @@ impl Engine {
             echo: Vec::with_capacity(ECHO_CAPACITY),
             echo_lost: 0,
             echo_scratch: Vec::with_capacity(ECHO_CAPACITY),
+            releases_scratch: Vec::with_capacity(limits.max_control_messages_per_queue as usize),
             plans: plan_c,
             status: status.clone(),
             stage: EventStage::new(limits.max_mixer_channels as usize, limits.max_scheduled_events_per_block as usize),
@@ -2078,26 +2093,26 @@ impl Engine {
                 // published where it happened, whatever the message's echo (a cancellation one
                 // rack took while another was full is echoed only when all took it; reviews
                 // 6420769437, 6420913777). An entry goes after the events of its frame (its
-                // message's echo first). A take keeps only live performers' notes
-                let mut entries = 0usize;
-                for c in &self.plan.channels {
-                    c.processor.arpeggiator_releases(&mut |r| entries += usize::from(live_performer(r.press.source)));
-                }
-                let mut from = 0u32;
-                for i in 0..self.echo.len() {
-                    let ev = self.echo[i].1;
-                    if entries > 0 && ev.frame > from {
-                        publish_releases(&self.plan.channels, &mut self.record, &self.status.record_overflows, block_clock, from..ev.frame);
-                        from = ev.frame;
+                // message's echo first). A take keeps only live performers' notes. One merge of
+                // the two, each in frame order (review 6426295402)
+                collect_releases(&self.plan.channels, block_clock, &mut self.releases_scratch, &self.status.record_overflows);
+                let mut next = 0usize;
+                for i in 0..=self.echo.len() {
+                    let before = self.echo.get(i).map_or(u32::MAX, |e| e.1.frame);
+                    while let Some(&(frame, _, entry)) = self.releases_scratch.get(next)
+                        && frame < before
+                    {
+                        if self.record.push(entry).is_err() {
+                            self.status.record_overflows.incr();
+                        }
+                        next += 1;
                     }
+                    let Some(&(_, ev)) = self.echo.get(i) else { break };
                     let at = ev.frame as usize;
                     let frame = self.block_map.frame_at(at);
                     if self.record.push(Recorded::Event(RecordedEvent { frame, clock: block_clock + at as i64, event: ev })).is_err() {
                         self.status.record_overflows.incr();
                     }
-                }
-                if entries > 0 {
-                    publish_releases(&self.plan.channels, &mut self.record, &self.status.record_overflows, block_clock, from..u32::MAX);
                 }
             } else {
                 // no room for the start (or an end still waits): the block is not recorded, nor what
@@ -3944,6 +3959,7 @@ mod tests {
         p.patterns[0].lanes[0].notes = (0..3u8)
             .map(|k| rawdawg_project::Note {
                 unlatch_keeps: false,
+                unlatch_spares_steps: false,
                 unlatch: None,
                 order: None,
                 choke: None,

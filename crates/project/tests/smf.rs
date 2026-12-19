@@ -11,6 +11,7 @@ fn song() -> Project {
     let lane = &mut p.patterns[0].lanes[0];
     lane.notes.push(Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -23,6 +24,7 @@ fn song() -> Project {
     });
     lane.notes.push(Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -35,6 +37,7 @@ fn song() -> Project {
     });
     lane.notes.push(Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,

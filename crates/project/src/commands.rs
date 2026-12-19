@@ -1445,7 +1445,19 @@ mod tests {
     }
 
     fn note(tick: i64, pitch: u8) -> Note {
-        Note { unlatch_keeps: false, unlatch: None, order: None, choke: None, id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(240), pitch, velocity: 0.8, channel: 0 }
+        Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(tick),
+            duration_ticks: Tick(240),
+            pitch,
+            velocity: 0.8,
+            channel: 0,
+        }
     }
 
     #[test]

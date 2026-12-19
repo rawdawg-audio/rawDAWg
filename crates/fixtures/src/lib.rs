@@ -15,6 +15,7 @@ use std::path::Path;
 fn fixed_note(seed: u128, tick: i64, dur: i64, pitch: u8, vel: f32) -> Note {
     Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,

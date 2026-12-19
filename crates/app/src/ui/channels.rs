@@ -101,6 +101,7 @@ mod tests {
         for (t, k) in [(0, 60), (960, 64)] {
             lane.notes.push(Note {
                 unlatch_keeps: false,
+                unlatch_spares_steps: false,
                 unlatch: None,
                 order: None,
                 choke: None,

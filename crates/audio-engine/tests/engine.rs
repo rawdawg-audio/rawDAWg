@@ -22,6 +22,7 @@ fn project_with_notes(notes: &[(i64, i64, u8)]) -> Project {
     for (tick, dur, pitch) in notes {
         lane.notes.push(Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -443,6 +444,7 @@ fn editing_notes_while_playing_keeps_note_offs_and_picks_up_new_notes() {
     p2.patterns[0].lanes[0].notes.clear();
     p2.patterns[0].lanes[0].notes.push(Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -1357,6 +1359,7 @@ fn swap_test_project() -> Project {
     second.mixer_id = plain;
     let notes = [(480, 1440, 48), (2400, 1200, 55)].map(|(t, d, k)| Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -1480,8 +1483,19 @@ fn gain_test_project() -> Project {
     second.instrument.id = rawdawg_types::InstanceId::new();
     second.name = "Second".into();
     second.mixer_id = strip_b;
-    let note =
-        Note { unlatch_keeps: false, unlatch: None, order: None, choke: None, id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(3600), pitch: 55, velocity: 0.8, channel: 0 };
+    let note = Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: NoteId::new(),
+        tick: Tick(0),
+        duration_ticks: Tick(3600),
+        pitch: 55,
+        velocity: 0.8,
+        channel: 0,
+    };
     p.patterns[0].lanes.push(Lane { channel_id: second.id, notes: vec![note], controllers: vec![] });
     p.channels.push(second);
     rawdawg_project::validate(&p).unwrap();
@@ -4053,6 +4067,7 @@ fn a_late_clip_entry_carries_in_states_but_not_commands() {
     held.lanes[0].controllers.clear();
     held.lanes[0].notes = vec![Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -6296,6 +6311,7 @@ fn a_choke_is_placed_in_song_clips_with_their_offset_and_repeats_and_cut_with_th
     let pid = p.patterns[0].id;
     p.patterns[0].lanes[0].notes = vec![Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: Some(Tick(1440)),
@@ -6348,6 +6364,7 @@ fn a_choke_is_placed_in_song_clips_with_their_offset_and_repeats_and_cut_with_th
     // its start: tick 4080) is never sent, in Pattern mode and in every pass of a Song clip
     p.patterns[0].lanes[0].notes = vec![Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: Some(Tick(480)),
@@ -6375,6 +6392,7 @@ fn an_edit_that_moves_a_choke_past_its_pattern_leaves_a_project_that_saves() {
     let ch = p.channels[0].id;
     let pasted = Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: Some(Tick(480)),
@@ -6405,6 +6423,7 @@ fn clips_that_meet_without_a_split_keep_their_notes_to_their_own_ends() {
     let pid = p.patterns[0].id;
     p.patterns[0].lanes[0].notes = vec![Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,

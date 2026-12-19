@@ -25,6 +25,8 @@ pub struct ScheduledNote {
     pub order: u32,
     /// Its unlatch keeps the press (`Note::unlatch_keeps`).
     pub unlatch_keeps: bool,
+    /// Its unlatch leaves the steps sounding (`Note::unlatch_spares_steps`).
+    pub unlatch_spares_steps: bool,
 }
 
 /// What a scheduled note owes its instrument next, at its `off_frame`.
@@ -82,7 +84,7 @@ impl ScheduledNote {
         let (note_id, pitch) = (self.id, self.pitch);
         let kind = match self.owes {
             Owes::Choke => EventKind::NoteChoke { note_id, pitch },
-            Owes::Unlatch => EventKind::NoteUnlatch { note_id, pitch, keep: self.unlatch_keeps },
+            Owes::Unlatch => EventKind::NoteUnlatch { note_id, pitch, keep: self.unlatch_keeps, end_steps: !self.unlatch_spares_steps },
             _ => EventKind::NoteOff { note_id, pitch },
         };
         TimedEvent::new(at, EventSource::Transport, self.midi_channel, kind)
@@ -317,6 +319,7 @@ impl Schedule {
                     owes,
                     order: n.order.unwrap_or(0),
                     unlatch_keeps: n.unlatch_keeps,
+                    unlatch_spares_steps: n.unlatch_spares_steps,
                 });
             }
             // the lane's expression, inside the pattern (it loops with it)
@@ -485,6 +488,7 @@ impl Schedule {
                             owes,
                             order: n.order.unwrap_or(0),
                             unlatch_keeps: n.unlatch_keeps,
+                            unlatch_spares_steps: n.unlatch_spares_steps,
                         });
                     }
                     // the lane's expression, placed and repeated as its notes are
@@ -843,6 +847,7 @@ mod tests {
         let lane = &mut p.patterns[0].lanes[0];
         lane.notes.push(Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -855,6 +860,7 @@ mod tests {
         });
         lane.notes.push(Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: None,
             choke: None,

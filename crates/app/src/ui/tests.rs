@@ -1241,6 +1241,7 @@ fn projects_save_as_autosave_recover_lock_and_relink() {
         channel_id: cid,
         notes: vec![Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -3537,6 +3538,7 @@ fn a_live_morph_plays_every_wavetable_frame_freeze_keeps() {
     let ch = h.app.project.channels[0].id;
     let note = rawdawg_project::Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -3688,6 +3690,7 @@ fn play_a_held_note(h: &mut Harness) {
     let ch = h.app.project.channels[0].id;
     let note = rawdawg_project::Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -4805,6 +4808,7 @@ fn evolve_previews_are_level_matched_for_listening_only() {
     let pid = h.app.project.selected_pattern.unwrap();
     let note = rawdawg_project::Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -4873,6 +4877,7 @@ fn incompatible_corners_become_a_morph_rack_whose_pad_and_xy_automation_work() {
     let pid = h.app.project.selected_pattern.unwrap();
     let note = rawdawg_project::Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -5150,6 +5155,7 @@ fn the_recovery_offer_compares_the_autosave_and_plays_either_version_before_choo
         channel_id: cid,
         notes: vec![Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -5638,6 +5644,7 @@ fn midi_export_follows_the_scope_and_refuses_an_empty_file() {
         .enumerate()
         .map(|(i, p)| rawdawg_project::Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -5692,6 +5699,7 @@ fn export_asks_before_replacing_and_its_path_belongs_to_the_project() {
         channel_id: cid,
         notes: vec![rawdawg_project::Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -5728,6 +5736,7 @@ fn export_asks_before_replacing_and_its_path_belongs_to_the_project() {
         channel_id: cid,
         notes: vec![rawdawg_project::Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -5897,6 +5906,7 @@ fn save_and_close_on_a_new_project_closes_after_the_save_as() {
         channel_id: cid,
         notes: vec![rawdawg_project::Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -6667,6 +6677,7 @@ fn a_quantize_preview_is_applied_or_cancelled_before_saving_or_switching_project
     std::fs::create_dir_all(&root).unwrap();
     let off_grid = |tick| Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -6781,6 +6792,7 @@ fn automatic_writes_record_the_committed_project_not_a_quantize_preview() {
     std::fs::create_dir_all(&root).unwrap();
     let off_grid = |tick| Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -6892,6 +6904,7 @@ fn a_save_in_the_middle_of_a_drag_writes_the_committed_project() {
     let (pattern_id, channel_id) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
     let note = Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -6966,6 +6979,7 @@ fn a_control_dragged_during_a_quantize_preview_never_resolves_it() {
     let (pattern_id, channel_id) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
     let note = Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -8057,6 +8071,7 @@ fn with_audio_off_the_toolbar_shows_the_playhead_and_paste_goes_into_view() {
     h.app.apply(Command::SetPatternLength { id: pid, length_ticks: Tick(8 * 3840), steps: 16 * 8, step_ticks: Tick(240) });
     let note = rawdawg_project::Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -8125,6 +8140,7 @@ fn export_replaces_only_what_it_named_and_its_path_follows_the_project() {
         channel_id: cid,
         notes: vec![rawdawg_project::Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -8245,6 +8261,7 @@ fn transpose_moves_one_oscillator_by_whole_semitones_apart_from_its_octave_and_i
     let channel = h.app.project.channels[0].id;
     let note = rawdawg_project::Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -8516,6 +8533,7 @@ fn saved_song(root: &std::path::Path, name: &str, notes: usize, revision: u64) -
     p.patterns[0].lanes[0].notes = (0..notes)
         .map(|i| rawdawg_project::Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -8538,6 +8556,7 @@ fn add_note(h: &mut Harness, tick: i64) {
         channel_id: cid,
         notes: vec![rawdawg_project::Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -9421,6 +9440,7 @@ fn export_creates_a_folder_typed_with_the_name() {
         channel_id: cid,
         notes: vec![rawdawg_project::Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -14307,6 +14327,7 @@ fn volume_changes_made_while_playing_are_heard_at_once_and_exported_as_heard() {
     // a note held for most of the bar: every loop starts and ends in silence
     let note = rawdawg_project::Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -14391,6 +14412,7 @@ fn playing_note_in(mut h: Harness) -> Harness {
     let cid = h.app.project.channels[0].id;
     let note = rawdawg_project::Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -14501,6 +14523,7 @@ fn a_master_change_for_a_synth_whose_plan_is_still_queued_is_heard_once_it_plays
     let pid = h.app.project.selected_pattern.unwrap();
     let note = rawdawg_project::Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -16780,6 +16803,7 @@ fn deleting_a_channel_and_undoing_it_brings_back_its_recorded_expression() {
     let lane = h.app.project.patterns[0].lanes.iter_mut().find(|l| l.channel_id == channel).expect("its lane");
     lane.notes = vec![Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -17683,6 +17707,7 @@ fn a_split_between_a_key_up_and_its_choke_changes_nothing_heard() {
         let duration = if latch { 240 } else { 1200 };
         h.app.project.patterns[0].lanes[0].notes = vec![Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: None,
             choke: choke.map(Tick),
@@ -17743,6 +17768,7 @@ fn a_split_beside_another_clip_stopping_at_the_split_changes_nothing_heard() {
         let pid = h.app.project.patterns[0].id;
         h.app.project.patterns[0].lanes[0].notes = vec![Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -17801,6 +17827,7 @@ fn a_split_keeps_its_right_half_against_an_earlier_clip_stopping_at_the_split() 
     let pid = h.app.project.patterns[0].id;
     let note = |tick: i64, pitch: u8| Note {
         unlatch_keeps: false,
+        unlatch_spares_steps: false,
         unlatch: None,
         order: None,
         choke: None,
@@ -17882,6 +17909,7 @@ fn two_splits_in_either_order_change_nothing_heard() {
         let pid = h.app.project.patterns[0].id;
         h.app.project.patterns[0].lanes[0].notes = vec![Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: None,
             choke: None,
@@ -17989,6 +18017,7 @@ fn a_split_leaves_another_clips_entry_state_as_it_was() {
             channel_id: channel,
             notes: vec![Note {
                 unlatch_keeps: false,
+                unlatch_spares_steps: false,
                 unlatch: None,
                 order: None,
                 choke: None,

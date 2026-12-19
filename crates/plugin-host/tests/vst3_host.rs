@@ -92,6 +92,7 @@ fn project_with_notes(notes: &[(i64, i64, u8)]) -> Project {
     for (tick, dur, pitch) in notes {
         lane.notes.push(Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: None,
             choke: None,

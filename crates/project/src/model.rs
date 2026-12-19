@@ -270,8 +270,8 @@ pub struct Note {
     /// What an All Notes Off, a cancellation or a panic did there in an arpeggiator to its press,
     /// in ticks from its start (at or after its end; review 6417011446 and the reviews of PR
     /// #81 after it): the steps of it sounding enter their release there (they do not play on
-    /// to their gates' end), and the press leaves the latch, unless `unlatch_keeps` (the pedal
-    /// kept it). Nothing is cut, and an instrument without an arpeggiator hears nothing. `None`:
+    /// to their gates' end; not when `unlatch_spares_steps`), and the press leaves the latch,
+    /// unless `unlatch_keeps` (the pedal kept it). Nothing is cut, and an instrument without an arpeggiator hears nothing. `None`:
     /// nothing such reached it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unlatch: Option<Tick>,
@@ -279,6 +279,11 @@ pub struct Note {
     /// sounding end, released (review 6418551113). Not written when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unlatch_keeps: bool,
+    /// At its `unlatch`, no step of it was sounding to end: the press alone is settled there
+    /// (review 6426295402: a clip trimmed before it keeps the steps it plays to their gates). Not
+    /// written when false (older takes: the steps end).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlatch_spares_steps: bool,
 }
 
 impl Note {

@@ -110,8 +110,8 @@ impl Take {
     /// `clock` (`Note::unlatch`; when the take wraps, not past the pattern's end) where the
     /// message changed something replay must repeat: steps ended, a press taken, or a key let go
     /// that the pedal kept (replay lets the key go before the pedal it heard on that tick): the
-    /// steps enter their release, and the press stays when `kept` (`Note::unlatch_keeps`), else
-    /// it leaves. A note keeps one: the first, or a later one that took the press from the
+    /// steps enter their release if any did (else `Note::unlatch_spares_steps`), and the press
+    /// stays when `kept` (`Note::unlatch_keeps`), else it leaves. A note keeps one: the first, or a later one that took the press from the
     /// latch. Whether any of it changed the take.
     pub fn arp_release(&mut self, clock: i64, press: rawdawg_dsp::processor::PressId, key_up: bool, steps: bool, took: bool, kept: bool) -> bool {
         let its = |n: &HeldNote| n.source == press.source && n.channel == press.channel & 15 && n.note_id == press.note_id && n.pitch == press.key;
@@ -125,12 +125,12 @@ impl Take {
             return changed;
         }
         let Some((n, at)) = self.ended.iter().copied().filter(|(n, _)| its(n)).max_by_key(|(n, _)| n.order) else { return changed };
-        self.unlatch(n, at, clock, kept) || changed
+        self.unlatch(n, at, clock, kept, steps) || changed
     }
 
     /// The note of `n` (at `at` in `notes`) keeps an unlatch at transport clock `clock` (`keep`:
-    /// the press stays), as [`Self::arp_release`] says.
-    fn unlatch(&mut self, n: HeldNote, at: usize, clock: i64, keep: bool) -> bool {
+    /// the press stays; `steps`: steps of it ended), as [`Self::arp_release`] says.
+    fn unlatch(&mut self, n: HeldNote, at: usize, clock: i64, keep: bool, steps: bool) -> bool {
         let after = (self.tick_of_unwrapped(n.frame + (clock - n.clock).max(0)) - self.tick_of_unwrapped(n.frame)).max(1);
         let fits = !self.wrap || self.tick_of(n.frame) + after <= self.length_ticks;
         let open = |note: &&mut Note| note.unlatch.is_none() || (note.unlatch_keeps && !keep);
@@ -138,6 +138,7 @@ impl Take {
             Some(note) if fits => {
                 note.unlatch = Some(Tick(after.max(note.duration_ticks.0)));
                 note.unlatch_keeps = keep;
+                note.unlatch_spares_steps = !steps;
                 true
             }
             _ => false,
@@ -265,6 +266,7 @@ impl Take {
         }
         let note = Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: Some(n.order),
             choke: choke.then_some(Tick(dur)),

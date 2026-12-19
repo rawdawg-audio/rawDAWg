@@ -881,6 +881,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                         if (0..=127).contains(&pitch) {
                             new_notes.push(Note {
                                 unlatch_keeps: false,
+                                unlatch_spares_steps: false,
                                 unlatch: None,
                                 order: None,
                                 choke: None,
@@ -1280,6 +1281,7 @@ mod tests {
     fn quantize_strength_moves_proportionally_and_keeps_order() {
         let n = |tick: i64| Note {
             unlatch_keeps: false,
+            unlatch_spares_steps: false,
             unlatch: None,
             order: None,
             choke: None,

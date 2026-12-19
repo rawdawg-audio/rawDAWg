@@ -389,6 +389,21 @@ pub(crate) struct Arp {
     /// that keeps one, on that frame, brings it back ([`Self::keep_just_up`]). As many places as
     /// it holds presses; an older frame's are taken first.
     just_up: [Option<(i64, Press)>; JUST_UP],
+    /// A take's unlatches of the frame being played (`now` frames), settled once its events are
+    /// in ([`Self::settle_unlatches`]). As many places as it holds presses.
+    unlatches: [Option<Unlatch>; JUST_UP],
+}
+
+/// A take's unlatch, to settle at the end of its frame: `keep`, the press its key-up let go there
+/// comes back if the pedal is down then; else the press, its key up, leaves.
+#[derive(Clone, Copy, Debug)]
+struct Unlatch {
+    at: i64,
+    source: EventSource,
+    channel: u8,
+    note_id: u32,
+    pitch: u8,
+    keep: bool,
 }
 
 /// Whether a release from `source` on MIDI `channel` addresses the press `k`: by its note id, or
@@ -429,6 +444,7 @@ impl Arp {
             n_releases: 0,
             releases_lost: 0,
             just_up: [None; JUST_UP],
+            unlatches: [None; JUST_UP],
         }
     }
 
@@ -525,7 +541,9 @@ impl Arp {
                 self.take(&events[i], f, span, out);
                 i += 1;
             }
-            // the pedal, once the frame's switches and pedal events are in, whatever their order
+            // a take's unlatches, and the pedal, once the frame's switches and pedal events are
+            // in, whatever their order
+            self.settle_unlatches(f);
             self.settle_pedals(f, out);
             self.end_due(f, out);
             if self.settings.on && !self.keys.is_empty() && (self.chord_start_now || self.next_step(f, span) == Some(f)) {
@@ -662,22 +680,19 @@ impl Arp {
                 // switched on still sounds its release (review 6421392492)
                 out(f, Out::Pass(ev));
             }
-            EventKind::NoteUnlatch { note_id, pitch, keep } => {
+            EventKind::NoteUnlatch { note_id, pitch, keep, end_steps } => {
                 // what its sender's All Notes Off, its cancellation or a panic did to the press:
-                // the steps of it sounding end (released), and, unless the pedal kept it, the
-                // press, its key up, leaves the latch (reviews 6417011446, 6418551113). The pedal
-                // is not looked at again: the take decided with the pedal it heard, and a pedal
-                // event on the same frame may come either side of this (review 6418077480)
-                if !keep {
-                    let gone = |k: &Press| !k.held && addressed(k, ev.source, ev.channel, note_id, pitch);
-                    self.keys.retain(|k| !gone(k));
-                } else {
-                    // kept: its key-up on this frame let it go before the pedal the take heard
-                    // pressed on this frame came (a note-off goes before a controller): it stays,
-                    // as it did live (review 6421392492)
-                    self.keep_just_up(f, ev.source, ev.channel, note_id, pitch);
+                // the steps of it sounding end (released) if any did, and, unless the pedal kept
+                // it, the press, its key up, leaves the latch (reviews 6417011446, 6418551113,
+                // 6426295402). Whether it stays is settled once the frame's events are in: its
+                // key-up and the pedal's events on the tick come in an order of the scheduler's,
+                // not the player's (reviews 6418077480, 6421392492, 6426266594)
+                let at = self.now + i64::from(f);
+                let slot = self.unlatches.iter().position(|u| u.is_none_or(|u| u.at != at)).unwrap_or(0);
+                self.unlatches[slot] = Some(Unlatch { at, source: ev.source, channel: ev.channel & 15, note_id, pitch, keep });
+                if end_steps {
+                    self.end_notes(f, |p| p.source == ev.source && p.channel == ev.channel && p.key_id == note_id && p.key == pitch, out);
                 }
-                self.end_notes(f, |p| p.source == ev.source && p.channel == ev.channel && p.key_id == note_id && p.key == pitch, out);
             }
             EventKind::NoteOff { note_id, pitch } if rawdawg_types::events::releases_every_match(note_id, pitch) => {
                 // every press it matches comes up: of the key (a CLAP host's note-off without a
@@ -832,6 +847,28 @@ impl Arp {
         }
     }
 
+    /// The take's unlatches of frame `f`, its events all in: one that keeps its press brings it
+    /// back, its key up, if its key-up let it go on this frame and the pedal is down now (the
+    /// pedal that kept it live, not lifted after it on the same tick, review 6426266594); one that
+    /// does not takes the press, its key up, from the latch and the pedal (a pedal pressed after
+    /// it on the tick keeps nothing of it). Within one tick, the press follows the pedal at the
+    /// tick's end (an accepted limitation of ADR 0020).
+    fn settle_unlatches(&mut self, f: u32) {
+        let at = self.now + i64::from(f);
+        for i in 0..self.unlatches.len() {
+            let Some(u) = self.unlatches[i].take() else { continue };
+            if u.at != at {
+                continue;
+            }
+            if !u.keep {
+                let gone = |k: &Press| !k.held && addressed(k, u.source, u.channel, u.note_id, u.pitch);
+                self.keys.retain(|k| !gone(k));
+            } else if self.pedal[usize::from(u.channel)].is_some() {
+                self.keep_just_up(f, u.source, u.channel, u.note_id, u.pitch);
+            }
+        }
+    }
+
     /// The press its key-up let go on frame `f`, addressed so, comes back, its key up.
     fn keep_just_up(&mut self, f: u32, source: EventSource, channel: u8, note_id: u32, pitch: u8) {
         let at = self.now + i64::from(f);
@@ -870,6 +907,7 @@ impl Arp {
     fn clear(&mut self) {
         self.keys.clear();
         self.just_up = [None; JUST_UP];
+        self.unlatches = [None; JUST_UP];
         self.pedal = [None; 16];
         self.pending = [None; MAX_PENDING];
         self.n_pending = 0;
