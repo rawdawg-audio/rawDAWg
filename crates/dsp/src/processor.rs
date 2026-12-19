@@ -185,30 +185,34 @@ pub enum Tail {
     Infinite,
 }
 
-/// An instrument's arpeggiator as it plays ([`Processor::arpeggiator`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ArpState {
-    /// It arpeggiates.
-    pub on: bool,
-    /// It keeps released keys (Latch).
-    pub latch: bool,
-}
-
-impl ArpState {
-    /// Either's: one of two instruments arpeggiates, one latches.
-    pub fn or(self, other: ArpState) -> ArpState {
-        ArpState { on: self.on || other.on, latch: self.latch || other.latch }
-    }
-}
-
-/// A key press, by its sender, MIDI channel, note id and key: the press an arpeggiator's step
-/// belongs to ([`Processor::arpeggiator_owners`]).
+/// A key press, by its sender, MIDI channel, note id and key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PressId {
     pub source: EventSource,
     pub channel: u8,
     pub note_id: u32,
     pub key: u8,
+}
+
+/// A message that releases an arpeggiator's presses: its sender's All Notes Off (CC 123) on a
+/// MIDI channel, a sender's cancellation, or a panic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArpReleaseBy {
+    AllNotesOff { source: EventSource, channel: u8 },
+    Cancel(EventSource),
+    Panic,
+}
+
+/// What such a message did, in an arpeggiator, to one press, at a frame of the block just
+/// processed ([`Processor::arpeggiator_releases`]): the steps of it sounding ended, and, when
+/// `removed`, the press left (else the pedal kept it). A take keeps exactly that (reviews
+/// 6418551113 to 6420564261).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArpRelease {
+    pub frame: u32,
+    pub by: ArpReleaseBy,
+    pub press: PressId,
+    pub removed: bool,
 }
 
 /// The native processor contract.
@@ -282,21 +286,17 @@ pub trait Processor: Send + std::any::Any {
     fn silences_at_hard_releases(&self) -> bool {
         false
     }
-    /// Its arpeggiator as the blocks processed so far left it (settings applied: automation,
-    /// writes): on, latching, and its steps sounding. A take reads it at an All Notes Off or a
-    /// panic, before the block that takes the message, to keep what the arpeggiator did there
-    /// (review 6418551113). Default: none, off.
-    fn arpeggiator(&self) -> ArpState {
-        ArpState::default()
+    /// What the All Notes Off, cancellations and panics of the block just processed did in its
+    /// arpeggiator, press by press, in order ([`ArpRelease`]); bounded (what does not fit is
+    /// left out), no allocation. Default: nothing.
+    fn arpeggiator_releases(&self, _each: &mut dyn FnMut(ArpRelease)) {}
+    /// How many of those its log had no room for (left out; the engine counts them).
+    fn arpeggiator_releases_lost(&self) -> u64 {
+        0
     }
-    /// The presses that own its arpeggiator's steps still sounding at frame `at` of the block
-    /// about to be processed, as the blocks processed so far left them (a step whose gate ends by
-    /// then is not counted; one the block starts is not seen), each once (a step is its press's
-    /// to its gate, whether the key is up and nothing keeps the press or not): an All Notes Off
-    /// or a panic there ends those of the presses it addresses, and a take keeps that for exactly
-    /// those (reviews 6420111000 and its adversarial pass). Bounded, no allocation. Default:
-    /// none.
-    fn arpeggiator_owners(&self, _at: u32, _each: &mut dyn FnMut(PressId)) {}
+    /// Forget those, before a block is processed (a processor the engine does not run keeps
+    /// none from an older block).
+    fn clear_arpeggiator_releases(&mut self) {}
     /// Number of currently sounding voices (instruments), for status display.
     fn active_voices(&self) -> u32 {
         0

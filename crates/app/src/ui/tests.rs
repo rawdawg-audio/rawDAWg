@@ -15297,7 +15297,7 @@ fn a_stream_that_ends_finishes_the_midi_take_where_it_ended_and_keeps_the_metron
         0.0,
     ));
     let before = h.app.project.patterns[0].lanes.iter().map(|l| l.notes.len()).sum::<usize>();
-    let on = RecordedEvent { arp: Default::default(), frame: 0, clock: 0, event: TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 60, 0.9) };
+    let on = RecordedEvent { frame: 0, clock: 0, event: TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 60, 0.9) };
     let applied = ActualConfig {
         device_id: "wasapi:{0.0.0.00000000}.{speakers}".into(),
         device_name: "Speakers".into(),
@@ -17645,7 +17645,7 @@ fn a_song_take_keeps_a_choke_after_its_notes_end_and_plays_it() {
         (2500, TimedEvent::note_off(0, dev, 0, 1, 60)),
         (125_000, TimedEvent::new(0, dev, 0, EventKind::NoteChoke { note_id: 1, pitch: 60 })),
     ] {
-        take.push(RecordedEvent { arp: Default::default(), frame, clock: frame, event });
+        take.push(RecordedEvent { frame, clock: frame, event });
     }
     h.app.record.take = Some(take);
     h.app.record.song_pattern = Some((pid, "Take".into()));
@@ -18067,9 +18067,11 @@ fn a_song_take_keeps_an_all_notes_off_after_its_notes_end_and_plays_it() {
         (2500, TimedEvent::note_off(0, dev, 0, 1, 60)),
         (125_000, TimedEvent::new(0, dev, 0, EventKind::Control { cc: 123, value: 0.0 })),
     ] {
-        // (as the engine gives it: the arpeggiator on, latching)
-        let arp = rawdawg_dsp::processor::ArpState { on: true, latch: true };
-        take.push(RecordedEvent { arp, frame, clock: frame, event });
+        // (as the engine tells it: the All Notes Off took the latched C4 from the arpeggiator)
+        if frame == 125_000 {
+            take.arp_release(rawdawg_dsp::processor::PressId { source: dev, channel: 0, note_id: 1, key: 60 }, true);
+        }
+        take.push(RecordedEvent { frame, clock: frame, event });
     }
     h.app.record.take = Some(take);
     h.app.record.song_pattern = Some((pid, "Take".into()));
@@ -18091,35 +18093,33 @@ fn a_song_take_keeps_an_all_notes_off_after_its_notes_end_and_plays_it() {
 
 #[test]
 fn a_panic_extends_a_song_take_only_when_its_arpeggiator_kept_the_notes() {
-    // the adversarial pass on review 6418077480, review 6418551113: a note from tick 0 to 100 in
-    // Song mode, then a panic at tick 5000. Where the arpeggiator latched as it played (the
-    // engine's `RecordedEvent::arp`, whatever the saved patch) the take reaches the panic (it
-    // stopped the latched arpeggio there); with the arpeggiator off, or on without Latch, nothing
-    // was kept: a one-bar take, as before
+    // the adversarial pass on review 6418077480, reviews 6418551113 to 6420564261: a note from
+    // tick 0 to 100 in Song mode, then a panic at tick 5000. Where the engine tells the take the
+    // panic took the press from the arpeggiator (Latch kept it) the take reaches the panic (it
+    // stopped the latched arpeggio there); told nothing (the arpeggiator off, or on without
+    // Latch, the step over), nothing was kept: a one-bar take, as before
     use rawdawg_audio_engine::commands::RecordedEvent;
-    use rawdawg_dsp::processor::ArpState;
     use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
-    for (arp, reaches) in [(ArpState { on: true, latch: true }, true), (ArpState { on: true, latch: false }, false), (ArpState::default(), false)] {
+    let dev = EventSource::MidiDevice(0);
+    for told in [true, false] {
         let mut h = Harness::new(None);
         h.app.selected_channel = Some(h.app.project.channels[0].id);
         let sr = h.app.project.sample_rate_hz;
         h.app.start_take(0, sr, rawdawg_audio_engine::commands::TransportMode::Song, 0);
-        let dev = EventSource::MidiDevice(0);
         let take = h.app.record.take.as_mut().expect("a take");
-        for (frame, event) in [
-            (0, TimedEvent::note_on(0, dev, 0, 1, 60, 0.8)),
-            (2500, TimedEvent::note_off(0, dev, 0, 1, 60)),
-            (125_000, TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None })),
-        ] {
-            take.push(RecordedEvent { arp, frame, clock: frame, event });
+        take.push(RecordedEvent { frame: 0, clock: 0, event: TimedEvent::note_on(0, dev, 0, 1, 60, 0.8) });
+        take.push(RecordedEvent { frame: 2500, clock: 2500, event: TimedEvent::note_off(0, dev, 0, 1, 60) });
+        if told {
+            take.arp_release(rawdawg_dsp::processor::PressId { source: dev, channel: 0, note_id: 1, key: 60 }, true);
         }
+        take.push(RecordedEvent { frame: 125_000, clock: 125_000, event: TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None }) });
         let pid = h.app.record.song_pattern.as_ref().expect("a song take").0;
         h.app.finish_take(200_000);
         let length = h.app.project.pattern(pid).expect("the take's pattern").length_ticks.0;
-        if reaches {
-            assert!(length >= 5000, "{arp:?}: the take reaches the panic: {length}");
+        if told {
+            assert!(length >= 5000, "told: the take reaches the panic: {length}");
         } else {
-            assert_eq!(length, 3840, "{arp:?}: nothing kept: one bar");
+            assert_eq!(length, 3840, "told nothing: one bar");
         }
     }
 }

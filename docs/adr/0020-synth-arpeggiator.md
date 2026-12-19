@@ -56,66 +56,52 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   while an attack or a parameter write sent before it stays the old patch's (review 6404863106).
 - **A take keeps what the arpeggiator hears** (review 6417011446). Notes pressed within one tick
   keep the order they were pressed in (`Note::order`), and the transport attacks them in that
-  order, so As Played steps as it did live. A sender's All Notes Off with the pedal up takes that
-  sender's presses on its channel from the latch; the take cannot replay the message (it plays
-  back as one source, and would end other devices' notes), so each note of those presses keeps
-  it (`Note::unlatch`), at its key-up for a held one and at the message for one Latch kept (of
-  the chord Latch held then), and the schedule sends `EventKind::NoteUnlatch` there: the press
-  leaves the latch, its steps end with their gates, nothing is cut. Hosted plugins ignore it (live,
-  they get each key's note-off for All Notes Off, so their latch behaves the same). A Song take's
-  pattern and clip reach its last unlatch; while a hold pedal is down no new chord starts (the
-  pedal keeps the arpeggiator's released keys over it). A panic, or a source's cancellation,
-  takes the addressed presses from the latch whatever the pedal, and the take records an unlatch
-  for them too (review 6418077480): in the native arpeggiator only (a hosted plugin, reset by a
-  live panic, ignores the unlatch in replay). An All Notes Off under the pedal ends the steps of
-  its sender's presses sounding and leaves the presses (the pedal keeps them): the take records
-  that as an unlatch that keeps the press (`Note::unlatch_keeps`), which ends the press's steps
-  sounding, with their release, and nothing more (review 6418551113). The take decides with the
-  arpeggiator as it played at the message or panic, not the saved patch (review 6418551113):
-  the engine passes each All Notes Off and panic it records with its instrument's
-  `Processor::arpeggiator()` (on, Latch on, settings and automation applied; a morph rack's
-  corners together), sends right before it the presses that own the arpeggiator's steps
-  sounding at its frame and that it addresses, by sender, MIDI channel, note id and key, each
-  once per synth
-  (`Processor::arpeggiator_owners`, `Recorded::StepOwner`: an exact list, at most one per step
-  slot, never a guess, review 6420111000; it reads both, for a panic or a source's
-  cancellation, which reach every rack, from the rack live notes last went to), and the take
-  keeps an unlatch only where the arpeggiator was on, for the notes the message just ended, for
-  those of the chord it still kept, by Latch or by a pedal down on their channel, whoever pressed
-  it (another device's pedal keeps a cancelled device's keys), and for those whose press owns a
-  step still sounding, whatever keeps the press now (a step sounds to its gate after its key is
-  let go, or after the pedal that started it lifts, and the message ends it; reviews 6418551113,
-  6419341296): the arpeggiator names them, and the take finds them by the same sender, MIDI
-  channel, note id and key (the note stage passes live note ids through; a MIDI device and the
-  typing keyboard give each press its own): with the arpeggiator off nothing is kept, and a panic does not extend a Song take. A note keeps one unlatch: the first, or a later one that
-  takes its press from the latch after one that kept it. On replay the arpeggiator takes an
-  unlatch as it comes,
-  without looking at the pedal again: the take decided with the pedal it heard, and a pedal event
-  on the same frame may reach it on either side, by the block size. Notes without a recorded
+  order, so As Played steps as it did live. A sender's All Notes Off (CC 123), a source's
+  cancellation and a panic end the arpeggiator's steps of the presses they address and take
+  those presses from it (the pedal keeps them from an All Notes Off). The take cannot replay
+  these messages (it plays back as one source, and would reach other devices' notes), so each
+  note keeps what the message did to its press (`Note::unlatch`), and the schedule sends
+  `EventKind::NoteUnlatch` there: the steps of the press sounding end, with their release, and
+  the press leaves, unless the pedal kept it (`Note::unlatch_keeps`: the steps end, the press
+  stays; review 6418551113). Nothing is cut. Hosted plugins ignore it (live, they get each key's
+  note-off, and a panic resets them). The take keeps exactly what the arpeggiator did, never a
+  guess (reviews 6418077480 to 6420564261): as it plays a block, the arpeggiator notes, for each
+  such message, the presses whose steps it ended (a step whose gate ends on the message's frame
+  is over) or that it took, and whether it took each; a press it took is noted only where
+  something would have kept it otherwise (its key up already, Latch, or a pedal still down on
+  its channel after the message, whoever pressed it, the arpeggiator on or off): a held key that
+  goes as its own key-up would is not, as a release stored for it could cut its step in a
+  trimmed take (`Processor::arpeggiator_releases`, a bounded log the engine clears before each block;
+  a morph rack tells each corner's); after the block the engine sends, right before each such
+  message it records, the entries of that message (its frame and sender; for a cancellation or
+  a panic, from every rack: a press is one rack's) for live performers' presses
+  (`Recorded::ArpRelease`), only when the record queue has room for them all and the message;
+  and the take gives each the note of that press (by sender, MIDI channel, note id and key: the
+  note stage passes live note ids through, and a MIDI device and the typing keyboard give each
+  press its own). So the saved patch, automation, another device's pedal, a step started under
+  the pedal after the key-up, an All Sound Off that ended a step first, all count as they did
+  live. A Song take's pattern and clip reach its last unlatch; one told nothing (an arpeggiator
+  off, nothing sounding or kept) keeps nothing. A note keeps one unlatch: the first, or a later
+  one that takes its press from the latch after one that kept it. On replay the arpeggiator
+  takes an unlatch as it comes, without looking at the pedal again: the take decided with what
+  the arpeggiator did, and a pedal event on the same frame may reach it on either side, by the
+  block size. Notes without a recorded
   press order reach the instrument by MIDI channel, then pitch, as before (their attack ids are
   given in that order; the one exception is a chord whose attack ids straddle their wrap, once in
   16 777 216 attacks). Recorded notes keep their press order
   whatever their MIDI channel, and the transport attacks a frame's notes by attack id, before
-  their MIDI channel. Accepted limitations: a take does not see the transport's own keys or hold
-  pedal, so in an overdub a key the song held while a new chord began can leave a chord the
-  recording does not unlatch, and an All Notes Off under a pedal the song held is recorded as an
-  unlatch the live arpeggiator did not make; the take reads the arpeggiator as the blocks before
-  the message's left it (a change of its settings in the message's own block, before or after
-  it, is not seen; of its steps, those whose gate ends before the message are left out, so no
-  release is stored for a step already over, and one the message's own block starts is not
-  seen: the take keeps no release for it, and it sounds to its gate in replay), and for a
-  pedal-kept press it looks at the pedal down then, not at the key-up (a pedal lifted and pressed
-  again in between records an unlatch of a press the arpeggiator had let go, which ends nothing);
-  a panic or a cancellation is read with the arpeggiator of the rack live notes last went to, so
-  a take whose notes went to another rack before (the selected channel changed while recording)
-  reads it with the last one's; the owners go with their message only when the record queue has
-  room for them all and the message, never without it: when it has not, they are left out
-  (counted with the record overflows), get no unlatch, and their steps sound to their gates in
-  replay; of two All Notes Off under the pedal, a
-  note keeps the first, and of one under the pedal and a later one that takes the press from the
-  latch, the later only (the step the first ended sounds to its gate in replay); a note that owes both an unlatch and a later choke gets the earlier only (no
-  source in the app sends a choke today); attack ids wrap after 16 777 216 attacks, and a chord
-  whose ids straddle the wrap reaches the arpeggiator in another order once.
+  their MIDI channel. Accepted limitations: a take does not see the transport's own keys, so a
+  release message's effect on them is not kept; the entries of a message go with it only when
+  the record queue has room for them all and the message: when it has not, they are left out
+  (counted with the record overflows), and those presses' steps sound to their gates in replay
+  and latched ones stay; the log holds two messages' worth a block per synth (more is left out
+  and counted with the record overflows); the engine's reset of an instrument whose output went
+  non-finite clears its arpeggiator without a release message: the take keeps nothing of it; of two All Notes Off under the pedal, a note keeps the first, and of one under
+  the pedal and a later one that takes the press from the latch, the later only (the step the
+  first ended sounds to its gate in replay); a note that owes both an unlatch and a later choke
+  gets the earlier only (no source in the app sends a choke today); attack ids wrap after
+  16 777 216 attacks, and a chord whose ids straddle the wrap reaches the arpeggiator in another
+  order once.
 - **A take keeps a choke.** A note choked while held, or after its key-up (its release, or Latch
   keeping it), keeps the choke (`Note::choke`), and the schedule plays it as a choke: at the note's
   end in place of its key-up (a note lengthened later is choked at its new end), or at its time

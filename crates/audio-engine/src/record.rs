@@ -49,14 +49,12 @@ pub struct Take {
     /// (its release still sounding, or an arpeggiator's Latch keeping it) is saved with it
     /// (`Note::choke`, review 6405732212).
     ended: Vec<(HeldNote, usize)>,
-    /// The presses that own the arpeggiator's steps sounding, for the next event (an All Notes
-    /// Off or a panic, [`crate::Recorded::StepOwner`]); every event clears them.
-    owners: Vec<rawdawg_dsp::processor::PressId>,
+    /// What the next event (an All Notes Off, a cancellation or a panic) did in the arpeggiator,
+    /// press by press: whether the press left ([`crate::Recorded::ArpRelease`]); every event
+    /// clears them.
+    releases: Vec<(rawdawg_dsp::processor::PressId, bool)>,
     /// Presses so far ([`HeldNote::order`]).
     presses: u32,
-    /// The first press of the chord an arpeggiator's Latch would hold now: a press with no key
-    /// down starts a new one, and Latch lets go of the one before.
-    chord_from: u32,
     pub notes: Vec<Note>,
     pub controllers: Vec<ControllerEvent>,
     pub late_events: u32,
@@ -80,9 +78,8 @@ impl Take {
             offset_frames,
             open: Vec::new(),
             ended: Vec::new(),
-            owners: Vec::new(),
+            releases: Vec::new(),
             presses: 0,
-            chord_from: 0,
             notes: Vec::new(),
             controllers: Vec::new(),
             late_events: 0,
@@ -97,28 +94,30 @@ impl Take {
         if self.wrap { t.rem_euclid(self.length_ticks) } else { t.max(0) }
     }
 
-    /// Feed what the engine recorded for this take (its events and the step owners sent with
-    /// them; a start and an end are the reader's). Returns true when it changed the take.
+    /// Feed what the engine recorded for this take (its events and what their release messages
+    /// did in the arpeggiator, sent with them; a start and an end are the reader's). Returns true
+    /// when it changed the take.
     pub fn read(&mut self, r: crate::Recorded) -> bool {
         match r {
             crate::Recorded::Event(ev) => self.push(ev),
-            crate::Recorded::StepOwner(p) => {
-                self.step_owner(p);
+            crate::Recorded::ArpRelease { press, removed } => {
+                self.arp_release(press, removed);
                 false
             }
             crate::Recorded::Start { .. } | crate::Recorded::End { .. } => false,
         }
     }
 
-    /// A press that owns a step the arpeggiator has sounding as the next event reaches it.
-    pub fn step_owner(&mut self, p: rawdawg_dsp::processor::PressId) {
-        self.owners.push(p);
+    /// What the next event did in the arpeggiator to `press`: the steps of it sounding ended,
+    /// and, when `removed`, it left.
+    pub fn arp_release(&mut self, press: rawdawg_dsp::processor::PressId, removed: bool) {
+        self.releases.push((press, removed));
     }
 
     /// Feed one applied event. Returns true when it changed the take.
     pub fn push(&mut self, ev: RecordedEvent) -> bool {
         let changed = self.apply(ev);
-        self.owners.clear();
+        self.releases.clear();
         changed
     }
 
@@ -132,11 +131,6 @@ impl Take {
         match e.kind {
             EventKind::NoteOn { note_id, pitch, velocity } => {
                 self.presses = self.presses.wrapping_add(1);
-                // (the pedal keeps an arpeggiator's released keys over a new chord: none starts
-                // while one is down, review 6417011446's adversarial pass)
-                if self.open.is_empty() && self.pedals.iter().all(Option::is_none) {
-                    self.chord_from = self.presses;
-                }
                 self.open.push(HeldNote { order: self.presses, source: e.source, note_id, frame, clock: ev.clock, pitch, velocity, channel: e.channel & 15 });
                 true
             }
@@ -174,14 +168,11 @@ impl Take {
             }
             EventKind::AllNotesOff { source } => {
                 let theirs = |n: &HeldNote| source.is_none_or(|src| src == n.source);
-                let (from, pedals, just) = (self.chord_from, self.pedals, self.ended.len());
                 self.close_all(ev.clock, theirs);
-                // a panic (every source) or a source's cancellation takes their presses from the
-                // arpeggiator, whatever the pedal and Latch: each note of them keeps that, those it
-                // just ended and those of the chord the arpeggiator still kept, by Latch or by the
-                // pedal (whoever pressed it), as it played then (`RecordedEvent::arp`; reviews
-                // 6418077480, 6418551113)
-                self.unlatch_ended(ev, false, just, theirs, |n| n.order >= from && (ev.arp.latch || pedals[usize::from(n.channel)].is_some()));
+                // a panic (every source) or a source's cancellation took their presses from the
+                // arpeggiator and ended their steps: each note keeps what it did to its press
+                // (reviews 6418077480 to 6420564261)
+                self.apply_releases(ev.clock, theirs);
                 // the engine's cancellation lifts the pedals the source pressed in the instruments
                 // too: the take keeps that lift as a pedal-up, or its pedal-down would hold the
                 // notes played after it in replay (review 6164276117). A take records only live
@@ -202,14 +193,12 @@ impl Take {
             EventKind::Control { cc: 123, .. } => {
                 let ch = e.channel & 15;
                 let mine = |n: &HeldNote| n.source == e.source && n.channel == ch;
-                let (from, pedal, just) = (self.chord_from, self.pedals[usize::from(ch)].is_some(), self.ended.len());
                 let closed = self.close_all(ev.clock, mine);
                 // in an arpeggiator it ends the steps of its sender's presses on the channel, and,
-                // the pedal up, takes them from the latch; the pedal keeps them. Each note the
-                // arpeggiator kept keeps that (`Note::unlatch`, `Note::unlatch_keeps`), not the
-                // message: those it just ended, and those of the chord Latch or the pedal kept
-                // (reviews 6417011446, 6418551113)
-                let unlatched = self.unlatch_ended(ev, pedal, just, mine, |n| n.order >= from && (ev.arp.latch || pedal));
+                // the pedal up, takes them from the latch; the pedal keeps them. Each note keeps
+                // what it did to its press (`Note::unlatch`, `Note::unlatch_keeps`), not the
+                // message (reviews 6417011446 to 6420564261)
+                let unlatched = self.apply_releases(ev.clock, mine);
                 unlatched || closed
             }
             // the sustain pedal, one per MIDI channel as the instruments keep it (ADR 0012; a
@@ -276,33 +265,20 @@ impl Take {
         self.end(n, off_clock, false);
     }
 
-    /// What the All Notes Off or panic `ev` did, in an arpeggiator, to the presses it addresses
-    /// (`addressed`) of the notes ended by their key-up: those it just ended (from `just` in
-    /// `ended`), those `kept` selects (Latch or the pedal kept them), and those whose press owns a
-    /// step still sounding, whatever keeps the press now (it sounds to its gate, the message ends
-    /// it; review 6419341296): the engine names exactly those presses before the event
-    /// ([`Self::step_owner`], by sender, MIDI channel, note id and key, as the take saw them;
-    /// review 6420111000). When the arpeggiator played
-    /// (`RecordedEvent::arp`), each keeps
-    /// it at the event's transport clock (`Note::unlatch`; when the take wraps, not past the
-    /// pattern's end): their steps end, and, unless `keep` (the pedal kept the presses), the
-    /// presses leave the latch. A note keeps one: the first, or a later one that took the press
-    /// from the latch. Whether any did.
-    fn unlatch_ended(&mut self, ev: RecordedEvent, keep: bool, just: usize, addressed: impl Fn(&HeldNote) -> bool, kept: impl Fn(&HeldNote) -> bool) -> bool {
-        // (an arpeggiator off kept nothing: the take keeps nothing, and a panic does not extend
-        // it, the adversarial pass on review 6418077480)
-        if !ev.arp.on {
-            return false;
-        }
-        let owners = std::mem::take(&mut self.owners);
-        let owns = |n: &HeldNote| owners.iter().any(|p| p.source == n.source && p.channel == n.channel && p.note_id == n.note_id && p.key == n.pitch);
+    /// What the All Notes Off, cancellation or panic at transport clock `clock` did in the
+    /// arpeggiator, as the engine told it ([`Self::arp_release`]: exactly the presses whose steps
+    /// it ended or that it took, review 6420564261): the note of each press (`addressed` among
+    /// those ended by their key-up, the one last pressed) keeps it at `clock` (`Note::unlatch`;
+    /// when the take wraps, not past the pattern's end): the steps end, and, unless the press
+    /// stayed (`Note::unlatch_keeps`: the pedal kept it), it leaves the latch. A note keeps one:
+    /// the first, or a later one that took the press from the latch. Whether any did.
+    fn apply_releases(&mut self, clock: i64, addressed: impl Fn(&HeldNote) -> bool) -> bool {
         let mut any = false;
-        for i in 0..self.ended.len() {
-            let (n, at) = self.ended[i];
-            if !addressed(&n) || (i < just && !kept(&n) && !owns(&n)) {
-                continue;
-            }
-            let after = (self.tick_of_unwrapped(n.frame + (ev.clock - n.clock).max(0)) - self.tick_of_unwrapped(n.frame)).max(1);
+        for (press, removed) in std::mem::take(&mut self.releases) {
+            let its = |n: &HeldNote| addressed(n) && n.source == press.source && n.channel == press.channel & 15 && n.note_id == press.note_id && n.pitch == press.key;
+            let Some((n, at)) = self.ended.iter().copied().filter(|(n, _)| its(n)).max_by_key(|(n, _)| n.order) else { continue };
+            let keep = !removed;
+            let after = (self.tick_of_unwrapped(n.frame + (clock - n.clock).max(0)) - self.tick_of_unwrapped(n.frame)).max(1);
             let fits = !self.wrap || self.tick_of(n.frame) + after <= self.length_ticks;
             let open = |note: &&mut Note| note.unlatch.is_none() || (note.unlatch_keeps && !keep);
             if fits && let Some(note) = self.notes.get_mut(at).filter(open) {
@@ -413,10 +389,10 @@ mod tests {
         Take::new(PatternId::new(), ChannelId::new(), 3840, 0, wrap, TempoMap::constant(UsPerQuarter(500_000)), SampleRate(48_000), offset_ms)
     }
     fn on(frame: i64, id: u32, pitch: u8) -> RecordedEvent {
-        RecordedEvent { arp: Default::default(), frame, clock: frame, event: TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, id, pitch, 0.9) }
+        RecordedEvent { frame, clock: frame, event: TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, id, pitch, 0.9) }
     }
     fn off(frame: i64, id: u32, pitch: u8) -> RecordedEvent {
-        RecordedEvent { arp: Default::default(), frame, clock: frame, event: TimedEvent::note_off(0, EventSource::MidiDevice(0), 0, id, pitch) }
+        RecordedEvent { frame, clock: frame, event: TimedEvent::note_off(0, EventSource::MidiDevice(0), 0, id, pitch) }
     }
 
     #[test]
@@ -471,7 +447,7 @@ mod tests {
         // the engine's frames are the playhead's: back to 0 at the wrap of a one-bar loop
         // (96 000 frames); its clock goes on. Measured on the frames, a note held across the
         // wrap came out one tick long, from a note-off or from the end of the take alike
-        let ev = |frame: i64, clock: i64, event: TimedEvent| RecordedEvent { arp: Default::default(), frame, clock, event };
+        let ev = |frame: i64, clock: i64, event: TimedEvent| RecordedEvent { frame, clock, event };
         let src = EventSource::MidiDevice(0);
         let mut t = take(true, 0.0);
         t.push(ev(90_000, 90_000, TimedEvent::note_on(0, src, 0, 1, 60, 0.9)));
@@ -504,18 +480,8 @@ mod tests {
         assert!(t.open_notes().is_empty());
         // controllers are kept as raw events
         let mut t = take(false, 0.0);
-        t.push(RecordedEvent {
-            arp: Default::default(),
-            frame: 1_000,
-            clock: 1_000,
-            event: TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 1, value: 0.5 }),
-        });
-        t.push(RecordedEvent {
-            arp: Default::default(),
-            frame: 2_000,
-            clock: 2_000,
-            event: TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::PitchBend { value: -0.25 }),
-        });
+        t.push(RecordedEvent { frame: 1_000, clock: 1_000, event: TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 1, value: 0.5 }) });
+        t.push(RecordedEvent { frame: 2_000, clock: 2_000, event: TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::PitchBend { value: -0.25 }) });
         assert_eq!(t.controllers.len(), 2);
         assert_eq!(t.controllers[0].tick.0, 40);
         assert!(matches!(t.controllers[1].kind, ControllerKind::PitchBend { value } if (value + 0.25).abs() < 1e-6));
@@ -530,7 +496,7 @@ mod tests {
         // would end the other device's note too, review 6163609630)
         let mut t = take(false, 0.0);
         let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
-        let ev = |frame: i64, event: TimedEvent| RecordedEvent { arp: Default::default(), frame, clock: frame, event };
+        let ev = |frame: i64, event: TimedEvent| RecordedEvent { frame, clock: frame, event };
         t.push(ev(0, TimedEvent::note_on(0, a, 0, 1, 60, 0.9)));
         t.push(ev(0, TimedEvent::note_on(0, a, 1, 2, 64, 0.9)));
         t.push(ev(0, TimedEvent::note_on(0, b, 0, 3, 67, 0.9)));
@@ -546,82 +512,85 @@ mod tests {
     }
 
     #[test]
-    fn an_all_notes_off_or_a_panic_is_kept_only_where_an_arpeggiator_played() {
-        // review 6418551113: a note held at an All Notes Off or a panic ends there; with the
-        // arpeggiator on it also keeps what the action did to its press there (its unlatch: under
-        // the pedal, the press stays), with it off nothing more: the instrument kept no press
-        use rawdawg_dsp::processor::ArpState;
+    fn an_all_notes_off_or_a_panic_is_kept_as_the_arpeggiator_did_it() {
+        // reviews 6418551113 to 6420564261: a note held at an All Notes Off or a panic ends there;
+        // its note keeps what the message did to its press in the arpeggiator, as the engine
+        // told it right before the message: nothing told, nothing kept (an arpeggiator off, or
+        // no step of it sounding); the press taken, an unlatch; the press kept by the pedal, its
+        // steps ended, an unlatch that keeps the press
+        use rawdawg_dsp::processor::PressId;
         let a = EventSource::MidiDevice(0);
         let cc = |cc: u8, value: f32| TimedEvent::new(0, a, 0, EventKind::Control { cc, value });
         let panic = TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None });
-        for (action, pedal) in [(cc(123, 0.0), false), (cc(123, 0.0), true), (panic, true)] {
-            for on in [false, true] {
-                let mut t = take(false, 0.0);
-                let arp = ArpState { on, latch: false };
-                let ev = |frame: i64, event: TimedEvent| RecordedEvent { arp, frame, clock: frame, event };
-                if pedal {
-                    t.push(ev(0, cc(64, 1.0)));
-                }
-                t.push(ev(0, TimedEvent::note_on(0, a, 0, 1, 60, 0.9)));
-                t.push(ev(2_400, action));
-                let n = &t.notes[0];
-                assert_eq!(n.duration_ticks.0, 96, "{action:?}: the note ends there");
-                let kept = on.then_some((Tick(96), pedal && matches!(action.kind, EventKind::Control { .. })));
-                assert_eq!(n.unlatch.map(|u| (u, n.unlatch_keeps)), kept, "{action:?} pedal {pedal} arpeggiator {on}");
+        let ev = |frame: i64, event: TimedEvent| RecordedEvent { frame, clock: frame, event };
+        let c4 = PressId { source: a, channel: 0, note_id: 1, key: 60 };
+        for (action, told, kept) in
+            [(cc(123, 0.0), None, None), (cc(123, 0.0), Some(true), Some(false)), (cc(123, 0.0), Some(false), Some(true)), (panic, None, None), (panic, Some(true), Some(false))]
+        {
+            let mut t = take(false, 0.0);
+            t.push(ev(0, TimedEvent::note_on(0, a, 0, 1, 60, 0.9)));
+            if let Some(removed) = told {
+                t.arp_release(c4, removed);
             }
+            t.push(ev(2_400, action));
+            let n = &t.notes[0];
+            assert_eq!(n.duration_ticks.0, 96, "{action:?}: the note ends there");
+            assert_eq!(n.unlatch.map(|u| (u, n.unlatch_keeps)), kept.map(|k| (Tick(96), k)), "{action:?}, told {told:?}");
         }
     }
 
     #[test]
-    fn an_all_notes_off_reaches_the_presses_owning_the_steps_sounding() {
-        // review 6419341296 and its adversarial pass: nothing keeps the presses (Latch off, the
-        // pedal up). C4 twice (ids 1 and 2), E4 and D4 by one device, G4 by another, each let
-        // go before the device's All Notes Off. The arpeggiator names the presses whose steps
-        // sound: the first C4 (the second, let go first, left before its step), D4 and the other
-        // device's G4. The take reaches the first C4 and D4, as the arpeggiator ended their steps,
-        // not the second C4 nor E4 (no step of theirs sounds) nor G4 (another sender's)
-        use rawdawg_dsp::processor::{ArpState, PressId};
+    fn an_all_notes_off_reaches_the_presses_the_arpeggiator_released() {
+        // reviews 6419341296 to 6420564261: C4 twice (ids 1 and 2), E4 and D4 by one device, G4
+        // by another, each let go before the device's All Notes Off. The engine tells what the
+        // message did: it ended the steps of the first C4 and of D4 (the second C4 owned no step),
+        // and, it says, G4's (another sender's: the take's own reach leaves it out). The take
+        // reaches the first C4 and D4 only. A release told for the event before is gone
+        use rawdawg_dsp::processor::PressId;
         let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
         let mut t = take(false, 0.0);
-        let plain = |frame: i64, event: TimedEvent| RecordedEvent { arp: ArpState::default(), frame, clock: frame, event };
+        let plain = |frame: i64, event: TimedEvent| RecordedEvent { frame, clock: frame, event };
         for (frame, src, id, pitch) in [(0, a, 1, 60), (1_200, a, 2, 60), (2_400, a, 3, 64), (3_000, b, 4, 67), (6_000, a, 5, 62)] {
             t.push(plain(frame, TimedEvent::note_on(0, src, 0, id, pitch, 0.9)));
             t.push(plain(frame + 600, TimedEvent::note_off(0, src, 0, id, pitch)));
         }
-        // (the engine sends them right before the event; any event clears them)
-        t.step_owner(PressId { source: a, channel: 0, note_id: 2, key: 60 });
+        let press = |source, note_id, key| PressId { source, channel: 0, note_id, key };
+        t.arp_release(press(a, 2, 60), false);
         t.push(plain(6_900, TimedEvent::new(0, a, 0, EventKind::Control { cc: 1, value: 0.5 })));
         for (src, id, pitch) in [(a, 1, 60), (a, 5, 62), (b, 4, 67)] {
-            t.step_owner(PressId { source: src, channel: 0, note_id: id, key: pitch });
+            t.arp_release(press(src, id, pitch), false);
         }
-        let arp = ArpState { on: true, latch: false };
-        t.push(RecordedEvent { arp, frame: 7_200, clock: 7_200, event: TimedEvent::new(0, a, 0, EventKind::Control { cc: 123, value: 0.0 }) });
+        t.push(plain(7_200, TimedEvent::new(0, a, 0, EventKind::Control { cc: 123, value: 0.0 })));
         let unlatched: Vec<_> = t.notes.iter().map(|n| (n.tick.0, n.pitch, n.unlatch.is_some())).collect();
         assert_eq!(unlatched, [(0, 60, true), (48, 60, false), (96, 64, false), (120, 67, false), (240, 62, true)]);
     }
 
     #[test]
     fn a_note_keeps_the_first_unlatch_or_a_later_one_taking_its_press() {
-        // review 6418551113's adversarial pass: the pedal down, an arpeggiator on. A note from 0
-        // to 1200 frames; two All Notes Off under the pedal (at 2400 and 3600) keep its press:
-        // the note keeps the first; its device's cancellation at 4800 then takes the press: the
-        // note keeps that one in its place, the press leaving there
-        use rawdawg_dsp::processor::ArpState;
+        // review 6418551113's adversarial pass: the pedal down. A note from 0 to 1200 frames; two
+        // All Notes Off under the pedal (at 2400 and 3600) end its steps and keep its press: the
+        // note keeps the first; its device's cancellation at 4800 then takes the press: the note
+        // keeps that one in its place, the press leaving there
+        use rawdawg_dsp::processor::PressId;
         let a = EventSource::MidiDevice(0);
-        let arp = ArpState { on: true, latch: false };
-        let ev = |frame: i64, event: TimedEvent| RecordedEvent { arp, frame, clock: frame, event };
+        let ev = |frame: i64, event: TimedEvent| RecordedEvent { frame, clock: frame, event };
         let cc = |cc: u8, value: f32| TimedEvent::new(0, a, 0, EventKind::Control { cc, value });
+        let c4 = PressId { source: a, channel: 0, note_id: 1, key: 60 };
         let mut t = take(false, 0.0);
         t.push(ev(0, cc(64, 1.0)));
         t.push(ev(0, TimedEvent::note_on(0, a, 0, 1, 60, 0.9)));
         t.push(ev(1_200, TimedEvent::note_off(0, a, 0, 1, 60)));
         let unlatch = |t: &Take| t.notes[0].unlatch.map(|u| (u.0, t.notes[0].unlatch_keeps));
+        t.arp_release(c4, false);
         t.push(ev(2_400, cc(123, 0.0)));
         assert_eq!(unlatch(&t), Some((96, true)), "the first All Notes Off under the pedal");
+        t.arp_release(c4, false);
         t.push(ev(3_600, cc(123, 0.0)));
         assert_eq!(unlatch(&t), Some((96, true)), "a second changes nothing");
+        t.arp_release(c4, true);
         t.push(ev(4_800, TimedEvent::new(0, a, 0, EventKind::AllNotesOff { source: Some(a) })));
         assert_eq!(unlatch(&t), Some((192, false)), "the cancellation takes the press");
+        t.arp_release(c4, true);
         t.push(ev(6_000, TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None })));
         assert_eq!(unlatch(&t), Some((192, false)), "and nothing comes after that");
     }
@@ -633,7 +602,7 @@ mod tests {
         let mut t = take(false, 0.0);
         let src = EventSource::MidiDevice(0);
         let cc = |cc, value| TimedEvent::new(0, src, 0, EventKind::Control { cc, value });
-        let ev = |frame: i64, event: TimedEvent| RecordedEvent { arp: Default::default(), frame, clock: frame, event };
+        let ev = |frame: i64, event: TimedEvent| RecordedEvent { frame, clock: frame, event };
         t.push(ev(1_000, cc(64, 1.0)));
         t.push(ev(2_000, cc(64, 0.0)));
         assert!(!t.push(ev(2_000, cc(64, 0.0))), "the same level at the same tick: once");
@@ -677,7 +646,7 @@ mod tests {
         // pedal it pressed (review 6164276117); a pedal another device pressed after it, or on
         // another channel, stays (review 6164383209)
         let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
-        let ev = |frame: i64, event: TimedEvent| RecordedEvent { arp: Default::default(), frame, clock: frame, event };
+        let ev = |frame: i64, event: TimedEvent| RecordedEvent { frame, clock: frame, event };
         let cc = |src, ch, cc, value| TimedEvent::new(0, src, ch, EventKind::Control { cc, value });
         let cancel = |src| TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: Some(src) });
         let k = |cc, value| ControllerKind::Cc { cc, value };
@@ -710,7 +679,7 @@ mod tests {
     fn take_and_rack(played: &[(i64, TimedEvent)]) -> (Vec<Span>, Vec<Span>) {
         let mut t = take(false, 0.0);
         for &(frame, event) in played {
-            t.push(RecordedEvent { arp: Default::default(), frame, clock: frame, event });
+            t.push(RecordedEvent { frame, clock: frame, event });
         }
         t.finish(48_000);
         let mut took: Vec<Span> = t.notes.iter().map(|n| (n.tick.0 * 25, n.pitch, (n.tick.0 + n.duration_ticks.0) * 25)).collect();
@@ -770,12 +739,7 @@ mod tests {
         // (id 1) and cuts the released one (id 2) too, as a native instrument does
         let src = EventSource::MidiDevice(0);
         let any = rawdawg_types::events::any_note_id(60);
-        let choke = |frame: i64, note_id: u32| RecordedEvent {
-            arp: Default::default(),
-            frame,
-            clock: frame,
-            event: TimedEvent::new(0, src, 0, EventKind::NoteChoke { note_id, pitch: 60 }),
-        };
+        let choke = |frame: i64, note_id: u32| RecordedEvent { frame, clock: frame, event: TimedEvent::new(0, src, 0, EventKind::NoteChoke { note_id, pitch: 60 }) };
         let mut t = take(false, 0.0);
         t.push(on(0, 2, 60));
         t.push(off(1000, 2, 60));

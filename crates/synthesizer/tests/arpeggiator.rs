@@ -410,57 +410,102 @@ fn a_rate_change_between_blocks_keeps_the_stopped_clocks_time_as_one_inside_a_bl
 }
 
 #[test]
-fn it_tells_a_take_how_its_arpeggiator_plays() {
-    // review 6418551113: what a take reads at an All Notes Off or a panic. Latch saved off and
-    // turned on by a write: on, latching. C4 played at 100: its step sounds from there, to its
-    // gate, its press's; after its gate none sounds. A morph rack tells the same of its corners together
-    use rawdawg_dsp::processor::ArpState;
+fn it_tells_what_its_release_messages_did_press_by_press() {
+    // review 6420564261: what a take keeps of an All Notes Off, a cancellation or a panic is what
+    // the arpeggiator did, told press by press at the message's frame (`arpeggiator_releases`).
+    use rawdawg_dsp::processor::{ArpRelease, ArpReleaseBy, PressId};
     use rawdawg_synthesizer::morph_rack::{MorphRack, MorphRackState};
+    let told = |p: &dyn Processor| {
+        let mut v = Vec::new();
+        p.arpeggiator_releases(&mut |r| v.push(r));
+        v
+    };
+    let c4 = PressId { source: KB, channel: 0, note_id: 1, key: 60 };
+    let cc123 = ArpReleaseBy::AllNotesOff { source: KB, channel: 0 };
+    let release = |frame, by, removed| ArpRelease { frame, by, press: c4, removed };
+    // C4 played at 100 and let go at 1000 (Latch off: it leaves, its step sounds on to its gate
+    // at 3050); All Notes Off at 2000 ends the step: told, the press gone already
     let mut s = prepared(with(on_with(Mode::Up)));
-    assert_eq!(s.arpeggiator(), ArpState { on: true, latch: false });
-    render(&mut s, 0, 100, 100, true, &[param(0, P_LATCH, 1.0)]);
-    assert_eq!(s.arpeggiator(), ArpState { on: true, latch: true }, "Latch by a write");
-    render(&mut s, 100, 2100, 2000, true, &[on(100, 1, 60), off(1000, 1, 60)]);
-    let owners = |p: &dyn Processor| {
-        let mut v = Vec::new();
-        p.arpeggiator_owners(0, &mut |o| v.push(o));
-        v
-    };
-    let c4 = rawdawg_dsp::processor::PressId { source: KB, channel: 0, note_id: 1, key: 60 };
-    assert_eq!(owners(&s), [c4], "the step sounding is C4's press's (reviews 6419341296, 6420111000)");
-    // its gate (half the step, from 100 to the grid line at 6000: 2950 frames) ends at 3050, 950
-    // frames into the next block: a message there finds it over
-    let at = |f: u32| {
-        let mut v = Vec::new();
-        s.arpeggiator_owners(f, &mut |o| v.push(o));
-        v
-    };
-    assert_eq!((at(949), at(950)), (vec![c4], vec![]), "sounding until its gate's end");
-    render(&mut s, 2100, 5900, 3800, true, &[]);
-    assert!(owners(&s).is_empty(), "its gate (half a sixteenth) ended");
-    // a press sounding two steps at once is named once: a quarter-note step at a full gate, and
-    // the rate changed to sixteenths within it (the step keeps its gate, the new rate's starts)
-    let slow = ArpSettings { rate: Rate::Quarter, gate: 1.0, ..on_with(Mode::Up) };
-    let mut s = prepared(with(slow));
-    let sixteenths = ArpSettings { rate: Rate::Sixteenth, ..slow }.normalized(P_RATE).unwrap();
-    render(&mut s, 0, 7000, 1000, true, &[on(100, 1, 60), param(5000, P_RATE, sixteenths)]);
-    assert_eq!(owners(&s), [c4], "both C4's press's");
-    assert_eq!(prepared(Patch::default()).arpeggiator(), ArpState::default(), "off");
-    let latching = with(ArpSettings { latch: true, ..on_with(Mode::Up) });
-    let rack = MorphRack::new(MorphRackState::new([Patch::default(), latching, Patch::default(), Patch::default()], 0.0, 0.0));
-    assert_eq!(rack.arpeggiator(), ArpState { on: true, latch: true }, "a corner latches");
-    let plain = MorphRack::new(MorphRackState::new([Patch::default(), Patch::default(), Patch::default(), Patch::default()], 0.0, 0.0));
-    assert_eq!(plain.arpeggiator(), ArpState::default());
-    // a rack names its corners' owners: one press, its step sounding in two corners
+    render(&mut s, 0, 1024, 1024, true, &[on(100, 1, 60), off(1000, 1, 60)]);
+    s.clear_arpeggiator_releases();
+    render(&mut s, 1024, 3072, 2048, true, &[cc(2000, 123, 0.0)]);
+    assert_eq!(told(&s), [release(976, cc123, false)], "the step it ended");
+    // past the gate's end (3050), it ends nothing: nothing told
+    s.clear_arpeggiator_releases();
+    render(&mut s, 3072, 4096, 1024, true, &[cc(3100, 123, 0.0)]);
+    assert_eq!(told(&s), [], "nothing sounding, nothing told");
+    // an All Sound Off first ends the step: the All Notes Off after it, in the same block, ends
+    // nothing (review 6420564261)
+    let mut s = prepared(with(on_with(Mode::Up)));
+    render(&mut s, 0, 1024, 1024, true, &[on(100, 1, 60), off(1000, 1, 60)]);
+    s.clear_arpeggiator_releases();
+    render(&mut s, 1024, 3072, 2048, true, &[cc(2000, 120, 0.0), cc(2010, 123, 0.0)]);
+    assert_eq!(told(&s), [], "All Sound Off had ended it");
+    // Latch on (by a write): the latched press leaves at the All Notes Off; under the pedal it
+    // stays, its step ended; a cancellation or a panic takes it
+    for (pedal, message, by, removed) in [
+        (false, cc(2000, 123, 0.0), cc123, true),
+        (true, cc(2000, 123, 0.0), cc123, false),
+        (true, (2000, TimedEvent::new(0, KB, 0, EventKind::AllNotesOff { source: Some(KB) })), ArpReleaseBy::Cancel(KB), true),
+        (false, panic_at(2000), ArpReleaseBy::Panic, true),
+    ] {
+        let mut s = prepared(with(on_with(Mode::Up)));
+        let mut first = vec![param(0, P_LATCH, 1.0), on(100, 1, 60), off(1000, 1, 60)];
+        if pedal {
+            first.push(cc(50, 64, 1.0));
+        }
+        render(&mut s, 0, 1024, 1024, true, &first);
+        s.clear_arpeggiator_releases();
+        render(&mut s, 1024, 3072, 2048, true, &[message]);
+        assert_eq!(told(&s), [release(976, by, removed)], "pedal {pedal}, {by:?}");
+    }
+    // the arpeggiator off: nothing told
+    let mut s = prepared(Patch::default());
+    render(&mut s, 0, 3072, 1024, true, &[on(100, 1, 60), off(1000, 1, 60), cc(2000, 123, 0.0)]);
+    assert_eq!(told(&s), [], "off");
+    // (the adversarial pass on review 6420564261) off, a key another device's pedal keeps leaves
+    // with its device's cancellation: told, as it changes what a later switch-on plays
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    let mut s = prepared(with(ArpSettings { on: false, ..on_with(Mode::Up) }));
+    let events =
+        [(50, TimedEvent::new(0, b, 0, EventKind::Control { cc: 64, value: 1.0 })), (100, TimedEvent::note_on(0, a, 0, 1, 60, 0.8)), (500, TimedEvent::note_off(0, a, 0, 1, 60))];
+    render(&mut s, 0, 1024, 1024, true, &events);
+    s.clear_arpeggiator_releases();
+    render(&mut s, 1024, 2048, 1024, true, &[(1500, TimedEvent::new(0, a, 0, EventKind::AllNotesOff { source: Some(a) }))]);
+    let a_c4 = PressId { source: a, channel: 0, note_id: 1, key: 60 };
+    assert_eq!(told(&s), [ArpRelease { frame: 476, by: ArpReleaseBy::Cancel(a), press: a_c4, removed: true }], "off: B's pedal kept it");
+    // a key still held at its device's cancellation, B's pedal down: its key-up would leave it
+    // to B's pedal: told
+    let mut s = prepared(with(ArpSettings { on: false, ..on_with(Mode::Up) }));
+    render(&mut s, 0, 1024, 1024, true, &events[..2]);
+    s.clear_arpeggiator_releases();
+    render(&mut s, 1024, 2048, 1024, true, &[(1500, TimedEvent::new(0, a, 0, EventKind::AllNotesOff { source: Some(a) }))]);
+    assert_eq!(told(&s), [ArpRelease { frame: 476, by: ArpReleaseBy::Cancel(a), press: a_c4, removed: true }], "held, B's pedal down");
+    // a held key that goes as its own key-up would (Latch off, no pedal), no step of it sounding:
+    // nothing told; one whose step's gate ends on the message's frame: nothing either
+    let quarter = with(ArpSettings { rate: Rate::Quarter, ..on_with(Mode::Up) });
+    for (message, held) in [(18_000, true), (12_000, false)] {
+        let mut s = prepared(quarter.clone());
+        let mut first = vec![on(0, 1, 60)];
+        if !held {
+            first.push(off(1000, 1, 60));
+        }
+        render(&mut s, 0, message - 900, 1024, true, &first);
+        s.clear_arpeggiator_releases();
+        render(&mut s, message - 900, message + 124, 1024, true, &[cc(message, 123, 0.0)]);
+        assert_eq!(told(&s), [], "held {held}: at {message}");
+    }
+    // a rack tells each corner's
     let mut rack =
         MorphRack::new(MorphRackState::new([with(on_with(Mode::Up)), with(ArpSettings { rate: Rate::Eighth, ..on_with(Mode::Up) }), Patch::default(), Patch::default()], 0.5, 0.0));
     rack.prepare(&PrepareSpec::new(SR, 8192, BusLayout::Stereo)).unwrap();
     let (mut l, mut r) = (vec![0.0f32; 1000], vec![0.0f32; 1000]);
-    let evs = [TimedEvent::note_on(100, KB, 0, 7, 64, 0.8)];
+    let evs = [TimedEvent::note_on(100, KB, 0, 1, 60, 0.8), TimedEvent::new(500, KB, 0, EventKind::Control { cc: 123, value: 0.0 })];
     let segments = [TransportSegment::moving(0, 0.0, 120.0)];
     let view = TransportView { playing: true, segments: &segments, ..TransportView::stopped(SR) };
     let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
     rack.process(&mut ProcessContext { audio: AudioBlock::output_only(1000, &mut outs), events: &evs, transport: &view });
-    let e4 = rawdawg_dsp::processor::PressId { source: KB, channel: 0, note_id: 7, key: 64 };
-    assert_eq!(owners(&rack), [e4, e4], "each corner's step of E4");
+    assert_eq!(told(&rack), [release(500, cc123, true), release(500, cc123, true)], "each corner's C4 (held: it leaves)");
+    rack.clear_arpeggiator_releases();
+    assert_eq!(told(&rack), [], "cleared");
 }

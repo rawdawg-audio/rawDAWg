@@ -15,7 +15,7 @@
 //!
 //! Real-time: [`Arp::run`] allocates nothing, takes no lock, and takes at most one step a frame.
 
-use rawdawg_dsp::processor::{TransportSegment, TransportView};
+use rawdawg_dsp::processor::{ArpRelease, ArpReleaseBy, PressId, TransportSegment, TransportView};
 use rawdawg_types::events::{EventKind, EventSource, PITCH_NOTE_ID, TimedEvent, is_any_note_id, release_addresses};
 use rawdawg_types::params::{ParamCategory, ParamDescriptor, ParamMapping, ParamUnit};
 use rawdawg_types::units::PPQ;
@@ -31,6 +31,8 @@ pub const MAX_PRESSES: usize = 128;
 pub const MAX_PITCHES: usize = 32;
 /// Notes of its own sounding at once; a further one ends the earliest first.
 pub const MAX_PENDING: usize = 128;
+/// What the release messages of a block did, press by press: two messages' worth.
+const RELEASE_LOG: usize = 2 * (MAX_PRESSES + MAX_PENDING);
 
 /// The arpeggiator's parameters of `native.synth`. IDs are permanent once released.
 pub const P_ON: u32 = 60;
@@ -376,6 +378,10 @@ pub(crate) struct Arp {
     chord_start_now: bool,
     settle_now: bool,
     refused: u64,
+    /// What the All Notes Off, cancellations and panics of the block did ([`Self::releases`]).
+    releases: [Option<ArpRelease>; RELEASE_LOG],
+    n_releases: usize,
+    releases_lost: u64,
 }
 
 /// Whether a release from `source` on MIDI `channel` addresses the press `k`: by its note id, or
@@ -412,6 +418,9 @@ impl Arp {
             chord_start_now: false,
             settle_now: false,
             refused: 0,
+            releases: [None; RELEASE_LOG],
+            n_releases: 0,
+            releases_lost: 0,
         }
     }
 
@@ -699,8 +708,17 @@ impl Arp {
                 // the sender's keys on that MIDI channel come up and the notes of them end,
                 // latched ones too (it is what many hosts send at a panic). The pedal keeps them,
                 // as it keeps a note played directly
-                self.end_notes(f, |p| p.source == ev.source && usize::from(p.channel) == ch, out);
                 let pedal = self.pedal[ch].is_some();
+                let by = ArpReleaseBy::AllNotesOff { source: ev.source, channel: ch as u8 };
+                self.log_releases(
+                    f,
+                    by,
+                    |k| k.source == ev.source && usize::from(k.channel) == ch,
+                    |_| !pedal,
+                    |_| pedal,
+                    |p| p.source == ev.source && usize::from(p.channel) == ch,
+                );
+                self.end_notes(f, |p| p.source == ev.source && usize::from(p.channel) == ch, out);
                 self.keys.retain_mut(|k| {
                     let addressed = k.source == ev.source && usize::from(k.channel) == ch;
                     k.held &= !addressed;
@@ -719,6 +737,8 @@ impl Arp {
                 out(f, Out::Pass(ev));
             }
             EventKind::AllNotesOff { source: Some(s) } => {
+                let pedal = self.pedal;
+                self.log_releases(f, ArpReleaseBy::Cancel(s), |k| k.source == s, |_| true, |c| pedal[usize::from(c & 15)].is_some_and(|by| by != s), |p| p.source == s);
                 self.end_notes(f, |p| p.source == s, out);
                 self.keys.retain(|k| k.source != s);
                 for ch in 0..16 {
@@ -734,6 +754,9 @@ impl Arp {
             }
             EventKind::AllNotesOff { source: None } | EventKind::Reset => {
                 // a panic ends every note, latched chords included: the synth ends its voices
+                if matches!(ev.kind, EventKind::AllNotesOff { .. }) {
+                    self.log_releases(f, ArpReleaseBy::Panic, |_| true, |_| true, |_| false, |_| true);
+                }
                 self.end_notes(f, |_| true, out);
                 self.reset();
                 out(f, Out::Pass(ev));
@@ -1126,19 +1149,71 @@ impl Arp {
         }
     }
 
-    /// The presses whose notes still sound `at` frames after the end of the last block run (a
-    /// note whose gate ends by then is not counted), each once (at most [`MAX_PENDING`]; no
-    /// allocation).
-    pub(crate) fn owners(&self, at: u32, each: &mut dyn FnMut(rawdawg_dsp::processor::PressId)) {
-        let owner = |p: &Pending| rawdawg_dsp::processor::PressId { source: p.source, channel: p.channel, note_id: p.key_id, key: p.key };
-        let now = self.now + i64::from(at);
-        let sounding = |p: &&Pending| p.at > now;
-        for (i, p) in self.pending.iter().enumerate() {
-            let Some(p) = p.as_ref().filter(sounding) else { continue };
-            if !self.pending[..i].iter().flatten().filter(sounding).any(|q| owner(q) == owner(p)) {
-                each(owner(p));
+    /// What the All Notes Off, cancellations and panics of the last block run did, in order.
+    pub(crate) fn releases(&self, each: &mut dyn FnMut(ArpRelease)) {
+        for r in self.releases[..self.n_releases].iter().flatten() {
+            each(*r);
+        }
+    }
+
+    pub(crate) fn clear_releases(&mut self) {
+        self.n_releases = 0;
+        self.releases_lost = 0;
+    }
+
+    /// Note what the message `by` at `f` does, before it does it: to each press `key` selects,
+    /// and to the steps sounding `step` selects of presses gone already. A press it takes
+    /// (`removes`) is noted where something would have kept it otherwise: its key up already, or
+    /// Latch, or a pedal still down on its channel after the message (`pedal_after`); a held key
+    /// that goes as its own key-up would is not (a release stored for it could cut its step in a
+    /// trimmed take, the adversarial pass on review 6420564261). A press whose steps it ends is
+    /// noted too (a step whose gate ends at `f` is over). Bounded, no allocation; what does not
+    /// fit is counted ([`Self::releases_lost`]).
+    fn log_releases(
+        &mut self,
+        f: u32,
+        by: ArpReleaseBy,
+        key: impl Fn(&Press) -> bool,
+        removes: impl Fn(&Press) -> bool,
+        pedal_after: impl Fn(u8) -> bool,
+        step: impl Fn(&Pending) -> bool,
+    ) {
+        let id = |k: &Press| PressId { source: k.source, channel: k.channel, note_id: k.note_id, key: k.pitch };
+        let owner = |p: &Pending| PressId { source: p.source, channel: p.channel, note_id: p.key_id, key: p.key };
+        let at = self.now + i64::from(f);
+        let step = |p: &Pending| p.at > at && step(p);
+        let latch = self.settings.on && self.settings.latch;
+        let (keys, pending, sounding) = (&self.keys, &self.pending, self.n_pending > 0);
+        let (log, n, lost) = (&mut self.releases, &mut self.n_releases, &mut self.releases_lost);
+        let mut push = |press: PressId, removed: bool| match log.get_mut(*n) {
+            Some(slot) => {
+                *slot = Some(ArpRelease { frame: f, by, press, removed });
+                *n += 1;
+            }
+            None => *lost += 1,
+        };
+        for k in keys.iter().filter(|k| key(k)) {
+            let removed = removes(k);
+            let kept_otherwise = !k.held || latch || pedal_after(k.channel);
+            if (removed && kept_otherwise) || (sounding && pending.iter().flatten().any(|p| step(p) && owner(p) == id(k))) {
+                push(id(k), removed);
             }
         }
+        if !sounding {
+            return;
+        }
+        for (i, p) in pending.iter().enumerate() {
+            let Some(p) = p.as_ref().filter(|p| step(p)) else { continue };
+            let gone = !keys.iter().any(|k| key(k) && id(k) == owner(p));
+            if gone && !pending[..i].iter().flatten().any(|q| step(q) && owner(q) == owner(p)) {
+                push(owner(p), false);
+            }
+        }
+    }
+
+    /// Entries the log had no room for since the last [`Self::clear_releases`].
+    pub(crate) fn releases_lost(&self) -> u64 {
+        self.releases_lost
     }
 
     /// End its notes `which` selects, at `f`.

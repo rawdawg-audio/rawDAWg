@@ -312,14 +312,19 @@ impl Processor for MorphRack {
     fn takes_note_wildcards(&self) -> bool {
         true
     }
-    fn arpeggiator(&self) -> rawdawg_dsp::processor::ArpState {
-        self.synths.iter().fold(rawdawg_dsp::processor::ArpState::default(), |a, s| a.or(s.arpeggiator()))
-    }
-    /// Each corner's (a press two corners play is named twice).
-    fn arpeggiator_owners(&self, at: u32, each: &mut dyn FnMut(rawdawg_dsp::processor::PressId)) {
+    /// Each corner's (a press two corners play is told twice).
+    fn arpeggiator_releases(&self, each: &mut dyn FnMut(rawdawg_dsp::processor::ArpRelease)) {
         for s in &self.synths {
-            s.arpeggiator_owners(at, each);
+            s.arpeggiator_releases(each);
         }
+    }
+    fn clear_arpeggiator_releases(&mut self) {
+        for s in &mut self.synths {
+            s.clear_arpeggiator_releases();
+        }
+    }
+    fn arpeggiator_releases_lost(&self) -> u64 {
+        self.synths.iter().map(|s| s.arpeggiator_releases_lost()).sum()
     }
     /// All Sound Off and a reset silence its notes, latched ones too.
     fn silences_at_hard_releases(&self) -> bool {

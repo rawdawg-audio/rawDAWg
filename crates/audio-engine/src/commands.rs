@@ -144,11 +144,6 @@ pub struct RecordedEvent {
     /// durations are measured on it, also across loop wraps.
     pub clock: i64,
     pub event: TimedEvent,
-    /// For an All Notes Off or a panic: the arpeggiator of the rack it reached as the blocks
-    /// before it left it (for one that reached them all, the rack live notes last went to), for
-    /// the take to keep what it did (reviews 6418551113, 6419341296).
-    /// Off for every other event.
-    pub arp: rawdawg_dsp::processor::ArpState,
 }
 
 /// What travels on the engine's record queue, in the order the engine made it. A recording is
@@ -163,11 +158,12 @@ pub enum Recorded {
     Start { frame: i64, clock: i64, mode: TransportMode, revision: u64 },
     /// A live event the engine applied while recording.
     Event(RecordedEvent),
-    /// A press that owns a step the arpeggiator had sounding when the next event, an All Notes
-    /// Off or a panic, reached it ([`rawdawg_dsp::processor::Processor::arpeggiator_owners`]): the
-    /// engine sends each right before that event, and a take keeps what the event did to exactly
-    /// those presses' steps (review 6420111000).
-    StepOwner(rawdawg_dsp::processor::PressId),
+    /// What the next event, an All Notes Off, a cancellation or a panic, did in an arpeggiator to
+    /// a press ([`rawdawg_dsp::processor::Processor::arpeggiator_releases`]): the steps of it
+    /// sounding ended and, when `removed`, it left (else the pedal kept it). The engine sends
+    /// each right before that event, and a take keeps exactly that (reviews 6418551113 to
+    /// 6420564261).
+    ArpRelease { press: rawdawg_dsp::processor::PressId, removed: bool },
     /// Recording stopped (Rec switched off, Stop or Pause) at this transport clock: no event
     /// before it in the queue is later, none after it belongs to the take it ends. A take ends
     /// here, where the engine stopped recording, not where the UI last looked.

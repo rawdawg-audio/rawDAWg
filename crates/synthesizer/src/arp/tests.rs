@@ -1026,3 +1026,23 @@ fn a_tempo_ramp_while_stopped_moves_the_free_clock_however_blocks_are_cut() {
         assert_eq!(starts(&mut Arp::new(on_with(Mode::Up)), &per_frame(8192, b), &[key(0, KB, 60)], 120.0), one, "blocks of {b}");
     }
 }
+
+#[test]
+fn a_full_release_log_counts_what_it_leaves_out() {
+    // the adversarial pass on review 6420564261: the log holds two messages' worth a block; what
+    // does not fit is counted, and a new block starts empty
+    let mut arp = Arp::new(ArpSettings { latch: true, ..on_with(Mode::Up) });
+    for k in 0..MAX_PRESSES {
+        arp.keys.push(Press { source: EventSource::MidiDevice(k as u16), note_id: 1, pitch: 60, channel: 0, velocity: 0.5, held: false, order: k as u64 });
+    }
+    for _ in 0..5 {
+        arp.log_releases(0, ArpReleaseBy::Panic, |_| true, |_| true, |_| false, |_| true);
+    }
+    let mut told = 0;
+    arp.releases(&mut |_| told += 1);
+    assert_eq!((told, arp.releases_lost()), (RELEASE_LOG, (5 * MAX_PRESSES - RELEASE_LOG) as u64));
+    arp.clear_releases();
+    let mut told = 0;
+    arp.releases(&mut |_| told += 1);
+    assert_eq!((told, arp.releases_lost()), (0, 0));
+}
