@@ -93,8 +93,10 @@ attack of (512 a channel, every source and MIDI channel together).
   included, keeps it (it ends more notes than the cancellation), and that source's input sent
   after the cancellation waits for it, as for a kept all-notes-off of every source (ADR 0011). A
   panic of the whole graph drops it. A source's cancellation, and a panic of the whole graph,
-  is staged on every rack in one block or owed whole to the next (staged first there, while the
-  stage is still empty), never on some racks a block before the others: every rack takes it in
+  is staged on every rack in one block or owed whole to the next, where it takes places every
+  rack's stage keeps for the releases owed from a block (`OWED_RELEASE_RESERVE`, as many as can
+  be owed: whatever else is staged or owed first, the schedule's owed note-offs included;
+  review 6421030421), never on some racks a block before the others: every rack takes it in
   the block it is echoed in, so a take keeps its key-ups and pedal lifts where every rack played
   them (amended by the adversarial pass on PR #81's review 6420913777, ADR 0020).
   Recorded in a take, it is no controller a restore brings back (an action), so it is never left
@@ -201,6 +203,9 @@ staged: a refused note whose release was put off (the stage full) leaves with it
 (`GLOBAL_PANIC_RESERVE`), which nothing else takes: whatever fills a stage (the schedule's
 releases, the parameter changes and releases a cancellation keeps), the panic reaches every rack
 in its own block, and the scheduler lets go of its notes once it is staged (review 6365889652).
+The releases of sources owed from the last block have places of their own too
+(`OWED_RELEASE_RESERVE`, 64, one per release that can be owed): an owed cancellation reaches
+every rack in the next block (PR #81's review 6421030421).
 It stands through the block: a rack's own all-notes-off later in the block drops that rack's
 earlier events but keeps the panic (review 6366759220: dropped, the rack played on to the later
 one, a hosted latch included, while the scheduler had let go of its notes). A panic of the whole
@@ -235,7 +240,7 @@ on port 0, which it never declared). VST3: only with an event input bus.
 
 **The adapters and our plugins take what the stage sends.** A plan prepares its processors for
 the stage's delivery bound under the engine's configured event budget
-(`PrepareSpec::max_events`, `engine::delivery_bound`: 8754 for the default 4096 a block,
+(`PrepareSpec::max_events`, `engine::delivery_bound`: 8882 for the default 4096 a block,
 `rawdawg_types::limits::MAX_BLOCK_EVENTS`), and the hosting adapters size their event lists to it
 at activation, the CLAP list with room for the parameter writes queued between blocks as well
 (review 6384937060: the lists held the default's events whatever the budget, so with a larger

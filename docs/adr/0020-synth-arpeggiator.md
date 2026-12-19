@@ -82,7 +82,8 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   device and the typing keyboard give each press its own): a key let go ends the note there if
   it is still open, so a later key-up changes nothing, and ended steps or a taken press give it
   the unlatch. A source's cancellation, and a panic, is staged on every rack in one block or owed
-  whole to the next, never split across blocks (ADR 0019; the adversarial pass on review
+  whole to the next, where every rack's stage keeps places for it (review 6421030421), never
+  split across blocks (ADR 0019; the adversarial pass on review
   6420913777: a rack that took it a block before another let go of keys and lifted the source's
   pedals there, while the take heard the pedal lift with the echo a block later, so a pedal still
   down in the take kept a press the rack had let go). So the saved patch, automation, another device's pedal, a step started under

@@ -1181,6 +1181,79 @@ fn a_cancellation_under_a_full_stage_waits_for_every_rack_and_the_take_hears_it_
 }
 
 #[test]
+fn an_owed_cancellation_reaches_every_rack_in_the_next_block_whatever_else_is_owed() {
+    // review 6421030421: stages of 16 events. Rack 2 plays 256 scheduled notes, attacked 16 a
+    // block, all ending at tick 482 (frame 12 050): in that block device B's 16 pitch bends,
+    // staged first, fill rack 2, and all 256 ends are owed, 16 staged each block after. Device A,
+    // whose C5 Latch keeps on rack 1, is cancelled there too: the cancellation is owed, and in
+    // the next block it takes the places every stage keeps for it, beside the owed ends: every
+    // rack takes it there, and rack 1's arpeggio stops
+    use rawdawg_audio_engine::Recorded;
+    let latching = ArpSettings { latch: true, ..on_with(Mode::Up) };
+    let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..Patch::default().amp_env };
+    let mut p = project(latching, &[]);
+    p.channels[0].instrument.state = serde_json::to_value(Patch { amp_env: short, arp: latching, ..Patch::default() }).unwrap();
+    let mut second = p.channels[0].clone();
+    second.id = rawdawg_types::ChannelId::new();
+    second.instrument.id = InstanceId::new();
+    second.name = "Second".into();
+    second.instrument.state = serde_json::to_value(Patch { amp_env: short, ..Patch::default() }).unwrap();
+    let notes: Vec<Note> = (0..256u32)
+        .map(|i| {
+            let tick = i64::from(i / 16) * 11;
+            Note {
+                unlatch_keeps: false,
+                unlatch: None,
+                order: None,
+                choke: None,
+                id: NoteId::new(),
+                tick: Tick(tick),
+                duration_ticks: Tick(482 - tick),
+                pitch: 20 + (i % 100) as u8,
+                velocity: 0.1,
+                channel: 0,
+            }
+        })
+        .collect();
+    p.patterns[0].lanes.push(rawdawg_project::Lane { channel_id: second.id, notes, controllers: vec![] });
+    p.channels.push(second);
+    rawdawg_project::validate(&p).unwrap();
+    let (ch1, ch2) = (p.channels[0].id, p.channels[1].id);
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let (mut engine, mut handle) = Engine::new(SR, 8192, &limits);
+    let out = compile(&p, 1, 8192, &limits, &HashMap::new(), &rawdawg_audio_engine::NoAssets).unwrap();
+    drop(engine.install_plan(out.plan));
+    let mut live = handle.take_live_input().expect("live input");
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    let mut left = Vec::new();
+    let mut run = |engine: &mut Engine, to: usize| {
+        while left.len() < to {
+            let (mut l, mut r) = ([0.0f32; 256], [0.0f32; 256]);
+            engine.render_block(&mut l, &mut r);
+            left.extend_from_slice(&l);
+        }
+    };
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    assert!(live.send_event(ch1, TimedEvent::note_on(0, a, 0, 1, 72, 0.8), 0));
+    assert!(live.send_event(ch1, TimedEvent::note_off(0, a, 0, 1, 72), 3000));
+    run(&mut engine, 12_032);
+    for _ in 0..16 {
+        assert!(live.send_event(ch2, TimedEvent::new(0, b, 0, EventKind::PitchBend { value: 0.0 }), 0));
+    }
+    assert!(live.send_cancel(a));
+    run(&mut engine, 24_000);
+    let echoed = std::iter::from_fn(|| handle.poll_record()).find_map(|r| match r {
+        Recorded::Event(ev) if matches!(ev.event.kind, EventKind::AllNotesOff { source: Some(s) } if s == a) => Some(ev.clock),
+        _ => None,
+    });
+    assert_eq!(echoed, Some(12_288), "the cancellation is staged on every rack in the next block");
+    // (rack 2's notes end with their owed ends, 16 a block, by 16 384: from then on only rack
+    // 1's C5 arpeggio could sound)
+    assert_eq!(peak(&left[17_000..24_000]), 0.0, "rack 1's arpeggio stopped there");
+}
+
+#[test]
 fn owners_go_with_their_event_or_not_at_all() {
     // the adversarial pass on review 6420111000: record queues of 64. C4 (device A) pressed at
     // 0 and let go at 1000, its step sounding on to 24 000; sixty controller moves fill the

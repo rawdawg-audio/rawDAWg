@@ -405,8 +405,9 @@ fn the_releases_a_controller_gives_take_its_place_among_its_frames_events() {
 
 #[test]
 fn the_delivery_bound_is_what_hosts_and_plugins_take_and_a_full_block_meets_it() {
-    // a rack's stage: its capacity and the place it keeps for a panic of the whole graph
-    let input = rawdawg_types::limits::EngineLimits::DEFAULT.max_scheduled_events_per_block as usize + crate::engine::GLOBAL_PANIC_RESERVE;
+    // a rack's stage: its capacity and the places it keeps for a panic of the whole graph and
+    // for the releases owed from the last block
+    let input = rawdawg_types::limits::EngineLimits::DEFAULT.max_scheduled_events_per_block as usize + crate::engine::STAGE_RESERVE;
     assert_eq!(NoteStage::delivery_bound(input), rawdawg_types::limits::MAX_BLOCK_EVENTS);
     // the most a block can owe: 512 keys and every hold pedal on 16 channels carried in, given
     // up; then as many attacks and pedal presses as fit, given up again and again within the block

@@ -595,16 +595,25 @@ fn is_graph_panic(ev: &TimedEvent) -> bool {
 /// Places a rack channel's stage keeps beyond its capacity, for a panic of the whole graph
 /// alone ([`EventStage::push_panic`]): whatever filled the stage (the schedule's releases, the
 /// parameter changes and releases a cancellation keeps), the panic reaches every rack in its own
-/// block (review 6365889652). An input of a channel's note stage is therefore at most
-/// `max_scheduled_events_per_block + GLOBAL_PANIC_RESERVE` events.
+/// block (review 6365889652). With [`OWED_RELEASE_RESERVE`], an input of a channel's note stage
+/// is therefore at most `max_scheduled_events_per_block + STAGE_RESERVE` events.
 pub const GLOBAL_PANIC_RESERVE: usize = 1;
+
+/// Places a rack channel's stage keeps beyond its capacity for the releases of sources owed from
+/// the last block ([`Engine::release`]), one per release that can be owed: whatever fills the
+/// stage first (the schedule's releases owed too, parameter changes), an owed cancellation
+/// reaches every rack in the next block, all of them at once (review 6421030421).
+pub const OWED_RELEASE_RESERVE: usize = OWED_RELEASES;
+
+/// Every place a rack channel's stage keeps beyond its capacity.
+pub const STAGE_RESERVE: usize = GLOBAL_PANIC_RESERVE + OWED_RELEASE_RESERVE;
 
 /// The most events one processor gets in a block from an engine with `limits`: a channel's note
 /// stage's delivery bound for its stage and the panic's place (an insert gets its stage's events,
 /// fewer). What a plan prepares its processors for (`PrepareSpec::max_events`), so a hosted
 /// plugin's adapter takes every event a configured budget lets through (review 6384937060).
 pub fn delivery_bound(limits: &EngineLimits) -> usize {
-    NoteStage::delivery_bound(limits.max_scheduled_events_per_block as usize + GLOBAL_PANIC_RESERVE)
+    NoteStage::delivery_bound(limits.max_scheduled_events_per_block as usize + STAGE_RESERVE)
 }
 
 /// Bounded per-channel event staging.
@@ -641,11 +650,11 @@ struct EventStage {
 impl EventStage {
     fn new(channels: usize, capacity: usize) -> Self {
         Self {
-            events: (0..channels).map(|_| Vec::with_capacity(capacity + GLOBAL_PANIC_RESERVE)).collect(),
+            events: (0..channels).map(|_| Vec::with_capacity(capacity + STAGE_RESERVE)).collect(),
             capacity,
             restored: vec![0; channels],
             played: vec![0; channels],
-            scratch: Vec::with_capacity(capacity + GLOBAL_PANIC_RESERVE),
+            scratch: Vec::with_capacity(capacity + STAGE_RESERVE),
             panicked: vec![false; channels],
             noted: vec![false; channels],
             released: Vec::with_capacity(channels),
@@ -655,7 +664,7 @@ impl EventStage {
     fn ensure_channels(&mut self, channels: usize) {
         // Called off-RT (on plan compile); RT path only uses existing Vecs.
         while self.events.len() < channels {
-            self.events.push(Vec::with_capacity(self.capacity + GLOBAL_PANIC_RESERVE));
+            self.events.push(Vec::with_capacity(self.capacity + STAGE_RESERVE));
         }
         self.restored.resize(self.events.len(), 0);
         self.played.resize(self.events.len(), 0);
@@ -721,10 +730,29 @@ impl EventStage {
         let panicked = self.panicked.get(channel).copied().unwrap_or(false);
         self.events.get(channel).is_some_and(|v| v.iter().filter(|ev| survives_cancel(ev, source) || (panicked && is_graph_panic(ev))).count() < self.capacity)
     }
-    /// Whether `channel`'s stage takes a release of a source ([`Self::push`]) or, `panic`, of
-    /// the whole graph ([`Self::push_panic`]).
-    fn takes_release(&self, channel: usize, panic: bool) -> bool {
-        self.events.get(channel).is_some_and(|v| v.len() < if panic { v.capacity() } else { self.capacity })
+    /// Whether `channel`'s stage takes a release of a source ([`Self::push`]; `owed`, one owed
+    /// from the last block, [`Self::push_owed`]) or, `panic`, of the whole graph
+    /// ([`Self::push_panic`]).
+    fn takes_release(&self, channel: usize, panic: bool, owed: bool) -> bool {
+        let room = if panic {
+            self.capacity + STAGE_RESERVE
+        } else if owed {
+            self.capacity + OWED_RELEASE_RESERVE
+        } else {
+            self.capacity
+        };
+        self.events.get(channel).is_some_and(|v| v.len() < room)
+    }
+    /// Push a release of a source owed from the last block: it may take the places kept for
+    /// those ([`OWED_RELEASE_RESERVE`]), which nothing else takes, never the panic's.
+    fn push_owed(&mut self, channel: usize, ev: TimedEvent) -> bool {
+        match self.events.get_mut(channel) {
+            Some(v) if v.len() < self.capacity + OWED_RELEASE_RESERVE => {
+                v.push(ev);
+                true
+            }
+            _ => false,
+        }
     }
     /// Push without growing; returns false when full.
     #[inline]
@@ -737,13 +765,15 @@ impl EventStage {
             _ => false,
         }
     }
-    /// Push a panic of the whole graph: it may take the place kept for it
-    /// ([`GLOBAL_PANIC_RESERVE`]), which nothing else takes. A cancellation of every source
-    /// purges an earlier one first, so the place is free for it.
+    /// Push a panic of the whole graph: it may take every place the stage keeps
+    /// ([`STAGE_RESERVE`]), the last of them its own ([`GLOBAL_PANIC_RESERVE`]), which nothing
+    /// else takes. A cancellation of every source purges an earlier one first, so the place is
+    /// free for it.
     fn push_panic(&mut self, channel: usize, ev: TimedEvent) -> bool {
         debug_assert!(is_graph_panic(&ev));
+        let room = self.capacity + STAGE_RESERVE;
         match (self.events.get_mut(channel), self.panicked.get_mut(channel)) {
-            (Some(v), Some(panicked)) if v.len() < v.capacity() => {
+            (Some(v), Some(panicked)) if v.len() < room => {
                 v.push(ev);
                 *panicked = true;
                 true
@@ -1760,7 +1790,7 @@ impl Engine {
         self.echo.retain(|(_, e)| survives_cancel(e, source));
         // a panic of the whole graph first, in its own place on every rack (review 6365889652:
         // the schedule's releases could fill a stage before it, putting it off a block)
-        if self.release(source) && source.is_none() {
+        if self.release(source, false) && source.is_none() {
             // the schedule lets go of every note it plays: each rack's note stage gives each
             // attack it passed its own release at the panic (N2, review 6355865288), and a
             // note-off of the schedule's after it would find no key there (N3)
@@ -1775,14 +1805,15 @@ impl Engine {
 
     /// Stage the release of `source`'s notes (all when `None`) at the start of this block on
     /// every channel, and echo it to the recorder. When a channel's stage is full the release
-    /// is owed instead, on every channel: staged first in the next block (whose stage is still
-    /// empty then), with the source's later events waiting in the hold behind it
+    /// is owed instead, on every channel: staged in the next block (`owed`) in the places every
+    /// stage keeps for it ([`OWED_RELEASE_RESERVE`]: whatever else fills the stage first, review
+    /// 6421030421), with the source's later events waiting in the hold behind it
     /// (`place_live`). Never dropped, and never split across blocks: every rack takes it in the
     /// block it is echoed in, so a take keeps it where every rack played it (the adversarial
     /// pass on review 6420913777: one rack taking it a block before another let go of keys and
     /// lifted pedals there while the take heard it a block later). A panic of every source takes
     /// its own place ([`EventStage::push_panic`]). Returns whether it was staged.
-    fn release(&mut self, source: Option<EventSource>) -> bool {
+    fn release(&mut self, source: Option<EventSource>, owed: bool) -> bool {
         let ev = match source {
             None => graph_panic(),
             Some(s) => TimedEvent::new(0, s, 0, EventKind::AllNotesOff { source }),
@@ -1792,12 +1823,17 @@ impl Engine {
         // "full" owed the release again every block, for good, cutting every other channel's
         // notes each block (independent review of 6180048666; more racks than the stage)
         let racks = self.plan.channels.len().min(self.stage.events.len());
-        if !(0..racks).all(|ci| self.stage.takes_release(ci, source.is_none())) {
+        if !(0..racks).all(|ci| self.stage.takes_release(ci, source.is_none(), owed)) {
+            debug_assert!(!owed, "an owed release has its places on every rack");
             self.owe_release(source);
             return false;
         }
         for ci in 0..racks {
-            let on_rack = if source.is_none() { self.stage.push_panic(ci, ev) } else { self.stage.push(ci, ev) };
+            let on_rack = match (source, owed) {
+                (None, _) => self.stage.push_panic(ci, ev),
+                (Some(_), true) => self.stage.push_owed(ci, ev),
+                (Some(_), false) => self.stage.push(ci, ev),
+            };
             debug_assert!(on_rack, "the stage had room for the release");
             // (the transport's release, a command's or one owed, ends the schedule's notes on
             // that rack: they leave the pool with it, review 6382386841)
@@ -1839,8 +1875,8 @@ impl Engine {
 
     /// Whether the engine can take another command in this block: not while the list of owed
     /// releases is full (it could owe one more). Only commands fill the last
-    /// [`COMMAND_OWED_RESERVE`] entries, and every block begins by staging owed releases into
-    /// an empty stage, so MIDI traffic cannot keep the commands waiting.
+    /// [`COMMAND_OWED_RESERVE`] entries, and every block begins by staging owed releases in the
+    /// places every stage keeps for them, so MIDI traffic cannot keep the commands waiting.
     fn takes_command(&self) -> bool {
         self.owed_releases.len() < OWED_RELEASES
     }
@@ -1917,7 +1953,9 @@ impl Engine {
         self.owed_pedal_lifts.truncate(keep);
     }
 
-    /// Stage the releases owed from the last block. Call first in a block: its stage is empty.
+    /// Stage the releases owed from the last block, in the places every stage keeps for them
+    /// ([`OWED_RELEASE_RESERVE`]): early in a block, before any input (only the schedule's owed
+    /// note-offs go first, within the stage's capacity).
     fn deliver_owed_releases(&mut self) {
         let n = self.owed_releases.len();
         if n == 0 {
@@ -1929,7 +1967,7 @@ impl Engine {
         for source in owed.into_iter().take(n) {
             // (a panic of every source staged here leaves the schedule's notes to the note
             // stages, as at the command)
-            if self.release(source) && source.is_none() {
+            if self.release(source, true) && source.is_none() {
                 self.active.clear();
                 self.releasing.clear();
                 self.later_chokes = 0;
@@ -3452,7 +3490,7 @@ impl Engine {
             // played live after (one pedal per MIDI channel, ADR 0012); Play restores it with
             // the other controllers
             if !self.playing {
-                self.release(Some(EventSource::Transport));
+                self.release(Some(EventSource::Transport), false);
             }
         }
         self.prepared = Some(frames);
