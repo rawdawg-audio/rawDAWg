@@ -398,10 +398,10 @@ impl NoteExpr {
 #[derive(Clone, Debug)]
 pub struct Voice {
     pub key: Option<NoteKey>,
-    /// For a note the arpeggiator plays, the press it plays it for (source slot, MIDI channel,
-    /// note id and key): a choke of that press cuts the note, its release too (review
-    /// 6366749168). `None` for a note played directly. Set by the synth at each note-on.
-    pub origin: Option<NoteKey>,
+    /// For a note the arpeggiator plays, the press it plays it for (its exact sender, MIDI
+    /// channel, note id and key): a choke of that press cuts the note, its release too (reviews
+    /// 6366749168, 6421392492). `None` for a note played directly. Set by the synth at each note-on.
+    pub origin: Option<crate::registry::Origin>,
     /// Monotonic allocation stamp (older = smaller).
     pub age: u64,
     pub released: bool,

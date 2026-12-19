@@ -203,17 +203,20 @@ staged: a refused note whose release was put off (the stage full) leaves with it
 (`GLOBAL_PANIC_RESERVE`), which nothing else takes: whatever fills a stage (the schedule's
 releases, the parameter changes and releases a cancellation keeps), the panic reaches every rack
 in its own block, and the scheduler lets go of its notes once it is staged (review 6365889652).
+It stands through the block: a rack's own all-notes-off later in the block drops that rack's
+earlier events but keeps the panic (review 6366759220: dropped, the rack played on to the later
+one, a hosted latch included, while the scheduler had let go of its notes). A panic of the whole
+graph later in the block replaces it.
 The releases of sources owed from the last block have places of their own too
 (`OWED_RELEASE_RESERVE`, 64, one per release that can be owed): an owed cancellation reaches
 every rack in the next block (PR #81's review 6421030421). They are staged apart from the rack's
 own events until it plays, and take none of the room its budget gives every other source: a
 note-off that fits still fits beside them (review 6421210740). Neither does the panic's place:
 an event after a panic in its block counts only the rack's own events. A cancellation of a
-source whose owed release is staged so takes that release's places, never put off again.
-It stands through the block: a rack's own all-notes-off later in the block drops that rack's
-earlier events but keeps the panic (review 6366759220: dropped, the rack played on to the later
-one, a hosted latch included, while the scheduler had let go of its notes). A panic of the whole
-graph later in the block replaces it.
+source whose owed release is staged so takes that release's places, never put off again. A
+cancellation staged on every rack (owed or not) is kept apart from each rack's own events until
+the rack plays: a rack's own all-notes-off later in the block leaves it at its frame there, as on
+every other rack and in the take (review 6421349038).
 A panic of one rack frees those notes' places at once, counted from the events that really stay in
 the block.
 

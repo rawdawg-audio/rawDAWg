@@ -263,6 +263,13 @@ impl Missed {
         self.events.clear();
         (self.others, self.releases, self.over) = (0, 0, false);
     }
+    /// Forget the notes and releases kept (a reset ends them), not the parameter writes: a flush
+    /// with no samples a host sends while processing is off still reaches the processor (the
+    /// adversarial pass on review 6421392492).
+    fn keep_params(&mut self) {
+        self.events.retain(|e| matches!(e.kind, EventKind::Param { .. }));
+        (self.others, self.releases, self.over) = (self.events.len(), 0, false);
+    }
 }
 
 /// Audio component + processor for one exported plugin.
@@ -444,6 +451,22 @@ impl Component {
     }
 
     /// A block that collided with a state operation: its events wait for the next one played.
+    /// The state `getState` saves: the processor's, with the parameter writes kept for the next
+    /// block applied first (a flush with no samples before it: the adversarial pass on review
+    /// 6421392492; main thread, where a write may be applied directly).
+    fn state_bytes(&self) -> Option<Vec<u8>> {
+        let mut st = self.audio.lock().ok()?;
+        if let Ok(m) = self.missed.lock() {
+            for e in &m.events {
+                if let EventKind::Param { id, value } = e.kind {
+                    st.processor.set_param(id, value);
+                }
+            }
+        }
+        let raw = st.processor.save_state();
+        if self.plugin.is_synth() { Some(raw) } else { save_envelope(self.plugin.native_type_id, &raw, self.bypass.load(Ordering::Relaxed), self.mix()).ok() }
+    }
+
     fn keep_missed(&self, pd: &ProcessData, frames: u32) {
         if let Ok(mut guard) = self.missed.try_lock() {
             let m = &mut *guard;
@@ -639,7 +662,7 @@ impl IComponentTrait for Component {
             st.unnamed.clear();
             st.prepared = false;
             if let Ok(mut m) = self.missed.lock() {
-                m.clear();
+                m.keep_params();
             }
         }
         self.active.store(on, Ordering::Relaxed);
@@ -652,18 +675,7 @@ impl IComponentTrait for Component {
     }
     unsafe fn getState(&self, state: *mut IBStream) -> tresult {
         let Some(stream) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
-        let bytes = {
-            let Ok(st) = self.audio.lock() else { return kResultFalse };
-            let raw = st.processor.save_state();
-            if self.plugin.is_synth() {
-                raw
-            } else {
-                match save_envelope(self.plugin.native_type_id, &raw, self.bypass.load(Ordering::Relaxed), self.mix()) {
-                    Ok(b) => b,
-                    Err(_) => return kResultFalse,
-                }
-            }
-        };
+        let Some(bytes) = self.state_bytes() else { return kResultFalse };
         if write_stream(&stream, &bytes) { kResultOk } else { kResultFalse }
     }
 }
@@ -718,7 +730,7 @@ impl IAudioProcessorTrait for Component {
             // what skipped blocks left ends with the reset: none of it plays after (a block
             // taking them holds this briefly; then they stay, as if they came before)
             if let Ok(mut m) = self.missed.try_lock() {
-                m.clear();
+                m.keep_params();
             }
             // a host may call this on its processing thread (rawDAWg does at a panic): never wait
             // for a state operation there
@@ -732,6 +744,11 @@ impl IAudioProcessorTrait for Component {
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
         let pd = unsafe { &*data };
         if pd.numSamples <= 0 {
+            // a call with no samples flushes parameters (VST3 allows it, with no buffers): its
+            // parameter changes and events are kept for the start of the next block, as for a
+            // block a state operation locked out (review 6421392492: they were dropped, Arp On
+            // with them)
+            self.keep_missed(pd, 1);
             return kResultOk;
         }
         let total = pd.numSamples as usize;
@@ -880,8 +897,13 @@ impl IAudioProcessorTrait for Component {
     unsafe fn getTailSamples(&self) -> u32 {
         let Ok(st) = self.audio.try_lock() else { return kInfiniteTail };
         if self.plugin.is_synth() {
-            // (an arpeggiator that is on starts notes after a silence of its own making)
-            return if st.processor.tail() == Tail::Infinite { kInfiniteTail } else { 0 };
+            // (an arpeggiator that is on starts notes after a silence of its own making: infinite;
+            // off, the release of the notes still sounding, review 6421392492)
+            return match st.processor.tail() {
+                Tail::None => 0,
+                Tail::Frames(n) => n.min(kInfiniteTail - 1),
+                Tail::Unknown | Tail::Infinite => kInfiniteTail,
+            };
         }
         match st.wrapper.tail_frames(st.processor.as_ref()) {
             Some(n) => n,
@@ -1755,6 +1777,98 @@ mod tests {
             }
         }
         assert_eq!(last, 0.0, "and ends at its key-up");
+    }
+
+    /// A call with no samples and no buffers through `c`, flushing the parameter changes
+    /// `(id, [(offset, normalized)])`.
+    fn flush(c: &Component, params: Vec<(u32, Vec<(i32, f64)>)>) {
+        let queues = params.into_iter().map(|(id, points)| ComWrapper::new(HostQueue { id, points }).to_com_ptr::<IParamValueQueue>().unwrap()).collect();
+        let changes = ComWrapper::new(HostChanges { queues }).to_com_ptr::<IParameterChanges>().unwrap();
+        // SAFETY: a plain C struct; every field the plugin reads is written below.
+        let mut data: ProcessData = unsafe { std::mem::zeroed() };
+        data.symbolicSampleSize = SymbolicSampleSizes_::kSample32 as i32;
+        data.numSamples = 0;
+        data.inputParameterChanges = changes.as_ptr();
+        // SAFETY: every pointer in `data` lives to the end of the call.
+        assert_eq!(unsafe { c.process(&mut data) }, kResultOk);
+    }
+
+    #[test]
+    fn a_parameter_flush_with_no_samples_reaches_the_next_block() {
+        // review 6421392492 (4) and its adversarial pass: a host flushes Arp On in a call with no
+        // samples, then plays a chord without sending it again: the synth arpeggiates it. The
+        // same when the flush comes while processing is off and the host deactivates and
+        // activates again before playing, and a state saved after the flush keeps it
+        let synth = catalogue().iter().find(|p| p.is_synth()).expect("synth");
+        let setup = || ProcessSetup {
+            processMode: ProcessModes_::kRealtime as i32,
+            symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
+            maxSamplesPerBlock: 256,
+            sampleRate: 48_000.0,
+        };
+        let on = |c: &Component| c.audio.lock().unwrap().processor.param(ParamId(rawdawg_synthesizer::arp::P_ON));
+        let arp_on = vec![(rawdawg_synthesizer::arp::P_ON, vec![(0, 1.0)])];
+        for reactivated in [false, true] {
+            let c = Component::new(synth).unwrap();
+            // SAFETY: the host's calls, in their order.
+            unsafe {
+                assert_eq!(c.setupProcessing(&mut setup()), kResultOk);
+                assert_eq!(c.setActive(1), kResultOk);
+                assert_eq!(c.setProcessing(1), kResultOk);
+            }
+            assert_eq!(on(&c), Some(0.0), "off at first");
+            if reactivated {
+                // SAFETY: as above.
+                unsafe { assert_eq!(c.setProcessing(0), kResultOk) };
+                flush(&c, arp_on.clone());
+                // SAFETY: as above.
+                unsafe {
+                    assert_eq!(c.setActive(0), kResultOk);
+                    assert_eq!(c.setActive(1), kResultOk);
+                    assert_eq!(c.setProcessing(1), kResultOk);
+                }
+            } else {
+                flush(&c, arp_on.clone());
+                // a state saved before the next block keeps the flushed value
+                let saved = c.state_bytes().expect("state");
+                let mut fresh = synth.make().unwrap();
+                fresh.load_state(&saved).unwrap();
+                assert_eq!(fresh.param(ParamId(rawdawg_synthesizer::arp::P_ON)), Some(1.0), "the saved state keeps Arp On");
+            }
+            block(&c, vec![note(true, 60, 1, 0.8), note(true, 64, 2, 0.8)], 0.0, 256);
+            assert_eq!(on(&c), Some(1.0), "reactivated {reactivated}: the flushed Arp On took effect in the first block");
+        }
+    }
+
+    #[test]
+    fn the_tail_is_the_release_once_the_arpeggiator_is_off() {
+        // review 6421392492 (5): the arpeggiator on, the tail is infinite (it starts notes after
+        // silences of its own); switched off with a note sounding, the tail is the amp release
+        // still to sound, not none
+        let synth = catalogue().iter().find(|p| p.is_synth()).expect("synth");
+        let mut p = synth.make().unwrap();
+        p.set_param(ParamId(rawdawg_synthesizer::arp::P_ON), 1.0);
+        let c = Component::new(synth).unwrap();
+        assert_eq!(c.load_bytes(p.save_state()), kResultOk);
+        let mut setup = ProcessSetup {
+            processMode: ProcessModes_::kRealtime as i32,
+            symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
+            maxSamplesPerBlock: 256,
+            sampleRate: 48_000.0,
+        };
+        // SAFETY: the host's calls, in their order.
+        unsafe {
+            assert_eq!(c.setupProcessing(&mut setup), kResultOk);
+            assert_eq!(c.setActive(1), kResultOk);
+            assert_eq!(c.setProcessing(1), kResultOk);
+        }
+        block(&c, vec![note(true, 60, 1, 0.8)], 0.0, 256);
+        // SAFETY: a host's query.
+        assert_eq!(unsafe { c.getTailSamples() }, kInfiniteTail, "on: infinite");
+        block_with(&c, vec![], vec![(rawdawg_synthesizer::arp::P_ON, vec![(0, 0.0)])], 256.0 / 24_000.0, 256);
+        // SAFETY: as above.
+        let tail = unsafe { c.getTailSamples() };
+        assert!(tail > 0 && tail < kInfiniteTail, "off: the release still to sound: {tail}");
     }
 
     #[test]

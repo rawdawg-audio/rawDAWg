@@ -514,3 +514,32 @@ fn it_tells_what_its_release_messages_did_press_by_press() {
     rack.clear_arpeggiator_releases();
     assert_eq!(told(&rack), [], "cleared");
 }
+
+#[test]
+fn a_choke_cuts_a_direct_tail_from_before_the_arpeggiator_and_only_its_own_senders_steps() {
+    // review 6421392492 (3): a long release. C4 played directly, then the arpeggiator switched
+    // on with C4 held: the direct note goes into its release, the arpeggio starts. A choke of C4
+    // cuts both, the direct tail too
+    let long = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, decay_s: 0.0, sustain: 1.0, release_s: 2.0 };
+    let choke = |at: usize, src: EventSource, id: u32| (at, TimedEvent::new(0, src, 0, EventKind::NoteChoke { note_id: id, pitch: 60 }));
+    let mut s = prepared(Patch { amp_env: long, ..with(ArpSettings::default()) });
+    let out = render(&mut s, 0, 24_000, 256, true, &[on(0, 1, 60), param(2000, P_ON, 1.0), choke(8000, KB, 1)]);
+    assert!(peak(&out[2500..7500]) > 0.02, "the direct tail and the arpeggio sound");
+    assert_eq!(peak(&out[8500..24_000]), 0.0, "the choke cuts both");
+    // two devices sharing a voice slot (0 and 27), each its C4 with note id 1: device 0's step
+    // (from 0) and device 27's (from 6100) both sound their release past their gates; device
+    // 0's choke cuts its own only
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(27));
+    let mut s = prepared(Patch { amp_env: long, ..with(on_with(Mode::Up)) });
+    let events = [
+        (0, TimedEvent::note_on(0, a, 0, 1, 60, 0.8)),
+        (100, TimedEvent::note_off(0, a, 0, 1, 60)),
+        (6100, TimedEvent::note_on(0, b, 0, 1, 60, 0.8)),
+        (6200, TimedEvent::note_off(0, b, 0, 1, 60)),
+        choke(10_000, a, 1),
+    ];
+    render(&mut s, 0, 9_984, 256, true, &events);
+    assert_eq!(s.active_voices(), 2, "both tails sound");
+    render(&mut s, 9_984, 10_240, 256, true, &events);
+    assert_eq!(s.active_voices(), 1, "device 0's choke cuts its own tail only");
+}

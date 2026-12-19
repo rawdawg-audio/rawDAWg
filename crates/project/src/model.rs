@@ -267,11 +267,12 @@ pub struct Note {
     /// them in that order). `None`: by pitch, as before. Saved only where it tells notes apart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<u32>,
-    /// When its press, its key up, leaves an arpeggiator's latch, in ticks from its start (at or
-    /// after its end): a take keeps it where its sender's All Notes Off, with the pedal up,
-    /// stopped the latched arpeggio of it (review 6417011446). Its steps end with their gates;
-    /// nothing is cut, and an instrument without an arpeggiator hears nothing. `None`: the latch
-    /// keeps it until the next chord or Latch off.
+    /// What an All Notes Off, a cancellation or a panic did there in an arpeggiator to its press,
+    /// in ticks from its start (at or after its end; review 6417011446 and the reviews of PR
+    /// #81 after it): the steps of it sounding enter their release there (they do not play on
+    /// to their gates' end), and the press leaves the latch, unless `unlatch_keeps` (the pedal
+    /// kept it). Nothing is cut, and an instrument without an arpeggiator hears nothing. `None`:
+    /// nothing such reached it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unlatch: Option<Tick>,
     /// At its `unlatch`, the press stays (an All Notes Off under the pedal): only the steps of it

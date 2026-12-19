@@ -5,7 +5,7 @@ use crate::graph::{self, CompiledGraph, GraphState, Workspace};
 use crate::modulation::LfoState;
 use crate::params::{self, DESCRIPTORS, ParamBlock};
 use crate::patch::{FmAlgorithm, Generator, GrainWindow, Layer, LfoShape, MAX_LAYERS, MAX_LFOS, MAX_MOD_ROUTES, ModRoute, ModSource, ModTarget, Patch, VoiceMode};
-use crate::registry::{ARP_SLOT, HeldNotes, NoteKey, SustainTable, source_slot};
+use crate::registry::{ARP_SLOT, HeldNotes, NoteKey, Origin, SustainTable, source_slot};
 use crate::tables::TableInbox;
 use crate::voice::{CONTROL_INTERVAL, LayerEngine, NoteExpr, Voice, lfo_defs};
 use rawdawg_dsp::math::sanitize;
@@ -46,7 +46,7 @@ fn addresses(key: NoteKey, source: u8, channel: u8, note_id: u32) -> bool {
 #[derive(Clone, Copy, Default, Debug)]
 struct Kept {
     expr: NoteExpr,
-    origin: Option<NoteKey>,
+    origin: Option<Origin>,
 }
 
 /// Health counters readable off-thread after `process` (copied, not shared).
@@ -355,7 +355,7 @@ impl Synth {
     }
 
     /// `origin`: for a note the arpeggiator plays, the press it plays it for ([`Voice::origin`]).
-    fn handle_note_on(&mut self, key: NoteKey, velocity: f32, origin: Option<NoteKey>) {
+    fn handle_note_on(&mut self, key: NoteKey, velocity: f32, origin: Option<Origin>) {
         self.age += 1;
         let age = self.age;
         let target = self.target_pitch(key.pitch);
@@ -461,7 +461,7 @@ impl Synth {
     /// that are past their gate, in their release (or held by the pedal), are cut at once. Those
     /// still within their gate it cut itself ([`Out::Choke`]); a released note is in no held
     /// stack.
-    fn cut_released(&mut self, by: NoteKey) {
+    fn cut_released(&mut self, by: Origin) {
         for v in self.voices.iter_mut() {
             if v.key.is_some() && (v.released || v.sustained) && v.origin.is_some_and(|o| o.ended_by(&by)) {
                 v.steal();
@@ -672,12 +672,12 @@ impl Synth {
             // (its own notes have ended: every voice still held is played directly)
             Out::EndDirect => self.all_notes_off(None),
             Out::Start { channel, id, pitch, velocity, from } => {
-                let origin = NoteKey { source: source_slot(from.source), channel, note_id: from.note_id, pitch: from.pitch };
+                let origin = Origin { source: from.source, channel, note_id: from.note_id, pitch: from.pitch };
                 self.handle_note_on(key(channel, id, pitch), velocity, Some(origin))
             }
             Out::End { channel, id, pitch } => self.handle_note_off(key(channel, id, pitch)),
             Out::Choke { channel, id, pitch } => self.end_note(key(channel, id, pitch), true),
-            Out::CutReleased { channel, by } => self.cut_released(NoteKey { source: source_slot(by.source), channel, note_id: by.note_id, pitch: by.pitch }),
+            Out::CutReleased { channel, by } => self.cut_released(Origin { source: by.source, channel, note_id: by.note_id, pitch: by.pitch }),
         }
     }
 
@@ -1288,6 +1288,11 @@ impl Processor for Synth {
         // between two steps no voice may sound, and more notes come
         if self.arp_active() {
             return Tail::Infinite;
+        }
+        // a delay of the global graph may feed back, ringing past every voice: no bound (the
+        // adversarial pass on review 6421392492, now that the VST3 synth reports a finite tail)
+        if self.patch.graph.global.nodes.iter().any(|n| matches!(n.kind, crate::graph::NodeKind::Delay)) {
+            return Tail::Unknown;
         }
         Tail::Frames((self.patch.amp_env.release_s * self.sample_rate as f32).ceil() as u32 + 64)
     }

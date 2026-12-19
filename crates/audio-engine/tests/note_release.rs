@@ -1718,3 +1718,58 @@ fn notes_a_native_all_sound_off_silenced_free_their_places_whatever_chokes_they_
         }
     }
 }
+
+#[test]
+fn a_racks_own_all_notes_off_later_in_its_block_leaves_a_cancellation_of_every_rack_at_its_frame() {
+    // review 6421349038: three racks, stages of 16 events; device A holds C4 on racks 1 and 3. A
+    // is cancelled, at once or owed (rack 2's block filled by device B's 16 pitch bends first);
+    // in the block it is staged on every rack, a rack-local All Notes Off of every source is
+    // timed 64 frames into rack 1. A's C4 ends at the cancellation's frame on both racks, as the
+    // take hears it: the rack-local release does not take the cancellation away there
+    use rawdawg_audio_engine::Recorded;
+    for owed in [false, true] {
+        let what = if owed { "owed" } else { "at once" };
+        let mut p = project(&[]);
+        for name in ["Second", "Third"] {
+            let mut c = p.channels[0].clone();
+            c.id = rawdawg_types::ChannelId::new();
+            c.instrument.id = InstanceId::new();
+            c.name = name.into();
+            p.channels.push(c);
+        }
+        rawdawg_project::validate(&p).unwrap();
+        let (ch1, ch2, ch3) = (p.channels[0].id, p.channels[1].id, p.channels[2].id);
+        let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+        let mut rig = Rig::with_limits(&p, 256, limits);
+        let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+        rig.send(EngineCommand::SetRecording(true));
+        rig.send(EngineCommand::Play);
+        rig.send(EngineCommand::Live { channel: ch1, event: TimedEvent::note_on(0, a, 0, 1, 60, 0.8) });
+        rig.send(EngineCommand::Live { channel: ch3, event: TimedEvent::note_on(0, a, 0, 2, 60, 0.8) });
+        rig.run_to(4_096, &mut || 256);
+        let mut live = rig.handle.take_live_input().expect("live input");
+        if owed {
+            for _ in 0..16 {
+                assert!(live.send_event(ch2, TimedEvent::new(0, b, 0, EventKind::PitchBend { value: 0.0 }), 0));
+            }
+        }
+        assert!(live.send_cancel(a));
+        let staged = if owed { 4_096 + 256 } else { 4_096 };
+        if owed {
+            rig.run_to(staged, &mut || 256);
+        }
+        assert!(live.send_event(ch1, TimedEvent::new(0, EventSource::Mouse, 0, EventKind::AllNotesOff { source: None }), staged + 64));
+        rig.run_to(staged + 512, &mut || 256);
+        for rack in [0, 2] {
+            let ended: Vec<u64> = rig.events(rack).iter().filter(|(_, e)| e.source == a && matches!(e.kind, EventKind::NoteOff { pitch: 60, .. })).map(|(t, _)| *t).collect();
+            assert_eq!(ended, [staged], "{what}: rack {rack}'s C4 ends at the cancellation");
+        }
+        let echoed: Vec<i64> = std::iter::from_fn(|| rig.handle.poll_record())
+            .filter_map(|r| match r {
+                Recorded::Event(ev) if matches!(ev.event.kind, EventKind::AllNotesOff { source: Some(s) } if s == a) => Some(ev.clock),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(echoed, [staged as i64], "{what}: the take hears it there");
+    }
+}

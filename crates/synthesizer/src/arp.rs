@@ -31,6 +31,8 @@ pub const MAX_PRESSES: usize = 128;
 pub const MAX_PITCHES: usize = 32;
 /// Notes of its own sounding at once; a further one ends the earliest first.
 pub const MAX_PENDING: usize = 128;
+/// The presses let go on one frame an arpeggiator remembers for a take's unlatch on it.
+const JUST_UP: usize = 16;
 /// What the release messages of a block did, press by press: two messages' worth.
 const RELEASE_LOG: usize = 2 * (MAX_PRESSES + MAX_PENDING);
 
@@ -382,6 +384,10 @@ pub(crate) struct Arp {
     releases: [Option<ArpRelease>; RELEASE_LOG],
     n_releases: usize,
     releases_lost: u64,
+    /// The presses key-ups let go, with the frame (`now` frames) they went at: a take's unlatch
+    /// that keeps one, on that frame, brings it back ([`Self::keep_just_up`]). A few, the oldest
+    /// frame's overwritten first.
+    just_up: [Option<(i64, Press)>; JUST_UP],
 }
 
 /// Whether a release from `source` on MIDI `channel` addresses the press `k`: by its note id, or
@@ -421,6 +427,7 @@ impl Arp {
             releases: [None; RELEASE_LOG],
             n_releases: 0,
             releases_lost: 0,
+            just_up: [None; JUST_UP],
         }
     }
 
@@ -650,9 +657,9 @@ impl Arp {
                 self.choke_notes(f, |p| p.source == ev.source && p.channel == ev.channel && release_addresses(note_id, pitch, p.key_id, p.key), out);
                 // and those past their gate, still sounding their release
                 out(f, Out::CutReleased { channel: ev.channel, by: Address { source: ev.source, note_id, pitch } });
-                if !on {
-                    out(f, Out::Pass(ev));
-                }
+                // and the notes of the press played directly, on or off: one played before it was
+                // switched on still sounds its release (review 6421392492)
+                out(f, Out::Pass(ev));
             }
             EventKind::NoteUnlatch { note_id, pitch, keep } => {
                 // what its sender's All Notes Off, its cancellation or a panic did to the press:
@@ -663,6 +670,11 @@ impl Arp {
                 if !keep {
                     let gone = |k: &Press| !k.held && addressed(k, ev.source, ev.channel, note_id, pitch);
                     self.keys.retain(|k| !gone(k));
+                } else {
+                    // kept: its key-up on this frame let it go before the pedal the take heard
+                    // pressed on this frame came (a note-off goes before a controller): it stays,
+                    // as it did live (review 6421392492)
+                    self.keep_just_up(f, ev.source, ev.channel, note_id, pitch);
                 }
                 self.end_notes(f, |p| p.source == ev.source && p.channel == ev.channel && p.key_id == note_id && p.key == pitch, out);
             }
@@ -670,7 +682,7 @@ impl Arp {
                 // every press of the key comes up (a CLAP host's note-off without a note id)
                 for i in (0..self.keys.len()).rev() {
                     if self.keys[i].held && addressed(&self.keys[i], ev.source, ev.channel, note_id, pitch) {
-                        self.key_up(i);
+                        self.key_up(i, f);
                     }
                 }
                 if !on {
@@ -679,7 +691,7 @@ impl Arp {
             }
             EventKind::NoteOff { note_id, pitch } => {
                 if let Some(i) = self.find_held(ev.source, ev.channel, note_id, pitch) {
-                    self.key_up(i);
+                    self.key_up(i, f);
                 }
                 // while on, no key sounds directly. While off, a key-up of one pressed while on
                 // passes too: no voice has its key
@@ -803,12 +815,33 @@ impl Arp {
         self.keys.iter().enumerate().filter(|(_, p)| p.held && addressed(p, source, channel, note_id, pitch)).min_by_key(|(_, p)| p.order).map(|(i, _)| i)
     }
 
-    /// A key came up: the pedal of its MIDI channel or Latch (while on) may keep it.
-    fn key_up(&mut self, i: usize) {
+    /// A key came up at `f`: the pedal of its MIDI channel or Latch (while on) may keep it. One
+    /// that goes is remembered for the rest of its frame ([`Self::just_up`]).
+    fn key_up(&mut self, i: usize, f: u32) {
         if self.pedal[usize::from(self.keys[i].channel)].is_some() || (self.settings.on && self.settings.latch) {
             self.keys[i].held = false;
         } else {
-            self.keys.swap_remove(i);
+            let mut k = self.keys.swap_remove(i);
+            k.held = false;
+            let at = self.now + i64::from(f);
+            let slot = self.just_up.iter().position(|j| j.is_none_or(|(when, _)| when != at)).unwrap_or(0);
+            self.just_up[slot] = Some((at, k));
+        }
+    }
+
+    /// The press its key-up let go on frame `f`, addressed so, comes back, its key up.
+    fn keep_just_up(&mut self, f: u32, source: EventSource, channel: u8, note_id: u32, pitch: u8) {
+        let at = self.now + i64::from(f);
+        for slot in &mut self.just_up {
+            if let Some((when, k)) = *slot
+                && when == at
+                && addressed(&k, source, channel, note_id, pitch)
+            {
+                *slot = None;
+                if self.keys.len() < MAX_PRESSES && !self.keys.iter().any(|p| p.order == k.order) {
+                    self.keys.push(k);
+                }
+            }
         }
     }
 
@@ -833,6 +866,7 @@ impl Arp {
 
     fn clear(&mut self) {
         self.keys.clear();
+        self.just_up = [None; JUST_UP];
         self.pedal = [None; 16];
         self.pending = [None; MAX_PENDING];
         self.n_pending = 0;

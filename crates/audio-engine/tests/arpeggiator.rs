@@ -722,6 +722,24 @@ fn a_replayed_unlatch_stops_the_arpeggio_whatever_the_block_size() {
 }
 
 #[test]
+fn a_replayed_all_notes_off_keeps_the_press_the_pedal_kept_on_the_same_tick() {
+    // review 6421392492 (2): Latch off. C4 pressed at 0; the pedal down at 125 and All Notes Off
+    // at 126, both on tick 5 of the take, the pedal left down: live, the All Notes Off ends the
+    // first step and the pedal keeps C4, so the next steps play. In replay the key-up goes before
+    // the pedal-down on that frame (a note-off before a controller): the press the take kept
+    // stays, and the next steps play too, in 64- and 256-frame blocks
+    let dev = EventSource::MidiDevice(0);
+    let cc = |cc: u8, value: f32| TimedEvent::new(0, dev, 0, EventKind::Control { cc, value });
+    let played = [(0u64, TimedEvent::note_on(0, dev, 0, 1, 60, 0.8)), (125, cc(64, 1.0)), (126, cc(123, 0.0))];
+    for block in [64, 256] {
+        let (live, replay) = record_and_replay(on_with(Mode::Up), &played, None, block);
+        for (what, out) in [("live", &live), ("the take", &replay)] {
+            assert!(peak(&out[6100..8000]) > 0.02 && peak(&out[12_100..14_000]) > 0.02, "{what}, blocks of {block}: the pedal keeps C4: the next steps play");
+        }
+    }
+}
+
+#[test]
 fn a_recorded_panic_or_cancellation_stops_a_latched_arpeggio_in_the_take() {
     // review 6418077480 (2): Latch on, C4 pressed at 0 and up at 5000 (Latch keeps it); a panic
     // (Escape), or the device's cancellation with its pedal down, at 15 000 stops the arpeggio

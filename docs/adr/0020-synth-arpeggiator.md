@@ -93,7 +93,12 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   one that takes its press from the latch after one that kept it. On replay the arpeggiator
   takes an unlatch as it comes, without looking at the pedal again: the take decided with what
   the arpeggiator did, and a pedal event on the same frame may reach it on either side, by the
-  block size. Notes without a recorded
+  block size. An unlatch that keeps the press brings back the press its key-up let go on the same
+  frame (a note-off goes before the pedal-down recorded on that tick; review 6421392492). Accepted
+  limitation: a pedal pressed within a tick before a key-up with no release message after it
+  replays after that key-up (the note-off goes first), so the press is let go in replay, as a
+  directly played note is released rather than held; this is the transport's order of a tick's
+  events, older than the arpeggiator. Notes without a recorded
   press order reach the instrument by MIDI channel, then pitch, as before (their attack ids are
   given in that order; the one exception is a chord whose attack ids straddle their wrap, once in
   16 777 216 attacks). Recorded notes keep their press order
@@ -149,7 +154,10 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   arpeggiator's notes played for that press with no release: those within their gate (the
   arpeggiator's own record), and those past it, sounding their release or held by the pedal (each
   voice the arpeggiator starts keeps the address of the press it plays for, `Voice::origin`, also
-  in a mono patch's held keys, until the voice is gone). A choke also cuts a mono patch's note in
+  in a mono patch's held keys, until the voice is gone; by its exact sender, as the pending steps
+  do: two MIDI devices that share a voice slot are told apart, review 6421392492). The choke
+  also reaches the notes of the press played directly, on or off: one played before the
+  arpeggiator was switched on still sounds its release (review 6421392492). A choke also cuts a mono patch's note in
   its release, which is no longer the held key (review 6404702383). A choke of a key already up
   goes through the rack's note stage by its note id (ADR 0019), so it stops a latched key's
   arpeggio too.

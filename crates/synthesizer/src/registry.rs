@@ -21,6 +21,24 @@ pub fn source_slot(src: EventSource) -> u8 {
     }
 }
 
+/// The press an arpeggiator's note is played for, exactly: its sender (not its slot: two MIDI
+/// devices share a slot, review 6421392492), MIDI channel, note id and key.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Origin {
+    pub source: rawdawg_types::events::EventSource,
+    pub channel: u8,
+    pub note_id: u32,
+    pub pitch: u8,
+}
+
+impl Origin {
+    /// Whether a release (or choke) `by` of its sender on its MIDI channel ends it: with its note
+    /// id, or (`by` known only by its key) with its key.
+    pub fn ended_by(&self, by: &Origin) -> bool {
+        self.source == by.source && self.channel == by.channel && rawdawg_types::events::release_addresses(by.note_id, by.pitch, self.note_id, self.pitch)
+    }
+}
+
 /// Identity of a sounding note.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NoteKey {
