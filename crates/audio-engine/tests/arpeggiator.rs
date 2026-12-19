@@ -1822,3 +1822,82 @@ fn the_recorder_merges_every_racks_releases_with_dense_input_in_time_order() {
     }
     assert_eq!(rig.engine.status().record_overflows.get(), 0);
 }
+
+/// The step windows from `from`: each of the steps 1/16 apart (6000 frames at 120 BPM) after it,
+/// `n` of them, the dominant frequency of the first 3000 frames of each (0 where silent).
+fn step_freqs(out: &[f32], from: usize, n: usize) -> Vec<f64> {
+    (0..n)
+        .map(|k| {
+            let w = &out[from + k * 6000 + 200..from + k * 6000 + 2800];
+            if peak(w) < 0.02 { 0.0 } else { (rawdawg_dsp::analysis::dominant_frequency(w, 48_000.0) * 10.0).round() / 10.0 }
+        })
+        .collect()
+}
+
+#[test]
+fn a_seek_or_a_mode_change_while_playing_ends_the_patterns_latched_presses_and_keeps_live_ones() {
+    // review 6426295402: Latch on, a pattern note C4 from tick 0 for a 1/16 (its key up at 6000),
+    // and D4 held live from frame 100 on the same MIDI channel. At 30 000, playing: a seek to
+    // the bar's second half (no notes there), or a switch to Song at a position with no clip:
+    // C4's latched press goes with its pattern's position, D4 plays on: every step after is D4
+    let arp = ArpSettings { latch: true, ..on_with(Mode::Up) };
+    for how in ["seek", "mode"] {
+        let mut p = project(arp, &[(0, 240, 60)]);
+        if how == "mode" {
+            p = song(p);
+            p.clips[0].start_tick = Tick(8 * 3840);
+            p.tempo.truncate(1);
+            rawdawg_project::validate(&p).unwrap();
+        }
+        let ch = p.channels[0].id;
+        let mut rig = Rig::new(&p);
+        let mut live = rig.handle.take_live_input().expect("live input");
+        let dev = EventSource::MidiDevice(0);
+        rig.send(EngineCommand::Play);
+        assert!(live.send_event(ch, TimedEvent::note_on(0, dev, 0, 1, 62, 0.8), 100));
+        rig.run_to(30_000, 256);
+        let before = step_freqs(&rig.left, 6000, 3);
+        assert!(before.iter().any(|f| (f - 261.6).abs() < 3.0), "{how}: C4 latched steps before: {before:?}");
+        rig.send(if how == "seek" { EngineCommand::SeekTick(1920) } else { EngineCommand::SetMode(TransportMode::Song) });
+        rig.run_to(30_000 + 6 * 6000 + 3000, 256);
+        // (the first step after is at the new position's next grid line)
+        let after = step_freqs(&rig.left, 30_000 + 256, 6);
+        assert!(after.iter().any(|f| *f > 0.0), "{how}: D4 plays on: {after:?}");
+        assert!(after.iter().all(|f| *f == 0.0 || (f - 293.7).abs() < 3.0), "{how}: only D4 after: {after:?}");
+    }
+}
+
+#[test]
+fn pause_ends_a_latched_pattern_press_whatever_the_commands_owed_before_it() {
+    // review 6426295402: stages of 16 events. Latch on, a pattern note C4 for a 1/16, its key
+    // up at 6000. In one callback: Pause, 16 parameter writes (the rack's stage full) and
+    // cancellations of 64 distinct MIDI sources, each owed. The transport's cancellation still
+    // has its place: the latched arpeggio stops, nothing dropped
+    let arp = ArpSettings { latch: true, ..on_with(Mode::Up) };
+    let p = project(arp, &[(0, 240, 60)]);
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let (mut engine, mut handle) = Engine::new(SR, 8192, &limits);
+    let out = compile(&p, 1, 8192, &limits, &HashMap::new(), &rawdawg_audio_engine::NoAssets).unwrap();
+    drop(engine.install_plan(out.plan));
+    let mut left = Vec::new();
+    let run = |engine: &mut Engine, left: &mut Vec<f32>, to: usize| {
+        while left.len() < to {
+            let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+            engine.render_block(&mut l, &mut r);
+            left.extend_from_slice(&l);
+        }
+    };
+    handle.send(EngineCommand::Play).unwrap();
+    run(&mut engine, &mut left, 20_000);
+    assert!(peak(&left[12_000..20_000]) > 0.02, "the latched arpeggio plays");
+    handle.send(EngineCommand::Pause).unwrap();
+    for k in 0..16 {
+        handle.send(EngineCommand::Param { instance: p.channels[0].instrument.id, id: rawdawg_types::ParamId(999_000 + k), value: 0.5 }).unwrap();
+    }
+    for d in 0..64u16 {
+        handle.send(EngineCommand::Panic { source: Some(EventSource::MidiDevice(d)) }).unwrap();
+    }
+    run(&mut engine, &mut left, 60_000);
+    assert_eq!(peak(&left[30_000..60_000]), 0.0, "Pause ended the latched press");
+    assert_eq!(engine.status().dropped_events.get(), 0, "nothing dropped");
+}
