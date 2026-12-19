@@ -653,37 +653,11 @@ pub struct SongClips {
 
 impl SongClips {
     pub fn of(project: &Project) -> Self {
-        let tracks: std::collections::HashMap<rawdawg_types::TrackId, (usize, bool)> = project.tracks.iter().enumerate().map(|(i, t)| (t.id, (i, t.mute))).collect();
+        let tracks: std::collections::HashMap<rawdawg_types::TrackId, usize> = project.tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
         let clips = &project.clips;
-        let plays: Vec<bool> = clips.iter().map(|c| !c.muted && !tracks.get(&c.track_id).is_some_and(|t| t.1)).collect();
-        // the clip that carries on each one: Split's right half (`Clip::split_from`), while it
-        // still starts where its left half stops, on its track and in its source, and both play.
-        // Only Split says so: two clips placed or trimmed to meet stay separate, as before
-        // (review 6416545368: inferred from where clips lay, independent clips were joined and
-        // notes of existing projects ran on past their clip). One pass over the clips
-        let place: std::collections::HashMap<rawdawg_types::ClipId, usize> = clips.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
-        let mut next: Vec<Option<usize>> = vec![None; clips.len()];
-        for (j, right) in clips.iter().enumerate() {
-            let Some(i) = right.split_from.and_then(|id| place.get(&id).copied()) else { continue };
-            let left = &clips[i];
-            let carries_on = match (&left.content, &right.content) {
-                (ClipContent::Pattern { pattern_id: lp, source_offset_ticks: lo, looped: ll }, ClipContent::Pattern { pattern_id: rp, source_offset_ticks: ro, looped: rl }) => {
-                    lp == rp && ll == rl && ro.0 == lo.0 + left.length_ticks.0
-                }
-                _ => false,
-            };
-            if i != j
-                && carries_on
-                && plays[i]
-                && plays[j]
-                && left.length_ticks.0 > 0
-                && right.track_id == left.track_id
-                && right.start_tick.0 == left.end_tick().0
-                && next[i].is_none()
-            {
-                next[i] = Some(j);
-            }
-        }
+        // which clips play and carry each other on, and how far their notes reach: one
+        // calculation for Song playback and MIDI export (review 6426295402)
+        let rawdawg_project::arrangement::SplitLinks { plays, next, reach } = rawdawg_project::arrangement::SplitLinks::of(project);
         // where each playing pattern clip stops: in the song, in its source, its pattern and loop.
         // Not a split's left half: its end is a seam Split made, not an end of a clip, and a clip
         // of another track entering there keeps its entry state, as before the split (review
@@ -708,18 +682,7 @@ impl SongClips {
                 _ => None,
             })
             .collect();
-        let precedence = clips.iter().enumerate().map(|(i, c)| (tracks.get(&c.track_id).map_or(usize::MAX, |t| t.0), i)).collect();
-        // from the latest start back: a continuation starts where its clip ends, later, so its
-        // reach is known first (one pass)
-        let mut order: Vec<usize> = (0..clips.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(clips[i].start_tick.0));
-        let mut reach = vec![0i64; clips.len()];
-        for &i in &order {
-            reach[i] = match next[i] {
-                Some(j) => clips[j].start_tick.0 - clips[i].start_tick.0 + reach[j],
-                None => clips[i].length_ticks.0,
-            };
-        }
+        let precedence = clips.iter().enumerate().map(|(i, c)| (tracks.get(&c.track_id).copied().unwrap_or(usize::MAX), i)).collect();
         let mut continues: Vec<bool> = before.iter().map(Option::is_some).collect();
         for j in next.iter().flatten() {
             continues[*j] = true;

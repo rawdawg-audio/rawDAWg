@@ -256,3 +256,39 @@ fn all_notes_off_in_a_file_ends_the_notes_of_its_channel() {
     got.sort();
     assert_eq!(got, vec![(60, Tick(0), Tick(960)), (62, Tick(960), Tick(960))]);
 }
+
+#[test]
+fn a_note_across_a_split_ends_in_the_midi_export_where_song_playback_ends_it() {
+    // review 6426295402: a note from tick 0 to 960 in a clip over the bar, split at 480. Song
+    // playback plays it to 960 (the right half carries it on); the song's MIDI export, and the
+    // loop range's (0 to 1920), write one note to 960, no second attack. Two clips placed to
+    // meet there (no split) end it at 480, as playback does
+    use rawdawg_project::smf::range_view;
+    let mut p = Project::new_default("split", serde_json::json!({}));
+    p.patterns[0].lanes[0].notes = vec![Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: NoteId::new(),
+        tick: Tick(0),
+        duration_ticks: Tick(960),
+        pitch: 60,
+        velocity: 0.8,
+        channel: 0,
+    }];
+    let track = Track { id: TrackId::new(), name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
+    let content = |offset: i64| ClipContent::Pattern { pattern_id: p.patterns[0].id, source_offset_ticks: Tick(offset), looped: false };
+    let left = Clip { split_from: None, id: ClipId::new(), track_id: track.id, start_tick: Tick(0), length_ticks: Tick(480), muted: false, content: content(0) };
+    let right = Clip { split_from: Some(left.id), id: ClipId::new(), start_tick: Tick(480), length_ticks: Tick(3360), content: content(480), ..left.clone() };
+    p.tracks.push(track);
+    p.clips = vec![left, right];
+    rawdawg_project::validate(&p).unwrap();
+    let notes = |bytes: Vec<u8>| -> Vec<(i64, i64)> { import(&bytes, "x").unwrap().tracks.iter().flat_map(|t| t.notes.iter().map(|n| (n.tick.0, n.duration_ticks.0))).collect() };
+    assert_eq!(notes(export_song(&p).unwrap()), [(0, 960)], "the song");
+    assert_eq!(notes(export_song(&range_view(&p, 0, 1920)).unwrap()), [(0, 960)], "the loop range");
+    let mut placed = p.clone();
+    placed.clips[1].split_from = None;
+    assert_eq!(notes(export_song(&placed).unwrap()), [(0, 480)], "two clips placed to meet");
+}

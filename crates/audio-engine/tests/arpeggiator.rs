@@ -1901,3 +1901,19 @@ fn pause_ends_a_latched_pattern_press_whatever_the_commands_owed_before_it() {
     assert_eq!(peak(&left[30_000..60_000]), 0.0, "Pause ended the latched press");
     assert_eq!(engine.status().dropped_events.get(), 0, "nothing dropped");
 }
+
+#[test]
+fn an_export_ends_the_arpeggio_at_the_ranges_end_at_any_block_size() {
+    // review 6426295402: C4 held through the bar, Arp at 1/16, an export of ticks 0 to 239 (the
+    // range ends at frame 5975, a grid line at 6000 just past it) with a tail: no step at 6000,
+    // and the same samples in blocks of 32, 256 and 1000
+    let p = project(on_with(Mode::Up), &[(0, 3840, 60)]);
+    let export = |block: usize| render_project(&p, &OfflineOptions { end_tick: Some(Tick(239)), tail_seconds: 0.5, block_frames: block, ..Default::default() }).unwrap().0;
+    let renders: Vec<Vec<f32>> = [32, 256, 1000].into_iter().map(export).collect();
+    assert!(peak(&renders[0][..3000]) > 0.02, "the first step");
+    for (r, block) in renders.iter().zip([32, 256, 1000]) {
+        // (the first step's release still decays there; a step would sound at full level)
+        assert!(peak(&r[6000..]) < 0.02, "blocks of {block}: no step in the tail: {}", peak(&r[6000..]));
+        assert!(r == &renders[0], "blocks of {block}: the same export");
+    }
+}

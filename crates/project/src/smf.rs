@@ -286,11 +286,15 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
 }
 
 /// Notes of the song arrangement in absolute ticks per channel: pattern clips expanded
-/// (loops unrolled, offsets applied, muted clips/tracks skipped).
+/// (loops unrolled, offsets applied, muted clips/tracks skipped), each note ending where Song
+/// playback ends it ([`crate::arrangement::SplitLinks`]).
 pub fn song_notes(project: &Project) -> Vec<(rawdawg_types::ChannelId, Note)> {
     let mut out = Vec::new();
-    for clip in &project.clips {
-        if clip.muted || project.tracks.iter().find(|t| t.id == clip.track_id).is_some_and(|t| t.mute) {
+    // which clips play, and how far their notes reach across a split: as Song playback has it
+    // (review 6426295402: a note playing on into a split's right half ended at the split here)
+    let links = crate::arrangement::SplitLinks::of(project);
+    for (i, clip) in project.clips.iter().enumerate() {
+        if !links.plays[i] {
             continue;
         }
         let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &clip.content else { continue };
@@ -304,7 +308,10 @@ pub fn song_notes(project: &Project) -> Vec<(rawdawg_types::ChannelId, Note)> {
                     if local_on < 0 || local_on >= clip.length_ticks.0 {
                         continue;
                     }
-                    let local_off = (n.end_tick().0 + rep * plen - source_offset_ticks.0).min(clip.length_ticks.0);
+                    // (cut where the song stops playing its source on: the clip's end, or that of
+                    // the clips that carry it on; the right half of a split, starting past the
+                    // note's start, does not start it again)
+                    let local_off = (n.end_tick().0 + rep * plen - source_offset_ticks.0).min(links.reach[i]);
                     out.push((lane.channel_id, Note { tick: Tick(clip.start_tick.0 + local_on), duration_ticks: Tick((local_off - local_on).max(1)), ..*n }));
                 }
             }
