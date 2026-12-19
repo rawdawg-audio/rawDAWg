@@ -1995,6 +1995,11 @@ mod tests {
 
     /// [`block`] with parameter changes `(id, [(offset, normalized)])`.
     fn block_with(c: &Component, events: Vec<Event>, params: Vec<(u32, Vec<(i32, f64)>)>, beats: f64, frames: usize) -> f32 {
+        block_samples(c, events, params, beats, frames).iter().fold(0.0f32, |m, v| m.max(v.abs()))
+    }
+
+    /// [`block_with`]'s left output.
+    fn block_samples(c: &Component, events: Vec<Event>, params: Vec<(u32, Vec<(i32, f64)>)>, beats: f64, frames: usize) -> Vec<f32> {
         let list = ComWrapper::new(HostEvents { events });
         let list = list.to_com_ptr::<IEventList>().unwrap();
         let queues = params.into_iter().map(|(id, points)| ComWrapper::new(HostQueue { id, points }).to_com_ptr::<IParamValueQueue>().unwrap()).collect();
@@ -2023,7 +2028,7 @@ mod tests {
         data.processContext = &mut ctx;
         // SAFETY: every pointer in `data` lives to the end of the call.
         assert_eq!(unsafe { c.process(&mut data) }, kResultOk);
-        l.iter().fold(0.0f32, |m, v| m.max(v.abs()))
+        l
     }
 
     #[test]
@@ -2854,6 +2859,37 @@ mod tests {
                 block(&c, vec![volume(id, 0.25)], beats(300), 256);
                 assert_eq!(heard(&c, 301, 400), 0.0, "id {id}: and nothing is left to raise");
             }
+        }
+    }
+
+    #[test]
+    fn a_skipped_key_up_and_the_next_blocks_attack_act_in_their_order() {
+        // Arp and Latch on: C4 played; its key-up in a callback a state operation locked out;
+        // E4 pressed at the start of the next block. The key-up came first: E4 starts a chord of
+        // its own and every step after is E4, as when the callback is not skipped
+        use rawdawg_dsp::analysis::dominant_frequency;
+        for skipped in [false, true] {
+            let c = arpeggiating(true);
+            block(&c, vec![note(true, 60, 1, 0.8)], beats(0), 256);
+            let _ = heard(&c, 1, 40);
+            {
+                let _held = skipped.then(|| c.audio.lock().unwrap());
+                block(&c, vec![note(false, 60, 1, 0.0)], beats(40), 256);
+            }
+            let mut out = Vec::new();
+            for b in 41..140 {
+                let events = if b == 41 { vec![note(true, 64, 2, 0.8)] } else { vec![] };
+                out.extend(block_samples(&c, events, vec![], beats(b), 256));
+            }
+            let mut steps = 0;
+            for w in out.as_chunks::<4096>().0 {
+                if w.iter().fold(0.0f32, |m, v| m.max(v.abs())) > 0.02 {
+                    let f = dominant_frequency(w, 48_000.0);
+                    assert!((f - 329.6).abs() < 15.0, "skipped {skipped}: only E4 plays: {f}");
+                    steps += 1;
+                }
+            }
+            assert!(steps > 3, "skipped {skipped}: E4 arpeggiates");
         }
     }
 }

@@ -519,10 +519,11 @@ fn latch_keeps_the_chord_until_a_new_one_and_panic_clears_it() {
 }
 
 #[test]
-fn with_latch_a_key_let_go_and_one_pressed_on_one_frame_join_whatever_their_order() {
-    // Latch on: C4 held from 0; on frame 4500 C4 comes up and E4 goes down, in either order. The
-    // frame's events are simultaneous: C4 was down when the frame began, so E4 joins the latched
-    // chord, with no new chord: the steps go on on the grid, C4 and E4 alike
+fn with_latch_a_key_let_go_and_one_pressed_on_one_frame_act_in_their_order() {
+    // Latch on: C4 held from 0; on frame 4500 C4 comes up and E4 goes down. Events act in their
+    // order, as they would a frame apart (a VST3 plugin plays a skipped callback's events at the
+    // next block's first frame, before that block's own): C4 up first, E4 is pressed once every
+    // key is up and starts a new chord of its own; E4 down first, it joins C4
     let latch = ArpSettings { latch: true, ..on_with(Mode::Up) };
     for up_first in [true, false] {
         let (up, down) = (key_up(4500, KB, 60), key(4500, KB, 64));
@@ -540,8 +541,53 @@ fn with_latch_a_key_let_go_and_one_pressed_on_one_frame_join_whatever_their_orde
                 }
             });
         }
-        assert_eq!(out, [(0, 60), (6000, 64), (12_000, 60), (18_000, 64), (24_000, 60)], "key-up first: {up_first}");
+        let want: &[(i64, u8)] =
+            if up_first { &[(0, 60), (4500, 64), (12_000, 64), (18_000, 64), (24_000, 64)] } else { &[(0, 60), (6000, 64), (12_000, 60), (18_000, 64), (24_000, 60)] };
+        assert_eq!(out, want, "key-up first: {up_first}");
     }
+}
+
+#[test]
+fn a_take_settles_its_ticks_releases_before_admitting_its_attack_at_the_pitch_limit() {
+    // Chord, Latch off. A take's 32 pitches from 0; on one tick (7000), as replay orders it: their
+    // key-ups, the pedal down, All Notes Off, an unlatch keeping each press, then a 33rd pitch.
+    // Live the pedal kept the 32 and the 33rd was refused: the kept presses are back before the
+    // attack is admitted, so the step at 12 000 plays the 32 and the attack is the one refused
+    let t = EventSource::Transport;
+    let mut input: Vec<Abs> = (0..32u8).map(|k| key(k.into(), t, 48 + k)).collect();
+    input.extend((0..32u8).map(|k| key_up(7000, t, 48 + k)));
+    input.extend([cc(7000, t, 64, 1.0), cc(7000, t, 123, 0.0)]);
+    input.extend((0..32u8).map(|k| ev(7000, t, EventKind::NoteUnlatch { note_id: u32::from(48 + k) + 1, pitch: 48 + k, keep: true, end_steps: true })));
+    input.push(key(7000, t, 100));
+    let mut rig = arp_with(on_with(Mode::Chord), SR);
+    let out = render(&mut rig, &bpm120(), playing(), &input, 3 * STEP, 512);
+    let at_step: Vec<u8> = ons(&out).into_iter().filter(|(at, _)| *at == 2 * STEP).map(|(_, p)| p).collect();
+    assert_eq!(at_step.len(), 32, "the 32 kept presses play");
+    assert!(!at_step.contains(&100), "the 33rd pitch is not among them");
+    assert_eq!(rig.arp.refused(), 1, "the attack is the press refused");
+}
+
+#[test]
+fn a_take_settles_its_ticks_unlatches_before_admitting_its_attack_into_the_room_they_free() {
+    // Latch on. A take's 31 pitches on MIDI channel 0 and one held on channel 1 from 0: 32. On one
+    // tick (7000), as replay gives a recorded cancellation of channel 0's presses (no message of
+    // its own): their key-ups and an unlatch taking each press, then a new pitch on channel 0.
+    // Live the cancellation took the 31 and the new pitch was admitted (the key on channel 1
+    // still down, so Latch keeps its chord): the unlatches are settled before the attack, which
+    // plays at the next step
+    let t = EventSource::Transport;
+    let on = |at: i64, ch: u8, pitch: u8| (at, TimedEvent::note_on(0, t, ch, u32::from(pitch) + 1, pitch, 0.8));
+    let mut input: Vec<Abs> = (0..31u8).map(|k| on(k.into(), 0, 48 + k)).collect();
+    input.push(on(31, 1, 90));
+    input.extend((0..31u8).map(|k| key_up(7000, t, 48 + k)));
+    input.extend((0..31u8).map(|k| ev(7000, t, EventKind::NoteUnlatch { note_id: u32::from(48 + k) + 1, pitch: 48 + k, keep: false, end_steps: true })));
+    input.push(on(7000, 0, 100));
+    let mut rig = arp_with(ArpSettings { latch: true, ..on_with(Mode::Chord) }, SR);
+    let out = render(&mut rig, &bpm120(), playing(), &input, 3 * STEP, 512);
+    let mut at_step: Vec<u8> = ons(&out).into_iter().filter(|(at, _)| *at == 2 * STEP).map(|(_, p)| p).collect();
+    at_step.sort_unstable();
+    assert_eq!(at_step, [90, 100], "the key on channel 1 and the new pitch play");
+    assert_eq!(rig.arp.refused(), 0, "nothing is refused");
 }
 
 #[test]

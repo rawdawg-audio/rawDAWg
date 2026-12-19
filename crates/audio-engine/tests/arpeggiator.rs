@@ -814,6 +814,30 @@ fn a_replayed_attack_on_the_tick_the_pedal_kept_a_press_joins_the_running_chord(
 }
 
 #[test]
+fn a_replayed_attack_meets_the_pitch_limit_the_presses_left_on_its_tick() {
+    // A chord change at the 32-pitch limit on one tick (180). Latch on, no pedal: 32 pitches held; All Notes Off (4501) lets every press go, and C6
+    // pressed at 4502 plays alone. In the take the tick's key-ups and unlatches come before the
+    // attack and are settled first: C6 is admitted and every step after is C6
+    use rawdawg_dsp::analysis::dominant_frequency;
+    let dev = EventSource::MidiDevice(0);
+    let cc = |cc: u8, value: f32| TimedEvent::new(0, dev, 0, EventKind::Control { cc, value });
+    let mut played: Vec<(u64, TimedEvent)> = (0..32u8).map(|k| (u64::from(k), TimedEvent::note_on(0, dev, 0, u32::from(k) + 1, 48 + k, 0.3))).collect();
+    played.extend([(4501, cc(123, 0.0)), (4502, TimedEvent::note_on(0, dev, 0, 100, 84, 0.8))]);
+    for block in [64, 256] {
+        let (live, replay) = record_and_replay(ArpSettings { latch: true, ..on_with(Mode::Up) }, &played, None, block);
+        for (what, out) in [("live", &live), ("the take", &replay)] {
+            for at in [12_000, 18_000] {
+                let step = &out[at..at + 2900];
+                assert!(peak(step) > 0.02, "{what}, blocks of {block}: the step at {at}");
+                let f = dominant_frequency(step, 48_000.0);
+                assert!((f - 1046.5).abs() < 40.0, "{what}, blocks of {block}: the step at {at} is C6: {f}");
+            }
+        }
+    }
+    // (the other side, a press the pedal kept at the limit: `arp::tests::a_take_settles_its_ticks_releases_before_admitting_its_attack_at_the_pitch_limit`)
+}
+
+#[test]
 fn a_chord_past_the_presses_the_arpeggiator_holds_leaves_no_press_after_its_unlatch() {
     // Latch on: 129 notes on tick 0 over 32 pitches, each with its own id, all let go and
     // unlatched on tick 480 (12 000). The arpeggiator admits 128 and refuses the last; each

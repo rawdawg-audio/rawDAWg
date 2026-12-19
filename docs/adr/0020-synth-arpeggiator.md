@@ -92,8 +92,8 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   live. A Song take's pattern and clip reach its last unlatch; one told nothing (an arpeggiator
   off, nothing sounding or kept) keeps nothing. A note keeps one unlatch: the first, or a later
   one that takes its press from the latch after one that kept it. On replay the arpeggiator
-  ends the steps of an unlatch as it comes, and settles the press once the frame's events are
-  in (review 6426266594): the scheduler gives a tick's key-up, unlatch and pedal events an order
+  ends the steps of an unlatch as it comes, and settles the press before the frame's next attack
+  and at its end (review 6426266594): the scheduler gives a tick's key-up, unlatch and pedal events an order
   of its own (by when it admits the note, so by the block size), not the player's, so the press
   follows the pedal at the end of the tick. An unlatch that keeps the press brings back the press
   its key-up let go on that frame if the pedal is down then (it was down at the message, and not
@@ -101,15 +101,17 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   from the latch and the pedal. The take keeps an unlatch where steps ended, a press was taken,
   or a key let go that the pedal kept, whether the press stayed, as the arpeggiator said, not
   inferred from what it took (review 6426105508), and whether any step ended (review
-  6426295402). A frame's events are simultaneous: the arpeggiator takes them all, then
-  settles the frame. Each unlatch is carried by the presses it addresses, held or let go on that
-  frame, so its room is the presses' own and none is lost however many come (one for a press it
-  refused addresses nothing); it remembers the presses let go on a frame that it held when the
-  frame began, at most the 128 it holds. Only then does it decide whether a chord started: one
-  starts when keys are held and none of them was there before the frame, so an attack on the
-  tick where a take's unlatch keeps a press joins the running chord, on the grid, as it did
-  live. With Latch on, a key pressed on a frame where another was down when it began joins it,
-  whichever of the frame's key-up and attack comes first. The
+  6426295402). Events act in their order, also within a frame (a VST3 plugin plays a
+  skipped callback's events at the next block's first frame: they keep the order they came in).
+  What a frame's releases did is settled before each attack and at the frame's end: the
+  scheduler gives a tick's key-ups, pedal and unlatches before its attacks, so an attack meets
+  the presses that stay, admitted within the press and pitch limits they leave (a full chord
+  unlatched makes room; one the pedal kept does not) and joining a press the pedal kept, on the
+  grid, as it did live. Each unlatch is carried by the presses it addresses, held or let go on
+  that frame, so its room is the presses' own and none is lost however many come (one for a
+  press it refused addresses nothing); it remembers the presses let go on a frame that it held
+  when the frame began, at most the 128 it holds. A press brought back that would pass a limit
+  (an attack before its unlatch on the frame, which no take gives) is refused and counted. The
   engine collects every rack's log entries once a block into a buffer as large as the record
   queue, sorts them in place by frame, and merges them with the block's events in one pass
   (review 6426295402: it walked every rack again at each distinct input frame). Accepted
@@ -257,7 +259,9 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   tell a plugin the transport at the block's start only, as before.
 - The morph rack exposes its pad only, so its corners' arpeggiators cannot be automated there.
 - A take holds the keys played, on ticks: replayed, a step within a tick of a key press or release
-  can differ.
+  can differ. On a tick the scheduler gives key-ups before attacks, so with Latch on a key pressed
+  and another let go within one tick (a legato change) replays key-up first: the new key starts a
+  latched chord of its own instead of joining, until the next chord.
 - Per-note expression of a held key does not shape the arpeggio's notes, but for volume: each
   step a press plays starts at the press's per-note volume, the last one it was given. A VST3
   silent note-on is an attack with a volume of 0 (ADR 0019), so its steps are silent until a

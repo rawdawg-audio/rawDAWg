@@ -106,7 +106,7 @@ Stored state (`state_version` 1), with enums as stable strings (PROJECT_FORMAT.m
   (Reset All Controllers) lifts it and passes on.
 - **Latch:** keys stay after release. Once every key has been released, the next key pressed
   starts a new chord and the latched keys go. A key pressed while others are still held joins
-  them, also one pressed on the frame another is let go (the frame's events are simultaneous). Turning Latch off drops the keys nobody holds.
+  them. Turning Latch off drops the keys nobody holds.
 - **Note ends from a sender:** CC 123 (All Notes Off) and CC 120 (All Sound Off) release the
   sender's presses on that MIDI channel, as note-offs do (the pedal and Latch still hold them),
   and end the sender's sounding notes there with note-offs. CC 120 then passes on (it silences
@@ -138,11 +138,11 @@ The values are every key transposed by 0 … octaves−1 octaves, at most 127.
 
 A chord starts when the set goes from empty to not empty: the position resets. Keys added
 during a chord join the cycle where their pitch (or press order) puts them, and nothing
-restarts. With one value, every mode repeats it. The events of one frame are simultaneous: the
-arpeggiator takes them all, settles what they did to the presses (key-ups, the pedal, a take's
-unlatches), and only then decides: a chord starts at a frame when keys are held after it and
-none of them was there before it. A key let go and another pressed on the same frame starts a
-chord, whichever comes first; a press the pedal keeps on that frame goes on with the new one.
+restarts. With one value, every mode repeats it. Events act in their order, also within one
+frame (a VST3 plugin plays a skipped callback's events at the next block's first frame, before
+that block's own). Before an attack, what the releases before it on its frame did is settled
+(a take's unlatches against the pedal): the attack is admitted within the limits the presses
+that stay leave, and joins a press the pedal kept there.
 
 ### When
 

@@ -277,7 +277,7 @@ struct Press {
     /// Its per-note volume, the last a volume expression gave it: each step it plays starts at it.
     volume: Option<f32>,
     /// A take's unlatch of the frame being played addresses it: whether it keeps the press
-    /// ([`Arp::settle_frame`]).
+    /// ([`Arp::settle_presses`]).
     unlatch: Option<bool>,
 }
 
@@ -392,16 +392,15 @@ pub(crate) struct Arp {
     n_releases: usize,
     releases_lost: u64,
     /// The presses key-ups let go on the frame being played, with that frame (`now` frames): a
-    /// take's unlatch that keeps one, on that frame, brings it back ([`Self::settle_frame`]),
+    /// take's unlatch that keeps one, on that frame, brings it back ([`Self::settle_presses`]),
     /// which empties them. Only presses held when the frame began: at most [`MAX_PRESSES`].
     just_up: [Option<(i64, Press)>; JUST_UP],
     /// The press order before the frame being played: a press of a higher order was pressed on
     /// it.
     frame_order: u64,
-    /// A key was down when the frame being played began: with Latch on, a key pressed on it
-    /// joins those keys rather than starting a new chord, whatever the order of the frame's
-    /// key-ups.
-    frame_held: bool,
+    /// A key-up or a take's unlatch of the frame being played is not settled yet
+    /// ([`Self::settle_presses`]).
+    unsettled: bool,
 }
 
 /// Whether a release from `source` on MIDI `channel` addresses the press `k`: by its note id, or
@@ -455,7 +454,7 @@ impl Arp {
             releases_lost: 0,
             just_up: [None; JUST_UP],
             frame_order: 0,
-            frame_held: false,
+            unsettled: false,
         }
     }
 
@@ -548,16 +547,14 @@ impl Arp {
             if f >= span.end {
                 break;
             }
-            // the frame's events are simultaneous: they are all taken, then what they did to the
-            // presses is settled, whatever their order (a take's replay orders a tick's events
-            // by kind, not as they were played)
+            // the frame's events in their order; what its releases did to the presses is settled
+            // before each attack and at its end
             self.frame_order = self.order;
-            self.frame_held = self.keys.iter().any(|k| k.held);
             while i < events.len() && events[i].frame.min(last) <= f {
                 self.take(&events[i], f, span, out);
                 i += 1;
             }
-            self.settle_frame(f, span);
+            self.settle_presses(f);
             self.settle_pedals(f, out);
             self.end_due(f, out);
             if self.settings.on && !self.keys.is_empty() && (self.chord_start_now || self.next_step(f, span) == Some(f)) {
@@ -671,10 +668,16 @@ impl Arp {
         let ch = usize::from(ev.channel);
         match ev.kind {
             EventKind::NoteOn { note_id, pitch, velocity } => {
+                // the releases before it settled first: it is admitted, and starts a chord or
+                // joins one, against the presses that stay (a take gives a tick's key-ups,
+                // pedal and unlatches before its attacks)
+                self.settle_presses(f);
                 if on {
-                    // (whether it starts a chord is settled with the frame)
                     self.latch_new_chord();
-                    self.press(ev, note_id, pitch, velocity);
+                    let was_empty = self.keys.is_empty();
+                    if self.press(ev, note_id, pitch, velocity) && was_empty {
+                        self.chord_start(span);
+                    }
                 } else {
                     self.press(ev, note_id, pitch, velocity);
                     out(f, Out::Pass(ev));
@@ -696,11 +699,12 @@ impl Arp {
                 // what its sender's All Notes Off, its cancellation or a panic did to the press:
                 // the steps of it sounding end (released) if any did, and, unless the pedal kept
                 // it, the press, its key up, leaves the latch (reviews 6417011446, 6418551113,
-                // 6426295402). Whether it stays is settled once the frame's events are in: its
-                // key-up and the pedal's events on the tick come in an order of the scheduler's,
-                // not the player's (reviews 6418077480, 6421392492, 6426266594)
-                // Each press it addresses, still here or let go on this frame, carries it to the
-                // frame's end (one it does not address, a press refused, has nothing to settle)
+                // 6426295402). Whether it stays is settled before the next attack and at the
+                // frame's end ([`Self::settle_presses`]): its key-up and the pedal's events on the
+                // tick come in an order of the scheduler's, not the player's (reviews 6418077480,
+                // 6421392492, 6426266594). Each press it addresses, still here or let go on this
+                // frame, carries it until then (one it does not address, a press refused, has
+                // nothing to settle)
                 let at = self.now + i64::from(f);
                 let mark = |k: &mut Press| {
                     if addressed(k, ev.source, ev.channel, note_id, pitch) {
@@ -710,6 +714,7 @@ impl Arp {
                 };
                 self.keys.iter_mut().for_each(mark);
                 self.just_up.iter_mut().flatten().filter(|(when, _)| *when == at).for_each(|(_, k)| mark(k));
+                self.unsettled = true;
                 if end_steps {
                     self.end_notes(f, |p| p.source == ev.source && p.channel == ev.channel && p.key_id == note_id && p.key == pitch, out);
                 }
@@ -880,38 +885,44 @@ impl Arp {
                 && let Some(slot) = self.just_up.iter_mut().find(|j| j.is_none_or(|(when, _)| when != at))
             {
                 *slot = Some((at, k));
+                self.unsettled = true;
             }
         }
     }
 
-    /// Frame `f`'s events all in: settle what they did to the presses, then whether a chord
-    /// starts. A take's unlatch that keeps its press brings it back, its key up, if its key-up
-    /// let it go on this frame and the pedal is down now (the pedal that kept it live, not lifted
-    /// after it on the same tick); one that does not takes the press, its key up, from the latch
-    /// and the pedal (a pedal pressed after it on the tick keeps nothing of it). Within one tick,
-    /// the press follows the pedal at the tick's end (an accepted limitation of ADR 0020). Then a
-    /// chord starts if keys are held and none was there before the frame: a press the take kept
-    /// on it goes on with one played with it, as it did live.
-    fn settle_frame(&mut self, f: u32, span: &Span) {
+    /// Settle what frame `f`'s releases so far did to the presses: before an attack, and once its
+    /// events are in. A take's unlatch that keeps its press brings it back, its key up, if its
+    /// key-up let it go on this frame and the pedal is down now (the pedal that kept it live, not
+    /// lifted after it on the same tick); one that does not takes the press, its key up, from
+    /// the latch and the pedal (a pedal pressed after it on the tick keeps nothing of it). A take
+    /// gives a tick's key-ups, pedal and unlatches before its attacks, so within one tick the
+    /// press follows the pedal there (an accepted limitation of ADR 0020), and an attack meets
+    /// the presses that stay: admitted within the caps they leave, joining a press kept.
+    fn settle_presses(&mut self, f: u32) {
+        if !std::mem::take(&mut self.unsettled) {
+            return;
+        }
         let at = self.now + i64::from(f);
         let pedal = self.pedal;
-        for slot in &mut self.just_up {
-            if let Some((when, mut k)) = *slot
+        for i in 0..JUST_UP {
+            if let Some((when, mut k)) = self.just_up[i]
                 && when == at
             {
-                *slot = None;
-                if k.unlatch == Some(true) && pedal[usize::from(k.channel)].is_some() && self.keys.len() < MAX_PRESSES {
-                    k.unlatch = None;
-                    self.keys.push(k);
+                self.just_up[i] = None;
+                if k.unlatch == Some(true) && pedal[usize::from(k.channel)].is_some() {
+                    // (within the caps: an attack before its unlatch on the frame came first)
+                    if self.keys.len() < MAX_PRESSES && (self.has_pitch(k.pitch) || (self.pitches().count_ones() as usize) < MAX_PITCHES) {
+                        k.unlatch = None;
+                        self.keys.push(k);
+                    } else {
+                        self.refused += u64::from(self.settings.on);
+                    }
                 }
             }
         }
         self.keys.retain(|k| k.held || k.unlatch != Some(false));
         for k in &mut self.keys {
             k.unlatch = None;
-        }
-        if self.settings.on && !self.keys.is_empty() && self.keys.iter().all(|k| k.order > self.frame_order) {
-            self.chord_start(span);
         }
     }
 
@@ -927,10 +938,9 @@ impl Arp {
         self.keys.retain(|k| k.held || pedal[usize::from(k.channel)].is_some());
     }
 
-    /// With Latch on, a key pressed once every key is up starts a new chord: none is down now, and
-    /// none was when its frame began (a key let go on the frame goes with the one pressed on it).
+    /// With Latch on, a key pressed once every key is up starts a new chord.
     fn latch_new_chord(&mut self) {
-        if self.settings.latch && !self.frame_held && !self.keys.iter().any(|p| p.held) {
+        if self.settings.latch && !self.keys.iter().any(|p| p.held) {
             self.drop_latched();
         }
     }
@@ -938,6 +948,7 @@ impl Arp {
     fn clear(&mut self) {
         self.keys.clear();
         self.just_up = [None; JUST_UP];
+        self.unsettled = false;
         self.pedal = [None; 16];
         self.pending = [None; MAX_PENDING];
         self.n_pending = 0;
