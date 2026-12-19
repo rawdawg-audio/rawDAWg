@@ -1917,3 +1917,44 @@ fn an_export_ends_the_arpeggio_at_the_ranges_end_at_any_block_size() {
         assert!(r == &renders[0], "blocks of {block}: the same export");
     }
 }
+
+#[test]
+fn a_seek_in_a_full_block_leaves_the_new_positions_notes_alone() {
+    // the adversarial pass on review 6426295402: stages of 16 events, two racks. Rack 2's synth,
+    // Latch on, plays C4 for a 1/16 from tick 0 (latched) and E4 held from the bar's second half
+    // (tick 1920) to its end. While playing, one block takes a seek to tick 1920 and 16
+    // parameter writes for rack 1 (its stage full): the transport's cancellation is staged on
+    // every rack in that block, before E4's attack on rack 2, never a block after it: E4
+    // arpeggiates on, alone
+    let arp = ArpSettings { latch: true, ..on_with(Mode::Up) };
+    let mut p = project(arp, &[(0, 240, 60), (1920, 1920, 64)]);
+    let mut second = p.channels[0].clone();
+    second.id = rawdawg_types::ChannelId::new();
+    second.instrument.id = InstanceId::new();
+    second.name = "Second".into();
+    p.channels.push(second);
+    p.patterns[0].lanes[0].channel_id = p.channels[1].id;
+    rawdawg_project::validate(&p).unwrap();
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let (mut engine, mut handle) = Engine::new(SR, 8192, &limits);
+    let out = compile(&p, 1, 8192, &limits, &HashMap::new(), &rawdawg_audio_engine::NoAssets).unwrap();
+    drop(engine.install_plan(out.plan));
+    let mut left = Vec::new();
+    let run = |engine: &mut Engine, left: &mut Vec<f32>, to: usize| {
+        while left.len() < to {
+            let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+            engine.render_block(&mut l, &mut r);
+            left.extend_from_slice(&l);
+        }
+    };
+    handle.send(EngineCommand::Play).unwrap();
+    run(&mut engine, &mut left, 20_224);
+    handle.send(EngineCommand::SeekTick(1920)).unwrap();
+    for k in 0..16 {
+        handle.send(EngineCommand::Param { instance: p.channels[0].instrument.id, id: rawdawg_types::ParamId(999_000 + k), value: 0.5 }).unwrap();
+    }
+    run(&mut engine, &mut left, 20_224 + 5 * 6000 + 3000);
+    let after = step_freqs(&left, 20_224, 5);
+    assert!(after.iter().all(|f| (f - 329.6).abs() < 3.0), "E4 steps on, alone: {after:?}");
+    assert_eq!(engine.status().dropped_events.get(), 0);
+}

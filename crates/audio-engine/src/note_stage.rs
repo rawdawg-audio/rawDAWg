@@ -271,7 +271,11 @@ impl NoteStage {
                 };
                 if rawdawg_types::events::releases_every_match(note_id, pitch) {
                     let every = |k: &Key| k.source == ev.source && k.channel == ch && release_reaches(note_id, pitch, k.note_id, k.pitch);
-                    if self.receiver_takes_wildcards {
+                    // a choke of a note id of its own on any key names that note alone, whatever
+                    // happened to its key, for an instrument that keeps ids: it goes as it came
+                    // (as one on its key does below), to the notes whose keys are up too
+                    let by_its_id = choke && note_id & PITCH_NOTE_ID == 0 && self.receiver_keeps_note_ids;
+                    if self.receiver_takes_wildcards || by_its_id {
                         // the instrument ends them all, and its notes there whose keys are up
                         self.keys.retain(|k| !every(k));
                         emit(out, ev);

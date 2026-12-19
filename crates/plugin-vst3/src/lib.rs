@@ -179,6 +179,11 @@ struct AudioState {
     prepared: bool,
     /// Pending state from `setState` while inactive (applied on the next prepare).
     steady_frame: i64,
+    /// The last reset the processor took (`Component::resets` then): the skipped blocks' notes
+    /// queued before it are ended by it, those after play (review 6426266594's adversarial pass:
+    /// judged by the count alone, a block in which a reset was counted but not yet taken dropped
+    /// a queued key-up while the processor played on).
+    applied_reset: u64,
     /// The transport segments of the chunk being played (preallocated, one).
     segments: Vec<TransportSegment>,
     /// The host's attacks without a note id still open ([`UnnamedAttacks`]).
@@ -430,6 +435,7 @@ impl Component {
             max_frames: 512,
             prepared: false,
             steady_frame: 0,
+            applied_reset: 0,
             segments: Vec::with_capacity(1),
         };
         Ok(Self {
@@ -466,6 +472,8 @@ impl Component {
 
     /// Silence every voice and tail; the parameters keep their values. Allocates nothing.
     fn reset_processor(&self, st: &mut AudioState) {
+        // (the resets counted so far are taken now)
+        st.applied_reset = self.resets.load(Ordering::SeqCst);
         st.processor.reset();
         st.wrapper.reset(self.mix());
         st.unnamed.clear();
@@ -483,15 +491,16 @@ impl Component {
         st.events.clear();
         let (mut others, mut releases, mut over) = (0usize, 0usize, false);
         // (under the audio lock: no load counts meanwhile)
-        let now = Epochs { load: self.loads.load(Ordering::SeqCst), reset: self.resets.load(Ordering::SeqCst) };
+        let load = self.loads.load(Ordering::SeqCst);
         // (only the audio thread takes it, so it is free)
         if let Ok(mut m) = self.missed.try_lock()
             && (!m.events.is_empty() || m.over.is_some())
         {
             // a value older than the last load is superseded by it; a note older than the last
-            // reset was ended by it (review 6426266594); the rest in order, first
+            // reset the processor took was ended by it (review 6426266594); the rest in order,
+            // first
             for (e, s) in m.events.iter().zip(&m.stamps) {
-                let kept = if matches!(e.kind, EventKind::Param { .. }) { s.load == now.load } else { s.reset == now.reset };
+                let kept = if matches!(e.kind, EventKind::Param { .. }) { s.load == load } else { s.reset >= st.applied_reset };
                 if kept {
                     st.events.push(*e);
                     if matches!(e.kind, EventKind::NoteOff { .. }) {
@@ -501,12 +510,12 @@ impl Component {
                     }
                 }
             }
-            over = m.over == Some(now.reset);
+            over = m.over.is_some_and(|r| r >= st.applied_reset);
             m.clear();
         }
         // then the values flushed since (no allowance of the block's: they are no events of it)
         self.flushed.write(|| {
-            self.flushed.drain(now.load, |id, value| st.events.push(TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(id), value })));
+            self.flushed.drain(load, |id, value| st.events.push(TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(id), value })));
         });
         let missed = st.events.len();
         over |= read_host_events(pd, frames, &mut st.events, &mut others, &mut releases);
@@ -672,7 +681,8 @@ impl Component {
         }
     }
 
-    /// A reset: counted, so the next block ends the skipped blocks' notes queued before it (their
+    /// A reset: counted before the processor takes it, so the block after it ends the skipped
+    /// blocks' notes queued before it, by the reset the processor took (their
     /// parameter values stay, and outlast it as flushed ones do: the adversarial pass on review
     /// 6421546961), without taking the skipped blocks' list from a block that plays them (review
     /// 6426266594). No allocation, no lock (a host may reset on its processing thread).
@@ -901,6 +911,7 @@ impl IComponentTrait for Component {
                 st.processor.reset();
                 st.unnamed.clear();
                 st.prepared = false;
+                st.applied_reset = self.resets.load(Ordering::SeqCst);
             }
         }
         self.active.store(on, Ordering::Relaxed);
@@ -2594,5 +2605,31 @@ mod tests {
         go.wait();
         writer.join().unwrap();
         assert_eq!(reader.join().unwrap(), [(1, 0.7), (2, 0.7)], "and reads both of its values");
+    }
+
+    #[test]
+    fn a_block_between_a_resets_count_and_the_processor_taking_it_plays_what_was_queued() {
+        // review 6426266594's adversarial pass: C4's attack in a skipped callback; the host
+        // switches processing off while a block holds the audio state (the reset is counted, and
+        // left to the next block); that block plays the queued attack (the processor has not
+        // reset yet: it comes before the reset), and the next block takes the reset, which ends it
+        let synth = catalogue().iter().find(|p| p.is_synth()).expect("synth");
+        let c = running(synth);
+        block(&c, vec![], 0.0, 256);
+        {
+            let _held = c.audio.lock().unwrap();
+            block(&c, vec![note(true, 60, 1, 0.8)], 0.0, 256);
+        }
+        // (as `setProcessing(0)` does while a block holds the audio state: counted, then due)
+        c.count_reset();
+        let heard = block(&c, vec![], 0.0, 256);
+        assert!(heard > 0.01, "the queued attack plays, before the reset: {heard}");
+        c.reset_due.store(true, Ordering::Release);
+        block(&c, vec![], 0.0, 256);
+        let mut after = 0.0f32;
+        for _ in 0..4 {
+            after = after.max(block(&c, vec![], 0.0, 256));
+        }
+        assert_eq!(after, 0.0, "the reset ended it");
     }
 }

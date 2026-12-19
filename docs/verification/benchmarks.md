@@ -163,7 +163,8 @@ Memory, from the same command: 20 744 B a channel, one output buffer an engine (
 `MAX_BLOCK_EVENTS` was 8754 (review 6365889652: a rack's stage keeps one more place, for a panic of
 the whole graph; one output buffer an engine of 8754 events, 210 096 B); since PR #81's review
 6421030421 it is 8882, the stage keeping 64 places for owed releases too (213 168 B an engine; not
-re-measured). Timings not re-measured: the run on 2026-12-16 shared the machine
+re-measured), and since review 6426295402 8884, one more place for the transport's cancellation
+(213 216 B an engine; not re-measured). Timings not re-measured: the run on 2026-12-16 shared the machine
 with another build (load average 20–29 on 16 cores; 108 reference blocks over their deadline),
 so its figures are not evidence. The stage figures above stand until a run on an idle machine.
 

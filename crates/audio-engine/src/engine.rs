@@ -604,8 +604,16 @@ pub const GLOBAL_PANIC_RESERVE: usize = 1;
 /// stage first (the schedule's releases owed too, parameter changes), an owed cancellation
 /// reaches every rack in the next block, all of them at once (review 6421030421). Kept apart
 /// from the channel's own events until it plays, they take none of the room its budget gives
-/// every other source (review 6421210740).
-pub const OWED_RELEASE_RESERVE: usize = OWED_RELEASES;
+/// every other source (review 6421210740). One more is the transport's cancellation's
+/// ([`TRANSPORT_RELEASE_RESERVE`]).
+pub const OWED_RELEASE_RESERVE: usize = OWED_RELEASES + TRANSPORT_RELEASE_RESERVE;
+
+/// The place every rack's stage keeps for the transport's cancellation after a block's commands
+/// (Stop, Pause, a seek, a mode change: [`Engine::release`]), beside those of the releases owed:
+/// it is staged in its own block, never owed, whatever filled the stage or the owed releases
+/// (review 6426295402: owed while playing, it reached the racks a block later and cut the notes
+/// and the pedal of the new position).
+pub const TRANSPORT_RELEASE_RESERVE: usize = 1;
 
 /// Every place a rack channel's stage keeps beyond its capacity.
 pub const STAGE_RESERVE: usize = GLOBAL_PANIC_RESERVE + OWED_RELEASE_RESERVE;
@@ -916,12 +924,6 @@ pub const OWED_PEDAL_LIFTS: usize = 64;
 /// takes at least this many commands that could owe a release per block (any number that
 /// cannot).
 pub const COMMAND_OWED_RESERVE: usize = 16;
-
-/// Room in the owed releases kept for the transport's cancellation after a block's commands
-/// (Stop, Pause, a seek, a mode change): the commands stop this much short of a full list, so
-/// the cancellation taken after them is owed if the stage has no room, never lost (review
-/// 6426295402: commands owing 64 source cancellations left it none).
-pub const TRANSPORT_OWED_RESERVE: usize = 1;
 
 /// Live events (and releases) one block can place: the bound of its recorder echo.
 const ECHO_CAPACITY: usize = 2 * MAX_INPUTS_PER_BLOCK + MAX_PENDING_LIVE + OWED_RELEASES + OWED_PEDAL_LIFTS;
@@ -1902,13 +1904,15 @@ impl Engine {
         // "full" owed the release again every block, for good, cutting every other channel's
         // notes each block (independent review of 6180048666; more racks than the stage)
         let racks = self.plan.channels.len().min(self.stage.events.len());
-        if !(0..racks).all(|ci| self.stage.takes_release(ci, source.is_none(), owed)) {
-            debug_assert!(!owed, "an owed release has its places on every rack");
+        // (the transport's, once a block, takes a place kept for it: [`TRANSPORT_RELEASE_RESERVE`])
+        let reserved = owed || source == Some(EventSource::Transport);
+        if !(0..racks).all(|ci| self.stage.takes_release(ci, source.is_none(), reserved)) {
+            debug_assert!(!reserved, "an owed release, and the transport's, has its places on every rack");
             self.owe_release(source);
             return false;
         }
         for ci in 0..racks {
-            let on_rack = if source.is_none() { self.stage.push_panic(ci, ev) } else { self.stage.push_cancel(ci, ev, owed) };
+            let on_rack = if source.is_none() { self.stage.push_panic(ci, ev) } else { self.stage.push_cancel(ci, ev, reserved) };
             debug_assert!(on_rack, "the stage had room for the release");
             // (the transport's release, a command's or one owed, ends the schedule's notes on
             // that rack: they leave the pool with it, review 6382386841)
@@ -1953,12 +1957,11 @@ impl Engine {
     }
 
     /// Whether the engine can take another command in this block: not while the list of owed
-    /// releases is full but for the transport's place (it could owe one more). Only commands
-    /// fill the last [`COMMAND_OWED_RESERVE`] entries before it, and every block begins by
-    /// staging owed releases in the places every stage keeps for them, so MIDI traffic cannot
-    /// keep the commands waiting.
+    /// releases is full (it could owe one more). Only commands fill the last
+    /// [`COMMAND_OWED_RESERVE`] entries, and every block begins by staging owed releases in the
+    /// places every stage keeps for them, so MIDI traffic cannot keep the commands waiting.
     fn takes_command(&self) -> bool {
-        self.owed_releases.len() < OWED_RELEASES - TRANSPORT_OWED_RESERVE
+        self.owed_releases.len() < OWED_RELEASES
     }
 
     /// Whether an event of `source` for `channel` waits for a release owed before it: its
@@ -3572,8 +3575,11 @@ impl Engine {
             // pattern pressed, or it would hold the notes played live after (one pedal per MIDI
             // channel, ADR 0012). Live notes stay. Playing on, the controllers restored at the
             // new position follow it on the block's first frame, as Play restores them (review
-            // 6426295402: a seek kept the old position's latched arpeggio stepping). It has its
-            // own place among the owed releases ([`TRANSPORT_OWED_RESERVE`])
+            // 6426295402: a seek kept the old position's latched arpeggio stepping). It has a
+            // place of its own on every rack ([`TRANSPORT_RELEASE_RESERVE`]): never owed, it
+            // never reaches the racks after the new position's notes. A seek is a stop and a
+            // start: the pattern's pedal is lifted and pressed again there, and live notes it
+            // held go, as at Stop (accepted limitation, ADR 0020)
             self.release(Some(EventSource::Transport), false);
         }
         self.prepared = Some(frames);

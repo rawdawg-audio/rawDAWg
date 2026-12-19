@@ -61,9 +61,10 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   those presses from it (the pedal keeps them from an All Notes Off). The take cannot replay
   these messages (it plays back as one source, and would reach other devices' notes), so each
   note keeps what the message did to its press (`Note::unlatch`), and the schedule sends
-  `EventKind::NoteUnlatch` there: the steps of the press sounding end, with their release, and
-  the press leaves, unless the pedal kept it (`Note::unlatch_keeps`: the steps end, the press
-  stays; review 6418551113). Nothing is cut. Hosted plugins ignore it (live, they get each key's
+  `EventKind::NoteUnlatch` there: the steps of the press sounding end, with their release (unless
+  none did: `Note::unlatch_spares_steps`, review 6426295402, so a clip trimmed before the unlatch
+  lets the step it plays sound to its gate), and the press leaves, unless the pedal kept it
+  (`Note::unlatch_keeps`: the press stays; review 6418551113). Nothing is cut. Hosted plugins ignore it (live, they get each key's
   note-off, and a panic resets them). The take keeps exactly what the arpeggiator did, never a
   guess (reviews 6418077480 to 6420564261): as it plays a block, the arpeggiator notes, for each
   such message, press by press, four things apart (reviews 6420913777, 6426105508): the held key
@@ -91,16 +92,24 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   live. A Song take's pattern and clip reach its last unlatch; one told nothing (an arpeggiator
   off, nothing sounding or kept) keeps nothing. A note keeps one unlatch: the first, or a later
   one that takes its press from the latch after one that kept it. On replay the arpeggiator
-  takes an unlatch as it comes, without looking at the pedal again: the take decided with what
-  the arpeggiator did, and a pedal event on the same frame may reach it on either side, by the
-  block size. The take keeps an unlatch where steps ended, a press was taken, or a key let go that the
-  pedal kept, and whether the press stayed, as the arpeggiator said, not inferred from what it
-  took (review 6426105508). An unlatch that keeps the press brings back the press its key-up let
-  go on the same frame (a note-off goes before the pedal-down recorded on that tick; review
-  6421392492); the arpeggiator remembers as many as it holds presses, so none of a chord is
-  forgotten (review 6421546961). Accepted
-  limitation: a pedal pressed within a tick before a key-up with no release message after it
-  replays after that key-up (the note-off goes first), so the press is let go in replay, as a
+  ends the steps of an unlatch as it comes, and settles the press once the frame's events are
+  in (review 6426266594): the scheduler gives a tick's key-up, unlatch and pedal events an order
+  of its own (by when it admits the note, so by the block size), not the player's, so the press
+  follows the pedal at the end of the tick. An unlatch that keeps the press brings back the press
+  its key-up let go on that frame if the pedal is down then (it was down at the message, and not
+  lifted after it on the tick; review 6421392492); one that does not takes the press, its key up,
+  from the latch and the pedal. The take keeps an unlatch where steps ended, a press was taken,
+  or a key let go that the pedal kept, whether the press stayed, as the arpeggiator said, not
+  inferred from what it took (review 6426105508), and whether any step ended (review
+  6426295402). The arpeggiator remembers as many presses let go on a frame, and as many
+  unlatches, as it holds presses, so none of a chord is forgotten (review 6421546961). The
+  engine collects every rack's log entries once a block into a buffer as large as the record
+  queue, sorts them in place by frame, and merges them with the block's events in one pass
+  (review 6426295402: it walked every rack again at each distinct input frame). Accepted
+  limitations: within one tick the press follows the pedal at the tick's end, so a pedal pressed,
+  an All Notes Off under it, the pedal lifted and pressed again on that tick replay as if the
+  press stayed; and a pedal pressed within a tick before a key-up with no release message after
+  it replays after that key-up (the note-off goes first), so the press is let go in replay, as a
   directly played note is released rather than held; this is the transport's order of a tick's
   events, older than the arpeggiator. Notes without a recorded
   press order reach the instrument by MIDI channel, then pitch, as before (their attack ids are
@@ -153,8 +162,13 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   the reserved attack serial `ANY_ATTACK_SERIAL` (no attack gets it; the VST3 export's attack
   serials stop one short of it), ends every press of the key. The CLAP export keeps the host's
   wildcards: one on every channel is one on each, a key of -1 beside an id is `ANY_KEY`, and one
-  with neither key nor id ends every note of the channel (All Notes Off for a release, All Sound
-  Off for a choke). A choke (`EventKind::NoteChoke`) drops its key whatever holds it and cuts the
+  with neither key nor id matches every note of the channel: a release lets each key up as its
+  own note-off would (`any_note_id(ANY_KEY)` on `ANY_KEY`; a wider address is no other action,
+  review 6426295402: as All Notes Off it ended steps a key-up leaves to their gates, and cleared
+  the latch), a choke is All Sound Off. One rule says which releases match every press they
+  address, and is used by the rack's note stage, the take and the arpeggiator alike
+  (`releases_every_match`: an `any_note_id`, or a note id on `ANY_KEY`, review 6426295402); the
+  rack expands one to each press it matches for an instrument that takes no wildcards. A choke (`EventKind::NoteChoke`) drops its key whatever holds it and cuts the
   arpeggiator's notes played for that press with no release: those within their gate (the
   arpeggiator's own record), and those past it, sounding their release or held by the pedal (each
   voice the arpeggiator starts keeps the address of the press it plays for, `Voice::origin`, also
@@ -170,7 +184,12 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   goes through the rack's note stage by its note id (ADR 0019), so it stops a latched key's
   arpeggio too.
 - **The senders' controllers.** All Notes Off (CC 123) lets go of its sender's keys on its MIDI
-  channel; the pedal keeps them, as it keeps a note played directly. All Sound Off (CC 120)
+  channel; the pedal keeps them, as it keeps a note played directly. It, a source's
+  cancellation and the pedal's owner are its exact sender's in the synth too: two MIDI devices
+  that share a voice slot keep each other's notes and pedal (review 6426266594; the channel's one
+  pedal still holds every sender's notes there, ADR 0012). The native sampler and SoundFont
+  player end a choked note at once, held or in its release, the choking sender's only (review
+  6426295402). All Sound Off (CC 120)
   silences the channel: every sender's keys there go, latched or kept by the pedal, and none of
   their notes starts again; the pedal stays as it is (review 6404702383).
 - **It asks to go on.** While on, the synth's tail is infinite, so a host does not put the plugin to
@@ -182,6 +201,20 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
 - **Randomize, Evolve and Breed** leave it as the (first) parent has it. Seeds give the sounds they
   gave before. Evolve's renders, which compare sounds, leave it out.
 - **Panic** ends it everywhere: the synth forgets its keys, and a hosted plugin is reset (ADR 0019).
+- **A transport discontinuity ends the pattern's presses.** Stop, Pause, a seek and a switch
+  between Pattern and Song send the transport's cancellation besides the scheduled notes' key-ups,
+  also while playing: a press the arpeggiator latched from the old position never steps at the
+  new one, and live presses play on; the controllers of the new position are restored after it on
+  the block's first frame (review 6426295402). Every rack's stage keeps a place for it
+  (`TRANSPORT_RELEASE_RESERVE`), so it is staged in its own block, never owed: owed, it reached
+  the racks a block after the new position's notes and cut them, and their restored pedal. It is
+  not recorded. Accepted limitation: a seek is a stop and a start of the transport, so the
+  pattern's pedal is lifted and pressed again at the new position, and live notes it sustained
+  go, as at Stop (keys held down play on).
+- **An export ends at its range.** The offline render's last musical block ends at the range's
+  end, so no step starts in the tail, whatever the block size (review 6426295402). A MIDI export
+  ends a note across a split where Song playback ends it: both read the split links of the
+  project crate (`arrangement::SplitLinks`).
 
 ## Invariants
 
@@ -192,9 +225,10 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
    export and both plugins, however blocks are cut.
 4. A patch keeps its settings exactly through a project, a preset file and a plugin's state.
 5. Nothing allocates or locks on the audio thread; at most one step is taken a frame.
-6. A release or a choke reaches only the notes it addresses (`release_addresses`): MIDI's note-off
-   ends one MIDI press of its key, never a note with an id of its own there; a choke silences every
-   note the arpeggiator played for the press it addresses, its release included.
+6. A release or a choke reaches only the notes it addresses (`release_addresses`), of its exact
+   sender: MIDI's note-off ends one MIDI press of its key, never a note with an id of its own
+   there; a choke silences every note the arpeggiator played for the press it addresses, its
+   release included. A wider address matches more notes; it never changes the action.
 
 ## Alternatives
 
@@ -224,7 +258,7 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
 
 Nothing of ADR 0018 was released. Existing projects and presets load, sound and save as before:
 a note and a clip gain optional fields (`Note::choke`, `Note::order`, `Note::unlatch`,
-`Note::unlatch_keeps`,
+`Note::unlatch_keeps`, `Note::unlatch_spares_steps`,
 `Clip::split_from`), absent and not written when unused, and clips that meet without a recorded
 split keep their boundaries.
 The exported synth has six more parameters; existing IDs are unchanged.

@@ -632,4 +632,17 @@ fn a_release_of_a_note_id_on_any_key_reaches_every_press_with_it() {
             assert_eq!(stage.keys_held(), 1, "choke {choke}, takes wildcards {takes}: E4 stays");
         }
     }
+    // an instrument that keeps note ids (a hosted CLAP plugin) takes a choke of the id whole: it
+    // also reaches the notes of it whose keys are up already; a note-off reaches the held keys
+    for choke in [false, true] {
+        let kind = |id, pitch| if choke { EventKind::NoteChoke { note_id: id, pitch } } else { EventKind::NoteOff { note_id: id, pitch } };
+        let mut stage = NoteStage::new();
+        stage.set_receiver_keeps_note_ids(true);
+        let up = (50, TimedEvent::note_off(0, KB, 0, 42, 62));
+        let out = render(&mut stage, &[presses[0], presses[1], presses[2], up, (100, TimedEvent::new(0, KB, 0, kind(42, ANY_KEY)))], true, 1000, 512);
+        let ends: Vec<EventKind> = out.iter().filter(|(t, _)| *t == 100).map(|(_, e)| e.kind).collect();
+        let want = if choke { vec![kind(42, ANY_KEY)] } else { vec![kind(42, 60)] };
+        assert_eq!(ends, want, "choke {choke}, a receiver that keeps note ids");
+        assert_eq!(stage.keys_held(), 1, "choke {choke}: E4 stays");
+    }
 }

@@ -45,7 +45,10 @@ attack of (512 a channel, every source and MIDI channel together).
   A release or a choke addresses keys in the ledger as the instrument addresses notes
   (`release_addresses`, review 6404863106): one with a note id of its own ends the key of that
   id on its key (a choke of D4 under C4's id names no note, and is not made one of C4); one of
-  every note on a key (`any_note_id`, a CLAP host's) ends every press there, each by its own id;
+  every note on a key (`any_note_id`, a CLAP host's) ends every press there, each by its own id,
+  and so does one of a note id on any key (`ANY_KEY`) every press with that id (one rule,
+  `releases_every_match`, for the stage, the take and the arpeggiator, review 6426295402: the
+  stage ended one press of it and the arpeggiator played the other on);
   a key-up known only by its pitch ends the earliest press of that pitch. A choke of a key that
   is up already (its note in its release, or kept playing by an arpeggiator's Latch) goes as it
   came when it names its note by an id of its own and the instrument tells notes apart by sender
@@ -54,7 +57,7 @@ attack of (512 a channel, every source and MIDI channel together).
   instrument that takes notes by key (MIDI) would cut whatever sounds there, another sender's
   note included: neither gets it (reviews 6404702383, 6404863106). The note it names has had its
   one release; the choke only cuts what still sounds of it. A release or choke of every note on a
-  key goes whole to an instrument that takes it for its sender's notes there, held or not
+  key (or of an id on any key) goes whole to an instrument that takes it for its sender's notes there, held or not
   (`Processor::takes_note_wildcards`: the native instruments), so it also ends a latched
   arpeggio's key or a sounding release; the stage retires its keys there. Any other instrument
   gets one for each key the stage holds (review 6405504064). A take ends its notes by the same
@@ -247,7 +250,7 @@ on port 0, which it never declared). VST3: only with an event input bus.
 
 **The adapters and our plugins take what the stage sends.** A plan prepares its processors for
 the stage's delivery bound under the engine's configured event budget
-(`PrepareSpec::max_events`, `engine::delivery_bound`: 8882 for the default 4096 a block,
+(`PrepareSpec::max_events`, `engine::delivery_bound`: 8884 for the default 4096 a block,
 `rawdawg_types::limits::MAX_BLOCK_EVENTS`), and the hosting adapters size their event lists to it
 at activation, the CLAP list with room for the parameter writes queued between blocks as well
 (review 6384937060: the lists held the default's events whatever the budget, so with a larger
