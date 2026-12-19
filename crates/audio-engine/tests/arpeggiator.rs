@@ -811,6 +811,71 @@ fn a_replayed_chord_the_pedal_kept_on_one_tick_keeps_every_press() {
 }
 
 #[test]
+fn a_release_of_a_note_id_on_no_key_ends_every_press_with_it_through_the_rack_and_the_take() {
+    // review 6426295402: through the rack's note stage, C4 and D4 from one device and MIDI
+    // channel, both with note id 42, Latch off, the pedal up; one note-off (or choke) of id 42 on
+    // no key at 3000 ends both: no step after it, live or in the take, which ends both notes
+    use rawdawg_types::events::ANY_KEY;
+    let dev = EventSource::MidiDevice(0);
+    for choke in [false, true] {
+        let end = if choke { EventKind::NoteChoke { note_id: 42, pitch: ANY_KEY } } else { EventKind::NoteOff { note_id: 42, pitch: ANY_KEY } };
+        let played = [(0u64, TimedEvent::note_on(0, dev, 0, 42, 60, 0.8)), (10, TimedEvent::note_on(0, dev, 0, 42, 62, 0.8)), (3000, TimedEvent::new(0, dev, 0, end))];
+        let (live, replay) = record_and_replay(on_with(Mode::Up), &played, None, 256);
+        for (what, out) in [("live", &live), ("the take", &replay)] {
+            assert!(peak(&out[100..2500]) > 0.02, "choke {choke}, {what}: the arpeggio plays");
+            assert_eq!(peak(&out[6500..48_000]), 0.0, "choke {choke}, {what}: no step after both presses ended");
+        }
+    }
+}
+
+#[test]
+fn a_devices_all_notes_off_or_cancellation_leaves_another_devices_notes_on_a_shared_slot() {
+    // review 6426266594 (3): the arpeggiator off, devices 0 and 27 (one voice slot), on MIDI
+    // channel 0: device 0 holds C4, device 27 holds D4. Device 0's All Notes Off, or its
+    // cancellation, ends C4 alone: D4 sounds on until its own key-up, in a poly and a mono patch.
+    // With device 27's pedal down, device 0's cancellation leaves that pedal: D4 let go at 20 000
+    // sounds on under it
+    use rawdawg_dsp::analysis::dominant_frequency;
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(27));
+    let held = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, decay_s: 0.0, sustain: 1.0, release_s: 0.001 };
+    for (mode, voice_mode) in [("poly", rawdawg_synthesizer::patch::VoiceMode::Poly), ("mono", rawdawg_synthesizer::patch::VoiceMode::MonoRetrigger)] {
+        for (what, cancel) in [("All Notes Off", false), ("cancellation", true), ("cancellation, device 27's pedal down", true)] {
+            let pedal = what.ends_with("down");
+            let mut p = project(ArpSettings::default(), &[]);
+            p.channels[0].instrument.state = serde_json::to_value(Patch { amp_env: held, voice_mode, ..Patch::default() }).unwrap();
+            let ch = p.channels[0].id;
+            let mut rig = Rig::new(&p);
+            let mut live = rig.handle.take_live_input().expect("live input");
+            rig.send(EngineCommand::Play);
+            assert!(live.send_event(ch, TimedEvent::note_on(0, a, 0, 1, 60, 0.8), 0));
+            assert!(live.send_event(ch, TimedEvent::note_on(0, b, 0, 1, 62, 0.8), 100));
+            if pedal {
+                assert!(live.send_event(ch, TimedEvent::new(0, b, 0, EventKind::Control { cc: 64, value: 1.0 }), 200));
+            }
+            if !cancel {
+                assert!(live.send_event(ch, TimedEvent::new(0, a, 0, EventKind::Control { cc: 123, value: 0.0 }), 10_000));
+            }
+            let off = if pedal { 20_000 } else { 30_000 };
+            assert!(live.send_event(ch, TimedEvent::note_off(0, b, 0, 1, 62), off));
+            rig.run_to(10_240, 256);
+            if cancel {
+                rig.send(EngineCommand::Panic { source: Some(a) });
+            }
+            rig.run_to(40_000, 256);
+            if pedal {
+                // (the channel's one pedal also keeps C4 ringing, ADR 0012: its cancellation is
+                // its key-ups, and the pedal is the channel's, not its pedal's sender's)
+                assert!(peak(&rig.left[25_000..29_000]) > 0.02, "{mode}, {what}: device 27's pedal holds D4");
+            } else {
+                let f = dominant_frequency(&rig.left[12_000..19_000], 48_000.0);
+                assert!((f - 293.66).abs() < 3.0, "{mode}, {what}: D4 alone sounds on: {f}");
+                assert!(peak(&rig.left[25_000..29_000]) > 0.02 && peak(&rig.left[31_000..40_000]) == 0.0, "{mode}, {what}: D4 to its key-up");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_recorded_panic_or_cancellation_stops_a_latched_arpeggio_in_the_take() {
     // review 6418077480 (2): Latch on, C4 pressed at 0 and up at 5000 (Latch keeps it); a panic
     // (Escape), or the device's cancellation with its pedal down, at 15 000 stops the arpeggio

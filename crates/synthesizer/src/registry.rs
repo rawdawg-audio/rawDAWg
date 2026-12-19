@@ -62,8 +62,9 @@ impl NoteKey {
 /// pressed it, so the cancellation of that source lifts it.
 #[derive(Clone, Debug)]
 pub struct SustainTable {
-    /// The source slot that pressed each channel's pedal, `None` while it is up.
-    down: [Option<u8>; 16],
+    /// The source that pressed each channel's pedal, exactly (not its slot: two MIDI devices may
+    /// share one, review 6426266594), `None` while it is up.
+    down: [Option<EventSource>; 16],
 }
 
 impl Default for SustainTable {
@@ -77,8 +78,8 @@ impl SustainTable {
         Self { down: [None; 16] }
     }
     /// `source` pressed (`down`) or lifted the pedal of `channel`.
-    pub fn set(&mut self, source: u8, channel: u8, down: bool) {
-        self.down[usize::from(channel) % 16] = down.then_some(source % SOURCE_SLOTS as u8);
+    pub fn set(&mut self, source: EventSource, channel: u8, down: bool) {
+        self.down[usize::from(channel) % 16] = down.then_some(source);
     }
     pub fn is_down(&self, channel: u8) -> bool {
         self.down[usize::from(channel) % 16].is_some()
@@ -90,13 +91,12 @@ impl SustainTable {
     /// when `None`: a panic of everything leaves the pedal a playing pattern pressed, the
     /// transport plays on and nothing would put it back down). Returns the channels lifted,
     /// one bit each.
-    pub fn cancel(&mut self, source: Option<u8>) -> u16 {
-        let transport = source_slot(EventSource::Transport);
+    pub fn cancel(&mut self, source: Option<EventSource>) -> u16 {
         let mut lifted = 0u16;
         for (ch, down) in self.down.iter_mut().enumerate() {
             let ends = match (*down, source) {
-                (Some(by), Some(s)) => by == s % SOURCE_SLOTS as u8,
-                (Some(by), None) => by != transport,
+                (Some(by), Some(s)) => by == s,
+                (Some(by), None) => by != EventSource::Transport,
                 (None, _) => false,
             };
             if ends {
@@ -194,11 +194,16 @@ impl<T: Copy + Default> HeldNotes<T> {
     }
     /// Remove every note of a source on one MIDI channel (All Notes Off on that channel).
     pub fn remove_source_channel(&mut self, source: u8, channel: u8) {
+        self.remove_source_channel_if(source, channel, |_| true);
+    }
+    /// [`Self::remove_source_channel`], of the notes whose kept state `also` accepts.
+    pub fn remove_source_channel_if(&mut self, source: u8, channel: u8, also: impl Fn(&T) -> bool) {
         let mut i = 0;
         while i < self.len {
-            if let Some((k, _, _)) = self.keys[i]
+            if let Some((k, _, kept)) = self.keys[i]
                 && k.source == source
                 && k.channel == channel
+                && also(&kept)
             {
                 self.keys.copy_within(i + 1..self.len, i);
                 self.len -= 1;
@@ -223,10 +228,15 @@ impl<T: Copy + Default> HeldNotes<T> {
     }
     /// Remove every note from a source (device disconnect / focus loss).
     pub fn remove_source(&mut self, source: u8) {
+        self.remove_source_if(source, |_| true);
+    }
+    /// [`Self::remove_source`], of the notes whose kept state `also` accepts.
+    pub fn remove_source_if(&mut self, source: u8, also: impl Fn(&T) -> bool) {
         let mut i = 0;
         while i < self.len {
-            if let Some((k, _, _)) = self.keys[i]
+            if let Some((k, _, kept)) = self.keys[i]
                 && k.source == source
+                && also(&kept)
             {
                 self.keys.copy_within(i + 1..self.len, i);
                 self.len -= 1;
@@ -287,7 +297,7 @@ mod tests {
 
     #[test]
     fn one_pedal_per_channel_and_a_cancellation_lifts_the_pedal_its_source_pressed() {
-        let (a, b, t) = (source_slot(EventSource::MidiDevice(0)), source_slot(EventSource::MidiDevice(1)), source_slot(EventSource::Transport));
+        let (a, b, t) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1), EventSource::Transport);
         let mut s = SustainTable::new();
         s.set(a, 3, true);
         assert!(s.is_down(3) && !s.is_down(4), "per channel");

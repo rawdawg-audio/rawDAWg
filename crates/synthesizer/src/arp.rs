@@ -16,7 +16,7 @@
 //! Real-time: [`Arp::run`] allocates nothing, takes no lock, and takes at most one step a frame.
 
 use rawdawg_dsp::processor::{ArpRelease, ArpReleaseBy, PressId, TransportSegment, TransportView};
-use rawdawg_types::events::{ANY_KEY, EventKind, EventSource, PITCH_NOTE_ID, TimedEvent, is_any_note_id, release_addresses};
+use rawdawg_types::events::{EventKind, EventSource, PITCH_NOTE_ID, TimedEvent, release_addresses};
 use rawdawg_types::params::{ParamCategory, ParamDescriptor, ParamMapping, ParamUnit};
 use rawdawg_types::units::PPQ;
 use serde::{Deserialize, Serialize};
@@ -679,7 +679,7 @@ impl Arp {
                 }
                 self.end_notes(f, |p| p.source == ev.source && p.channel == ev.channel && p.key_id == note_id && p.key == pitch, out);
             }
-            EventKind::NoteOff { note_id, pitch } if is_any_note_id(note_id) || pitch == ANY_KEY => {
+            EventKind::NoteOff { note_id, pitch } if rawdawg_types::events::releases_every_match(note_id, pitch) => {
                 // every press it matches comes up: of the key (a CLAP host's note-off without a
                 // note id), or of the note id on any key (one without a key, review 6426105508:
                 // a CLAP address matches every value of a field it leaves open)

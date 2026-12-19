@@ -269,7 +269,7 @@ impl NoteStage {
                     let kind = if choke { EventKind::NoteChoke { note_id: k.note_id, pitch: k.pitch } } else { EventKind::NoteOff { note_id: k.note_id, pitch: k.pitch } };
                     TimedEvent::new(ev.frame, k.source, k.channel, kind)
                 };
-                if is_any_note_id(note_id) {
+                if rawdawg_types::events::releases_every_match(note_id, pitch) {
                     let every = |k: &Key| k.source == ev.source && k.channel == ch && release_reaches(note_id, pitch, k.note_id, k.pitch);
                     if self.receiver_takes_wildcards {
                         // the instrument ends them all, and its notes there whose keys are up

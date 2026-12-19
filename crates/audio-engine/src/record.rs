@@ -165,7 +165,7 @@ impl Take {
             EventKind::NoteOff { note_id, pitch } | EventKind::NoteChoke { note_id, pitch } => {
                 let choke = matches!(e.kind, EventKind::NoteChoke { .. });
                 let reaches = |n: &HeldNote| n.source == e.source && n.channel == e.channel & 15 && crate::note_stage::release_reaches(note_id, pitch, n.note_id, n.pitch);
-                let wildcard = rawdawg_types::events::is_any_note_id(note_id);
+                let wildcard = rawdawg_types::events::releases_every_match(note_id, pitch);
                 let mut ended = false;
                 let mut i = 0;
                 while i < self.open.len() {

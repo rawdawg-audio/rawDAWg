@@ -815,9 +815,9 @@ fn note_end_of(ev: &clack_plugin::events::UnknownEvent) -> Option<(i16, i16, i32
 
 /// A host's note-off (`choke`: a choke) as the notes it addresses (CLAP's wildcards, -1, match
 /// every channel, key or note id): on its channel or on each of the 16; by its note id, or by its
-/// key when it gives no id. One that gives neither ends every note of the host on the channel:
-/// All Notes Off for a release (the pedal holds them, as it holds a note-off), All Sound Off for a
-/// choke. Review 6365021479.
+/// key when it gives no id. One that gives neither ends every note of the host on the channel: a
+/// key-up of each for a release (the pedal holds them, as it holds a note-off; review
+/// 6426295402), All Sound Off for a choke. Review 6365021479.
 fn note_end(out: &mut Vec<TimedEvent>, time: u32, channel: i16, key: i16, note_id: i32, choke: bool) {
     let channels = if channel < 0 {
         0..16u8
@@ -826,9 +826,12 @@ fn note_end(out: &mut Vec<TimedEvent>, time: u32, channel: i16, key: i16, note_i
         c..c + 1
     };
     for ch in channels {
-        let kind = if key < 0 && note_id < 0 {
-            EventKind::Control { cc: if choke { 120 } else { 123 }, value: 0.0 }
+        let kind = if key < 0 && note_id < 0 && choke {
+            // (a choke of every note on the channel: All Sound Off, the emergency stop it is)
+            EventKind::Control { cc: 120, value: 0.0 }
         } else {
+            // (a note-off of every note on the channel is a key-up of each, not All Notes Off, a
+            // channel-mode message that also ends an arpeggiator's steps: review 6426295402)
             // a key without an id: every note on it (CLAP's wildcard, unlike MIDI's note-off, which
             // ends one); an id without a key: the note with that id, whatever its key
             use rawdawg_types::events::{ANY_KEY, any_note_id};

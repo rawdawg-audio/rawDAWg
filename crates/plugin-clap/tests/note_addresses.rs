@@ -143,6 +143,33 @@ fn a_release_of_every_note_on_a_key_ends_stacked_presses() {
 }
 
 #[test]
+fn a_note_off_of_every_note_on_the_channel_is_a_key_up_not_all_notes_off() {
+    // review 6426295402: C4 held (id 1), the arpeggiator on, a full gate. A note-off naming C4 by
+    // its key, by its id, or by the channel's wildcard (no key, no id) lets the same key up: the
+    // same sound after it, the step playing out its gate. With Latch on, the wildcard lets the key
+    // up too, and Latch keeps it: the arpeggio plays on
+    use rawdawg_synthesizer::arp::P_LATCH;
+    let held = |latch: bool, end: Ev| {
+        let mut events = arpeggio();
+        events[1] = (0, 0, Ev::Param(P_GATE, 1.0));
+        if latch {
+            events.push((0, 0, Ev::Param(P_LATCH, 1.0)));
+        }
+        events.push((5, 100, end));
+        play(60, &events)
+    };
+    let by_key = held(false, Ev::Off(0, 60, 1));
+    for (what, end) in [("by id", Ev::Off(0, -1, 1)), ("the channel's wildcard", Ev::Off(0, -1, -1))] {
+        let out = held(false, end);
+        let diff = by_key.iter().zip(&out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(diff < 1e-6, "{what}: the same key-up: {diff}");
+    }
+    assert!(peak(&by_key[5 * BLOCK + 200..5 * BLOCK + 2000]) > 0.05, "the step plays out its gate");
+    let latched = held(true, Ev::Off(0, -1, -1));
+    assert!(peak(&latched[30 * BLOCK..]) > 0.05, "Latch keeps the key the wildcard let up");
+}
+
+#[test]
 fn a_release_of_a_note_id_on_no_key_ends_every_press_with_that_id() {
     // review 6426105508 (2): C4 and D4 on channel 0, both with note id 42, the arpeggiator on;
     // one note-off on that channel with no key and id 42 ends both: nothing steps after the gate

@@ -612,3 +612,24 @@ fn a_release_of_every_note_on_a_key_goes_whole_to_an_instrument_that_takes_it() 
     let out = render(&mut stage, &[input[0], (50, TimedEvent::note_off(0, KB, 0, 1, 60)), input[4]], true, 1000, 512);
     assert!(out.iter().any(|(t, e)| *t == 100 && e.kind == EventKind::NoteChoke { note_id: any, pitch: 60 }), "{out:?}");
 }
+
+#[test]
+fn a_release_of_a_note_id_on_any_key_reaches_every_press_with_it() {
+    // review 6426295402: id 42 on C4 and on D4, id 7 on E4. A release of id 42 on no key
+    // (`ANY_KEY`) ends both presses with it: an instrument that needs concrete addresses gets
+    // a note-off (or choke) of each, one that takes wildcards the release once. E4 stays
+    use rawdawg_types::events::ANY_KEY;
+    let presses = [(0, TimedEvent::note_on(0, KB, 0, 42, 60, 0.8)), (10, TimedEvent::note_on(0, KB, 0, 42, 62, 0.8)), (20, TimedEvent::note_on(0, KB, 0, 7, 64, 0.8))];
+    for choke in [false, true] {
+        let kind = |id, pitch| if choke { EventKind::NoteChoke { note_id: id, pitch } } else { EventKind::NoteOff { note_id: id, pitch } };
+        for takes in [false, true] {
+            let mut stage = NoteStage::new();
+            stage.set_receiver_takes_wildcards(takes);
+            let out = render(&mut stage, &[presses[0], presses[1], presses[2], (100, TimedEvent::new(0, KB, 0, kind(42, ANY_KEY)))], true, 1000, 512);
+            let ends: Vec<EventKind> = out.iter().filter(|(t, _)| *t == 100).map(|(_, e)| e.kind).collect();
+            let want = if takes { vec![kind(42, ANY_KEY)] } else { vec![kind(42, 60), kind(42, 62)] };
+            assert_eq!(ends, want, "choke {choke}, takes wildcards {takes}");
+            assert_eq!(stage.keys_held(), 1, "choke {choke}, takes wildcards {takes}: E4 stays");
+        }
+    }
+}

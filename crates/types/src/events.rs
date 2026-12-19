@@ -157,7 +157,16 @@ pub const ANY_KEY: u8 = u8::MAX;
 /// MIDI note-off ends a MIDI attack, not a note with an id of its own on that key), on its key
 /// unless the release gives [`ANY_KEY`].
 pub fn release_addresses(note_id: u32, pitch: u8, started_id: u32, started_pitch: u8) -> bool {
-    if is_any_note_id(note_id) { started_pitch == pitch } else { started_id == note_id && (pitch == ANY_KEY || started_pitch == pitch) }
+    if is_any_note_id(note_id) { pitch == ANY_KEY || started_pitch == pitch } else { started_id == note_id && (pitch == ANY_KEY || started_pitch == pitch) }
+}
+
+/// Whether a release or choke `(note_id, pitch)` may match more than one note of its sender:
+/// every note on a key ([`any_note_id`]), every note with an id on any key ([`ANY_KEY`]), or,
+/// both open, every note of its sender on its MIDI channel (a CLAP address matches every value of
+/// a field it leaves open, review 6426105508). Every receiver ends all it matches; any other
+/// release ends one note, the earliest (MIDI's key-up), review 6426295402.
+pub fn releases_every_match(note_id: u32, pitch: u8) -> bool {
+    is_any_note_id(note_id) || pitch == ANY_KEY
 }
 
 /// The note id for a note known only by its pitch.
