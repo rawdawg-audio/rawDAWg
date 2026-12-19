@@ -602,7 +602,9 @@ pub const GLOBAL_PANIC_RESERVE: usize = 1;
 /// Places a rack channel's stage keeps beyond its capacity for the releases of sources owed from
 /// the last block ([`Engine::release`]), one per release that can be owed: whatever fills the
 /// stage first (the schedule's releases owed too, parameter changes), an owed cancellation
-/// reaches every rack in the next block, all of them at once (review 6421030421).
+/// reaches every rack in the next block, all of them at once (review 6421030421). Kept apart
+/// from the channel's own events until it plays, they take none of the room its budget gives
+/// every other source (review 6421210740).
 pub const OWED_RELEASE_RESERVE: usize = OWED_RELEASES;
 
 /// Every place a rack channel's stage keeps beyond its capacity.
@@ -618,7 +620,7 @@ pub fn delivery_bound(limits: &EngineLimits) -> usize {
 
 /// Bounded per-channel event staging.
 struct EventStage {
-    events: Vec<Vec<TimedEvent>>, // one preallocated Vec per channel (capacity fixed, plus the panic's place)
+    events: Vec<Vec<TimedEvent>>, // one preallocated Vec per channel (its capacity, the panic's place, and room for its sources' releases when it plays)
     /// The events a channel takes in a block, a panic of the whole graph aside.
     capacity: usize,
     /// Recorded controllers staged this block per channel, restored and played: each kind has a
@@ -645,6 +647,13 @@ struct EventStage {
     /// the releases that silence what they reach ([`silencing`]): a native instrument has nothing
     /// left of a note they reach.
     cut: Vec<[Option<u32>; CUTS]>,
+    /// Per channel, the releases of sources owed from the last block (and a cancellation that
+    /// takes the place of one of them, [`Engine::cancel`]), apart from the channel's events, at
+    /// most [`OWED_RELEASE_RESERVE`] (preallocated): they take none of the channel's own room,
+    /// which other sources' events keep (review 6421210740), and join its events when the
+    /// channel plays ([`Self::merge_cancels`]). Empty at a block's start, so the releases owed
+    /// from the last block, staged first, always fit.
+    cancels: Vec<Vec<TimedEvent>>,
 }
 
 impl EventStage {
@@ -659,6 +668,7 @@ impl EventStage {
             noted: vec![false; channels],
             released: Vec::with_capacity(channels),
             cut: vec![[None; CUTS]; channels],
+            cancels: (0..channels).map(|_| Vec::with_capacity(OWED_RELEASE_RESERVE)).collect(),
         }
     }
     fn ensure_channels(&mut self, channels: usize) {
@@ -672,9 +682,15 @@ impl EventStage {
         self.noted.resize(self.events.len(), false);
         self.cut.resize(self.events.len(), [None; CUTS]);
         self.released.reserve(self.events.len().saturating_sub(self.released.len()));
+        while self.cancels.len() < self.events.len() {
+            self.cancels.push(Vec::with_capacity(OWED_RELEASE_RESERVE));
+        }
     }
     fn clear(&mut self) {
         for e in &mut self.events {
+            e.clear();
+        }
+        for e in &mut self.cancels {
             e.clear();
         }
         self.restored.fill(0);
@@ -697,7 +713,7 @@ impl EventStage {
     /// Drop the staged events of `source` (all when `None`) on every channel, its note-offs
     /// excepted ([`survives_cancel`]). In place.
     fn purge(&mut self, source: Option<EventSource>) {
-        for e in &mut self.events {
+        for e in self.events.iter_mut().chain(self.cancels.iter_mut()) {
             e.retain(|ev| survives_cancel(ev, source));
         }
         // (a cancellation of every source takes the panic of the whole graph staged before
@@ -715,63 +731,92 @@ impl EventStage {
         if let Some(e) = self.events.get_mut(channel) {
             e.retain(|ev| survives_cancel(ev, source) || (panicked && is_graph_panic(ev)));
         }
+        if let Some(e) = self.cancels.get_mut(channel) {
+            e.retain(|ev| survives_cancel(ev, source));
+        }
+    }
+    /// The events of `channel`'s own room: those staged, the panic of the whole graph in its own
+    /// place aside (it takes none of the room either, the adversarial pass on review
+    /// 6421210740).
+    fn own_len(&self, channel: usize) -> usize {
+        let panic = self.panicked.get(channel).copied().unwrap_or(false);
+        self.events.get(channel).map_or(0, |v| v.len().saturating_sub(usize::from(panic)))
     }
     /// Whether `channel`'s stage has room for one more event.
     fn has_room(&self, channel: usize) -> bool {
-        self.events.get(channel).is_some_and(|v| v.len() < self.capacity)
+        channel < self.events.len() && self.own_len(channel) < self.capacity
     }
     /// How many more events `channel`'s stage takes this block.
     fn free(&self, channel: usize) -> usize {
-        self.events.get(channel).map_or(0, |v| self.capacity.saturating_sub(v.len()))
+        if channel < self.events.len() { self.capacity.saturating_sub(self.own_len(channel)) } else { 0 }
     }
     /// Whether `channel`'s stage has room for one more event once [`Self::purge_channel`] of
     /// `source` dropped what it drops (bounded by the stage's capacity).
     fn has_room_after_purge(&self, channel: usize, source: Option<EventSource>) -> bool {
-        let panicked = self.panicked.get(channel).copied().unwrap_or(false);
-        self.events.get(channel).is_some_and(|v| v.iter().filter(|ev| survives_cancel(ev, source) || (panicked && is_graph_panic(ev))).count() < self.capacity)
+        self.events.get(channel).is_some_and(|v| v.iter().filter(|ev| survives_cancel(ev, source) && !is_graph_panic(ev)).count() < self.capacity)
     }
     /// Whether `channel`'s stage takes a release of a source ([`Self::push`]; `owed`, one owed
-    /// from the last block, [`Self::push_owed`]) or, `panic`, of the whole graph
+    /// from the last block, [`Self::push_cancel`]) or, `panic`, of the whole graph
     /// ([`Self::push_panic`]).
     fn takes_release(&self, channel: usize, panic: bool, owed: bool) -> bool {
-        let room = if panic {
-            self.capacity + STAGE_RESERVE
-        } else if owed {
-            self.capacity + OWED_RELEASE_RESERVE
-        } else {
-            self.capacity
-        };
-        self.events.get(channel).is_some_and(|v| v.len() < room)
+        if panic {
+            return self.events.get(channel).is_some_and(|v| v.len() < self.capacity + GLOBAL_PANIC_RESERVE);
+        }
+        if owed {
+            return self.cancels.get(channel).is_some_and(|v| v.len() < OWED_RELEASE_RESERVE);
+        }
+        self.has_room(channel)
     }
-    /// Push a release of a source owed from the last block: it may take the places kept for
-    /// those ([`OWED_RELEASE_RESERVE`]), which nothing else takes, never the panic's.
-    fn push_owed(&mut self, channel: usize, ev: TimedEvent) -> bool {
-        match self.events.get_mut(channel) {
-            Some(v) if v.len() < self.capacity + OWED_RELEASE_RESERVE => {
+    /// Push a release of a source owed from the last block in the places kept for those
+    /// ([`OWED_RELEASE_RESERVE`]), apart from the channel's events: it takes none of their room.
+    fn push_cancel(&mut self, channel: usize, ev: TimedEvent) -> bool {
+        match self.cancels.get_mut(channel) {
+            Some(v) if v.len() < OWED_RELEASE_RESERVE => {
                 v.push(ev);
                 true
             }
             _ => false,
+        }
+    }
+    /// Whether a release of `source` (every source's when `None`) is staged in the places kept
+    /// for the owed ones, on any channel.
+    fn holds_cancel_of(&self, source: Option<EventSource>) -> bool {
+        self.cancels.iter().flatten().any(|ev| matches!(ev.kind, EventKind::AllNotesOff { source: s } if s == source))
+    }
+    /// The events staged on `channel`, its owed releases after its own: how many, and the
+    /// `i`th.
+    fn staged_len(&self, channel: usize) -> usize {
+        self.events.get(channel).map_or(0, Vec::len) + self.cancels.get(channel).map_or(0, Vec::len)
+    }
+    fn staged_at(&self, channel: usize, i: usize) -> TimedEvent {
+        let own = self.events[channel].len();
+        if i < own { self.events[channel][i] } else { self.cancels[channel][i - own] }
+    }
+    /// The channel plays: its sources' releases join its events (room for them is kept: no
+    /// allocation).
+    fn merge_cancels(&mut self, channel: usize) {
+        if let (Some(v), Some(cancels)) = (self.events.get_mut(channel), self.cancels.get_mut(channel)) {
+            debug_assert!(v.len() + cancels.len() <= v.capacity());
+            v.extend_from_slice(cancels);
+            cancels.clear();
         }
     }
     /// Push without growing; returns false when full.
     #[inline]
     fn push(&mut self, channel: usize, ev: TimedEvent) -> bool {
-        match self.events.get_mut(channel) {
-            Some(v) if v.len() < self.capacity => {
-                v.push(ev);
-                true
-            }
-            _ => false,
+        if !self.has_room(channel) {
+            return false;
         }
+        self.events[channel].push(ev);
+        true
     }
-    /// Push a panic of the whole graph: it may take every place the stage keeps
-    /// ([`STAGE_RESERVE`]), the last of them its own ([`GLOBAL_PANIC_RESERVE`]), which nothing
-    /// else takes. A cancellation of every source purges an earlier one first, so the place is
-    /// free for it.
+    /// Push a panic of the whole graph: it may take the place kept for it
+    /// ([`GLOBAL_PANIC_RESERVE`]), which nothing else takes, and takes none of the channel's own
+    /// room ([`Self::own_len`]). A cancellation of every source purges an earlier one first, so
+    /// the place is free for it.
     fn push_panic(&mut self, channel: usize, ev: TimedEvent) -> bool {
         debug_assert!(is_graph_panic(&ev));
-        let room = self.capacity + STAGE_RESERVE;
+        let room = self.capacity + GLOBAL_PANIC_RESERVE;
         match (self.events.get_mut(channel), self.panicked.get_mut(channel)) {
             (Some(v), Some(panicked)) if v.len() < room => {
                 v.push(ev);
@@ -787,9 +832,10 @@ impl EventStage {
     /// together leave half of it to notes.
     fn push_controller(&mut self, channel: usize, ev: TimedEvent, restored: bool) -> bool {
         let quarter = (self.capacity / 4).max(1);
+        let room = self.has_room(channel);
         let count = if restored { self.restored.get_mut(channel) } else { self.played.get_mut(channel) };
         match (self.events.get_mut(channel), count) {
-            (Some(v), Some(n)) if *n < quarter && v.len() < self.capacity => {
+            (Some(v), Some(n)) if *n < quarter && room => {
                 v.push(ev);
                 *n += 1;
                 true
@@ -1777,6 +1823,10 @@ impl Engine {
         if let Some(s) = source {
             self.fence_held_releases(s);
         }
+        // a release of this source owed from the last block and staged here already (the
+        // adversarial pass on review 6421210740): the purge drops it, and this one takes its
+        // places, not the racks' own room, so it is never put off again
+        let reowed = source.is_some() && self.stage.holds_cancel_of(source);
         self.stage.purge(source);
         // a pedal lift owed from an earlier block stays, as a release does (a Reset All
         // Controllers of the cancelled source as the pedal-up it owes, not a reset of the other
@@ -1790,7 +1840,7 @@ impl Engine {
         self.echo.retain(|(_, e)| survives_cancel(e, source));
         // a panic of the whole graph first, in its own place on every rack (review 6365889652:
         // the schedule's releases could fill a stage before it, putting it off a block)
-        if self.release(source, false) && source.is_none() {
+        if self.release(source, reowed) && source.is_none() {
             // the schedule lets go of every note it plays: each rack's note stage gives each
             // attack it passed its own release at the panic (N2, review 6355865288), and a
             // note-off of the schedule's after it would find no key there (N3)
@@ -1831,7 +1881,7 @@ impl Engine {
         for ci in 0..racks {
             let on_rack = match (source, owed) {
                 (None, _) => self.stage.push_panic(ci, ev),
-                (Some(_), true) => self.stage.push_owed(ci, ev),
+                (Some(_), true) => self.stage.push_cancel(ci, ev),
                 (Some(_), false) => self.stage.push(ci, ev),
             };
             debug_assert!(on_rack, "the stage had room for the release");
@@ -2532,8 +2582,8 @@ impl Engine {
         self.clear_cuts();
         for i in 0..self.stage.released.len() {
             let ci = usize::from(self.stage.released[i]);
-            for j in 0..self.stage.events.get(ci).map_or(0, Vec::len) {
-                let e = self.stage.events[ci][j];
+            for j in 0..self.stage.staged_len(ci) {
+                let e = self.stage.staged_at(ci, j);
                 if let Some(cut) = crate::note_stage::Released::by(&e).and_then(|r| cut_code(r, &e)) {
                     mark_cut(&mut self.stage.cut[ci], cut, e.frame);
                 }
@@ -2556,8 +2606,8 @@ impl Engine {
             self.cuts_indexed = true;
             'racks: for i in 0..self.stage.released.len() {
                 let ci = usize::from(self.stage.released[i]);
-                for j in 0..self.stage.events.get(ci).map_or(0, Vec::len) {
-                    let e = self.stage.events[ci][j];
+                for j in 0..self.stage.staged_len(ci) {
+                    let e = self.stage.staged_at(ci, j);
                     if let Some(cut) = crate::note_stage::Released::by(&e).and_then(|r| cut_code(r, &e)) {
                         if self.cuts.len() == self.cuts.capacity() {
                             break 'racks;
@@ -3570,6 +3620,8 @@ impl Engine {
         let note_out = &mut self.note_out;
         for (ci, ch) in plan.channels.iter_mut().enumerate() {
             let stage = &mut self.stage;
+            // (its sources' releases join the rack's events now, from their own room)
+            stage.merge_cancels(ci);
             if let Some(v) = stage.events.get_mut(ci) {
                 sort_events_with(v, &mut stage.scratch);
             }

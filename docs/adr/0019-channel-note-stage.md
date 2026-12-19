@@ -205,7 +205,11 @@ releases, the parameter changes and releases a cancellation keeps), the panic re
 in its own block, and the scheduler lets go of its notes once it is staged (review 6365889652).
 The releases of sources owed from the last block have places of their own too
 (`OWED_RELEASE_RESERVE`, 64, one per release that can be owed): an owed cancellation reaches
-every rack in the next block (PR #81's review 6421030421).
+every rack in the next block (PR #81's review 6421030421). They are staged apart from the rack's
+own events until it plays, and take none of the room its budget gives every other source: a
+note-off that fits still fits beside them (review 6421210740). Neither does the panic's place:
+an event after a panic in its block counts only the rack's own events. A cancellation of a
+source whose owed release is staged so takes that release's places, never put off again.
 It stands through the block: a rack's own all-notes-off later in the block drops that rack's
 earlier events but keeps the panic (review 6366759220: dropped, the rack played on to the later
 one, a hosted latch included, while the scheduler had let go of its notes). A panic of the whole

@@ -1182,6 +1182,14 @@ fn a_cancellation_under_a_full_stage_waits_for_every_rack_and_the_take_hears_it_
 
 #[test]
 fn an_owed_cancellation_reaches_every_rack_in_the_next_block_whatever_else_is_owed() {
+    // (and, the adversarial pass on review 6421210740, when A is cancelled again in that block,
+    // rack 2 still full: the second takes the first's places, not put off)
+    for again in [false, true] {
+        owed_cancellation_under_owed_note_offs(again);
+    }
+}
+
+fn owed_cancellation_under_owed_note_offs(again: bool) {
     // review 6421030421: stages of 16 events. Rack 2 plays 256 scheduled notes, attacked 16 a
     // block, all ending at tick 482 (frame 12 050): in that block device B's 16 pitch bends,
     // staged first, fill rack 2, and all 256 ends are owed, 16 staged each block after. Device A,
@@ -1242,15 +1250,150 @@ fn an_owed_cancellation_reaches_every_rack_in_the_next_block_whatever_else_is_ow
         assert!(live.send_event(ch2, TimedEvent::new(0, b, 0, EventKind::PitchBend { value: 0.0 }), 0));
     }
     assert!(live.send_cancel(a));
+    if again {
+        run(&mut engine, 12_288);
+        assert!(live.send_cancel(a));
+    }
     run(&mut engine, 24_000);
-    let echoed = std::iter::from_fn(|| handle.poll_record()).find_map(|r| match r {
-        Recorded::Event(ev) if matches!(ev.event.kind, EventKind::AllNotesOff { source: Some(s) } if s == a) => Some(ev.clock),
-        _ => None,
-    });
-    assert_eq!(echoed, Some(12_288), "the cancellation is staged on every rack in the next block");
+    let echoed: Vec<_> = std::iter::from_fn(|| handle.poll_record())
+        .filter_map(|r| match r {
+            Recorded::Event(ev) if matches!(ev.event.kind, EventKind::AllNotesOff { source: Some(s) } if s == a) => Some(ev.clock),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(echoed, [12_288], "again {again}: the cancellation is staged on every rack in the next block, once");
     // (rack 2's notes end with their owed ends, 16 a block, by 16 384: from then on only rack
     // 1's C5 arpeggio could sound)
     assert_eq!(peak(&left[17_000..24_000]), 0.0, "rack 1's arpeggio stopped there");
+}
+
+#[test]
+fn an_owed_cancellation_takes_none_of_another_racks_room_for_other_sources() {
+    // review 6421210740: as above, with a third rack where device B holds F3 and G3 from the
+    // start. A's cancellation, owed while rack 2 owes its scheduled note-offs, reaches every rack
+    // in the next block (12 288); in that block B sends rack 3 fifteen pitch bends and G3's
+    // note-off: with A's cancellation in its own places, rack 3's 16 places take them all, so B
+    // is not cancelled: G3 ends by its note-off, F3 sounds on
+    use rawdawg_audio_engine::Recorded;
+    let latching = ArpSettings { latch: true, ..on_with(Mode::Up) };
+    let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..Patch::default().amp_env };
+    let held = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, decay_s: 0.0, sustain: 1.0, release_s: 0.001 };
+    let mut p = project(latching, &[]);
+    p.channels[0].instrument.state = serde_json::to_value(Patch { amp_env: short, arp: latching, ..Patch::default() }).unwrap();
+    let mut second = p.channels[0].clone();
+    second.id = rawdawg_types::ChannelId::new();
+    second.instrument.id = InstanceId::new();
+    second.name = "Second".into();
+    second.instrument.state = serde_json::to_value(Patch { amp_env: short, ..Patch::default() }).unwrap();
+    let mut third = second.clone();
+    third.id = rawdawg_types::ChannelId::new();
+    third.instrument.id = InstanceId::new();
+    third.name = "Third".into();
+    third.instrument.state = serde_json::to_value(Patch { amp_env: held, ..Patch::default() }).unwrap();
+    let notes: Vec<Note> = (0..256u32)
+        .map(|i| {
+            let tick = i64::from(i / 16) * 11;
+            Note {
+                unlatch_keeps: false,
+                unlatch: None,
+                order: None,
+                choke: None,
+                id: NoteId::new(),
+                tick: Tick(tick),
+                duration_ticks: Tick(482 - tick),
+                pitch: 20 + (i % 100) as u8,
+                velocity: 0.1,
+                channel: 0,
+            }
+        })
+        .collect();
+    p.patterns[0].lanes.push(rawdawg_project::Lane { channel_id: second.id, notes, controllers: vec![] });
+    p.channels.push(second);
+    p.channels.push(third);
+    rawdawg_project::validate(&p).unwrap();
+    let (ch1, ch2, ch3) = (p.channels[0].id, p.channels[1].id, p.channels[2].id);
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let (mut engine, mut handle) = Engine::new(SR, 8192, &limits);
+    let out = compile(&p, 1, 8192, &limits, &HashMap::new(), &rawdawg_audio_engine::NoAssets).unwrap();
+    drop(engine.install_plan(out.plan));
+    let mut live = handle.take_live_input().expect("live input");
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    let mut left = Vec::new();
+    let mut run = |engine: &mut Engine, to: usize| {
+        while left.len() < to {
+            let (mut l, mut r) = ([0.0f32; 256], [0.0f32; 256]);
+            engine.render_block(&mut l, &mut r);
+            left.extend_from_slice(&l);
+        }
+    };
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    assert!(live.send_event(ch1, TimedEvent::note_on(0, a, 0, 1, 72, 0.8), 0));
+    assert!(live.send_event(ch1, TimedEvent::note_off(0, a, 0, 1, 72), 3000));
+    assert!(live.send_event(ch3, TimedEvent::note_on(0, b, 0, 1, 53, 0.8), 0));
+    assert!(live.send_event(ch3, TimedEvent::note_on(0, b, 0, 2, 55, 0.8), 0));
+    run(&mut engine, 12_032);
+    for _ in 0..16 {
+        assert!(live.send_event(ch2, TimedEvent::new(0, b, 0, EventKind::PitchBend { value: 0.0 }), 0));
+    }
+    assert!(live.send_cancel(a));
+    run(&mut engine, 12_288);
+    for k in 0..15 {
+        assert!(live.send_event(ch3, TimedEvent::new(0, b, 0, EventKind::PitchBend { value: 0.0 }), 12_288 + k));
+    }
+    assert!(live.send_event(ch3, TimedEvent::note_off(0, b, 0, 2, 55), 12_400));
+    run(&mut engine, 24_000);
+    let recorded: Vec<_> = std::iter::from_fn(|| handle.poll_record()).collect();
+    let cancelled = |who: EventSource| {
+        recorded.iter().find_map(|r| match r {
+            Recorded::Event(ev) if matches!(ev.event.kind, EventKind::AllNotesOff { source: Some(s) } if s == who) => Some(ev.clock),
+            _ => None,
+        })
+    };
+    assert_eq!(cancelled(a), Some(12_288), "A's cancellation on every rack in the next block");
+    assert_eq!(cancelled(b), None, "B is not cancelled");
+    let g3_off = recorded.iter().find_map(|r| match r {
+        Recorded::Event(ev) if ev.event.source == b && matches!(ev.event.kind, EventKind::NoteOff { pitch: 55, .. }) => Some(ev.clock),
+        _ => None,
+    });
+    assert_eq!(g3_off, Some(12_400), "G3's own note-off, at its frame");
+    assert_eq!(engine.status().dropped_events.get(), 0, "nothing refused");
+    assert!(peak(&left[20_000..24_000]) > 0.02, "F3 sounds on");
+}
+
+#[test]
+fn a_panics_place_takes_none_of_a_racks_room_for_the_sources_after_it() {
+    // the adversarial pass on review 6421210740: stages of 16 events. A panic of the whole graph
+    // in its own place, then, in the same block, device B's 15 pitch bends and a key: the key is
+    // the 16th of the rack's own events, it fits and sounds, nothing refused
+    let held = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, decay_s: 0.0, sustain: 1.0, release_s: 0.001 };
+    let mut p = project(ArpSettings::default(), &[]);
+    p.channels[0].instrument.state = serde_json::to_value(Patch { amp_env: held, ..Patch::default() }).unwrap();
+    let ch = p.channels[0].id;
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let (mut engine, mut handle) = Engine::new(SR, 8192, &limits);
+    let out = compile(&p, 1, 8192, &limits, &HashMap::new(), &rawdawg_audio_engine::NoAssets).unwrap();
+    drop(engine.install_plan(out.plan));
+    let mut live = handle.take_live_input().expect("live input");
+    let b = EventSource::MidiDevice(1);
+    let mut left = Vec::new();
+    let mut run = |engine: &mut Engine, to: usize| {
+        while left.len() < to {
+            let (mut l, mut r) = ([0.0f32; 256], [0.0f32; 256]);
+            engine.render_block(&mut l, &mut r);
+            left.extend_from_slice(&l);
+        }
+    };
+    handle.send(EngineCommand::Play).unwrap();
+    run(&mut engine, 2048);
+    handle.send(EngineCommand::Panic { source: None }).unwrap();
+    for k in 0..15 {
+        assert!(live.send_event(ch, TimedEvent::new(0, b, 0, EventKind::PitchBend { value: 0.0 }), 2048 + k));
+    }
+    assert!(live.send_event(ch, TimedEvent::note_on(0, b, 0, 1, 60, 0.8), 2100));
+    run(&mut engine, 8192);
+    assert_eq!(engine.status().dropped_events.get(), 0, "nothing refused");
+    assert!(peak(&left[4096..8192]) > 0.02, "B's key sounds");
 }
 
 #[test]
