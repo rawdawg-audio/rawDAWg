@@ -143,6 +143,18 @@ fn a_release_of_every_note_on_a_key_ends_stacked_presses() {
 }
 
 #[test]
+fn a_release_of_a_note_id_on_no_key_ends_every_press_with_that_id() {
+    // review 6426105508 (2): C4 and D4 on channel 0, both with note id 42, the arpeggiator on;
+    // one note-off on that channel with no key and id 42 ends both: nothing steps after the gate
+    let mut events = arpeggio();
+    events[3] = (0, 0, Ev::On(0, 60, 42));
+    events.extend([(0, 1, Ev::On(0, 62, 42)), (13, 344, Ev::Off(0, -1, 42))]);
+    let out = play(60, &events);
+    assert!(peak(&out[6000..6300]) > 0.05, "the arpeggio plays");
+    assert_eq!(peak(&out[9000..]), 0.0, "both presses came up");
+}
+
+#[test]
 fn a_release_with_a_note_id_and_a_key_ends_only_that_note_on_that_key() {
     // the note started as C4 with id 1: a release of id 1 on D4 is no release of it, one of id 1
     // on no key is

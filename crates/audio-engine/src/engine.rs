@@ -934,10 +934,10 @@ fn live_performer(source: EventSource) -> bool {
 fn publish_releases(channels: &[crate::plan::ChannelNode], record: &mut QueueProducer<Recorded>, lost: &Counter, block_clock: i64, frames: std::ops::Range<u32>) {
     for c in channels {
         c.processor.arpeggiator_releases(&mut |r| {
-            let rawdawg_dsp::processor::ArpRelease { frame, press, key_up, steps, took, .. } = r;
+            let rawdawg_dsp::processor::ArpRelease { frame, press, key_up, steps, took, kept, .. } = r;
             if frames.contains(&frame)
                 && live_performer(press.source)
-                && record.push(Recorded::ArpRelease { clock: block_clock + i64::from(frame), press, key_up, steps, took }).is_err()
+                && record.push(Recorded::ArpRelease { clock: block_clock + i64::from(frame), press, key_up, steps, took, kept }).is_err()
             {
                 lost.incr();
             }

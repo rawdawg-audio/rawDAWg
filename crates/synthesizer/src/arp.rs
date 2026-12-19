@@ -16,7 +16,7 @@
 //! Real-time: [`Arp::run`] allocates nothing, takes no lock, and takes at most one step a frame.
 
 use rawdawg_dsp::processor::{ArpRelease, ArpReleaseBy, PressId, TransportSegment, TransportView};
-use rawdawg_types::events::{EventKind, EventSource, PITCH_NOTE_ID, TimedEvent, is_any_note_id, release_addresses};
+use rawdawg_types::events::{ANY_KEY, EventKind, EventSource, PITCH_NOTE_ID, TimedEvent, is_any_note_id, release_addresses};
 use rawdawg_types::params::{ParamCategory, ParamDescriptor, ParamMapping, ParamUnit};
 use rawdawg_types::units::PPQ;
 use serde::{Deserialize, Serialize};
@@ -31,8 +31,9 @@ pub const MAX_PRESSES: usize = 128;
 pub const MAX_PITCHES: usize = 32;
 /// Notes of its own sounding at once; a further one ends the earliest first.
 pub const MAX_PENDING: usize = 128;
-/// The presses let go on one frame an arpeggiator remembers for a take's unlatch on it.
-const JUST_UP: usize = 16;
+/// The presses let go on one frame an arpeggiator remembers for a take's unlatch on it: as many
+/// as it holds, so none of a chord let go at once is forgotten (review 6421546961).
+const JUST_UP: usize = MAX_PRESSES;
 /// What the release messages of a block did, press by press: two messages' worth.
 const RELEASE_LOG: usize = 2 * (MAX_PRESSES + MAX_PENDING);
 
@@ -385,8 +386,8 @@ pub(crate) struct Arp {
     n_releases: usize,
     releases_lost: u64,
     /// The presses key-ups let go, with the frame (`now` frames) they went at: a take's unlatch
-    /// that keeps one, on that frame, brings it back ([`Self::keep_just_up`]). A few, the oldest
-    /// frame's overwritten first.
+    /// that keeps one, on that frame, brings it back ([`Self::keep_just_up`]). As many places as
+    /// it holds presses; an older frame's are taken first.
     just_up: [Option<(i64, Press)>; JUST_UP],
 }
 
@@ -678,8 +679,10 @@ impl Arp {
                 }
                 self.end_notes(f, |p| p.source == ev.source && p.channel == ev.channel && p.key_id == note_id && p.key == pitch, out);
             }
-            EventKind::NoteOff { note_id, pitch } if is_any_note_id(note_id) => {
-                // every press of the key comes up (a CLAP host's note-off without a note id)
+            EventKind::NoteOff { note_id, pitch } if is_any_note_id(note_id) || pitch == ANY_KEY => {
+                // every press it matches comes up: of the key (a CLAP host's note-off without a
+                // note id), or of the note id on any key (one without a key, review 6426105508:
+                // a CLAP address matches every value of a field it leaves open)
                 for i in (0..self.keys.len()).rev() {
                     if self.keys[i].held && addressed(&self.keys[i], ev.source, ev.channel, note_id, pitch) {
                         self.key_up(i, f);
@@ -1218,18 +1221,19 @@ impl Arp {
         let latch = self.settings.on && self.settings.latch;
         let (keys, pending, sounding) = (&self.keys, &self.pending, self.n_pending > 0);
         let (log, n, lost) = (&mut self.releases, &mut self.n_releases, &mut self.releases_lost);
-        let mut push = |press: PressId, key_up: bool, steps: bool, took: bool| match log.get_mut(*n) {
+        let mut push = |press: PressId, key_up: bool, steps: bool, took: bool, kept: bool| match log.get_mut(*n) {
             Some(slot) => {
-                *slot = Some(ArpRelease { frame: f, by, press, key_up, steps, took });
+                *slot = Some(ArpRelease { frame: f, by, press, key_up, steps, took, kept });
                 *n += 1;
             }
             None => *lost += 1,
         };
         for k in keys.iter().filter(|k| key(k)) {
-            let took = removes(k) && (!k.held || latch || pedal_after(k.channel));
+            let removed = removes(k);
+            let took = removed && (!k.held || latch || pedal_after(k.channel));
             let steps = sounding && pending.iter().flatten().any(|p| step(p) && owner(p) == id(k));
             if k.held || took || steps {
-                push(id(k), k.held, steps, took);
+                push(id(k), k.held, steps, took, !removed);
             }
         }
         if !sounding {
@@ -1239,7 +1243,7 @@ impl Arp {
             let Some(p) = p.as_ref().filter(|p| step(p)) else { continue };
             let gone = !keys.iter().any(|k| key(k) && id(k) == owner(p));
             if gone && !pending[..i].iter().flatten().any(|q| step(q) && owner(q) == owner(p)) {
-                push(owner(p), false, true, false);
+                push(owner(p), false, true, false, false);
             }
         }
     }

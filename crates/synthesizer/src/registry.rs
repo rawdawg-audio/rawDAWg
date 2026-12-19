@@ -138,7 +138,20 @@ impl<T: Copy + Default> HeldNotes<T> {
     }
     /// [`Self::push`] with what the instrument keeps of the note.
     pub fn push_with(&mut self, key: NoteKey, velocity: f32, kept: T) {
-        self.remove(key);
+        self.push_with_if(key, velocity, kept, |_| true);
+    }
+    /// [`Self::push_with`], replacing only a held `key` whose kept state `same` accepts (another
+    /// sender's press on a shared voice slot stays held, review 6421546961's adversarial pass).
+    pub fn push_with_if(&mut self, key: NoteKey, velocity: f32, kept: T, same: impl Fn(&T) -> bool) {
+        let mut i = 0;
+        while i < self.len {
+            if self.keys[i].is_some_and(|(k, _, t)| k == key && same(&t)) {
+                self.keys.copy_within(i + 1..self.len, i);
+                self.len -= 1;
+                continue;
+            }
+            i += 1;
+        }
         if self.len == self.keys.len() {
             // drop the oldest to stay bounded
             self.keys.copy_within(1.., 0);
@@ -149,9 +162,13 @@ impl<T: Copy + Default> HeldNotes<T> {
     }
     /// Remove every key a release `by` ends ([`NoteKey::ended_by`]).
     pub fn remove_ended_by(&mut self, by: NoteKey) {
+        self.remove_ended_by_if(by, |_| true);
+    }
+    /// [`Self::remove_ended_by`], of the keys whose kept state `also` accepts.
+    pub fn remove_ended_by_if(&mut self, by: NoteKey, also: impl Fn(&T) -> bool) {
         let mut i = 0;
         while i < self.len {
-            if self.keys[i].is_some_and(|(k, _, _)| k.ended_by(&by)) {
+            if self.keys[i].is_some_and(|(k, _, kept)| k.ended_by(&by) && also(&kept)) {
                 self.keys.copy_within(i + 1..self.len, i);
                 self.len -= 1;
                 continue;

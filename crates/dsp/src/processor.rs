@@ -218,6 +218,9 @@ pub struct ArpRelease {
     /// It took the press, which its key up already, Latch or a pedal would have kept otherwise
     /// (else it left as its key-up would, or the pedal keeps it).
     pub took: bool,
+    /// The press is still in the arpeggiator after the message (the pedal kept it): what a take
+    /// replays, not inferred from what the message took (review 6426105508).
+    pub kept: bool,
 }
 
 /// The native processor contract.

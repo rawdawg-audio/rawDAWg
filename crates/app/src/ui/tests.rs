@@ -18070,7 +18070,7 @@ fn a_song_take_keeps_an_all_notes_off_after_its_notes_end_and_plays_it() {
         take.push(RecordedEvent { frame, clock: frame, event });
         // (as the engine tells it: the All Notes Off took the latched C4 from the arpeggiator)
         if frame == 125_000 {
-            take.arp_release(frame, rawdawg_dsp::processor::PressId { source: dev, channel: 0, note_id: 1, key: 60 }, false, true, true);
+            take.arp_release(frame, rawdawg_dsp::processor::PressId { source: dev, channel: 0, note_id: 1, key: 60 }, false, true, true, false);
         }
     }
     h.app.record.take = Some(take);
@@ -18111,7 +18111,7 @@ fn a_panic_extends_a_song_take_only_when_its_arpeggiator_kept_the_notes() {
         take.push(RecordedEvent { frame: 2500, clock: 2500, event: TimedEvent::note_off(0, dev, 0, 1, 60) });
         take.push(RecordedEvent { frame: 125_000, clock: 125_000, event: TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None }) });
         if told {
-            take.arp_release(125_000, rawdawg_dsp::processor::PressId { source: dev, channel: 0, note_id: 1, key: 60 }, false, true, true);
+            take.arp_release(125_000, rawdawg_dsp::processor::PressId { source: dev, channel: 0, note_id: 1, key: 60 }, false, true, true, false);
         }
         let pid = h.app.record.song_pattern.as_ref().expect("a song take").0;
         h.app.finish_take(200_000);

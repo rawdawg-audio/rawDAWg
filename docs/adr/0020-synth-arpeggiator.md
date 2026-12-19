@@ -66,10 +66,10 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   stays; review 6418551113). Nothing is cut. Hosted plugins ignore it (live, they get each key's
   note-off, and a panic resets them). The take keeps exactly what the arpeggiator did, never a
   guess (reviews 6418077480 to 6420564261): as it plays a block, the arpeggiator notes, for each
-  such message, press by press, three things apart (review 6420913777): the held key it let go
-  (its key-up there; every message lets the keys it addresses go), the steps it ended (a step
-  whose gate ends on the message's frame is over), and the press it took where something would
-  have kept it otherwise (its key up already, Latch, or a pedal still down on its channel after
+  such message, press by press, four things apart (reviews 6420913777, 6426105508): the held key
+  it let go (its key-up there; every message lets the keys it addresses go), the steps it ended
+  (a step whose gate ends on the message's frame is over), whether the press is still there after
+  it (the pedal kept it), and the press it took where something would have kept it otherwise (its key up already, Latch, or a pedal still down on its channel after
   the message, whoever pressed it, the arpeggiator on or off); a held key that goes as its own
   key-up would gets its key-up only, no unlatch unless the message ended a step of it, as one
   could cut its step in a trimmed take
@@ -93,8 +93,12 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   one that takes its press from the latch after one that kept it. On replay the arpeggiator
   takes an unlatch as it comes, without looking at the pedal again: the take decided with what
   the arpeggiator did, and a pedal event on the same frame may reach it on either side, by the
-  block size. An unlatch that keeps the press brings back the press its key-up let go on the same
-  frame (a note-off goes before the pedal-down recorded on that tick; review 6421392492). Accepted
+  block size. The take keeps an unlatch where steps ended, a press was taken, or a key let go that the
+  pedal kept, and whether the press stayed, as the arpeggiator said, not inferred from what it
+  took (review 6426105508). An unlatch that keeps the press brings back the press its key-up let
+  go on the same frame (a note-off goes before the pedal-down recorded on that tick; review
+  6421392492); the arpeggiator remembers as many as it holds presses, so none of a chord is
+  forgotten (review 6421546961). Accepted
   limitation: a pedal pressed within a tick before a key-up with no release message after it
   replays after that key-up (the note-off goes first), so the press is let go in replay, as a
   directly played note is released rather than held; this is the transport's order of a tick's
@@ -157,7 +161,11 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   in a mono patch's held keys, until the voice is gone; by its exact sender, as the pending steps
   do: two MIDI devices that share a voice slot are told apart, review 6421392492). The choke
   also reaches the notes of the press played directly, on or off: one played before the
-  arpeggiator was switched on still sounds its release (review 6421392492). A choke also cuts a mono patch's note in
+  arpeggiator was switched on still sounds its release (review 6421392492); a note played
+  directly keeps its exact sender too, so a release or a choke of another MIDI device sharing
+  its voice slot leaves it, and a note-on of that device takes a voice of its own (a mono patch's
+  held key too; review 6421546961). A note-off with no key and a note id releases every press with that id, as one
+  with no id releases every press of its key (review 6426105508). A choke also cuts a mono patch's note in
   its release, which is no longer the held key (review 6404702383). A choke of a key already up
   goes through the rack's note stage by its note id (ADR 0019), so it stops a latched key's
   arpeggio too.

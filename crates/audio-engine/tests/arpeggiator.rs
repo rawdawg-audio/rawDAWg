@@ -615,6 +615,39 @@ fn record_and_replay(arp: ArpSettings, played: &[(u64, TimedEvent)], then: Optio
     record_and_replay_with(arp, played, then, block, &|_| Vec::new())
 }
 
+/// The voices sounding, live and in the take replayed, at the end of the block that ends at `at`
+/// (blocks of 256), when `played` was recorded.
+fn record_and_replay_voices(arp: ArpSettings, played: &[(u64, TimedEvent)], at: usize) -> (u64, u64) {
+    use rawdawg_audio_engine::Take;
+    let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..Patch::default().amp_env };
+    let mut p = project(arp, &[]);
+    p.channels[0].instrument.state = serde_json::to_value(Patch { amp_env: short, arp, ..Patch::default() }).unwrap();
+    let ch = p.channels[0].id;
+    let mut rig = Rig::new(&p);
+    let mut live = rig.handle.take_live_input().expect("live input");
+    rig.send(EngineCommand::SetRecording(true));
+    rig.send(EngineCommand::Play);
+    for &(f, ev) in played {
+        assert!(live.send_event(ch, ev, f));
+    }
+    rig.run_to(at, 256);
+    let heard = rig.engine.status().active_voices.load(std::sync::atomic::Ordering::Relaxed);
+    rig.run_to(48_000, 256);
+    let mut take = Take::new(p.patterns[0].id, ch, p.patterns[0].length_ticks.0, 0, true, p.tempo_map().unwrap(), SR, 0.0);
+    for r in std::iter::from_fn(|| rig.handle.poll_record()) {
+        take.read(r);
+    }
+    take.finish(48_000);
+    let mut q = p.clone();
+    q.patterns[0].lanes[0].notes = take.notes.clone();
+    q.patterns[0].lanes[0].controllers = take.controllers.clone();
+    rawdawg_project::validate(&q).unwrap();
+    let mut replay = Rig::new(&q);
+    replay.send(EngineCommand::Play);
+    replay.run_to(at, 256);
+    (heard, replay.engine.status().active_voices.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// [`record_and_replay`], with the commands `before` gives for the synth's instance sent before
 /// the take, live and in replay (an edit of a setting that is not saved, as automation makes).
 fn record_and_replay_with(
@@ -737,6 +770,44 @@ fn a_replayed_all_notes_off_keeps_the_press_the_pedal_kept_on_the_same_tick() {
             assert!(peak(&out[6100..8000]) > 0.02 && peak(&out[12_100..14_000]) > 0.02, "{what}, blocks of {block}: the pedal keeps C4: the next steps play");
         }
     }
+}
+
+#[test]
+fn a_take_keeps_whether_the_press_stayed_not_whether_a_step_ended() {
+    // review 6426105508 (1): quarter-note steps, Latch off. (a) A full gate, no pedal: C4 from 0,
+    // let go at 5000, All Notes Off at 5001 (both on tick 200) ends its step: the press was gone
+    // already, and no step plays at 24 000, live or in the take. (b) A half gate: C4 held, the
+    // pedal down at 15 000 and All Notes Off at 15 001 (tick 600), the first gate over: the
+    // pedal keeps C4, and the step at 24 000 plays, live and in the take
+    let dev = EventSource::MidiDevice(0);
+    let cc = |cc: u8, value: f32| TimedEvent::new(0, dev, 0, EventKind::Control { cc, value });
+    let gone = [(0u64, TimedEvent::note_on(0, dev, 0, 1, 60, 0.8)), (5000, TimedEvent::note_off(0, dev, 0, 1, 60)), (5001, cc(123, 0.0))];
+    let kept = [(0u64, TimedEvent::note_on(0, dev, 0, 1, 60, 0.8)), (15_000, cc(64, 1.0)), (15_001, cc(123, 0.0))];
+    for block in [64, 256] {
+        let (live, replay) = record_and_replay(ArpSettings { rate: Rate::Quarter, gate: 1.0, ..on_with(Mode::Up) }, &gone, None, block);
+        for (what, out) in [("live", &live), ("the take", &replay)] {
+            assert_eq!(peak(&out[7000..30_000]), 0.0, "{what}, blocks of {block}: no step after the press was gone");
+        }
+        let (live, replay) = record_and_replay(ArpSettings { rate: Rate::Quarter, gate: 0.5, ..on_with(Mode::Up) }, &kept, None, block);
+        for (what, out) in [("live", &live), ("the take", &replay)] {
+            assert!(peak(&out[24_500..30_000]) > 0.02, "{what}, blocks of {block}: the pedal kept C4: the step at 24 000 plays");
+        }
+    }
+}
+
+#[test]
+fn a_replayed_chord_the_pedal_kept_on_one_tick_keeps_every_press() {
+    // review 6421546961 (2): Chord, Latch off. 17 keys held from 0 through the step at 6000;
+    // within one tick the pedal goes down (7000) and All Notes Off comes (7010): the pedal keeps
+    // all 17, and the step at 12 000 plays 17 notes, live and in the take (replay lets the 17 keys
+    // go before the pedal on that tick, and the take's unlatches bring every one back)
+    let dev = EventSource::MidiDevice(0);
+    let cc = |cc: u8, value: f32| TimedEvent::new(0, dev, 0, EventKind::Control { cc, value });
+    let mut played: Vec<(u64, TimedEvent)> = (0..17u8).map(|k| (u64::from(k), TimedEvent::note_on(0, dev, 0, u32::from(k) + 1, 48 + k, 0.3))).collect();
+    played.extend([(7000, cc(64, 1.0)), (7010, cc(123, 0.0))]);
+    let (live, replay) = record_and_replay_voices(on_with(Mode::Chord), &played, 13_056);
+    assert_eq!(live, 17, "live: 17 notes at the step");
+    assert_eq!(replay, 17, "the take: 17 notes at the step");
 }
 
 #[test]

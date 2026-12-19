@@ -47,6 +47,8 @@ fn addresses(key: NoteKey, source: u8, channel: u8, note_id: u32) -> bool {
 struct Kept {
     expr: NoteExpr,
     origin: Option<Origin>,
+    /// The exact sender of a key played directly ([`Voice::sender`]).
+    sender: Option<EventSource>,
 }
 
 /// Health counters readable off-thread after `process` (copied, not shared).
@@ -95,6 +97,9 @@ pub struct Synth {
     stats: SynthStats,
     /// Mono-mode note id of the voice currently sounding (slot 0).
     mono_active: Option<NoteKey>,
+    /// The exact sender of the host event being handled ([`Self::handle_event`]); `None` for the
+    /// arpeggiator's own notes.
+    sender: Option<EventSource>,
     global_lfo: [LfoState; MAX_LFOS],
     global_lfo_values: [f32; MAX_LFOS],
     lfo_rng: DeterministicRng,
@@ -148,6 +153,7 @@ impl Synth {
             prepared: false,
             stats: SynthStats::default(),
             mono_active: None,
+            sender: None,
             global_lfo: [LfoState::default(); MAX_LFOS],
             global_lfo_values: [0.0; MAX_LFOS],
             lfo_rng: DeterministicRng::new(0x1F0, 0),
@@ -365,7 +371,10 @@ impl Synth {
         let timbre = self.timbre[ch];
         match self.patch.voice_mode {
             VoiceMode::Poly => {
-                let slot = match self.voices.iter().position(|v| v.key == Some(key)) {
+                // (a retrigger of its sender's own note: another sender sharing its voice slot gets
+                // a voice of its own, review 6421546961)
+                let sender = self.sender;
+                let slot = match self.voices.iter().position(|v| v.key == Some(key) && v.sender == sender) {
                     Some(i) => i,
                     None => self.allocate_voice(),
                 };
@@ -376,6 +385,7 @@ impl Synth {
                 v.set_timbre(timbre);
                 v.note_on(key, velocity, age, target, self.patch.portamento_s, true, layers);
                 v.origin = origin;
+                v.sender = self.sender;
                 // a retrigger of a voice fading out, or a steal, adds a voice or a fade: what
                 // renders stays within the count
                 self.keep_voices_within_the_count();
@@ -384,7 +394,8 @@ impl Synth {
                 let was_sounding = self.mono_active.is_some_and(|k| self.voices[0].key == Some(k) && !self.voices[0].released);
                 // each held key keeps its expression (`NoteExpression` updates it whether or not
                 // the key holds the voice), for when it takes the voice back
-                self.held.push_with(key, velocity, Kept { expr: NoteExpr::default(), origin });
+                let sender = self.sender;
+                self.held.push_with_if(key, velocity, Kept { expr: NoteExpr::default(), origin, sender }, |k| k.sender == sender);
                 let legato = self.patch.voice_mode == VoiceMode::MonoLegato && was_sounding;
                 let layers = &self.layers;
                 let v = &mut self.voices[0];
@@ -393,6 +404,7 @@ impl Synth {
                 v.set_timbre(timbre);
                 v.note_on(key, velocity, age, target, self.patch.portamento_s, !legato, layers);
                 v.origin = origin;
+                v.sender = self.sender;
                 self.mono_active = Some(key);
             }
         }
@@ -406,6 +418,9 @@ impl Synth {
     /// may hold them), or, `choke`, cut at once with no release, pedal or not.
     fn end_note(&mut self, key: NoteKey, choke: bool) {
         let pedal = !choke && self.sustain.is_down(key.channel);
+        // (of its sender only: two MIDI devices may share a voice slot, review 6421546961)
+        let sender = self.sender;
+        let same = move |of: Option<EventSource>| sender.is_none_or(|s| of.is_none_or(|v| v == s));
         let end = |v: &mut Voice| {
             if choke {
                 v.steal();
@@ -419,14 +434,14 @@ impl Synth {
             VoiceMode::Poly => {
                 for v in self.voices.iter_mut() {
                     // (a choke also cuts a release or a pedal's hold)
-                    if v.key.is_some_and(|k| k.ended_by(&key)) && (!v.released || choke) {
+                    if v.key.is_some_and(|k| k.ended_by(&key)) && same(v.sender) && (!v.released || choke) {
                         end(v);
                     }
                 }
             }
             _ => {
-                self.held.remove_ended_by(key);
-                if self.mono_active.is_some_and(|k| k.ended_by(&key)) {
+                self.held.remove_ended_by_if(key, |kept| same(kept.sender));
+                if self.mono_active.is_some_and(|k| k.ended_by(&key)) && same(self.voices[0].sender) {
                     if let Some((prev, vel, kept)) = self.held.top_with() {
                         let age = self.age;
                         let target = self.target_pitch(prev.pitch);
@@ -435,6 +450,7 @@ impl Synth {
                         self.voices[0].note_on(prev, vel, age, target, self.patch.portamento_s, !legato, layers);
                         self.voices[0].restore_expression(kept.expr);
                         self.voices[0].origin = kept.origin;
+                        self.voices[0].sender = kept.sender;
                         self.mono_active = Some(prev);
                     } else {
                         end(&mut self.voices[0]);
@@ -448,7 +464,7 @@ impl Synth {
                     // too: its release, or a voice a poly patch left. The choke cuts it (review
                     // 6404702383); a key the voice went back to is another note
                     for v in self.voices.iter_mut() {
-                        if v.key.is_some_and(|k| k.ended_by(&key)) {
+                        if v.key.is_some_and(|k| k.ended_by(&key)) && same(v.sender) {
                             v.steal();
                         }
                     }
@@ -537,6 +553,7 @@ impl Synth {
                             self.voices[0].note_on(prev, vel, age, target, self.patch.portamento_s, !legato, layers);
                             self.voices[0].restore_expression(kept.expr);
                             self.voices[0].origin = kept.origin;
+                            self.voices[0].sender = kept.sender;
                             self.mono_active = Some(prev);
                         }
                         None if self.sustain.is_down(active.channel) => self.voices[0].sustained = true,
@@ -600,6 +617,7 @@ impl Synth {
                             self.voices[0].note_on(prev, vel, age, target, self.patch.portamento_s, !legato, layers);
                             self.voices[0].restore_expression(kept.expr);
                             self.voices[0].origin = kept.origin;
+                            self.voices[0].sender = kept.sender;
                             self.mono_active = Some(prev);
                         }
                         None if pedal => self.voices[0].sustained = true,
@@ -682,6 +700,12 @@ impl Synth {
     }
 
     fn handle_event(&mut self, ev: &TimedEvent) {
+        self.sender = Some(ev.source);
+        self.handle_host_event(ev);
+        self.sender = None;
+    }
+
+    fn handle_host_event(&mut self, ev: &TimedEvent) {
         if !ev.kind.is_valid() || ev.channel > 15 {
             self.stats.rejected_events += 1;
             return;
