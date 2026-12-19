@@ -244,82 +244,133 @@ impl UnnamedAttacks {
     }
 }
 
+/// The load and reset a skipped block's event came after ([`Missed`]): `Component::loads` and
+/// `Component::resets` when it was queued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Epochs {
+    load: u64,
+    reset: u64,
+}
+
 /// The host's events of blocks that collided with a state operation (the audio state was
 /// locked), for the next block that plays: a key-up there must not be lost (review 6405504064:
 /// a state load that kept a held key's arpeggio dropped its release). Each counts against that
-/// block's allowances; past them, the block ends every note. Only `process` and a reset touch it.
+/// block's allowances; past them, the block ends every note. Only `process` touches it (its
+/// lock is never contended, and never waited for): a state load or a reset on another thread
+/// leaves it to the next block, which drops what they superseded by its stamp (review
+/// 6426266594: a load filtering it under its lock let a block play before the key-up it held).
 struct Missed {
     /// In the order they play: each skipped block's sorted on its own, then set at frame 0.
     events: Vec<TimedEvent>,
+    /// Each event's [`Epochs`]: a parameter value queued before the last load is superseded by
+    /// it, a note queued before the last reset ended by it.
+    stamps: Vec<Epochs>,
     /// Scratch of the sort (preallocated).
     scratch: Vec<TimedEvent>,
     others: usize,
     releases: usize,
-    over: bool,
+    /// A skipped block had to end every note, after the reset numbered so.
+    over: Option<u64>,
 }
 
 impl Missed {
     fn clear(&mut self) {
         self.events.clear();
-        (self.others, self.releases, self.over) = (0, 0, false);
+        self.stamps.clear();
+        (self.others, self.releases, self.over) = (0, 0, None);
     }
 }
 
-/// The parameter values hosts flush with no samples (a call with no buffers), one current value
-/// a parameter (the effect wrapper's bypass and mix included), apart from the events of skipped
-/// blocks: bounded by the parameters, they take no block's event allowance, outlast a reset and
-/// reach the processor at the start of the next block (reviews 6421392492, 6421546961). One
-/// atomic place a parameter, no lock: the processing thread sets and takes them, a state save
-/// reads them, and none waits on another or fails (the adversarial pass on review 6421546961).
+/// The parameter values the host was answered for and no block has played yet, one current value
+/// a parameter (the effect wrapper's bypass and mix included): those flushed with no samples (a
+/// call with no buffers), and those of blocks skipped since (reviews 6421392492, 6421546961,
+/// 6426295402). A flushed value waits here for the next block (it takes no block's event
+/// allowance and outlasts a reset); one queued in order with a skipped block's events
+/// ([`Missed`]) is marked `QUEUED`, and the next block takes it from there. A state save reads
+/// them all, at one moment ([`Self::snapshot`]), and changes nothing. Each value carries the
+/// load it came after (`Component::loads`): one older than the last load is no value. One atomic
+/// place a parameter, no lock: only the processing thread writes them, and a save that read
+/// while it wrote reads again (a sequence count); none waits on another or fails.
 struct Flushed {
     ids: Vec<u32>,
-    /// `PRESENT` with the value's bits, or 0.
+    /// `PRESENT` with the value's bits, `QUEUED` and the load's tag ([`load_tag`]), or 0.
     values: Vec<AtomicU64>,
+    /// Writes begun and writes ended: a save's reading is whole when no write began or ended
+    /// meanwhile.
+    begun: AtomicU64,
+    ended: AtomicU64,
 }
 
 const PRESENT: u64 = 1 << 32;
+const QUEUED: u64 = 1 << 33;
+const TAG_SHIFT: u32 = 34;
+
+/// The bits of a pending value that tell the load it came after.
+fn load_tag(load: u64) -> u64 {
+    (load & ((1 << (64 - TAG_SHIFT)) - 1)) << TAG_SHIFT
+}
 
 impl Flushed {
     fn new(ids: Vec<u32>) -> Self {
         let values = ids.iter().map(|_| AtomicU64::new(0)).collect();
-        Self { ids, values }
+        Self { ids, values, begun: AtomicU64::new(0), ended: AtomicU64::new(0) }
     }
     fn slot(&self, id: u32) -> Option<&AtomicU64> {
         self.ids.iter().position(|i| *i == id).map(|i| &self.values[i])
     }
-    /// Keep `value` as `id`'s current value (an id the plugin does not have is no parameter).
-    fn set(&self, id: u32, value: f32) {
+    /// One write of the processing thread's (a save reading meanwhile reads again).
+    fn write<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.begun.fetch_add(1, Ordering::SeqCst);
+        let r = f();
+        self.ended.fetch_add(1, Ordering::SeqCst);
+        r
+    }
+    /// Keep `value` as `id`'s current value, after load `load`: flushed (`queued`: false), or
+    /// queued with a skipped block's events. An id the plugin does not have is no parameter.
+    fn set(&self, id: u32, value: f32, load: u64, queued: bool) {
         if let Some(s) = self.slot(id) {
-            s.store(PRESENT | u64::from(value.to_bits()), Ordering::Release);
+            let q = if queued { QUEUED } else { 0 };
+            s.store(PRESENT | q | load_tag(load) | u64::from(value.to_bits()), Ordering::SeqCst);
         }
     }
-    /// [`Self::set`], unless a value is kept already (a newer one).
-    fn set_if_absent(&self, id: u32, value: f32) {
-        if let Some(s) = self.slot(id) {
-            let _ = s.compare_exchange(0, PRESENT | u64::from(value.to_bits()), Ordering::AcqRel, Ordering::Acquire);
-        }
-    }
-    /// Each value kept, `f` deciding whether to take it (it stays when not).
-    fn take_each(&self, mut f: impl FnMut(u32, f32) -> bool) {
+    /// The flushed values of load `load` not queued yet, in parameter order: `f` queues each it
+    /// has room for (then marked so).
+    fn queue_flushed(&self, load: u64, mut f: impl FnMut(u32, f32) -> bool) {
         for (i, s) in self.values.iter().enumerate() {
-            let x = s.load(Ordering::Acquire);
-            if x != 0 && f(self.ids[i], f32::from_bits(x as u32)) {
-                let _ = s.compare_exchange(x, 0, Ordering::AcqRel, Ordering::Acquire);
+            let x = s.load(Ordering::SeqCst);
+            if x & PRESENT != 0 && x & QUEUED == 0 && x & !((1 << TAG_SHIFT) - 1) == load_tag(load) && f(self.ids[i], f32::from_bits(x as u32)) {
+                s.store(x | QUEUED, Ordering::SeqCst);
             }
         }
     }
-    /// Each value kept, left in place.
-    fn each(&self, mut f: impl FnMut(u32, f32)) {
+    /// Take every value: `f` gets each flushed one of load `load` not queued (a queued one is
+    /// taken with the queue, an older load's is none).
+    fn drain(&self, load: u64, mut f: impl FnMut(u32, f32)) {
         for (i, s) in self.values.iter().enumerate() {
-            let x = s.load(Ordering::Acquire);
-            if x != 0 {
+            let x = s.swap(0, Ordering::SeqCst);
+            if x & PRESENT != 0 && x & QUEUED == 0 && x & !((1 << TAG_SHIFT) - 1) == load_tag(load) {
                 f(self.ids[i], f32::from_bits(x as u32));
             }
         }
     }
-    fn clear(&self) {
-        for s in &self.values {
-            s.store(0, Ordering::Release);
+    /// Every value of load `load`, at one moment, into `out`, left in place. Not on the audio
+    /// thread: it reads again while the processing thread writes.
+    fn snapshot(&self, load: u64, out: &mut Vec<(u32, f32)>) {
+        loop {
+            let ended = self.ended.load(Ordering::SeqCst);
+            if self.begun.load(Ordering::SeqCst) == ended {
+                out.clear();
+                for (i, s) in self.values.iter().enumerate() {
+                    let x = s.load(Ordering::SeqCst);
+                    if x & PRESENT != 0 && x & !((1 << TAG_SHIFT) - 1) == load_tag(load) {
+                        out.push((self.ids[i], f32::from_bits(x as u32)));
+                    }
+                }
+                if self.begun.load(Ordering::SeqCst) == ended {
+                    return;
+                }
+            }
+            std::thread::yield_now();
         }
     }
 }
@@ -330,8 +381,14 @@ pub struct Component {
     audio: Mutex<AudioState>,
     /// Events of skipped blocks ([`Missed`]).
     missed: Mutex<Missed>,
-    /// Parameter values flushed with no samples ([`Flushed`]).
+    /// Parameter values answered for and not played yet ([`Flushed`]).
     flushed: Flushed,
+    /// States loaded: counted under the audio lock, with the processor's swap, so a block plays
+    /// either before a load or after it, with the values of its side ([`Epochs`]).
+    loads: AtomicU64,
+    /// Resets (processing switched off, deactivation): counted before the processor resets, so
+    /// the notes of blocks skipped before it are ended with it ([`Epochs`]).
+    resets: AtomicU64,
     latency: AtomicU32,
     active: AtomicBool,
     processing: AtomicBool,
@@ -380,12 +437,15 @@ impl Component {
             audio: Mutex::new(state),
             missed: Mutex::new(Missed {
                 events: Vec::with_capacity(MAX_EVENTS + 1 + params),
+                stamps: Vec::with_capacity(MAX_EVENTS + 1 + params),
                 scratch: Vec::with_capacity(MAX_EVENTS + 1 + params),
                 others: 0,
                 releases: 0,
-                over: false,
+                over: None,
             }),
             flushed: Flushed::new(ids),
+            loads: AtomicU64::new(0),
+            resets: AtomicU64::new(0),
             latency: AtomicU32::new(latency),
             active: AtomicBool::new(false),
             processing: AtomicBool::new(false),
@@ -422,18 +482,31 @@ impl Component {
     fn collect_events(&self, pd: &ProcessData, st: &mut AudioState, frames: u32) {
         st.events.clear();
         let (mut others, mut releases, mut over) = (0usize, 0usize, false);
+        // (under the audio lock: no load counts meanwhile)
+        let now = Epochs { load: self.loads.load(Ordering::SeqCst), reset: self.resets.load(Ordering::SeqCst) };
         // (only the audio thread takes it, so it is free)
         if let Ok(mut m) = self.missed.try_lock()
-            && (!m.events.is_empty() || m.over)
+            && (!m.events.is_empty() || m.over.is_some())
         {
-            st.events.extend_from_slice(&m.events);
-            (others, releases, over) = (m.others, m.releases, m.over);
+            // a value older than the last load is superseded by it; a note older than the last
+            // reset was ended by it (review 6426266594); the rest in order, first
+            for (e, s) in m.events.iter().zip(&m.stamps) {
+                let kept = if matches!(e.kind, EventKind::Param { .. }) { s.load == now.load } else { s.reset == now.reset };
+                if kept {
+                    st.events.push(*e);
+                    if matches!(e.kind, EventKind::NoteOff { .. }) {
+                        releases += 1;
+                    } else {
+                        others += 1;
+                    }
+                }
+            }
+            over = m.over == Some(now.reset);
             m.clear();
         }
         // then the values flushed since (no allowance of the block's: they are no events of it)
-        self.flushed.take_each(|id, value| {
-            st.events.push(TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(id), value }));
-            true
+        self.flushed.write(|| {
+            self.flushed.drain(now.load, |id, value| st.events.push(TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(id), value })));
         });
         let missed = st.events.len();
         over |= read_host_events(pd, frames, &mut st.events, &mut others, &mut releases);
@@ -457,15 +530,14 @@ impl Component {
     /// the player holds (`keep_playing_from`), as the engine and the CLAP plugin do: a held key's
     /// release that comes later reaches it (review 6405504064).
     fn load_bytes(&self, bytes: Vec<u8>) -> tresult {
-        // (values flushed or queued before a state loads are older than it: they go, review
-        // 6421546961's adversarial pass; the queued notes stay)
-        let forget_older_values = || {
-            self.flushed.clear();
-            if let Ok(mut m) = self.missed.lock() {
-                let before = m.events.len();
-                m.events.retain(|e| !matches!(e.kind, EventKind::Param { .. }));
-                m.others = m.others.saturating_sub(before - m.events.len());
-            }
+        // Values answered for before a state loads are older than it: they go (review
+        // 6421546961's adversarial pass), the queued notes stay, in order. The load is counted
+        // under the audio lock, with the swap, and only once the state was taken: a rejected one
+        // changes nothing, the values waiting included (review 6426266594). The skipped blocks'
+        // list is not touched here: the next block drops the older values from it by their
+        // stamps, so no block plays while the list is held (review 6426266594)
+        let commit = || {
+            self.loads.fetch_add(1, Ordering::SeqCst);
         };
         let parsed = if self.plugin.is_synth() {
             rawdawg_plugin_api::wrap::ParsedState { processor: bytes, bypass: None, mix: None }
@@ -479,12 +551,18 @@ impl Component {
             // an effect takes the state where it runs: its latency and the wrapper's dry and
             // bypass delay stay those of its activation, as the host was told (a prepared
             // replacement could change its latency with no `restartComponent`, review
-            // 6405732212). It holds no keys
-            forget_older_values();
+            // 6405732212). It holds no keys. The state is tried on a copy first: one the effect
+            // refuses leaves the one that runs as it was
+            let Ok(mut probe) = self.plugin.make() else { return kResultFalse };
+            if probe.load_state(&parsed.processor).is_err() {
+                return kResultFalse;
+            }
+            drop(probe);
             let Ok(mut st) = self.audio.lock() else { return kResultFalse };
             if st.processor.load_state(&parsed.processor).is_err() {
                 return kResultFalse;
             }
+            commit();
             if let Some(b) = parsed.bypass {
                 self.bypass.store(b, Ordering::Relaxed);
                 st.wrapper.bypass = b;
@@ -501,7 +579,6 @@ impl Component {
         if next.load_state(&parsed.processor).is_err() || wanted.as_ref().is_some_and(|w| next.prepare(w).is_err()) {
             return kResultFalse;
         }
-        forget_older_values();
         let Ok(mut guard) = self.audio.lock() else { return kResultFalse };
         let st = &mut *guard;
         let now = spec(st);
@@ -513,6 +590,7 @@ impl Component {
             return kResultFalse;
         }
         std::mem::swap(&mut st.processor, &mut next);
+        commit();
         if now.is_some() {
             st.processor.keep_playing_from(next.as_mut());
             self.latency.store(st.processor.latency_frames(), Ordering::Relaxed);
@@ -532,20 +610,22 @@ impl Component {
     }
 
     /// A block that collided with a state operation: its events wait for the next one played.
-    /// The state `getState` saves: the processor's, with the values flushed since its last block
-    /// applied to a copy, never to the processor that sounds (whose queued notes and writes keep
-    /// their order, review 6421546961). Under the audio lock alone, which no block holds meanwhile:
-    /// the processor and the flushed values are read at one moment, and a block locked out keeps
-    /// its events in the skipped blocks' list, which this does not touch (the adversarial pass on
-    /// review 6421546961). Main thread.
+    /// The state `getState` saves: the processor's, with the values answered for since its last
+    /// block (flushed, or in skipped blocks) applied to a copy, never to the processor that
+    /// sounds (whose queued notes and writes keep their order, review 6421546961). Under the
+    /// audio lock, which no block holds meanwhile: the processor, the wrapper's values and the
+    /// values waiting are read at one moment, and a block locked out keeps its events in the
+    /// skipped blocks' list, which this does not touch (the adversarial pass on review
+    /// 6421546961, review 6426295402). Changes nothing. Main thread.
     fn state_bytes(&self) -> Option<Vec<u8>> {
-        let mut pending: Vec<(u32, f32)> = Vec::new();
-        let raw = {
+        let mut pending: Vec<(u32, f32)> = Vec::with_capacity(self.flushed.ids.len());
+        // one boundary: the processor, the wrapper's values (a block sets them under the lock)
+        // and the values waiting, read together (review 6426295402)
+        let (raw, mut bypass, mut mix) = {
             let st = self.audio.lock().ok()?;
-            self.flushed.each(|id, value| pending.push((id, value)));
-            st.processor.save_state()
+            self.flushed.snapshot(self.loads.load(Ordering::SeqCst), &mut pending);
+            (st.processor.save_state(), self.bypass.load(Ordering::Relaxed), self.mix())
         };
-        let (mut bypass, mut mix) = (self.bypass.load(Ordering::Relaxed), self.mix());
         let raw = if pending.iter().any(|(id, _)| *id != WRAP_BYPASS && *id != WRAP_MIX) {
             let mut copy = self.plugin.make().ok()?;
             copy.load_state(&raw).ok()?;
@@ -570,17 +650,20 @@ impl Component {
     /// with the skipped blocks'.
     fn keep_flushed(&self, pd: &ProcessData) {
         if let Some(changes) = unsafe { ComRef::from_raw(pd.inputParameterChanges) } {
+            let load = self.loads.load(Ordering::SeqCst);
             let n = unsafe { changes.getParameterCount() }.clamp(0, rawdawg_types::limits::MAX_INSPECTED_EVENTS as i32);
-            for i in 0..n {
-                let Some(q) = (unsafe { ComRef::from_raw(changes.getParameterData(i)) }) else { continue };
-                let id = unsafe { q.getParameterId() };
-                let points = unsafe { q.getPointCount() };
-                let (mut off, mut v) = (0, 0.0);
-                // (the last point: the value the parameter is left at)
-                if points > 0 && unsafe { q.getPoint(points - 1, &mut off, &mut v) } == kResultTrue && v.is_finite() {
-                    self.flushed.set(id, (v as f32).clamp(0.0, 1.0));
+            self.flushed.write(|| {
+                for i in 0..n {
+                    let Some(q) = (unsafe { ComRef::from_raw(changes.getParameterData(i)) }) else { continue };
+                    let id = unsafe { q.getParameterId() };
+                    let points = unsafe { q.getPointCount() };
+                    let (mut off, mut v) = (0, 0.0);
+                    // (the last point: the value the parameter is left at)
+                    if points > 0 && unsafe { q.getPoint(points - 1, &mut off, &mut v) } == kResultTrue && v.is_finite() {
+                        self.flushed.set(id, (v as f32).clamp(0.0, 1.0), load, false);
+                    }
                 }
-            }
+            });
         }
         if unsafe { ComRef::from_raw(pd.inputEvents) }.is_some_and(|l| unsafe { l.getEventCount() } > 0) {
             let mut events_only = *pd;
@@ -589,42 +672,52 @@ impl Component {
         }
     }
 
-    /// A reset ends the skipped blocks' notes; their parameter values stay, as flushed ones (the
-    /// latest of each, unless a newer one is flushed), so a value moved there from a flush
-    /// outlasts the reset as a flush does (the adversarial pass on review 6421546961). No
-    /// allocation (a host may reset on its processing thread).
-    fn reset_missed(&self, m: &mut Missed) {
-        for e in m.events.iter().rev() {
-            if let EventKind::Param { id, value } = e.kind {
-                self.flushed.set_if_absent(id.0, value);
-            }
-        }
-        m.clear();
+    /// A reset: counted, so the next block ends the skipped blocks' notes queued before it (their
+    /// parameter values stay, and outlast it as flushed ones do: the adversarial pass on review
+    /// 6421546961), without taking the skipped blocks' list from a block that plays them (review
+    /// 6426266594). No allocation, no lock (a host may reset on its processing thread).
+    fn count_reset(&self) {
+        self.resets.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// A block that collided with a state operation: its events wait for the next one played,
+    /// stamped with the load and reset they came after; its parameter values wait with the
+    /// flushed ones too, for a save to see (review 6426295402: moved out of reach of a save, an
+    /// acknowledged flush left the next save until audio played it).
     fn keep_missed(&self, pd: &ProcessData, frames: u32) {
         if let Ok(mut guard) = self.missed.try_lock() {
             let m = &mut *guard;
-            // values flushed before this block go before its events, within the skipped blocks'
-            // allowance as their other events (so the list keeps its room; past it they stay)
-            self.flushed.take_each(|id, value| {
-                let room = m.others < rawdawg_types::limits::MAX_BLOCK_EVENTS && m.events.len() < m.events.capacity();
-                if room {
-                    m.events.push(TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(id), value }));
-                    m.others += 1;
+            let stamp = Epochs { load: self.loads.load(Ordering::SeqCst), reset: self.resets.load(Ordering::SeqCst) };
+            self.flushed.write(|| {
+                // values flushed before this block go before its events, within the skipped
+                // blocks' allowance as their other events (so the list keeps its room; past it
+                // they stay, for the block that plays)
+                self.flushed.queue_flushed(stamp.load, |id, value| {
+                    let room = m.others < rawdawg_types::limits::MAX_BLOCK_EVENTS && m.events.len() < m.events.capacity();
+                    if room {
+                        m.events.push(TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(id), value }));
+                        m.others += 1;
+                    }
+                    room
+                });
+                let (mut others, mut releases) = (m.others, m.releases);
+                let from = m.events.len();
+                if read_host_events(pd, frames, &mut m.events, &mut others, &mut releases) {
+                    m.over = Some(stamp.reset);
                 }
-                room
+                (m.others, m.releases) = (others, releases);
+                // in the order the block plays them, after the blocks skipped before it: then at
+                // the start of the block that plays them
+                sort_delivery_with(&mut m.events[from..], &mut m.scratch);
+                for e in &mut m.events[from..] {
+                    e.frame = 0;
+                    if let EventKind::Param { id, value } = e.kind {
+                        self.flushed.set(id.0, value, stamp.load, true);
+                    }
+                }
             });
-            let (mut others, mut releases) = (m.others, m.releases);
-            let from = m.events.len();
-            m.over |= read_host_events(pd, frames, &mut m.events, &mut others, &mut releases);
-            (m.others, m.releases) = (others, releases);
-            // in the order the block plays them, after the blocks skipped before it: then at the
-            // start of the block that plays them
-            sort_delivery_with(&mut m.events[from..], &mut m.scratch);
-            for e in &mut m.events[from..] {
-                e.frame = 0;
-            }
+            // (within capacity: no allocation)
+            m.stamps.resize(m.events.len(), stamp);
         }
     }
 }
@@ -802,12 +895,12 @@ impl IComponentTrait for Component {
                 st.wrapper.bypass = self.bypass.load(Ordering::Relaxed);
             }
             st.prepared = true;
-        } else if let Ok(mut st) = self.audio.lock() {
-            st.processor.reset();
-            st.unnamed.clear();
-            st.prepared = false;
-            if let Ok(mut m) = self.missed.lock() {
-                self.reset_missed(&mut m);
+        } else {
+            self.count_reset();
+            if let Ok(mut st) = self.audio.lock() {
+                st.processor.reset();
+                st.unnamed.clear();
+                st.prepared = false;
             }
         }
         self.active.store(on, Ordering::Relaxed);
@@ -872,11 +965,8 @@ impl IAudioProcessorTrait for Component {
     unsafe fn setProcessing(&self, state: TBool) -> tresult {
         self.processing.store(state != 0, Ordering::Relaxed);
         if state == 0 {
-            // what skipped blocks left ends with the reset: none of it plays after (a block
-            // taking them holds this briefly; then they stay, as if they came before)
-            if let Ok(mut m) = self.missed.try_lock() {
-                self.reset_missed(&mut m);
-            }
+            // the notes skipped blocks left end with the reset: none of them plays after it
+            self.count_reset();
             // a host may call this on its processing thread (rawDAWg does at a panic): never wait
             // for a state operation there
             match self.audio.try_lock() {
@@ -2026,9 +2116,9 @@ mod tests {
     fn a_state_save_leaves_the_sounding_processor_and_what_is_queued_alone() {
         // review 6421546961 (1): the arpeggiator on (Latch off), C4 held. A block a state
         // operation locked out holds C4's key-up, then Latch On. A state saved before the next
-        // block saves the processor as it is (Latch off: the queued Latch On reaches it in order,
-        // and the next save), and leaves it so: replayed in order, the key-up comes before Latch
-        // On, and C4 goes
+        // block saves the values the host was answered for (Latch On, review 6426295402), on a
+        // copy, and leaves the sounding processor as it is (Latch off: the queued Latch On
+        // reaches it in order): replayed in order, the key-up comes before Latch On, and C4 goes
         use rawdawg_synthesizer::arp::P_LATCH;
         let synth = catalogue().iter().find(|p| p.is_synth()).expect("synth");
         let mut p = synth.make().unwrap();
@@ -2049,7 +2139,7 @@ mod tests {
         let saved = c.state_bytes().expect("state");
         let mut fresh = synth.make().unwrap();
         fresh.load_state(&saved).unwrap();
-        assert_eq!(fresh.param(ParamId(P_LATCH)), Some(0.0), "the save is the processor's as it is");
+        assert_eq!(fresh.param(ParamId(P_LATCH)), Some(1.0), "the save has the value the host was answered for");
         assert_eq!(c.audio.lock().unwrap().processor.param(ParamId(P_LATCH)), Some(0.0), "the sounding processor waits for it in order");
         let mut last = 0.0f32;
         for b in 41..160 {
@@ -2275,5 +2365,234 @@ mod tests {
         let out = effect_block(&c, &impulse);
         let at = out.iter().position(|v| v.abs() > 0.1).expect("the impulse comes through the limiter");
         assert_eq!(at as u32, told, "the limiter delays by the latency the host was told");
+    }
+
+    /// [`effect_block`] with parameter changes `(id, [(offset, normalized)])`.
+    fn effect_block_with(c: &Component, input: &[f32], params: Vec<(u32, Vec<(i32, f64)>)>) -> Vec<f32> {
+        let queues = params.into_iter().map(|(id, points)| ComWrapper::new(HostQueue { id, points }).to_com_ptr::<IParamValueQueue>().unwrap()).collect();
+        let changes = ComWrapper::new(HostChanges { queues }).to_com_ptr::<IParameterChanges>().unwrap();
+        let frames = input.len();
+        let (mut il, mut ir) = (input.to_vec(), input.to_vec());
+        let (mut l, mut r) = (vec![0.0f32; frames], vec![0.0f32; frames]);
+        let mut ins = [il.as_mut_ptr(), ir.as_mut_ptr()];
+        let mut outs = [l.as_mut_ptr(), r.as_mut_ptr()];
+        // SAFETY: plain C structs; every field the plugin reads is written below.
+        let mut in_bus: AudioBusBuffers = unsafe { std::mem::zeroed() };
+        in_bus.numChannels = 2;
+        in_bus.__field0.channelBuffers32 = ins.as_mut_ptr();
+        // SAFETY: as above.
+        let mut out_bus: AudioBusBuffers = unsafe { std::mem::zeroed() };
+        out_bus.numChannels = 2;
+        out_bus.__field0.channelBuffers32 = outs.as_mut_ptr();
+        // SAFETY: as above.
+        let mut data: ProcessData = unsafe { std::mem::zeroed() };
+        data.symbolicSampleSize = SymbolicSampleSizes_::kSample32 as i32;
+        data.numSamples = frames as i32;
+        data.numInputs = 1;
+        data.inputs = &mut in_bus;
+        data.numOutputs = 1;
+        data.outputs = &mut out_bus;
+        data.inputParameterChanges = changes.as_ptr();
+        // SAFETY: every pointer in `data` lives to the end of the call.
+        assert_eq!(unsafe { c.process(&mut data) }, kResultOk);
+        l
+    }
+
+    #[test]
+    fn a_rejected_state_keeps_the_values_waiting_and_an_accepted_one_supersedes_them() {
+        // review 6426266594 (4): the EQ's output gain and the wrapper's bypass flushed to
+        // distinct values; a state of an effect-state version the EQ does not take is refused,
+        // and the next block plays the flushed values. Flushed again, a state the EQ takes
+        // supersedes them. The same for the synth: Arp On flushed, a state it refuses, Arp On plays
+        use rawdawg_effects::eq::{P_OUTPUT, TYPE_ID};
+        let eq = catalogue().iter().find(|p| p.native_type_id == TYPE_ID).expect("eq");
+        let output = |c: &Component| c.audio.lock().unwrap().processor.param(ParamId(P_OUTPUT)).unwrap();
+        let c = running(eq);
+        let value = if output(&c) > 0.5 { 0.2 } else { 0.8 };
+        let pending = vec![(P_OUTPUT, vec![(0, f64::from(value))]), (WRAP_BYPASS, vec![(0, 1.0)])];
+        flush(&c, pending.clone());
+        let refused = save_envelope(TYPE_ID, br#"{"version":99,"params":{}}"#, false, 1.0).unwrap();
+        assert_eq!(c.load_bytes(refused), kResultFalse);
+        effect_block(&c, &[0.0; 256]);
+        assert_eq!(output(&c), value, "the flushed output gain plays");
+        assert!(c.bypass.load(Ordering::Relaxed), "the flushed bypass plays");
+        flush(&c, pending);
+        let mut p = eq.make().unwrap();
+        p.set_param(ParamId(P_OUTPUT), 0.5);
+        let loaded = p.param(ParamId(P_OUTPUT)).unwrap();
+        assert_eq!(c.load_bytes(save_envelope(TYPE_ID, &p.save_state(), false, 1.0).unwrap()), kResultOk);
+        effect_block(&c, &[0.0; 256]);
+        assert_eq!(output(&c), loaded, "the loaded output gain");
+        assert!(!c.bypass.load(Ordering::Relaxed), "the loaded bypass");
+        let synth = catalogue().iter().find(|p| p.is_synth()).expect("synth");
+        let c = running(synth);
+        flush(&c, vec![(rawdawg_synthesizer::arp::P_ON, vec![(0, 1.0)])]);
+        assert_eq!(c.load_bytes(b"not a state".to_vec()), kResultFalse);
+        block(&c, vec![], 0.0, 256);
+        assert_eq!(c.audio.lock().unwrap().processor.param(ParamId(rawdawg_synthesizer::arp::P_ON)), Some(1.0), "the flushed Arp On plays");
+    }
+
+    #[test]
+    fn a_save_sees_the_values_answered_for_through_a_skipped_block() {
+        // review 6426295402: Arp Off; Arp On flushed; a save has it. A callback skipped (a state
+        // operation holds the audio state), with no values of its own; a second save, before any
+        // block plays, still has Arp On. A skipped callback's own value (a gate) is in the next
+        // save too. And an effect's flushed bypass and mix, through a skipped callback
+        use rawdawg_synthesizer::arp::{P_GATE, P_ON};
+        let synth = catalogue().iter().find(|p| p.is_synth()).expect("synth");
+        let saved = |c: &Component, id: u32| {
+            let mut fresh = synth.make().unwrap();
+            fresh.load_state(&c.state_bytes().expect("state")).unwrap();
+            fresh.param(ParamId(id)).unwrap()
+        };
+        let c = running(synth);
+        flush(&c, vec![(P_ON, vec![(0, 1.0)])]);
+        assert_eq!(saved(&c, P_ON), 1.0, "the first save");
+        {
+            let _held = c.audio.lock().unwrap();
+            block(&c, vec![], 0.0, 256);
+        }
+        assert_eq!(c.skipped_blocks(), 1);
+        assert_eq!(saved(&c, P_ON), 1.0, "the second save, the callback skipped");
+        let mut p = synth.make().unwrap();
+        p.set_param(ParamId(P_GATE), 0.9);
+        let gate = p.param(ParamId(P_GATE)).unwrap();
+        {
+            let _held = c.audio.lock().unwrap();
+            block_with(&c, vec![], vec![(P_GATE, vec![(10, 0.9)])], 0.0, 256);
+        }
+        assert_eq!(saved(&c, P_GATE), gate, "the skipped callback's gate");
+        assert_eq!(saved(&c, P_ON), 1.0, "and Arp On");
+        block(&c, vec![], 0.0, 256);
+        assert_eq!(c.audio.lock().unwrap().processor.param(ParamId(P_ON)), Some(1.0), "then played");
+        assert_eq!(c.audio.lock().unwrap().processor.param(ParamId(P_GATE)), Some(gate), "in order");
+        let effect = catalogue().iter().find(|p| !p.is_synth() && p.has_mix).expect("an effect with a mix");
+        let c = running(effect);
+        flush(&c, vec![(WRAP_BYPASS, vec![(0, 1.0)]), (WRAP_MIX, vec![(0, 0.25)])]);
+        {
+            let _held = c.audio.lock().unwrap();
+            effect_block(&c, &[0.0; 256]);
+        }
+        for save in 0..2 {
+            let parsed = rawdawg_plugin_api::wrap::parse_state(effect.native_type_id, &c.state_bytes().expect("state")).unwrap();
+            assert_eq!((parsed.bypass, parsed.mix), (Some(true), Some(0.25)), "save {save}: the flushed bypass and mix");
+        }
+    }
+
+    #[test]
+    fn queued_notes_play_after_a_load_and_end_with_a_reset_during_one() {
+        // review 6426266594 (2): (a) C4's attack in a callback skipped while a state operation
+        // holds the audio state (the arpeggiator off), then a state loads: the next block plays
+        // C4 (a load keeps the queued notes, in order). (b) The same attack queued, and the host
+        // switches processing off while the operation still holds the audio state, then on: the
+        // reset ended it, and it never sounds
+        let synth = catalogue().iter().find(|p| p.is_synth()).expect("synth");
+        let state = synth.make().unwrap().save_state();
+        for reset in [false, true] {
+            let c = running(synth);
+            block(&c, vec![], 0.0, 256);
+            {
+                let _held = c.audio.lock().unwrap();
+                block(&c, vec![note(true, 60, 1, 0.8)], 0.0, 256);
+                if reset {
+                    // SAFETY: the host's call.
+                    unsafe { assert_eq!(c.setProcessing(0), kResultOk) };
+                }
+            }
+            if reset {
+                // SAFETY: as above.
+                unsafe { assert_eq!(c.setProcessing(1), kResultOk) };
+            } else {
+                assert_eq!(c.load_bytes(state.clone()), kResultOk);
+            }
+            let mut heard = 0.0f32;
+            for _ in 0..8 {
+                heard = heard.max(block(&c, vec![], 0.0, 256));
+            }
+            if reset {
+                assert_eq!(heard, 0.0, "the reset ended the queued attack");
+            } else {
+                assert!(heard > 0.01, "the queued attack plays after the load");
+            }
+        }
+    }
+
+    #[test]
+    fn a_save_reads_the_processor_the_wrapper_and_the_values_waiting_at_one_moment() {
+        // review 6426295402: one thread plays blocks of an effect with a mix that each set its
+        // first parameter and the wrapper's mix to the same value (each block plays, or is
+        // skipped while a save holds the audio state and waits); another saves meanwhile. Every
+        // save has the two values of one block: never the parameter of one and the mix of another
+        let effect = catalogue().iter().find(|p| !p.is_synth() && p.has_mix).expect("an effect with a mix");
+        let id = effect.make().unwrap().descriptors()[0].id.0;
+        let as_param = |v: f32| {
+            let mut p = effect.make().unwrap();
+            p.set_param(ParamId(id), v);
+            p.param(ParamId(id)).unwrap()
+        };
+        let c = std::sync::Arc::new(running(effect));
+        let player = {
+            let c = c.clone();
+            std::thread::spawn(move || {
+                for k in 1..=4000u32 {
+                    let v = f64::from(k % 97 + 1) / 128.0;
+                    effect_block_with(&c, &[0.0; 16], vec![(id, vec![(0, v)]), (WRAP_MIX, vec![(0, v)])]);
+                }
+            })
+        };
+        let (mut saves, mut checked) = (0, 0);
+        while !player.is_finished() || saves == 0 {
+            let bytes = c.state_bytes().expect("state");
+            let parsed = rawdawg_plugin_api::wrap::parse_state(effect.native_type_id, &bytes).unwrap();
+            let mut p = effect.make().unwrap();
+            p.load_state(&parsed.processor).unwrap();
+            let value = p.param(ParamId(id)).unwrap();
+            let mix = parsed.mix.unwrap();
+            if mix != 1.0 {
+                assert_eq!(value, as_param(mix), "save {saves}: one block's values");
+                checked += 1;
+            }
+            saves += 1;
+        }
+        assert!(checked > 0, "saves after the first block");
+        player.join().unwrap();
+        assert!(c.skipped_blocks() > 0, "some blocks met a save ({saves} saves)");
+    }
+
+    #[test]
+    fn a_saves_reading_of_the_values_waiting_waits_for_a_write_under_way() {
+        // review 6426295402: the processing thread writes two values in one write (a skipped
+        // block's parameter and mix); a save reading meanwhile reads both or neither, never one
+        let flushed = std::sync::Arc::new(Flushed::new(vec![1, 2]));
+        flushed.write(|| {
+            flushed.set(1, 0.1, 0, false);
+            flushed.set(2, 0.1, 0, false);
+        });
+        let (mid, go) = (std::sync::Arc::new(std::sync::Barrier::new(2)), std::sync::Arc::new(std::sync::Barrier::new(2)));
+        let writer = {
+            let (f, mid, go) = (flushed.clone(), mid.clone(), go.clone());
+            std::thread::spawn(move || {
+                f.write(|| {
+                    f.set(1, 0.7, 0, false);
+                    mid.wait();
+                    go.wait();
+                    f.set(2, 0.7, 0, false);
+                });
+            })
+        };
+        mid.wait();
+        let reader = {
+            let f = flushed.clone();
+            std::thread::spawn(move || {
+                let mut out = Vec::new();
+                f.snapshot(0, &mut out);
+                out
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!reader.is_finished(), "the save waits for the write under way");
+        go.wait();
+        writer.join().unwrap();
+        assert_eq!(reader.join().unwrap(), [(1, 0.7), (2, 0.7)], "and reads both of its values");
     }
 }
