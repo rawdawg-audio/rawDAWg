@@ -1063,6 +1063,87 @@ fn a_long_run_of_release_messages_keeps_each_ones_releases() {
 }
 
 #[test]
+fn a_cancellation_one_rack_takes_while_another_is_full_stops_the_latched_arpeggio_in_the_take() {
+    // review 6420769437 and its adversarial pass: stages of 16 events. Device A plays C4 into
+    // rack 1 (Latch on) and lets go, Latch keeping it, or holds it. Rack 2's next block is filled
+    // by device B's 16 pitch bends, then A is cancelled: rack 1 takes the cancellation (C4 leaves,
+    // its arpeggio stops), rack 2 owes it to the next block, where it is echoed. The take stops C4
+    // where rack 1 did, nothing lost or counted
+    for held in [false, true] {
+        cancellation_partly_staged(held);
+    }
+}
+
+fn cancellation_partly_staged(held: bool) {
+    use rawdawg_audio_engine::{Recorded, Take};
+    let latching = ArpSettings { latch: true, ..on_with(Mode::Up) };
+    let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..Patch::default().amp_env };
+    let mut p = project(latching, &[]);
+    p.channels[0].instrument.state = serde_json::to_value(Patch { amp_env: short, arp: latching, ..Patch::default() }).unwrap();
+    let mut second = p.channels[0].clone();
+    second.id = rawdawg_types::ChannelId::new();
+    second.instrument.id = InstanceId::new();
+    second.name = "Second".into();
+    second.instrument.state = patch(ArpSettings::default());
+    p.channels.push(second);
+    rawdawg_project::validate(&p).unwrap();
+    let (ch1, ch2) = (p.channels[0].id, p.channels[1].id);
+    let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+    let (mut engine, mut handle) = Engine::new(SR, 8192, &limits);
+    let out = compile(&p, 1, 8192, &limits, &HashMap::new(), &rawdawg_audio_engine::NoAssets).unwrap();
+    drop(engine.install_plan(out.plan));
+    let mut live = handle.take_live_input().expect("live input");
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    let mut left = Vec::new();
+    let mut run = |engine: &mut Engine, to: usize| {
+        while left.len() < to {
+            let (mut l, mut r) = ([0.0f32; 256], [0.0f32; 256]);
+            engine.render_block(&mut l, &mut r);
+            left.extend_from_slice(&l);
+        }
+    };
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    assert!(live.send_event(ch1, TimedEvent::note_on(0, a, 0, 1, 60, 0.8), 0));
+    if !held {
+        assert!(live.send_event(ch1, TimedEvent::note_off(0, a, 0, 1, 60), 3000));
+    }
+    run(&mut engine, 12_032);
+    for _ in 0..16 {
+        assert!(live.send_event(ch2, TimedEvent::new(0, b, 0, EventKind::PitchBend { value: 0.0 }), 0));
+    }
+    assert!(live.send_cancel(a));
+    run(&mut engine, 48_000);
+    assert!(peak(&left[6000..9000]) > 0.02 && peak(&left[14_000..48_000]) == 0.0, "held {held}: live, the cancellation stops C4's arpeggio");
+    assert_eq!(engine.status().record_overflows.get(), 0, "held {held}: nothing lost to the take");
+    let recorded: Vec<_> = std::iter::from_fn(|| handle.poll_record()).collect();
+    // (rack 1 took it a block before its echo: the staging was partial)
+    let released = recorded.iter().find(|r| matches!(r, Recorded::ArpRelease { .. }));
+    let echoed = recorded.iter().find_map(|r| match r {
+        Recorded::Event(ev) if matches!(ev.event.kind, EventKind::AllNotesOff { source: Some(_) }) => Some(ev.clock),
+        _ => None,
+    });
+    let Some(&Recorded::ArpRelease { clock, removed: true, .. }) = released else { panic!("held {held}: C4's release: {released:?}") };
+    assert_eq!(echoed, Some(clock + 256), "held {held}: echoed a block after rack 1 took it");
+    let mut take = Take::new(p.patterns[0].id, ch1, p.patterns[0].length_ticks.0, 0, true, p.tempo_map().unwrap(), SR, 0.0);
+    for r in recorded {
+        take.read(r);
+    }
+    take.finish(48_000);
+    let mut q = p.clone();
+    q.patterns[0].lanes[0].notes = take.notes.clone();
+    q.patterns[0].lanes[0].controllers = take.controllers.clone();
+    rawdawg_project::validate(&q).unwrap();
+    let mut replay = Rig::new(&q);
+    replay.send(EngineCommand::Play);
+    replay.run_to(48_000, 256);
+    assert!(peak(&replay.left[6000..9000]) > 0.02, "held {held}: the take arpeggiates C4");
+    assert_eq!(peak(&replay.left[12_400..48_000]), 0.0, "held {held}: and stops where rack 1 did");
+    let (heard, played) = (last_sound(&left), last_sound(&replay.left));
+    assert!(played <= heard + 64, "held {held}: the take's last sound at {played}, live's at {heard}");
+}
+
+#[test]
 fn owners_go_with_their_event_or_not_at_all() {
     // the adversarial pass on review 6420111000: record queues of 64. C4 (device A) pressed at
     // 0 and let go at 1000, its step sounding on to 24 000; sixty controller moves fill the
@@ -1120,7 +1201,7 @@ fn a_panic_is_recorded_with_what_it_did_in_the_rack_the_notes_went_to() {
     // the adversarial pass on review 6418551113, review 6420564261: a panic reaches every rack.
     // With a second synth latching, notes played into the first, whose arpeggiator is off, get
     // nothing from the panic in the take; played into the second, their latched press is taken
-    // there, and the take is told just that, right before the panic
+    // there, and the take is told just that, with the block, at the panic's clock
     use rawdawg_audio_engine::Recorded;
     use rawdawg_dsp::processor::PressId;
     let latching = ArpSettings { latch: true, ..on_with(Mode::Up) };
@@ -1146,15 +1227,16 @@ fn a_panic_is_recorded_with_what_it_did_in_the_rack_the_notes_went_to() {
         rig.run_to(12_000, 256);
         let recorded: Vec<_> = std::iter::from_fn(|| rig.handle.poll_record()).collect();
         let at = recorded.iter().position(|r| matches!(r, Recorded::Event(ev) if matches!(ev.event.kind, EventKind::AllNotesOff { .. }))).expect("the panic");
-        let before: Vec<_> = recorded[..at]
+        let Recorded::Event(panic) = recorded[at] else { unreachable!() };
+        let after: Vec<_> = recorded[at + 1..]
             .iter()
-            .rev()
-            .map_while(|r| match r {
-                Recorded::ArpRelease { press, removed } => Some((*press, *removed)),
+            .filter_map(|r| match r {
+                Recorded::ArpRelease { clock, press, removed } => Some((*clock, *press, *removed)),
                 _ => None,
             })
             .collect();
-        assert_eq!(before, told, "played into channel {into}");
+        let told: Vec<_> = told.into_iter().map(|(p, r)| (panic.clock, p, r)).collect();
+        assert_eq!(after, told, "played into channel {into}: after the panic, at its clock");
     }
 }
 

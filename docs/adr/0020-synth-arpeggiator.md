@@ -72,13 +72,15 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   its channel after the message, whoever pressed it, the arpeggiator on or off): a held key that
   goes as its own key-up would is not, as a release stored for it could cut its step in a
   trimmed take (`Processor::arpeggiator_releases`, a bounded log the engine clears before each block;
-  a morph rack tells each corner's); after the block the engine sends, right before each such
-  message it records, the entries of that message (its frame and sender; for a cancellation or
-  a panic, from every rack: a press is one rack's) for live performers' presses
-  (`Recorded::ArpRelease`), only when the record queue has room for them all and the message;
-  and the take gives each the note of that press (by sender, MIDI channel, note id and key: the
-  note stage passes live note ids through, and a MIDI device and the typing keyboard give each
-  press its own). So the saved patch, automation, another device's pedal, a step started under
+  a morph rack tells each corner's); after the block the engine sends every rack's entries for
+  live performers' presses, each at its own clock, after the block's events
+  (`Recorded::ArpRelease`): where the release happened, whatever the message's echo (a source's
+  cancellation one rack took while another rack's stage was full is echoed a block later, when
+  every rack took it; review 6420769437); and the take gives each the note of that press (by
+  sender, MIDI channel, note id and key: the note stage passes live note ids through, and a MIDI
+  device and the typing keyboard give each press its own; a note still open, its message's echo
+  to come, ends there when its press left, so its arpeggio stops where that rack stopped it,
+  else keeps it for its end). So the saved patch, automation, another device's pedal, a step started under
   the pedal after the key-up, an All Sound Off that ended a step first, all count as they did
   live. A Song take's pattern and clip reach its last unlatch; one told nothing (an arpeggiator
   off, nothing sounding or kept) keeps nothing. A note keeps one unlatch: the first, or a later
@@ -91,15 +93,15 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   16 777 216 attacks). Recorded notes keep their press order
   whatever their MIDI channel, and the transport attacks a frame's notes by attack id, before
   their MIDI channel. Accepted limitations: a take does not see the transport's own keys, so a
-  release message's effect on them is not kept; the entries of a message go with it only when
-  the record queue has room for them all and the message: when it has not, they are left out
-  (counted with the record overflows), and those presses' steps sound to their gates in replay
-  and latched ones stay; the log holds two messages' worth a block per synth (more is left out
+  release message's effect on them is not kept; an entry the record queue has no room for is left
+  out (counted with the record overflows), and that press's steps sound to their gates in replay
+  and a latched one stays; the log holds two messages' worth a block per synth (more is left out
   and counted with the record overflows); the engine's reset of an instrument whose output went
   non-finite clears its arpeggiator without a release message: the take keeps nothing of it; of two All Notes Off under the pedal, a note keeps the first, and of one under
   the pedal and a later one that takes the press from the latch, the later only (the step the
   first ended sounds to its gate in replay); a note that owes both an unlatch and a later choke
-  gets the earlier only (no source in the app sends a choke today); attack ids wrap after
+  gets the earlier only, and a choke later in the block of a release message takes its note
+  out of reach of what that message did (no source in the app sends a choke today); attack ids wrap after
   16 777 216 attacks, and a chord whose ids straddle the wrap reaches the arpeggiator in another
   order once.
 - **A take keeps a choke.** A note choked while held, or after its key-up (its release, or Latch

@@ -158,12 +158,12 @@ pub enum Recorded {
     Start { frame: i64, clock: i64, mode: TransportMode, revision: u64 },
     /// A live event the engine applied while recording.
     Event(RecordedEvent),
-    /// What the next event, an All Notes Off, a cancellation or a panic, did in an arpeggiator to
-    /// a press ([`rawdawg_dsp::processor::Processor::arpeggiator_releases`]): the steps of it
-    /// sounding ended and, when `removed`, it left (else the pedal kept it). The engine sends
-    /// each right before that event, and a take keeps exactly that (reviews 6418551113 to
-    /// 6420564261).
-    ArpRelease { press: rawdawg_dsp::processor::PressId, removed: bool },
+    /// What an All Notes Off, a cancellation or a panic did in an arpeggiator to a press, at this
+    /// transport clock ([`rawdawg_dsp::processor::Processor::arpeggiator_releases`]): the steps of
+    /// it sounding ended and, when `removed`, it left (else the pedal kept it). The engine sends
+    /// them after the events of the block they happened in, where they happened, and a take keeps
+    /// exactly that (reviews 6418551113 to 6420769437).
+    ArpRelease { clock: i64, press: rawdawg_dsp::processor::PressId, removed: bool },
     /// Recording stopped (Rec switched off, Stop or Pause) at this transport clock: no event
     /// before it in the queue is later, none after it belongs to the take it ends. A take ends
     /// here, where the engine stopped recording, not where the UI last looked.

@@ -1926,8 +1926,8 @@ impl Engine {
     /// project frame through where the block's transport went (`block_map`, every loop wrap of
     /// the block included), so an event after a wrap lands inside the loop, not past its end;
     /// its clock is the block's first clock frame plus the offset. Called once the channels
-    /// played the block: an All Notes Off, a cancellation or a panic goes with what it did in
-    /// the arpeggiators ([`Recorded::ArpRelease`]).
+    /// played the block: then what the arpeggiators' release messages did follows the events
+    /// ([`Recorded::ArpRelease`]).
     fn send_echo(&mut self, frames: usize) {
         self.flush_record_end();
         // in the order the processors apply them, not the order they were staged in (review
@@ -1952,51 +1952,37 @@ impl Engine {
                     self.status.record_overflows.add(c.processor.arpeggiator_releases_lost());
                 }
                 for i in 0..self.echo.len() {
-                    let (ci, ev) = self.echo[i];
+                    let ev = self.echo[i].1;
                     let at = ev.frame as usize;
                     let frame = self.block_map.frame_at(at);
-                    // an All Notes Off, a cancellation or a panic: right before it, what it did in
-                    // the arpeggiators it reached, press by press (each rack's log of the block
-                    // just processed, at its frame; a press is one rack's: every rack is asked for
-                    // one that reached them all). The take keeps exactly that (reviews 6418551113
-                    // to 6420564261). Only with room for them all and the event, so none is left
-                    // for a later one (counted when they do not go)
-                    let by = match ev.kind {
-                        EventKind::Control { cc: 123, .. } => Some(rawdawg_dsp::processor::ArpReleaseBy::AllNotesOff { source: ev.source, channel: ev.channel & 15 }),
-                        EventKind::AllNotesOff { source: Some(s) } => Some(rawdawg_dsp::processor::ArpReleaseBy::Cancel(s)),
-                        EventKind::AllNotesOff { source: None } => Some(rawdawg_dsp::processor::ArpReleaseBy::Panic),
-                        _ => None,
-                    };
-                    if let Some(by) = by {
-                        // (a take keeps only live performers' notes)
-                        let of_this = |r: &rawdawg_dsp::processor::ArpRelease| {
-                            r.frame == at as u32 && r.by == by && matches!(r.press.source, EventSource::MidiDevice(_) | EventSource::TypingKeyboard)
-                        };
-                        let racks = if ci == ECHO_ALL_CHANNELS { &self.plan.channels[..] } else { self.plan.channels.get(ci..=ci).unwrap_or(&[]) };
-                        let mut n = 0usize;
-                        for c in racks {
-                            c.processor.arpeggiator_releases(&mut |r| n += usize::from(of_this(&r)));
-                        }
-                        let (record, lost) = (&mut self.record, &self.status.record_overflows);
-                        if record.free_slots() > n {
-                            for c in racks {
-                                c.processor.arpeggiator_releases(&mut |r| {
-                                    if of_this(&r) && record.push(Recorded::ArpRelease { press: r.press, removed: r.removed }).is_err() {
-                                        lost.incr();
-                                    }
-                                });
-                            }
-                        } else {
-                            lost.add(n as u64);
-                        }
-                    }
                     if self.record.push(Recorded::Event(RecordedEvent { frame, clock: block_clock + at as i64, event: ev })).is_err() {
                         self.status.record_overflows.incr();
                     }
                 }
+                // what each arpeggiator's All Notes Off, cancellations and panics did in this block,
+                // press by press, at their own clock, after the block's events: published where
+                // they happened, whatever the message's echo (a cancellation one rack took while
+                // another was full is echoed only when all took it; review 6420769437). A take
+                // keeps only live performers' notes
+                let (record, lost) = (&mut self.record, &self.status.record_overflows);
+                for c in &self.plan.channels {
+                    c.processor.arpeggiator_releases(&mut |r| {
+                        if matches!(r.press.source, EventSource::MidiDevice(_) | EventSource::TypingKeyboard)
+                            && record.push(Recorded::ArpRelease { clock: block_clock + i64::from(r.frame), press: r.press, removed: r.removed }).is_err()
+                        {
+                            lost.incr();
+                        }
+                    });
+                }
             } else {
-                // no room for the start (or an end still waits): the block is not recorded
+                // no room for the start (or an end still waits): the block is not recorded, nor what
+                // its release messages did in the arpeggiators
                 self.status.record_overflows.add((self.echo.len() + self.echo_lost) as u64);
+                for c in &self.plan.channels {
+                    let mut live = 0u64;
+                    c.processor.arpeggiator_releases(&mut |r| live += u64::from(matches!(r.press.source, EventSource::MidiDevice(_) | EventSource::TypingKeyboard)));
+                    self.status.record_overflows.add(live + c.processor.arpeggiator_releases_lost());
+                }
             }
         }
         self.echo.clear();
