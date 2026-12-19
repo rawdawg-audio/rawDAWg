@@ -101,8 +101,15 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   from the latch and the pedal. The take keeps an unlatch where steps ended, a press was taken,
   or a key let go that the pedal kept, whether the press stayed, as the arpeggiator said, not
   inferred from what it took (review 6426105508), and whether any step ended (review
-  6426295402). The arpeggiator remembers as many presses let go on a frame, and as many
-  unlatches, as it holds presses, so none of a chord is forgotten (review 6421546961). The
+  6426295402). A frame's events are simultaneous: the arpeggiator takes them all, then
+  settles the frame. Each unlatch is carried by the presses it addresses, held or let go on that
+  frame, so its room is the presses' own and none is lost however many come (one for a press it
+  refused addresses nothing); it remembers the presses let go on a frame that it held when the
+  frame began, at most the 128 it holds. Only then does it decide whether a chord started: one
+  starts when keys are held and none of them was there before the frame, so an attack on the
+  tick where a take's unlatch keeps a press joins the running chord, on the grid, as it did
+  live. With Latch on, a key pressed on a frame where another was down when it began joins it,
+  whichever of the frame's key-up and attack comes first. The
   engine collects every rack's log entries once a block into a buffer as large as the record
   queue, sorts them in place by frame, and merges them with the block's events in one pass
   (review 6426295402: it walked every rack again at each distinct input frame). Accepted
@@ -251,7 +258,11 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
 - The morph rack exposes its pad only, so its corners' arpeggiators cannot be automated there.
 - A take holds the keys played, on ticks: replayed, a step within a tick of a key press or release
   can differ.
-- Per-note expression of a held key does not shape the arpeggio's notes.
+- Per-note expression of a held key does not shape the arpeggio's notes, but for volume: each
+  step a press plays starts at the press's per-note volume, the last one it was given. A VST3
+  silent note-on is an attack with a volume of 0 (ADR 0019), so its steps are silent until a
+  volume raises them (a volume reaches a press while its key is down) (the steps after it; the sounding one keeps its own), as the voice it would
+  play directly is.
 - Older builds ignore `arp` and drop it when they save.
 
 ## Compatibility

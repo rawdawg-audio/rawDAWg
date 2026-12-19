@@ -791,6 +791,61 @@ fn a_replayed_all_notes_off_keeps_the_press_the_pedal_kept_on_the_same_tick() {
 }
 
 #[test]
+fn a_replayed_attack_on_the_tick_the_pedal_kept_a_press_joins_the_running_chord() {
+    // Latch off, sixteenths. C4 from 0; on tick 180 the pedal goes down (4500), All Notes Off
+    // comes (4501) and E4 is pressed (4502). Live, the pedal keeps C4 and E4 joins the chord: no
+    // step at the attack, the next ones on the grid at 6000 and 12 000. In the take the tick's
+    // events come by kind (C4's key-up first): the frame is settled before it decides a chord
+    // started, and the grid holds, in 64- and 256-frame blocks
+    let dev = EventSource::MidiDevice(0);
+    let cc = |cc: u8, value: f32| TimedEvent::new(0, dev, 0, EventKind::Control { cc, value });
+    let played = [(0u64, TimedEvent::note_on(0, dev, 0, 1, 60, 0.8)), (4500, cc(64, 1.0)), (4501, cc(123, 0.0)), (4502, TimedEvent::note_on(0, dev, 0, 2, 64, 0.8))];
+    for block in [64, 256] {
+        let (live, replay) = record_and_replay(on_with(Mode::Up), &played, None, block);
+        for (what, out) in [("live", &live), ("the take", &replay)] {
+            assert!(peak(&out[..2000]) > 0.02, "{what}, blocks of {block}: the first step");
+            assert_eq!(peak(&out[3500..5990]), 0.0, "{what}, blocks of {block}: E4 joins the chord: no step at its attack");
+            for at in [6000, 12_000, 18_000] {
+                assert!(peak(&out[at..at + 2000]) > 0.02, "{what}, blocks of {block}: the step at {at}");
+                assert_eq!(peak(&out[at + 3500..at + 5990]), 0.0, "{what}, blocks of {block}: on the grid after {at}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_chord_past_the_presses_the_arpeggiator_holds_leaves_no_press_after_its_unlatch() {
+    // Latch on: 129 notes on tick 0 over 32 pitches, each with its own id, all let go and
+    // unlatched on tick 480 (12 000). The arpeggiator admits 128 and refuses the last; each
+    // admitted press leaves the latch at its unlatch, and no step plays after, in 64- and
+    // 256-frame blocks
+    let mut p = project(ArpSettings { latch: true, ..on_with(Mode::Up) }, &[]);
+    p.patterns[0].lanes[0].notes = (0..129u8)
+        .map(|k| Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: Some(Tick(480)),
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(0),
+            duration_ticks: Tick(480),
+            pitch: 48 + k % 32,
+            velocity: 0.8,
+            channel: 0,
+        })
+        .collect();
+    let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..Patch::default().amp_env };
+    p.channels[0].instrument.state = serde_json::to_value(Patch { amp_env: short, arp: ArpSettings { latch: true, ..on_with(Mode::Up) }, ..Patch::default() }).unwrap();
+    rawdawg_project::validate(&p).unwrap();
+    for block in [64, 256] {
+        let out = played(&p, TransportMode::Pattern, 48_000, block);
+        assert!(peak(&out[..2000]) > 0.02 && peak(&out[6000..8000]) > 0.02, "blocks of {block}: the arpeggio plays");
+        assert_eq!(peak(&out[9500..48_000]), 0.0, "blocks of {block}: every admitted press left at its unlatch");
+    }
+}
+
+#[test]
 fn a_take_keeps_whether_the_press_stayed_not_whether_a_step_ended() {
     // review 6426105508 (1): quarter-note steps, Latch off. (a) A full gate, no pedal: C4 from 0,
     // let go at 5000, All Notes Off at 5001 (both on tick 200) ends its step: the press was gone

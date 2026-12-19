@@ -519,6 +519,32 @@ fn latch_keeps_the_chord_until_a_new_one_and_panic_clears_it() {
 }
 
 #[test]
+fn with_latch_a_key_let_go_and_one_pressed_on_one_frame_join_whatever_their_order() {
+    // Latch on: C4 held from 0; on frame 4500 C4 comes up and E4 goes down, in either order. The
+    // frame's events are simultaneous: C4 was down when the frame began, so E4 joins the latched
+    // chord, with no new chord: the steps go on on the grid, C4 and E4 alike
+    let latch = ArpSettings { latch: true, ..on_with(Mode::Up) };
+    for up_first in [true, false] {
+        let (up, down) = (key_up(4500, KB, 60), key(4500, KB, 64));
+        let input = if up_first { [key(0, KB, 60), up, down] } else { [key(0, KB, 60), down, up] };
+        let mut rig = arp_with(latch, SR);
+        let mut out = Vec::new();
+        // (one block holding the frame, events in the order given)
+        for (at, n) in [(0i64, 4096u32), (4096, 4096), (8192, 4096), (12_288, 4096), (16_384, 4096), (20_480, 4096)] {
+            let block: Vec<TimedEvent> = input.iter().filter(|(t, _)| (at..at + i64::from(n)).contains(t)).map(|(t, e)| TimedEvent { frame: (t - at) as u32, ..*e }).collect();
+            let segments = [TransportSegment::moving(0, at as f64 / 24_000.0, 120.0)];
+            let view = TransportView { tempo_bpm: 120.0, segments: &segments, ..TransportView::stopped(48_000.0) };
+            rig.arp.run(&block, rig.settings, n, &view, 48_000.0, &mut |f, o| {
+                if let Out::Start { pitch, .. } = o {
+                    out.push((at + i64::from(f), pitch));
+                }
+            });
+        }
+        assert_eq!(out, [(0, 60), (6000, 64), (12_000, 60), (18_000, 64), (24_000, 60)], "key-up first: {up_first}");
+    }
+}
+
+#[test]
 fn the_pedal_holds_keys_in_the_arpeggiator_one_per_midi_channel() {
     let run = |input: &[Abs], settings: ArpSettings| render(&mut arp_with(settings, SR), &bpm120(), playing(), input, 4 * STEP, 512);
     let up = on_with(Mode::Up);
@@ -1033,7 +1059,17 @@ fn a_full_release_log_counts_what_it_leaves_out() {
     // does not fit is counted, and a new block starts empty
     let mut arp = Arp::new(ArpSettings { latch: true, ..on_with(Mode::Up) });
     for k in 0..MAX_PRESSES {
-        arp.keys.push(Press { source: EventSource::MidiDevice(k as u16), note_id: 1, pitch: 60, channel: 0, velocity: 0.5, held: false, order: k as u64 });
+        arp.keys.push(Press {
+            source: EventSource::MidiDevice(k as u16),
+            note_id: 1,
+            pitch: 60,
+            channel: 0,
+            velocity: 0.5,
+            held: false,
+            order: k as u64,
+            volume: None,
+            unlatch: None,
+        });
     }
     for _ in 0..5 {
         arp.log_releases(0, ArpReleaseBy::Panic, |_| true, |_| true, |_| false, |_| true);

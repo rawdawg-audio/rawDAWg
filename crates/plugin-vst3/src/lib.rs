@@ -250,17 +250,34 @@ impl UnnamedAttacks {
 }
 
 /// The load and reset a skipped block's event came after ([`Missed`]): `Component::loads` and
-/// `Component::resets` when it was queued.
+/// `Component::resets` when it was queued; and whether it is a flushed value queued in order
+/// with them (no event of a block's: it takes none of the allowances).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Epochs {
     load: u64,
     reset: u64,
+    flushed: bool,
 }
+
+impl Epochs {
+    /// The one lifecycle rule for a queued event, for what plays and for the room it takes alike:
+    /// a parameter value queued before load `load` is superseded by it; a note queued before the
+    /// reset numbered `ended` was ended by it.
+    fn live(self, kind: &EventKind, load: u64, ended: u64) -> bool {
+        if matches!(kind, EventKind::Param { .. }) { self.load == load } else { self.reset >= ended }
+    }
+}
+
+/// Flushed values the skipped blocks' list holds in order with their events, a parameter: past
+/// that many, a further flushed value waits for the block that plays, which then ends every note.
+const FLUSHES_A_PARAMETER: usize = 4;
 
 /// The host's events of blocks that collided with a state operation (the audio state was
 /// locked), for the next block that plays: a key-up there must not be lost (review 6405504064:
 /// a state load that kept a held key's arpeggio dropped its release). Each counts against that
-/// block's allowances; past them, the block ends every note. Only `process` touches it (its
+/// block's allowances (a flushed value queued with them has room of its own); past them, the
+/// block ends every note. What a load or a reset superseded leaves the list, and its room, by
+/// one rule ([`Epochs::live`]) at the next skipped block and at the block that plays. Only `process` touches it (its
 /// lock is never contended, and never waited for): a state load or a reset on another thread
 /// leaves it to the next block, which drops what they superseded by its stamp (review
 /// 6426266594: a load filtering it under its lock let a block play before the key-up it held).
@@ -272,8 +289,12 @@ struct Missed {
     stamps: Vec<Epochs>,
     /// Scratch of the sort (preallocated).
     scratch: Vec<TimedEvent>,
+    /// The allowances the events take (as the block that plays them would count them), and the
+    /// flushed values queued with them, of `flush_room` places.
     others: usize,
     releases: usize,
+    flushes: usize,
+    flush_room: usize,
     /// A skipped block had to end every note, after the reset numbered so.
     over: Option<u64>,
 }
@@ -282,7 +303,36 @@ impl Missed {
     fn clear(&mut self) {
         self.events.clear();
         self.stamps.clear();
-        (self.others, self.releases, self.over) = (0, 0, None);
+        (self.others, self.releases, self.flushes, self.over) = (0, 0, 0, None);
+    }
+
+    /// Take out what load `load` and the reset numbered `ended` superseded ([`Epochs::live`]):
+    /// it no longer plays, so it no longer takes room. In place, no allocation.
+    fn retire(&mut self, load: u64, ended: u64) {
+        let mut kept = 0;
+        (self.others, self.releases, self.flushes) = (0, 0, 0);
+        for i in 0..self.events.len() {
+            let (e, s) = (self.events[i], self.stamps[i]);
+            if s.live(&e.kind, load, ended) {
+                self.events[kept] = e;
+                self.stamps[kept] = s;
+                kept += 1;
+                self.count(&e.kind, s);
+            }
+        }
+        self.events.truncate(kept);
+        self.stamps.truncate(kept);
+        self.over = self.over.filter(|&r| r >= ended);
+    }
+
+    fn count(&mut self, kind: &EventKind, s: Epochs) {
+        if s.flushed {
+            self.flushes += 1;
+        } else if matches!(kind, EventKind::NoteOff { .. }) {
+            self.releases += 1;
+        } else {
+            self.others += 1;
+        }
     }
 }
 
@@ -394,6 +444,10 @@ pub struct Component {
     /// Resets (processing switched off, deactivation): counted before the processor resets, so
     /// the notes of blocks skipped before it are ended with it ([`Epochs`]).
     resets: AtomicU64,
+    /// The last reset that ends the skipped blocks' notes queued before it for certain: taken by
+    /// the processor, or due before the next block plays (`reset_due`). A reset counted and not
+    /// yet either ends nothing: a block may still play before it.
+    resets_ending: AtomicU64,
     latency: AtomicU32,
     active: AtomicBool,
     processing: AtomicBool,
@@ -419,11 +473,14 @@ impl Component {
         // (a value for each parameter, the wrapper's two included)
         let ids: Vec<u32> = processor.descriptors().iter().map(|d| d.id.0).chain([WRAP_BYPASS, WRAP_MIX]).collect();
         let params = ids.len();
+        let flush_room = FLUSHES_A_PARAMETER * params;
+        // a block's events, an All Notes Off, the values flushed since and those queued in order
+        let room = MAX_EVENTS + 1 + params + flush_room;
         let state = AudioState {
             processor,
             wrapper: EffectWrapper::new(plugin.has_mix),
-            events: Vec::with_capacity(MAX_EVENTS + 1 + params),
-            sort_scratch: Vec::with_capacity(MAX_EVENTS + 1 + params),
+            events: Vec::with_capacity(room),
+            sort_scratch: Vec::with_capacity(room),
             unnamed: UnnamedAttacks::new(),
             in_l: Vec::new(),
             in_r: Vec::new(),
@@ -442,16 +499,19 @@ impl Component {
             plugin,
             audio: Mutex::new(state),
             missed: Mutex::new(Missed {
-                events: Vec::with_capacity(MAX_EVENTS + 1 + params),
-                stamps: Vec::with_capacity(MAX_EVENTS + 1 + params),
-                scratch: Vec::with_capacity(MAX_EVENTS + 1 + params),
+                events: Vec::with_capacity(room),
+                stamps: Vec::with_capacity(room),
+                scratch: Vec::with_capacity(room),
                 others: 0,
                 releases: 0,
+                flushes: 0,
+                flush_room,
                 over: None,
             }),
             flushed: Flushed::new(ids),
             loads: AtomicU64::new(0),
             resets: AtomicU64::new(0),
+            resets_ending: AtomicU64::new(0),
             latency: AtomicU32::new(latency),
             active: AtomicBool::new(false),
             processing: AtomicBool::new(false),
@@ -474,6 +534,7 @@ impl Component {
     fn reset_processor(&self, st: &mut AudioState) {
         // (the resets counted so far are taken now)
         st.applied_reset = self.resets.load(Ordering::SeqCst);
+        self.resets_ending.fetch_max(st.applied_reset, Ordering::SeqCst);
         st.processor.reset();
         st.wrapper.reset(self.mix());
         st.unnamed.clear();
@@ -499,18 +560,11 @@ impl Component {
             // a value older than the last load is superseded by it; a note older than the last
             // reset the processor took was ended by it (review 6426266594); the rest in order,
             // first
-            for (e, s) in m.events.iter().zip(&m.stamps) {
-                let kept = if matches!(e.kind, EventKind::Param { .. }) { s.load == load } else { s.reset >= st.applied_reset };
-                if kept {
-                    st.events.push(*e);
-                    if matches!(e.kind, EventKind::NoteOff { .. }) {
-                        releases += 1;
-                    } else {
-                        others += 1;
-                    }
-                }
-            }
-            over = m.over.is_some_and(|r| r >= st.applied_reset);
+            // (the flushed values among them take no allowance of the block's)
+            m.retire(load, st.applied_reset);
+            st.events.extend_from_slice(&m.events);
+            (others, releases) = (m.others, m.releases);
+            over = m.over.is_some();
             m.clear();
         }
         // then the values flushed since (no allowance of the block's: they are no events of it)
@@ -697,19 +751,30 @@ impl Component {
     fn keep_missed(&self, pd: &ProcessData, frames: u32) {
         if let Ok(mut guard) = self.missed.try_lock() {
             let m = &mut *guard;
-            let stamp = Epochs { load: self.loads.load(Ordering::SeqCst), reset: self.resets.load(Ordering::SeqCst) };
+            let stamp = Epochs { load: self.loads.load(Ordering::SeqCst), reset: self.resets.load(Ordering::SeqCst), flushed: false };
+            // what a load or a reset since superseded takes no room: the rule that drops it from
+            // the block that plays (`collect_events`), by the resets certain to have ended it
+            m.retire(stamp.load, self.resets_ending.load(Ordering::SeqCst));
             self.flushed.write(|| {
-                // values flushed before this block go before its events, within the skipped
-                // blocks' allowance as their other events (so the list keeps its room; past it
-                // they stay, for the block that plays)
+                // values flushed before this block go before its events, in order, in room of
+                // their own (they take none of the allowances: a key-up after them still comes
+                // after them, and a later block's attack keeps its place). Past that room they
+                // wait for the block that plays, which ends every note
+                let flushed = Epochs { flushed: true, ..stamp };
+                let mut full = false;
                 self.flushed.queue_flushed(stamp.load, |id, value| {
-                    let room = m.others < rawdawg_types::limits::MAX_BLOCK_EVENTS && m.events.len() < m.events.capacity();
+                    let room = m.flushes < m.flush_room && m.events.len() < m.events.capacity();
                     if room {
                         m.events.push(TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(id), value }));
-                        m.others += 1;
+                        m.stamps.push(flushed);
+                        m.flushes += 1;
                     }
+                    full |= !room;
                     room
                 });
+                if full {
+                    m.over = Some(stamp.reset);
+                }
                 let (mut others, mut releases) = (m.others, m.releases);
                 let from = m.events.len();
                 if read_host_events(pd, frames, &mut m.events, &mut others, &mut releases) {
@@ -912,6 +977,7 @@ impl IComponentTrait for Component {
                 st.unnamed.clear();
                 st.prepared = false;
                 st.applied_reset = self.resets.load(Ordering::SeqCst);
+                self.resets_ending.fetch_max(st.applied_reset, Ordering::SeqCst);
             }
         }
         self.active.store(on, Ordering::Relaxed);
@@ -982,7 +1048,12 @@ impl IAudioProcessorTrait for Component {
             // for a state operation there
             match self.audio.try_lock() {
                 Ok(mut st) => self.reset_processor(&mut st),
-                Err(_) => self.reset_due.store(true, Ordering::Release),
+                Err(_) => {
+                    // the next block takes it before it plays anything: the notes queued
+                    // before it are ended now
+                    self.reset_due.store(true, Ordering::Release);
+                    self.resets_ending.fetch_max(self.resets.load(Ordering::SeqCst), Ordering::SeqCst);
+                }
             }
         }
         kResultOk
@@ -2631,5 +2702,158 @@ mod tests {
             after = after.max(block(&c, vec![], 0.0, 256));
         }
         assert_eq!(after, 0.0, "the reset ended it");
+    }
+
+    /// The synth running, its arpeggiator on (sixteenths, `latch`).
+    fn arpeggiating(latch: bool) -> Component {
+        let synth = catalogue().iter().find(|p| p.is_synth()).expect("synth");
+        let mut p = synth.make().unwrap();
+        p.set_param(ParamId(rawdawg_synthesizer::arp::P_ON), 1.0);
+        p.set_param(ParamId(rawdawg_synthesizer::arp::P_LATCH), if latch { 1.0 } else { 0.0 });
+        let c = running(synth);
+        assert_eq!(c.load_bytes(p.save_state()), kResultOk);
+        c
+    }
+
+    /// A parameter of the synth's outside the arpeggiator, and `n` points of it at its value.
+    fn unrelated_points(n: usize) -> Vec<(u32, Vec<(i32, f64)>)> {
+        let synth = catalogue().iter().find(|p| p.is_synth()).expect("synth");
+        let p = synth.make().unwrap();
+        let d = p.descriptors().iter().find(|d| !(rawdawg_synthesizer::arp::P_ON..=rawdawg_synthesizer::arp::P_LATCH).contains(&d.id.0)).unwrap();
+        vec![(d.id.0, vec![(0, f64::from(p.param(d.id).unwrap())); n])]
+    }
+
+    fn beats(b: usize) -> f64 {
+        b as f64 * 256.0 / 24_000.0
+    }
+
+    /// The loudest sample of blocks `from..to` (nothing sent).
+    fn heard(c: &Component, from: usize, to: usize) -> f32 {
+        (from..to).map(|b| block(c, vec![], beats(b), 256)).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn what_a_load_or_reset_superseded_in_skipped_blocks_takes_no_room_from_later_ones() {
+        // Skipped callbacks fill the deferred queue: (load) the other events' allowance with
+        // parameter points; (resets) both allowances with notes and releases. A state loads, or
+        // processing goes off and on (with the audio state free: the reset taken; held: the reset
+        // due at the next block). One more callback is skipped, with C4's attack: what the load or
+        // the reset ended takes no room, so C4 plays, and its key-up, skipped too, ends it
+        use rawdawg_types::limits::{MAX_BLOCK_EVENTS, RELEASE_ALLOWANCE};
+        let synth = catalogue().iter().find(|p| p.is_synth()).expect("synth");
+        let state = synth.make().unwrap().save_state();
+        for case in ["load", "reset taken", "reset due"] {
+            let c = running(synth);
+            block(&c, vec![], 0.0, 256);
+            {
+                let _held = c.audio.lock().unwrap();
+                if case == "load" {
+                    block_with(&c, vec![], unrelated_points(MAX_BLOCK_EVENTS), 0.0, 256);
+                } else {
+                    let mut old: Vec<Event> = (0..MAX_BLOCK_EVENTS as i32).map(|k| note(true, 40, 10 + k, 0.8)).collect();
+                    old.extend((0..RELEASE_ALLOWANCE as i32).map(|k| note(false, 40, 10 + k, 0.0)));
+                    block(&c, old, 0.0, 256);
+                }
+                if case == "reset due" {
+                    // SAFETY: the host's calls.
+                    unsafe {
+                        assert_eq!(c.setProcessing(0), kResultOk);
+                        assert_eq!(c.setProcessing(1), kResultOk);
+                    }
+                }
+            }
+            match case {
+                "load" => assert_eq!(c.load_bytes(state.clone()), kResultOk),
+                // SAFETY: the host's calls.
+                "reset taken" => unsafe {
+                    assert_eq!(c.setProcessing(0), kResultOk);
+                    assert_eq!(c.setProcessing(1), kResultOk);
+                },
+                _ => {}
+            }
+            {
+                let _held = c.audio.lock().unwrap();
+                block(&c, vec![note(true, 60, 1, 0.8)], 0.0, 256);
+            }
+            assert!(heard(&c, 0, 8) > 0.01, "{case}: the new attack plays");
+            {
+                let _held = c.audio.lock().unwrap();
+                block(&c, vec![note(false, 60, 1, 0.0)], 0.0, 256);
+            }
+            let _ = heard(&c, 0, 280);
+            assert_eq!(heard(&c, 280, 300), 0.0, "{case}: and its key-up ends it");
+        }
+    }
+
+    #[test]
+    fn a_flushed_value_keeps_its_place_among_skipped_events_and_takes_none_of_their_room() {
+        // (a) Arp on, Latch off, C4 held. A skipped callback fills the other events' allowance
+        // with points unrelated to the arpeggiator; Latch On is flushed (no samples); a skipped
+        // callback has C4's key-up. Latch went on before the key-up: the arpeggio goes on once
+        // blocks play. (b) Arp off: one place of the allowance left, a value flushed, then a
+        // skipped callback with C4's attack: the flushed value takes no place, and C4 plays
+        use rawdawg_types::limits::MAX_BLOCK_EVENTS;
+        let c = arpeggiating(false);
+        block(&c, vec![note(true, 60, 1, 0.8)], beats(0), 256);
+        {
+            let _held = c.audio.lock().unwrap();
+            block_with(&c, vec![], unrelated_points(MAX_BLOCK_EVENTS), beats(1), 256);
+        }
+        flush(&c, vec![(rawdawg_synthesizer::arp::P_LATCH, vec![(0, 1.0)])]);
+        {
+            let _held = c.audio.lock().unwrap();
+            block(&c, vec![note(false, 60, 1, 0.0)], beats(2), 256);
+        }
+        assert!(heard(&c, 100, 200) > 0.01, "Latch kept C4: the arpeggio goes on");
+
+        let synth = catalogue().iter().find(|p| p.is_synth()).expect("synth");
+        let c = running(synth);
+        block(&c, vec![], 0.0, 256);
+        {
+            let _held = c.audio.lock().unwrap();
+            block_with(&c, vec![], unrelated_points(MAX_BLOCK_EVENTS - 1), 0.0, 256);
+        }
+        flush(&c, unrelated_points(1));
+        {
+            let _held = c.audio.lock().unwrap();
+            block(&c, vec![note(true, 60, 1, 0.8)], 0.0, 256);
+        }
+        assert!(heard(&c, 0, 8) > 0.01, "the attack keeps its place: C4 plays");
+    }
+
+    /// A VST3 volume note expression (normalized: 0.25 is 0 dB) for the note `id`.
+    fn volume(id: i32, v: f64) -> Event {
+        // SAFETY: a plain C struct; every field the event type uses is written below.
+        let mut e: Event = unsafe { std::mem::zeroed() };
+        e.r#type = Event_::EventTypes_::kNoteExpressionValueEvent as u16;
+        e.__field0.noteExpressionValue = NoteExpressionValueEvent { typeId: NoteExpressionTypeIDs_::kVolumeTypeID, noteId: id, value: v };
+        e
+    }
+
+    #[test]
+    fn a_silent_attack_arpeggiates_silently_until_its_volume_rises_and_its_key_up_ends_it() {
+        // Arp on, an audible patch. A note-on of velocity 0 (with a host id, and without) held
+        // through many steps: every step is silent. With an id, a volume of 0 dB raises the
+        // steps after it; the key-up ends the press: nothing plays after, and a volume sent then
+        // raises nothing. An audible attack is heard (the patch sounds)
+        let c = arpeggiating(false);
+        block(&c, vec![note(true, 60, 3, 0.8)], beats(0), 256);
+        assert!(heard(&c, 1, 60) > 0.01, "the patch sounds");
+        for id in [7, -1] {
+            let c = arpeggiating(false);
+            block(&c, vec![note(true, 60, id, 0.0)], beats(0), 256);
+            assert_eq!(heard(&c, 1, 100), 0.0, "id {id}: every step of a silent attack is silent");
+            if id >= 0 {
+                block(&c, vec![volume(id, 0.25)], beats(100), 256);
+                assert!(heard(&c, 101, 160) > 0.01, "id {id}: the volume raises the steps after it");
+            }
+            block(&c, vec![note(false, 60, id, 0.0)], beats(160), 256);
+            let _ = heard(&c, 161, 260);
+            assert_eq!(heard(&c, 260, 300), 0.0, "id {id}: the key-up ends the press");
+            if id >= 0 {
+                block(&c, vec![volume(id, 0.25)], beats(300), 256);
+                assert_eq!(heard(&c, 301, 400), 0.0, "id {id}: and nothing is left to raise");
+            }
+        }
     }
 }

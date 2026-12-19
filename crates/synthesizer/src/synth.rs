@@ -695,14 +695,35 @@ impl Synth {
             }
             // (its own notes have ended: every voice still held is played directly)
             Out::EndDirect => self.all_notes_off(None),
-            Out::Start { channel, id, pitch, velocity, from } => {
+            Out::Start { channel, id, pitch, velocity, volume, from } => {
                 let origin = Origin { source: from.source, channel, note_id: from.note_id, pitch: from.pitch };
-                self.handle_note_on(key(channel, id, pitch), velocity, Some(origin))
+                self.handle_note_on(key(channel, id, pitch), velocity, Some(origin));
+                // (before the voice sounds: a silent press's step starts silent)
+                if let Some(v) = volume {
+                    self.note_expression(ARP_SLOT, channel, id, rawdawg_types::events::NoteExpression::Volume, v);
+                }
             }
             Out::End { channel, id, pitch } => self.handle_note_off(key(channel, id, pitch)),
             Out::Choke { channel, id, pitch } => self.end_note(key(channel, id, pitch), true),
             Out::CutReleased { channel, by } => self.cut_released(Origin { source: by.source, channel, note_id: by.note_id, pitch: by.pitch }),
         }
+    }
+
+    /// Per-note expression for the notes `note_id` addresses from the voice slot `source`.
+    fn note_expression(&mut self, source: u8, channel: u8, note_id: u32, expression: rawdawg_types::events::NoteExpression, value: f32) {
+        // expression keeps shaping a released note's tail (a pitch glide on release is musical)
+        for v in self.voices.iter_mut() {
+            if v.key.is_some_and(|k| addresses(k, source, channel, note_id)) {
+                v.set_expression(expression, value);
+            }
+        }
+        // and every held mono key keeps it, the one sounding and those another holds the voice
+        // from, for when they take the voice back (review 6386807115)
+        self.held.for_each_kept(|k, kept| {
+            if addresses(k, source, channel, note_id) {
+                kept.expr.apply(expression, value);
+            }
+        });
     }
 
     fn handle_event(&mut self, ev: &TimedEvent) {
@@ -825,21 +846,7 @@ impl Synth {
                     }
                 }
             }
-            EventKind::NoteExpression { note_id, expression, value } => {
-                // expression keeps shaping a released note's tail (a pitch glide on release is musical)
-                for v in self.voices.iter_mut() {
-                    if v.key.is_some_and(|k| addresses(k, source, ev.channel, note_id)) {
-                        v.set_expression(expression, value);
-                    }
-                }
-                // and every held mono key keeps it, the one sounding and those another holds the
-                // voice from, for when they take the voice back (review 6386807115)
-                self.held.for_each_kept(|k, kept| {
-                    if addresses(k, source, ev.channel, note_id) {
-                        kept.expr.apply(expression, value);
-                    }
-                });
-            }
+            EventKind::NoteExpression { note_id, expression, value } => self.note_expression(source, ev.channel, note_id, expression, value),
             // (an arpeggiator's latch only: no voice is played for it)
             EventKind::ParamMod { .. } | EventKind::NoteUnlatch { .. } => {}
         }

@@ -106,7 +106,7 @@ Stored state (`state_version` 1), with enums as stable strings (PROJECT_FORMAT.m
   (Reset All Controllers) lifts it and passes on.
 - **Latch:** keys stay after release. Once every key has been released, the next key pressed
   starts a new chord and the latched keys go. A key pressed while others are still held joins
-  them. Turning Latch off drops the keys nobody holds.
+  them, also one pressed on the frame another is let go (the frame's events are simultaneous). Turning Latch off drops the keys nobody holds.
 - **Note ends from a sender:** CC 123 (All Notes Off) and CC 120 (All Sound Off) release the
   sender's presses on that MIDI channel, as note-offs do (the pedal and Latch still hold them),
   and end the sender's sounding notes there with note-offs. CC 120 then passes on (it silences
@@ -138,7 +138,11 @@ The values are every key transposed by 0 … octaves−1 octaves, at most 127.
 
 A chord starts when the set goes from empty to not empty: the position resets. Keys added
 during a chord join the cycle where their pitch (or press order) puts them, and nothing
-restarts. With one value, every mode repeats it.
+restarts. With one value, every mode repeats it. The events of one frame are simultaneous: the
+arpeggiator takes them all, settles what they did to the presses (key-ups, the pedal, a take's
+unlatches), and only then decides: a chord starts at a frame when keys are held after it and
+none of them was there before it. A key let go and another pressed on the same frame starts a
+chord, whichever comes first; a press the pedal keeps on that frame goes on with the new one.
 
 ### When
 
@@ -195,7 +199,7 @@ pressed at frame 0 with the transport playing from tick 0. Note-ons C4 at 0, E4 
 | CC 121 | lifts the stage's pedal on that MIDI channel, and passes |
 | Pitch bend, other CCs, channel pressure | pass, in order |
 | Parameter and modulation events for the instrument | pass, in order |
-| Polyphonic pressure, per-note expression of a held key | not applied (accepted limitation) |
+| Polyphonic pressure, per-note expression of a held key | not applied (accepted limitation), but volume: each step a press plays starts at the press's per-note volume (a VST3 silent note-on's 0, so its steps are silent) |
 | `AllNotesOff { source: Some(s) }` (a source's cancellation) | clear that source's keys and end the arpeggio's notes of it with note-offs; not passed (nothing of that source sounds directly while on, and a hosted plugin cannot be told one source's all-notes-off) |
 | `AllNotesOff { source: None }` (a panic), `Reset` | end the arpeggio's notes with note-offs on their MIDI channels, clear every key, then pass |
 | A note Arpeggiate wrote out (`Note::arpeggiated`) | passes as it is, on or off; a panic ends it with a note-off (the engine drops the schedule's releases then) |

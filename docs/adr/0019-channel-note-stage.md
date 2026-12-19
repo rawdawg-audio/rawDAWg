@@ -283,7 +283,8 @@ note expression raises it; our VST3 plugin plays it as an attack at full velocit
 then the volume's, whatever the velocity sensitivity) with a volume of 0 right after it, which is
 the attack's own: it takes no place of the host's allowance (review 6386807115: an added volume
 counted there took the place of the host's last parameter point) and is bounded by the attacks
-admitted. That volume reaches the attack alone: a silent note-on without a host id (`noteId`
+admitted. Through the synth's arpeggiator that volume stays the press's: each step it plays
+starts at it, so a silent note-on arpeggiates silently (ADR 0020). That volume reaches the attack alone: a silent note-on without a host id (`noteId`
 -1) gets an id of its own, a pitch id with an attack serial (`pitch_attack_id`), which the synth
 addresses as that one attack where a plain pitch id addresses every note at the pitch; a
 note-off without an id ends the oldest open attack at its key under the id it was given
