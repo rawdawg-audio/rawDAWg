@@ -1126,13 +1126,19 @@ impl Arp {
         }
     }
 
-    /// The presses whose notes still sound, at the end of the last block run.
-    pub(crate) fn owners(&self) -> rawdawg_dsp::processor::PressSet {
-        let mut set = rawdawg_dsp::processor::PressSet::default();
-        for p in self.pending.iter().flatten() {
-            set.insert(p.source, p.channel, p.key_id, p.key);
+    /// The presses whose notes still sound `at` frames after the end of the last block run (a
+    /// note whose gate ends by then is not counted), each once (at most [`MAX_PENDING`]; no
+    /// allocation).
+    pub(crate) fn owners(&self, at: u32, each: &mut dyn FnMut(rawdawg_dsp::processor::PressId)) {
+        let owner = |p: &Pending| rawdawg_dsp::processor::PressId { source: p.source, channel: p.channel, note_id: p.key_id, key: p.key };
+        let now = self.now + i64::from(at);
+        let sounding = |p: &&Pending| p.at > now;
+        for (i, p) in self.pending.iter().enumerate() {
+            let Some(p) = p.as_ref().filter(sounding) else { continue };
+            if !self.pending[..i].iter().flatten().filter(sounding).any(|q| owner(q) == owner(p)) {
+                each(owner(p));
+            }
         }
-        set
     }
 
     /// End its notes `which` selects, at `f`.

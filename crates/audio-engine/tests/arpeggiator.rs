@@ -368,7 +368,7 @@ fn a_recorded_choke_stops_the_arpeggio_where_it_stopped_live() {
     // review 6405732212 (3): Arp and Latch on, a short release. C4 choked while held, and E4
     // choked after its key-up (Latch keeps it): live, each stops there; the take, played back,
     // stops at the same frames (a key-up in its place would leave Latch playing on)
-    use rawdawg_audio_engine::{Recorded, Take};
+    use rawdawg_audio_engine::Take;
     let arp = ArpSettings { latch: true, ..on_with(Mode::Up) };
     let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..Patch::default().amp_env };
     let state = serde_json::to_value(Patch { amp_env: short, arp, ..Patch::default() }).unwrap();
@@ -393,9 +393,7 @@ fn a_recorded_choke_stops_the_arpeggio_where_it_stopped_live() {
         assert!((stops..stops + 600).contains(&heard), "{name}: live it stops at {stops}: {heard}");
         let mut take = Take::new(p.patterns[0].id, ch, p.patterns[0].length_ticks.0, 0, true, p.tempo_map().unwrap(), SR, 0.0);
         for r in std::iter::from_fn(|| rig.handle.poll_record()) {
-            if let Recorded::Event(ev) = r {
-                take.push(ev);
-            }
+            take.read(r);
         }
         take.finish(80_000);
         assert!(!take.notes.is_empty() && take.notes.iter().all(|n| n.choke.is_some()), "{name}: the take keeps the choke: {:?}", take.notes);
@@ -487,7 +485,7 @@ fn recorded_chord_in_press_order(channels: [u8; 3]) {
     // review 6417011446 (3): As Played, E4, C4 and G4 pressed on frames 0, 1 and 2 (one tick) and
     // held: live, the steps go E4, C4, G4, E4, ...; the take, played back, goes the same way (the
     // three attacks on one frame would otherwise reach the synth by pitch)
-    use rawdawg_audio_engine::{Recorded, Take};
+    use rawdawg_audio_engine::Take;
     let arp = on_with(Mode::AsPlayed);
     let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..Patch::default().amp_env };
     let state = serde_json::to_value(Patch { amp_env: short, arp, ..Patch::default() }).unwrap();
@@ -508,9 +506,7 @@ fn recorded_chord_in_press_order(channels: [u8; 3]) {
     assert_eq!(heard, [64, 60, 67, 64, 60, 67], "live, as pressed");
     let mut take = Take::new(p.patterns[0].id, ch, p.patterns[0].length_ticks.0, 0, true, p.tempo_map().unwrap(), SR, 0.0);
     for r in std::iter::from_fn(|| rig.handle.poll_record()) {
-        if let Recorded::Event(ev) = r {
-            take.push(ev);
-        }
+        take.read(r);
     }
     take.finish(48_000);
     assert!(take.notes.iter().all(|n| n.tick.0 == 0 && n.order.is_some()), "{:?}", take.notes);
@@ -529,7 +525,7 @@ fn a_recorded_all_notes_off_stops_its_senders_latched_press_and_another_senders_
     // at 100; A's key comes up at 5000 and B's at 6500 (Latch keeps both); A's All Notes Off at
     // 15 000 takes A's C4 from the latch, not B's E4: from the step at 18 000 on only E4 plays.
     // The take, played back, does the same (with a key-up alone in its place, C4 would play on)
-    use rawdawg_audio_engine::{Recorded, Take};
+    use rawdawg_audio_engine::Take;
     let arp = ArpSettings { latch: true, ..on_with(Mode::Up) };
     let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..Patch::default().amp_env };
     let mut p = project(arp, &[]);
@@ -554,9 +550,7 @@ fn a_recorded_all_notes_off_stops_its_senders_latched_press_and_another_senders_
     assert_eq!(heard, [60, 64, 60, 64, 64, 64, 64], "live: C4 leaves at A's All Notes Off");
     let mut take = Take::new(p.patterns[0].id, ch, p.patterns[0].length_ticks.0, 0, true, p.tempo_map().unwrap(), SR, 0.0);
     for r in std::iter::from_fn(|| rig.handle.poll_record()) {
-        if let Recorded::Event(ev) = r {
-            take.push(ev);
-        }
+        take.read(r);
     }
     take.finish(48_000);
     let mut q = p.clone();
@@ -574,7 +568,7 @@ fn a_recorded_all_notes_off_after_the_pedal_kept_a_chord_stops_it_too() {
     // 5000 (the pedal keeps it); E4 from 10 000 to 12 000 (a new chord, but the pedal still keeps
     // C4); the pedal up at 14 000; All Notes Off at 15 000 takes both from the latch: silent from
     // the next step on, live and in the take
-    use rawdawg_audio_engine::{Recorded, Take};
+    use rawdawg_audio_engine::Take;
     let arp = ArpSettings { latch: true, ..on_with(Mode::Up) };
     let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..Patch::default().amp_env };
     let mut p = project(arp, &[]);
@@ -601,9 +595,7 @@ fn a_recorded_all_notes_off_after_the_pedal_kept_a_chord_stops_it_too() {
     assert_eq!(peak(&rig.left[18_000..48_000]), 0.0, "live: silent after the All Notes Off");
     let mut take = Take::new(p.patterns[0].id, ch, p.patterns[0].length_ticks.0, 0, true, p.tempo_map().unwrap(), SR, 0.0);
     for r in std::iter::from_fn(|| rig.handle.poll_record()) {
-        if let Recorded::Event(ev) = r {
-            take.push(ev);
-        }
+        take.read(r);
     }
     take.finish(48_000);
     let mut q = p.clone();
@@ -632,7 +624,7 @@ fn record_and_replay_with(
     block: usize,
     before: &dyn Fn(InstanceId) -> Vec<EngineCommand>,
 ) -> (Vec<f32>, Vec<f32>) {
-    use rawdawg_audio_engine::{Recorded, Take};
+    use rawdawg_audio_engine::Take;
     let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..Patch::default().amp_env };
     let mut p = project(arp, &[]);
     p.channels[0].instrument.state = serde_json::to_value(Patch { amp_env: short, arp, ..Patch::default() }).unwrap();
@@ -655,9 +647,7 @@ fn record_and_replay_with(
     rig.run_to(48_000, 256);
     let mut take = Take::new(p.patterns[0].id, ch, p.patterns[0].length_ticks.0, 0, true, p.tempo_map().unwrap(), SR, 0.0);
     for r in std::iter::from_fn(|| rig.handle.poll_record()) {
-        if let Recorded::Event(ev) = r {
-            take.push(ev);
-        }
+        take.read(r);
     }
     take.finish(48_000);
     let mut q = p.clone();
@@ -825,6 +815,117 @@ fn a_take_keeps_a_panic_ending_the_step_of_an_earlier_press_of_its_key() {
         assert!(peak(&out[31_000..35_500]) > 0.02, "{what}: the step sounds past its key-up");
         assert_eq!(peak(&out[37_500..48_000]), 0.0, "{what}: and ends at the panic");
     }
+}
+
+#[test]
+fn a_take_gives_no_release_to_a_press_whose_step_is_over_and_a_trim_keeps_its_gate() {
+    // (and, the adversarial pass: with the All Notes Off just after A5's gate, in the block it
+    // ends in, at any block size)
+    for (message, block) in [(52_000, 256), (24_010, 256), (24_010, 64), (24_010, 1024)] {
+        no_release_for_a_step_over(message, block);
+    }
+}
+
+fn no_release_for_a_step_over(message: u64, block: usize) {
+    // review 6420111000: Chord, quarter-note steps at a 100 % gate, Latch off, no pedal. Device 1
+    // plays A5 (its note 1) from 0 to 2000: its step sounds to its gate at 24 000. From 26 000
+    // device 0 holds the 32 keys 48 to 79 (its notes 1 to 32) through the step at 48 000; device
+    // 1's All Notes Off at 52 000 ends nothing. The take keeps no release for A5 (with the
+    // previous 256-bit set of owners, those 32 presses named it too). The take's clip trimmed to
+    // 12 000 frames and played past the cut, looping off: A5's step sounds on to its gate
+    use rawdawg_audio_engine::Take;
+    let arp = ArpSettings { rate: Rate::Quarter, gate: 1.0, ..on_with(Mode::Chord) };
+    let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..Patch::default().amp_env };
+    let mut p = project(arp, &[]);
+    p.channels[0].instrument.state = serde_json::to_value(Patch { amp_env: short, arp, ..Patch::default() }).unwrap();
+    let ch = p.channels[0].id;
+    let mut rig = Rig::new(&p);
+    let mut live = rig.handle.take_live_input().expect("live input");
+    let (d0, d1) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    rig.send(EngineCommand::SetRecording(true));
+    rig.send(EngineCommand::Play);
+    assert!(live.send_event(ch, TimedEvent::note_on(0, d1, 0, 1, 81, 0.8), 0));
+    assert!(live.send_event(ch, TimedEvent::note_off(0, d1, 0, 1, 81), 2000));
+    for k in 0..32u8 {
+        assert!(live.send_event(ch, TimedEvent::note_on(0, d0, 0, u32::from(k) + 1, 48 + k, 0.5), 26_000 + u64::from(k)));
+    }
+    assert!(live.send_event(ch, TimedEvent::new(0, d1, 0, EventKind::Control { cc: 123, value: 0.0 }), message));
+    rig.run_to(60_000, block);
+    assert!(peak(&rig.left[48_500..51_500]) > 0.02, "live: device 0's chord sounds");
+    let mut take = Take::new(p.patterns[0].id, ch, p.patterns[0].length_ticks.0, 0, true, p.tempo_map().unwrap(), SR, 0.0);
+    for r in std::iter::from_fn(|| rig.handle.poll_record()) {
+        take.read(r);
+    }
+    take.finish(60_000);
+    let a5 = take.notes.iter().find(|n| n.pitch == 81).expect("A5");
+    assert_eq!(a5.unlatch, None, "All Notes Off at {message}, blocks of {block}: no release for A5: no step of its sounded there");
+    let mut q = song(project(arp, &[]));
+    q.channels[0].instrument.state = p.channels[0].instrument.state.clone();
+    q.tempo.truncate(1);
+    q.patterns[0].lanes[0].notes = take.notes.clone();
+    q.clips[0].length_ticks = Tick(480);
+    q.clips[0].content = ClipContent::Pattern { pattern_id: q.patterns[0].id, source_offset_ticks: Tick(0), looped: false };
+    rawdawg_project::validate(&q).unwrap();
+    let mut replay = Rig::new(&q);
+    replay.send(EngineCommand::SetMode(TransportMode::Song));
+    replay.send(EngineCommand::SetLoopEnabled(false));
+    replay.send(EngineCommand::Play);
+    replay.run_to(30_000, 256);
+    assert!(peak(&replay.left[13_000..23_000]) > 0.02, "All Notes Off at {message}: past the cut, A5's step sounds on to its gate");
+    assert_eq!(peak(&replay.left[25_000..30_000]), 0.0, "All Notes Off at {message}: and ends there");
+}
+
+#[test]
+fn owners_go_with_their_event_or_not_at_all() {
+    // the adversarial pass on review 6420111000: record queues of 64. C4 (device A) pressed at
+    // 0 and let go at 1000, its step sounding on to 24 000; sixty controller moves fill the
+    // queue but for one slot; A's All Notes Off at 2000 ends the step: its owner and the event do
+    // not both fit, so the owner is left out (counted) and the event kept. Another All Notes Off
+    // of A's at 30 000, the step long over, gives C4 no release (an owner kept while its event
+    // was lost would have come with it)
+    use rawdawg_audio_engine::Take;
+    let arp = ArpSettings { rate: Rate::Quarter, gate: 1.0, ..on_with(Mode::Up) };
+    let p = project(arp, &[]);
+    let ch = p.channels[0].id;
+    let limits = EngineLimits { max_control_messages_per_queue: 64, ..EngineLimits::DEFAULT };
+    let (mut engine, mut handle) = Engine::new(SR, 8192, &limits);
+    let out = compile(&p, 1, 8192, &limits, &HashMap::new(), &rawdawg_audio_engine::NoAssets).unwrap();
+    drop(engine.install_plan(out.plan));
+    let mut live = handle.take_live_input().expect("live input");
+    let a = EventSource::MidiDevice(0);
+    let cc = |cc: u8, value: f32| TimedEvent::new(0, a, 0, EventKind::Control { cc, value });
+    let run = |engine: &mut Engine, blocks: usize| {
+        for _ in 0..blocks {
+            let (mut l, mut r) = ([0.0f32; 256], [0.0f32; 256]);
+            engine.render_block(&mut l, &mut r);
+        }
+    };
+    handle.send(EngineCommand::SetRecording(true)).unwrap();
+    handle.send(EngineCommand::Play).unwrap();
+    // (in batches the live queue takes: a block plays each)
+    assert!(live.send_event(ch, TimedEvent::note_on(0, a, 0, 1, 60, 0.8), 0));
+    assert!(live.send_event(ch, TimedEvent::note_off(0, a, 0, 1, 60), 1000));
+    for (from, n) in [(1050u64, 20u64), (1300, 20), (1550, 20)] {
+        for k in 0..n {
+            assert!(live.send_event(ch, cc(1, k as f32 / 20.0), from + k));
+        }
+        run(&mut engine, 1);
+    }
+    assert!(live.send_event(ch, cc(123, 0.0), 2000));
+    run(&mut engine, 6);
+    assert_eq!(engine.status().record_overflows.get(), 1, "the owner left out, counted");
+    let mut take = Take::new(p.patterns[0].id, ch, p.patterns[0].length_ticks.0, 0, true, p.tempo_map().unwrap(), SR, 0.0);
+    for r in std::iter::from_fn(|| handle.poll_record()) {
+        take.read(r);
+    }
+    assert!(live.send_event(ch, cc(123, 0.0), 30_000));
+    run(&mut engine, 120);
+    for r in std::iter::from_fn(|| handle.poll_record()) {
+        take.read(r);
+    }
+    take.finish(30_720);
+    let c4 = take.notes.iter().find(|n| n.pitch == 60).expect("C4");
+    assert_eq!(c4.unlatch, None, "no release for C4 at the second All Notes Off");
 }
 
 #[test]

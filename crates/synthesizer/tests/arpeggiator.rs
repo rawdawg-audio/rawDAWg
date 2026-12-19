@@ -417,18 +417,50 @@ fn it_tells_a_take_how_its_arpeggiator_plays() {
     use rawdawg_dsp::processor::ArpState;
     use rawdawg_synthesizer::morph_rack::{MorphRack, MorphRackState};
     let mut s = prepared(with(on_with(Mode::Up)));
-    assert_eq!(s.arpeggiator(), ArpState { on: true, latch: false, owners: Default::default() });
+    assert_eq!(s.arpeggiator(), ArpState { on: true, latch: false });
     render(&mut s, 0, 100, 100, true, &[param(0, P_LATCH, 1.0)]);
-    assert_eq!(s.arpeggiator(), ArpState { on: true, latch: true, owners: Default::default() }, "Latch by a write");
+    assert_eq!(s.arpeggiator(), ArpState { on: true, latch: true }, "Latch by a write");
     render(&mut s, 100, 2100, 2000, true, &[on(100, 1, 60), off(1000, 1, 60)]);
-    let owners = s.arpeggiator().owners;
-    assert!(owners.contains(KB, 0, 1, 60) && !owners.contains(KB, 0, 2, 60), "the step sounding is C4's press's (review 6419341296)");
+    let owners = |p: &dyn Processor| {
+        let mut v = Vec::new();
+        p.arpeggiator_owners(0, &mut |o| v.push(o));
+        v
+    };
+    let c4 = rawdawg_dsp::processor::PressId { source: KB, channel: 0, note_id: 1, key: 60 };
+    assert_eq!(owners(&s), [c4], "the step sounding is C4's press's (reviews 6419341296, 6420111000)");
+    // its gate (half the step, from 100 to the grid line at 6000: 2950 frames) ends at 3050, 950
+    // frames into the next block: a message there finds it over
+    let at = |f: u32| {
+        let mut v = Vec::new();
+        s.arpeggiator_owners(f, &mut |o| v.push(o));
+        v
+    };
+    assert_eq!((at(949), at(950)), (vec![c4], vec![]), "sounding until its gate's end");
     render(&mut s, 2100, 5900, 3800, true, &[]);
-    assert!(s.arpeggiator().owners.is_empty(), "its gate (half a sixteenth) ended");
+    assert!(owners(&s).is_empty(), "its gate (half a sixteenth) ended");
+    // a press sounding two steps at once is named once: a quarter-note step at a full gate, and
+    // the rate changed to sixteenths within it (the step keeps its gate, the new rate's starts)
+    let slow = ArpSettings { rate: Rate::Quarter, gate: 1.0, ..on_with(Mode::Up) };
+    let mut s = prepared(with(slow));
+    let sixteenths = ArpSettings { rate: Rate::Sixteenth, ..slow }.normalized(P_RATE).unwrap();
+    render(&mut s, 0, 7000, 1000, true, &[on(100, 1, 60), param(5000, P_RATE, sixteenths)]);
+    assert_eq!(owners(&s), [c4], "both C4's press's");
     assert_eq!(prepared(Patch::default()).arpeggiator(), ArpState::default(), "off");
     let latching = with(ArpSettings { latch: true, ..on_with(Mode::Up) });
     let rack = MorphRack::new(MorphRackState::new([Patch::default(), latching, Patch::default(), Patch::default()], 0.0, 0.0));
-    assert_eq!(rack.arpeggiator(), ArpState { on: true, latch: true, owners: Default::default() }, "a corner latches");
+    assert_eq!(rack.arpeggiator(), ArpState { on: true, latch: true }, "a corner latches");
     let plain = MorphRack::new(MorphRackState::new([Patch::default(), Patch::default(), Patch::default(), Patch::default()], 0.0, 0.0));
     assert_eq!(plain.arpeggiator(), ArpState::default());
+    // a rack names its corners' owners: one press, its step sounding in two corners
+    let mut rack =
+        MorphRack::new(MorphRackState::new([with(on_with(Mode::Up)), with(ArpSettings { rate: Rate::Eighth, ..on_with(Mode::Up) }), Patch::default(), Patch::default()], 0.5, 0.0));
+    rack.prepare(&PrepareSpec::new(SR, 8192, BusLayout::Stereo)).unwrap();
+    let (mut l, mut r) = (vec![0.0f32; 1000], vec![0.0f32; 1000]);
+    let evs = [TimedEvent::note_on(100, KB, 0, 7, 64, 0.8)];
+    let segments = [TransportSegment::moving(0, 0.0, 120.0)];
+    let view = TransportView { playing: true, segments: &segments, ..TransportView::stopped(SR) };
+    let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+    rack.process(&mut ProcessContext { audio: AudioBlock::output_only(1000, &mut outs), events: &evs, transport: &view });
+    let e4 = rawdawg_dsp::processor::PressId { source: KB, channel: 0, note_id: 7, key: 64 };
+    assert_eq!(owners(&rack), [e4, e4], "each corner's step of E4");
 }

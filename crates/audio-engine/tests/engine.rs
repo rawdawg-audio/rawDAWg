@@ -3603,7 +3603,7 @@ fn a_take_saves_a_note_played_on_a_rounded_tick_at_that_tick() {
                 }
                 take.push(ev);
             }
-            Recorded::End { .. } => {}
+            Recorded::End { .. } | Recorded::StepOwner(_) => {}
         }
     }
     take.finish(100 * 256);

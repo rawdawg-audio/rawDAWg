@@ -163,6 +163,11 @@ pub enum Recorded {
     Start { frame: i64, clock: i64, mode: TransportMode, revision: u64 },
     /// A live event the engine applied while recording.
     Event(RecordedEvent),
+    /// A press that owns a step the arpeggiator had sounding when the next event, an All Notes
+    /// Off or a panic, reached it ([`rawdawg_dsp::processor::Processor::arpeggiator_owners`]): the
+    /// engine sends each right before that event, and a take keeps what the event did to exactly
+    /// those presses' steps (review 6420111000).
+    StepOwner(rawdawg_dsp::processor::PressId),
     /// Recording stopped (Rec switched off, Stop or Pause) at this transport clock: no event
     /// before it in the queue is later, none after it belongs to the take it ends. A take ends
     /// here, where the engine stopped recording, not where the UI last looked.

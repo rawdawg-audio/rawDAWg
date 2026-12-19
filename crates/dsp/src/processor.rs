@@ -192,65 +192,23 @@ pub struct ArpState {
     pub on: bool,
     /// It keeps released keys (Latch).
     pub latch: bool,
-    /// The presses that own the steps sounding (a step is its press's to its gate, whether the
-    /// key is up and nothing keeps the press or not): an All Notes Off or a panic ends those of
-    /// the presses it addresses (review 6419341296).
-    pub owners: PressSet,
 }
 
 impl ArpState {
-    /// Either's: one of two instruments arpeggiates, one latches, the owners of both's steps.
+    /// Either's: one of two instruments arpeggiates, one latches.
     pub fn or(self, other: ArpState) -> ArpState {
-        ArpState { on: self.on || other.on, latch: self.latch || other.latch, owners: self.owners.union(other.owners) }
+        ArpState { on: self.on || other.on, latch: self.latch || other.latch }
     }
 }
 
-/// A set of key presses, each named by its sender, MIDI channel, note id and key, kept in 256
-/// bits (four per press): a press put in is always found; one that was not is found rarely (with
-/// four presses in, about once in 70 000; with eight, once in 5 000), never missed. Fixed size, it goes anywhere a value
-/// can, the audio thread included.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PressSet([u64; 4]);
-
-impl PressSet {
-    fn bits(source: EventSource, channel: u8, note_id: u32, key: u8) -> [usize; 4] {
-        let who: u64 = match source {
-            EventSource::Transport => 0,
-            EventSource::TypingKeyboard => 1,
-            EventSource::Mouse => 2,
-            EventSource::Preview => 3,
-            EventSource::Host => 4,
-            EventSource::MidiDevice(i) => 5 + u64::from(i),
-        };
-        // (splitmix64 of the packed press)
-        let mut x = (who << 44) ^ (u64::from(channel & 15) << 40) ^ (u64::from(key & 127) << 32) ^ u64::from(note_id);
-        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        x ^= x >> 31;
-        [(x & 255) as usize, ((x >> 8) & 255) as usize, ((x >> 16) & 255) as usize, ((x >> 24) & 255) as usize]
-    }
-
-    /// Put in the press of `key` with `note_id`, by `source` on MIDI `channel`.
-    pub fn insert(&mut self, source: EventSource, channel: u8, note_id: u32, key: u8) {
-        for b in Self::bits(source, channel, note_id, key) {
-            self.0[b / 64] |= 1 << (b % 64);
-        }
-    }
-
-    /// Whether the press is in (rarely, one that was not).
-    pub fn contains(&self, source: EventSource, channel: u8, note_id: u32, key: u8) -> bool {
-        Self::bits(source, channel, note_id, key).iter().all(|&b| self.0[b / 64] & (1 << (b % 64)) != 0)
-    }
-
-    /// The presses of both.
-    pub fn union(self, other: PressSet) -> PressSet {
-        PressSet([self.0[0] | other.0[0], self.0[1] | other.0[1], self.0[2] | other.0[2], self.0[3] | other.0[3]])
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0 == [0; 4]
-    }
+/// A key press, by its sender, MIDI channel, note id and key: the press an arpeggiator's step
+/// belongs to ([`Processor::arpeggiator_owners`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PressId {
+    pub source: EventSource,
+    pub channel: u8,
+    pub note_id: u32,
+    pub key: u8,
 }
 
 /// The native processor contract.
@@ -331,6 +289,14 @@ pub trait Processor: Send + std::any::Any {
     fn arpeggiator(&self) -> ArpState {
         ArpState::default()
     }
+    /// The presses that own its arpeggiator's steps still sounding at frame `at` of the block
+    /// about to be processed, as the blocks processed so far left them (a step whose gate ends by
+    /// then is not counted; one the block starts is not seen), each once (a step is its press's
+    /// to its gate, whether the key is up and nothing keeps the press or not): an All Notes Off
+    /// or a panic there ends those of the presses it addresses, and a take keeps that for exactly
+    /// those (reviews 6420111000 and its adversarial pass). Bounded, no allocation. Default:
+    /// none.
+    fn arpeggiator_owners(&self, _at: u32, _each: &mut dyn FnMut(PressId)) {}
     /// Number of currently sounding voices (instruments), for status display.
     fn active_voices(&self) -> u32 {
         0

@@ -1305,8 +1305,12 @@ impl Processor for Synth {
         true
     }
     fn arpeggiator(&self) -> rawdawg_dsp::processor::ArpState {
-        let owners = self.arp.as_ref().map(|a| a.owners()).unwrap_or_default();
-        rawdawg_dsp::processor::ArpState { on: self.patch.arp.on, latch: self.patch.arp.on && self.patch.arp.latch, owners }
+        rawdawg_dsp::processor::ArpState { on: self.patch.arp.on, latch: self.patch.arp.on && self.patch.arp.latch }
+    }
+    fn arpeggiator_owners(&self, at: u32, each: &mut dyn FnMut(rawdawg_dsp::processor::PressId)) {
+        if let Some(arp) = &self.arp {
+            arp.owners(at, each);
+        }
     }
     /// All Sound Off and a reset silence its notes, latched ones too.
     fn silences_at_hard_releases(&self) -> bool {

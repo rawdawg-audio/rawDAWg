@@ -73,10 +73,13 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   sounding, with their release, and nothing more (review 6418551113). The take decides with the
   arpeggiator as it played at the message or panic, not the saved patch (review 6418551113):
   the engine passes each All Notes Off and panic it records with its instrument's
-  `Processor::arpeggiator()` (on, Latch on, settings and automation applied, and the presses
-  that own its steps sounding, each by sender, MIDI channel, note id and key, in a fixed
-  256-bit set, `PressSet`; a morph rack's corners together; for a panic or a
-  source's cancellation, which reach every rack, the rack live notes last went to), and the take
+  `Processor::arpeggiator()` (on, Latch on, settings and automation applied; a morph rack's
+  corners together), sends right before it the presses that own the arpeggiator's steps
+  sounding at its frame and that it addresses, by sender, MIDI channel, note id and key, each
+  once per synth
+  (`Processor::arpeggiator_owners`, `Recorded::StepOwner`: an exact list, at most one per step
+  slot, never a guess, review 6420111000; it reads both, for a panic or a source's
+  cancellation, which reach every rack, from the rack live notes last went to), and the take
   keeps an unlatch only where the arpeggiator was on, for the notes the message just ended, for
   those of the chord it still kept, by Latch or by a pedal down on their channel, whoever pressed
   it (another device's pedal keeps a cancelled device's keys), and for those whose press owns a
@@ -97,15 +100,18 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   pedal, so in an overdub a key the song held while a new chord began can leave a chord the
   recording does not unlatch, and an All Notes Off under a pedal the song held is recorded as an
   unlatch the live arpeggiator did not make; the take reads the arpeggiator as the blocks before
-  the message's left it (a change in the message's own block, before or after it, is not seen),
-  and for a
+  the message's left it (a change of its settings in the message's own block, before or after
+  it, is not seen; of its steps, those whose gate ends before the message are left out, so no
+  release is stored for a step already over, and one the message's own block starts is not
+  seen: the take keeps no release for it, and it sounds to its gate in replay), and for a
   pedal-kept press it looks at the pedal down then, not at the key-up (a pedal lifted and pressed
   again in between records an unlatch of a press the arpeggiator had let go, which ends nothing);
   a panic or a cancellation is read with the arpeggiator of the rack live notes last went to, so
   a take whose notes went to another rack before (the selected channel changed while recording)
-  reads it with the last one's; the set of owners, fixed in size, finds now and
-  then a press that owns no step (with four owners, about one press in 70 000): the take gives
-  it an unlatch that ends nothing, which can lengthen a Song take to the message; of two All Notes Off under the pedal, a
+  reads it with the last one's; the owners go with their message only when the record queue has
+  room for them all and the message, never without it: when it has not, they are left out
+  (counted with the record overflows), get no unlatch, and their steps sound to their gates in
+  replay; of two All Notes Off under the pedal, a
   note keeps the first, and of one under the pedal and a later one that takes the press from the
   latch, the later only (the step the first ended sounds to its gate in replay); a note that owes both an unlatch and a later choke gets the earlier only (no
   source in the app sends a choke today); attack ids wrap after 16 777 216 attacks, and a chord

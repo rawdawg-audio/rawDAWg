@@ -315,6 +315,12 @@ impl Processor for MorphRack {
     fn arpeggiator(&self) -> rawdawg_dsp::processor::ArpState {
         self.synths.iter().fold(rawdawg_dsp::processor::ArpState::default(), |a, s| a.or(s.arpeggiator()))
     }
+    /// Each corner's (a press two corners play is named twice).
+    fn arpeggiator_owners(&self, at: u32, each: &mut dyn FnMut(rawdawg_dsp::processor::PressId)) {
+        for s in &self.synths {
+            s.arpeggiator_owners(at, each);
+        }
+    }
     /// All Sound Off and a reset silence its notes, latched ones too.
     fn silences_at_hard_releases(&self) -> bool {
         true

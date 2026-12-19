@@ -307,9 +307,9 @@ impl App {
                     self.finish_take(clock);
                     self.start_take(frame, rate, mode, revision);
                 }
-                Recorded::Event(ev) => {
+                Recorded::Event(_) | Recorded::StepOwner(_) => {
                     if let Some(take) = self.record.take.as_mut() {
-                        take.push(ev);
+                        take.read(r);
                     }
                 }
                 Recorded::End { clock } => self.finish_take(clock),

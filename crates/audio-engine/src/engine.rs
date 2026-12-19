@@ -292,7 +292,7 @@ impl EngineHandle {
         loop {
             match self.record.pop()? {
                 Recorded::Event(ev) => return Some(ev),
-                Recorded::Start { .. } | Recorded::End { .. } => {}
+                Recorded::Start { .. } | Recorded::End { .. } | Recorded::StepOwner(_) => {}
             }
         }
     }
@@ -1960,10 +1960,31 @@ impl Engine {
                     }
                     // an All Notes Off or a panic: the arpeggiator it reached, as the blocks before
                     // left it (for one that reached every rack, the one live notes went to), for
-                    // the take (reviews 6418551113, 6419341296)
+                    // the take: whether it played and latched, and, right before the event, the
+                    // presses it addresses that own steps still sounding at its frame (reviews
+                    // 6418551113, 6419341296, 6420111000). The presses go only with room for them
+                    // and the event, so none is left for a later one (counted when they do not)
                     let arp = match ev.kind {
                         EventKind::AllNotesOff { .. } | EventKind::Control { cc: 123, .. } => {
                             let rack = if ci == ECHO_ALL_CHANNELS { self.plan.channels.iter().find(|c| Some(c.id) == self.live_channel) } else { self.plan.channels.get(ci) };
+                            if let Some(c) = rack {
+                                let reaches = |p: &rawdawg_dsp::processor::PressId| match ev.kind {
+                                    EventKind::AllNotesOff { source } => source.is_none_or(|s| s == p.source),
+                                    _ => p.source == ev.source && p.channel == ev.channel & 15,
+                                };
+                                let mut owners = 0usize;
+                                c.processor.arpeggiator_owners(at as u32, &mut |p| owners += usize::from(reaches(&p)));
+                                let (record, lost) = (&mut self.record, &self.status.record_overflows);
+                                if record.free_slots() > owners {
+                                    c.processor.arpeggiator_owners(at as u32, &mut |p| {
+                                        if reaches(&p) && record.push(Recorded::StepOwner(p)).is_err() {
+                                            lost.incr();
+                                        }
+                                    });
+                                } else {
+                                    lost.add(owners as u64);
+                                }
+                            }
                             rack.map(|c| c.processor.arpeggiator()).unwrap_or_default()
                         }
                         _ => rawdawg_dsp::processor::ArpState::default(),
