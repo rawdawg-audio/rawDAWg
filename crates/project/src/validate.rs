@@ -246,6 +246,12 @@ pub fn validate_with(p: &Project, lim: &Limits) -> Result<(), ValidationError> {
                 {
                     return Err(ValidationError::InvalidValue(format!("note {} in pattern {}", n.id, pat.name)));
                 }
+                // (a choke past the pattern's end is allowed, and never sent: the loop cuts every
+                // note there. An edit that moves or pastes a note keeps its choke, and must never
+                // leave a project that cannot be saved)
+                if n.choke.is_some_and(|c| !tick_ok(c)) || n.unlatch.is_some_and(|u| !tick_ok(u)) {
+                    return Err(ValidationError::InvalidValue(format!("note {} has an invalid choke in pattern {}", n.id, pat.name)));
+                }
                 if n.end_tick().0 > pat.length_ticks.0 {
                     return Err(ValidationError::InvalidValue(format!("note {} extends past pattern {} end", n.id, pat.name)));
                 }
@@ -455,16 +461,116 @@ mod tests {
     }
 
     #[test]
+    fn a_notes_choke_saves_and_loads_and_a_choke_past_the_pattern_is_kept() {
+        // review 6405732212 (3): a choke comes with the note; a note without one saves as before
+        let plain = Note {
+            unlatch_keeps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(0),
+            duration_ticks: Tick(100),
+            pitch: 60,
+            velocity: 0.5,
+            channel: 0,
+        };
+        assert!(!serde_json::to_string(&plain).unwrap().contains("choke"), "a note without a choke saves as before");
+        let choked = Note { choke: Some(Tick(400)), ..plain };
+        let back: Note = serde_json::from_str(&serde_json::to_string(&choked).unwrap()).unwrap();
+        assert_eq!(back, choked);
+        // an unlatch that keeps the press (review 6418551113) saves and loads; one that does not
+        // saves as before
+        assert!(!serde_json::to_string(&Note { unlatch: Some(Tick(200)), ..plain }).unwrap().contains("unlatch_keeps"));
+        let kept = Note { unlatch: Some(Tick(200)), unlatch_keeps: true, ..plain };
+        assert_eq!(serde_json::from_str::<Note>(&serde_json::to_string(&kept).unwrap()).unwrap(), kept);
+        let mut p = base();
+        p.patterns[0].lanes[0].notes.push(choked);
+        assert_eq!(validate(&p), Ok(()));
+        // past the pattern's end (3840) it is kept, and the schedule drops it (an edit that moves
+        // the note never leaves a project that cannot be saved); a negative one is refused
+        let mut p = base();
+        p.patterns[0].lanes[0].notes.push(Note { choke: Some(Tick(3841)), ..plain });
+        assert_eq!(validate(&p), Ok(()));
+        let mut p = base();
+        p.patterns[0].lanes[0].notes.push(Note { choke: Some(Tick(-1)), ..plain });
+        assert!(matches!(validate(&p), Err(ValidationError::InvalidValue(_))));
+        // nor a negative or huge unlatch (review 6417011446's adversarial pass: it overflowed)
+        for bad in [-1, i64::MAX] {
+            let mut p = base();
+            p.patterns[0].lanes[0].notes.push(Note { unlatch: Some(Tick(bad)), ..plain });
+            assert!(matches!(validate(&p), Err(ValidationError::InvalidValue(_))), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_split_half_saves_its_left_half_and_other_clips_save_as_before() {
+        // review 6416545368: Split records the right half's left half; other clips save no field
+        let mut p = base();
+        let track = rawdawg_types::TrackId::new();
+        let pid = p.patterns[0].id;
+        let clip = Clip {
+            split_from: None,
+            id: ClipId::new(),
+            track_id: track,
+            start_tick: Tick(0),
+            length_ticks: Tick(480),
+            muted: false,
+            content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(0), looped: false },
+        };
+        assert!(!serde_json::to_string(&clip).unwrap().contains("split_from"));
+        let right = Clip { split_from: Some(clip.id), id: ClipId::new(), start_tick: Tick(480), ..clip.clone() };
+        let back: Clip = serde_json::from_str(&serde_json::to_string(&right).unwrap()).unwrap();
+        assert_eq!(back, right);
+        p.tracks.push(crate::Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+        p.clips = vec![clip, right];
+        assert_eq!(validate(&p), Ok(()));
+    }
+
+    #[test]
     fn rejects_bad_notes() {
         let mut p = base();
         let pat = &mut p.patterns[0];
-        pat.lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(0), pitch: 60, velocity: 0.5, channel: 0 });
+        pat.lanes[0].notes.push(Note {
+            unlatch_keeps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(0),
+            duration_ticks: Tick(0),
+            pitch: 60,
+            velocity: 0.5,
+            channel: 0,
+        });
         assert!(matches!(validate(&p), Err(ValidationError::InvalidValue(_))));
         let mut p = base();
-        p.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(3800), duration_ticks: Tick(100), pitch: 60, velocity: 0.5, channel: 0 });
+        p.patterns[0].lanes[0].notes.push(Note {
+            unlatch_keeps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(3800),
+            duration_ticks: Tick(100),
+            pitch: 60,
+            velocity: 0.5,
+            channel: 0,
+        });
         assert!(matches!(validate(&p), Err(ValidationError::InvalidValue(_))));
         let mut p = base();
-        p.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(100), pitch: 60, velocity: 0.0, channel: 0 });
+        p.patterns[0].lanes[0].notes.push(Note {
+            unlatch_keeps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(0),
+            duration_ticks: Tick(100),
+            pitch: 60,
+            velocity: 0.0,
+            channel: 0,
+        });
         assert!(validate(&p).is_err());
         let mut p = base();
         let ch = p.channels[0].id;

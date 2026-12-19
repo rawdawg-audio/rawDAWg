@@ -522,6 +522,7 @@ pub(crate) fn same_sound(a: &Patch, b: &Patch) -> bool {
         mod_routes,
         mutation,
         graph,
+        arp,
     } = a;
     *version == b.version
         && *amp_env == b.amp_env
@@ -538,6 +539,7 @@ pub(crate) fn same_sound(a: &Patch, b: &Patch) -> bool {
         && *mod_routes == b.mod_routes
         && *mutation == b.mutation
         && *graph == b.graph
+        && *arp == b.arp
         && *layers == b.layers
 }
 

@@ -253,6 +253,32 @@ pub struct Note {
     pub velocity: f32,
     #[serde(default)]
     pub channel: u8,
+    /// A choke of the note, in ticks from its start (review 6405732212): it cuts what still
+    /// sounds of it, release and all, and drops its key from an arpeggiator that holds it
+    /// (Latch). At or before the note's end the note ends with a choke at its end, in place of
+    /// its key-up (a note lengthened is choked at its new end); after it, the key-up comes first
+    /// and the choke later (the note sounding its release, or kept by Latch). One past its
+    /// pattern's end is never sent. `None` for a note that ends with its key-up alone. A take
+    /// records it where the player choked the note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choke: Option<Tick>,
+    /// Among notes that start on the same tick, the order they were pressed in (lower first),
+    /// as a take records it (review 6417011446: an arpeggiator playing As Played steps through
+    /// them in that order). `None`: by pitch, as before. Saved only where it tells notes apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<u32>,
+    /// What an All Notes Off, a cancellation or a panic did there in an arpeggiator to its press,
+    /// in ticks from its start (at or after its end; review 6417011446 and the reviews of PR
+    /// #81 after it): the steps of it sounding enter their release there (they do not play on
+    /// to their gates' end), and the press leaves the latch, unless `unlatch_keeps` (the pedal
+    /// kept it). Nothing is cut, and an instrument without an arpeggiator hears nothing. `None`:
+    /// nothing such reached it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlatch: Option<Tick>,
+    /// At its `unlatch`, the press stays (an All Notes Off under the pedal): only the steps of it
+    /// sounding end, released (review 6418551113). Not written when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlatch_keeps: bool,
 }
 
 impl Note {
@@ -351,6 +377,14 @@ pub struct Clip {
     pub muted: bool,
     #[serde(flatten)]
     pub content: ClipContent,
+    /// The clip this one is the right half of, when Split made it (review 6416545368): while it
+    /// still starts where that clip stops, on its track and in its source, a pattern note of
+    /// that clip plays on into it, as it did before the split (Split sets it on audio and
+    /// automation halves too, where nothing reads it). `None` for clips Split did not make: two
+    /// clips placed or trimmed to meet stay separate, and a note ends at its clip's end, as
+    /// before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_from: Option<ClipId>,
 }
 
 impl Clip {

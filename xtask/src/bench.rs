@@ -107,7 +107,18 @@ pub fn reference_project(root: &Path, dir: &Path, bars: i64) -> anyhow::Result<P
         });
         let notes = (0..4i64)
             .flat_map(|b| {
-                (0..8u8).map(move |k| Note { id: NoteId::new(), tick: Tick(b * bar), duration_ticks: Tick(bar - PPQ / 8), pitch: 36 + s * 7 + k * 4, velocity: 0.7, channel: 0 })
+                (0..8u8).map(move |k| Note {
+                    unlatch_keeps: false,
+                    unlatch: None,
+                    order: None,
+                    choke: None,
+                    id: NoteId::new(),
+                    tick: Tick(b * bar),
+                    duration_ticks: Tick(bar - PPQ / 8),
+                    pitch: 36 + s * 7 + k * 4,
+                    velocity: 0.7,
+                    channel: 0,
+                })
             })
             .collect();
         p.patterns[0].lanes.push(Lane { channel_id: id, notes, controllers: vec![] });
@@ -133,7 +144,20 @@ pub fn reference_project(root: &Path, dir: &Path, bars: i64) -> anyhow::Result<P
             solo: false,
             mixer_id: mix,
         });
-        let notes = (0..16i64).map(|beat| Note { id: NoteId::new(), tick: Tick(beat * PPQ), duration_ticks: Tick(PPQ / 2), pitch: 60, velocity: 0.8, channel: 0 }).collect();
+        let notes = (0..16i64)
+            .map(|beat| Note {
+                unlatch_keeps: false,
+                unlatch: None,
+                order: None,
+                choke: None,
+                id: NoteId::new(),
+                tick: Tick(beat * PPQ),
+                duration_ticks: Tick(PPQ / 2),
+                pitch: 60,
+                velocity: 0.8,
+                channel: 0,
+            })
+            .collect();
         p.patterns[0].lanes.push(Lane { channel_id: id, notes, controllers: vec![] });
     }
     // master limiter
@@ -143,6 +167,7 @@ pub fn reference_project(root: &Path, dir: &Path, bars: i64) -> anyhow::Result<P
     let track = TrackId::new();
     p.tracks.push(Track { id: track, name: "Song".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     p.clips.push(Clip {
+        split_from: None,
         id: ClipId::new(),
         track_id: track,
         start_tick: Tick(0),
@@ -170,6 +195,7 @@ pub fn reference_project(root: &Path, dir: &Path, bars: i64) -> anyhow::Result<P
         let cid = curve.id;
         p.automation.push(curve);
         p.clips.push(Clip {
+            split_from: None,
             id: ClipId::new(),
             track_id: auto_track,
             start_tick: Tick(0),
@@ -384,15 +410,24 @@ pub fn effect_costs(seconds: f64) -> anyhow::Result<Vec<UnitCost>> {
 
 /// One default synth holding `voices` notes (256-frame blocks).
 pub fn synth_voice_costs(seconds: f64) -> anyhow::Result<Vec<UnitCost>> {
+    use rawdawg_synthesizer::arp::{ArpSettings, Mode, Rate};
     use rawdawg_types::events::{EventSource, TimedEvent};
     let block = 256usize;
     let deadline_us = block as f64 * 1e6 / f64::from(SR);
     let mut out = Vec::new();
-    for voices in [1u32, 8, 32, 64] {
-        let mut synth = rawdawg_synthesizer::Synth::default();
+    // the arpeggiator alone (SYN-11): its work is the same whatever the voices cost, so it plays
+    // through a synth of one voice. 32 keys, every one of them restarted at each 1/32T of 400 BPM
+    let worst = ArpSettings { on: true, mode: Mode::Chord, rate: Rate::ThirtySecondTriplet, octaves: 4, gate: 1.0, latch: false };
+    for (voices, arp) in [(1u32, None), (8, None), (32, None), (64, None), (32, Some(worst))] {
+        let patch = rawdawg_synthesizer::Patch::default();
+        let patch = match arp {
+            Some(arp) => rawdawg_synthesizer::Patch { arp, max_voices: 1, ..patch },
+            None => patch,
+        };
+        let mut synth = rawdawg_synthesizer::Synth::new(patch);
         rawdawg_dsp::processor::Processor::prepare(&mut synth, &PrepareSpec::new(f64::from(SR), block, BusLayout::Stereo)).map_err(|e| anyhow::anyhow!("{e}"))?;
         let ons: Vec<TimedEvent> = (0..voices).map(|k| TimedEvent::note_on(0, EventSource::Host, 0, k + 1, (24 + k) as u8, 0.7)).collect();
-        let transport = TransportView::stopped(f64::from(SR));
+        let transport = TransportView { tempo_bpm: 400.0, ..TransportView::stopped(f64::from(SR)) };
         let mut ol = vec![0.0f32; block];
         let mut or = vec![0.0f32; block];
         let n = ((seconds * f64::from(SR)) / block as f64) as usize;
@@ -411,7 +446,7 @@ pub fn synth_voice_costs(seconds: f64) -> anyhow::Result<Vec<UnitCost>> {
         }
         let d = distribution(&mut times);
         out.push(UnitCost {
-            name: format!("{voices} requested, {sounding} sounding"),
+            name: format!("{voices} requested, {sounding} sounding{}", if arp.is_some() { ", arpeggiated (Chord, 1/32T, 400 BPM)" } else { "" }),
             mean_us: d.mean_ms,
             p99_us: d.p99_ms,
             percent_of_deadline_p99: d.p99_ms / deadline_us * 100.0,
@@ -590,7 +625,7 @@ fn note_stage_costs(seconds: f64) -> Vec<UnitCost> {
     };
     // (name, block, keys held throughout, keys pressed and released each block)
     let cases = [("idle", 256, 0, 0), ("128 keys held, 32 key events a block", 256, 128, 16), ("ledger full (512 keys), 4096 key events a block", 8192, LEDGER_KEYS as u32, 2048)];
-    let bound = NoteStage::delivery_bound(4096 + 1);
+    let bound = rawdawg_types::limits::MAX_BLOCK_EVENTS;
     let mut out = Vec::with_capacity(bound);
     cases
         .into_iter()
@@ -641,7 +676,18 @@ fn release_saturation_costs(runs: usize) -> anyhow::Result<Vec<UnitCost>> {
             p.patterns[0].lanes.push(Lane { channel_id: c.id, notes: vec![], controllers: vec![] });
             p.channels.push(c);
         }
-        let note = |tick: i64, dur: i64, pitch: u8, channel: u8| Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(dur), pitch, velocity: 0.8, channel };
+        let note = |tick: i64, dur: i64, pitch: u8, channel: u8| Note {
+            unlatch_keeps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(tick),
+            duration_ticks: Tick(dur),
+            pitch,
+            velocity: 0.8,
+            channel,
+        };
         for k in 0..2048usize {
             p.patterns[0].lanes[64 + k % 4].notes.push(note(12, 3000, (k % 128) as u8, ((k / 128) % 16) as u8));
         }
@@ -766,7 +812,7 @@ pub fn run(root: &Path, seconds: f64, units_only: bool) -> anyhow::Result<()> {
         println!("  {:<62} mean {:>7.1} µs  p99 {:>7.1} µs  ({:.1}% of its block's deadline)", c.name, c.mean_us, c.p99_us, c.percent_of_deadline_p99);
     }
     use rawdawg_audio_engine::note_stage::NoteStage;
-    let shared = NoteStage::delivery_bound(4096 + 1) * std::mem::size_of::<rawdawg_types::events::TimedEvent>();
+    let shared = rawdawg_audio_engine::engine::delivery_bound(&rawdawg_types::limits::EngineLimits::DEFAULT) * std::mem::size_of::<rawdawg_types::events::TimedEvent>();
     println!("  memory: {} B per channel; {} B per engine (shared output buffer)", std::mem::size_of::<NoteStage>() + NoteStage::ledger_bytes(), shared);
     println!("release saturation (one whole engine block, 69 racks):");
     for c in &saturation {

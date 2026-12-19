@@ -5,6 +5,10 @@ use rawdawg_types::events::EventSource;
 /// Number of distinct source slots tracked for sustain/isolation.
 pub const SOURCE_SLOTS: usize = 32;
 
+/// The slot of the notes the arpeggiator plays: no input's, so its notes never share a key with
+/// one played directly.
+pub const ARP_SLOT: u8 = SOURCE_SLOTS as u8;
+
 /// Map an [`EventSource`] onto a bounded slot index.
 pub fn source_slot(src: EventSource) -> u8 {
     match src {
@@ -17,6 +21,24 @@ pub fn source_slot(src: EventSource) -> u8 {
     }
 }
 
+/// The press an arpeggiator's note is played for, exactly: its sender (not its slot: two MIDI
+/// devices share a slot, review 6421392492), MIDI channel, note id and key.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Origin {
+    pub source: rawdawg_types::events::EventSource,
+    pub channel: u8,
+    pub note_id: u32,
+    pub pitch: u8,
+}
+
+impl Origin {
+    /// Whether a release (or choke) `by` of its sender on its MIDI channel ends it: with its note
+    /// id, or (`by` known only by its key) with its key.
+    pub fn ended_by(&self, by: &Origin) -> bool {
+        self.source == by.source && self.channel == by.channel && rawdawg_types::events::release_addresses(by.note_id, by.pitch, self.note_id, self.pitch)
+    }
+}
+
 /// Identity of a sounding note.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NoteKey {
@@ -24,6 +46,15 @@ pub struct NoteKey {
     pub channel: u8,
     pub note_id: u32,
     pub pitch: u8,
+}
+
+impl NoteKey {
+    /// Whether a release (or choke) `by` ends this note: one of its source on its MIDI channel,
+    /// with its note id, or (`by` known only by its key) with its key
+    /// ([`rawdawg_types::events::release_addresses`]).
+    pub fn ended_by(&self, by: &NoteKey) -> bool {
+        self.source == by.source && self.channel == by.channel && rawdawg_types::events::release_addresses(by.note_id, by.pitch, self.note_id, self.pitch)
+    }
 }
 
 /// The sustain pedal of each MIDI channel (ADR 0012): one per channel, as a MIDI instrument
@@ -107,7 +138,20 @@ impl<T: Copy + Default> HeldNotes<T> {
     }
     /// [`Self::push`] with what the instrument keeps of the note.
     pub fn push_with(&mut self, key: NoteKey, velocity: f32, kept: T) {
-        self.remove(key);
+        self.push_with_if(key, velocity, kept, |_| true);
+    }
+    /// [`Self::push_with`], replacing only a held `key` whose kept state `same` accepts (another
+    /// sender's press on a shared voice slot stays held, review 6421546961's adversarial pass).
+    pub fn push_with_if(&mut self, key: NoteKey, velocity: f32, kept: T, same: impl Fn(&T) -> bool) {
+        let mut i = 0;
+        while i < self.len {
+            if self.keys[i].is_some_and(|(k, _, t)| k == key && same(&t)) {
+                self.keys.copy_within(i + 1..self.len, i);
+                self.len -= 1;
+                continue;
+            }
+            i += 1;
+        }
         if self.len == self.keys.len() {
             // drop the oldest to stay bounded
             self.keys.copy_within(1.., 0);
@@ -115,6 +159,22 @@ impl<T: Copy + Default> HeldNotes<T> {
         }
         self.keys[self.len] = Some((key, velocity, kept));
         self.len += 1;
+    }
+    /// Remove every key a release `by` ends ([`NoteKey::ended_by`]).
+    pub fn remove_ended_by(&mut self, by: NoteKey) {
+        self.remove_ended_by_if(by, |_| true);
+    }
+    /// [`Self::remove_ended_by`], of the keys whose kept state `also` accepts.
+    pub fn remove_ended_by_if(&mut self, by: NoteKey, also: impl Fn(&T) -> bool) {
+        let mut i = 0;
+        while i < self.len {
+            if self.keys[i].is_some_and(|(k, _, kept)| k.ended_by(&by) && also(&kept)) {
+                self.keys.copy_within(i + 1..self.len, i);
+                self.len -= 1;
+                continue;
+            }
+            i += 1;
+        }
     }
     pub fn remove(&mut self, key: NoteKey) -> bool {
         let mut i = 0;

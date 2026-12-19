@@ -1,9 +1,10 @@
 //! Stable parameter descriptors for `native.synth`. IDs are never reused.
 //!
-//! Layout: globals 1..99; per-layer core block `100 + layer*20 + offset` (offsets 0..=13);
+//! Layout: globals 1..59, the arpeggiator 60..=65; per-layer core block `100 + layer*20 + offset` (offsets 0..=13);
 //! per-layer generator block `200 + layer*40 + offset`; LFO block
 //! `400 + lfo*10 + offset`; modulation routes `500 + route*4 + offset`.
 
+use crate::arp;
 use rawdawg_types::params::{ParamCategory, ParamDescriptor, ParamMapping, ParamUnit};
 
 pub const MASTER_GAIN: u32 = 1;
@@ -113,13 +114,30 @@ pub fn mod_param(route: u32, offset: u32) -> u32 {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ParamBlock {
     Global,
-    Layer { layer: usize, offset: u32 },
-    Gen { layer: usize, offset: u32 },
-    Lfo { lfo: usize, offset: u32 },
-    Mod { route: usize, offset: u32 },
+    /// The arpeggiator (60..=65, [`crate::arp`]).
+    Arp,
+    Layer {
+        layer: usize,
+        offset: u32,
+    },
+    Gen {
+        layer: usize,
+        offset: u32,
+    },
+    Lfo {
+        lfo: usize,
+        offset: u32,
+    },
+    Mod {
+        route: usize,
+        offset: u32,
+    },
 }
 
 pub fn decode(id: u32) -> Option<ParamBlock> {
+    if (arp::P_ON..=arp::P_LATCH).contains(&id) {
+        return Some(ParamBlock::Arp);
+    }
     if id < LAYER_BASE {
         return Some(ParamBlock::Global);
     }
@@ -681,7 +699,7 @@ const M: [[ParamDescriptor; MOD_COUNT]; 16] = [
     mod_block!(15),
 ];
 
-pub const DESCRIPTOR_COUNT: usize = GLOBAL.len() + 4 * LAYER_CORE_COUNT + 4 * GEN_COUNT + 4 * LFO_COUNT + 16 * MOD_COUNT;
+pub const DESCRIPTOR_COUNT: usize = GLOBAL.len() + arp::DESCRIPTORS.len() + 4 * LAYER_CORE_COUNT + 4 * GEN_COUNT + 4 * LFO_COUNT + 16 * MOD_COUNT;
 
 const fn concat_all() -> [ParamDescriptor; DESCRIPTOR_COUNT] {
     let mut out = [GLOBAL[0]; DESCRIPTOR_COUNT];
@@ -689,6 +707,13 @@ const fn concat_all() -> [ParamDescriptor; DESCRIPTOR_COUNT] {
     let mut i = 0;
     while i < GLOBAL.len() {
         out[n] = GLOBAL[i];
+        n += 1;
+        i += 1;
+    }
+    // (in the order hosts and the exported plugins' editor list them)
+    let mut i = 0;
+    while i < arp::DESCRIPTORS.len() {
+        out[n] = arp::DESCRIPTORS[i];
         n += 1;
         i += 1;
     }
@@ -855,7 +880,7 @@ mod tests {
             assert!(keys.insert(d.key), "duplicate key {}", d.key);
             assert!(decode(d.id.0).is_some(), "undecodable id {}", d.id.0);
         }
-        assert_eq!(DESCRIPTORS.len(), 243);
+        assert_eq!(DESCRIPTORS.len(), 249);
         assert_eq!(decode_layer_param(layer_param(2, L_PAN)), Some((2, L_PAN)));
         assert_eq!(decode_layer_param(5), None);
         assert_eq!(decode(layer_param(4, 0)), None);

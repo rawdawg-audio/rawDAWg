@@ -179,6 +179,10 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         if held {
             ui.disable();
         }
+        let mut arp: Vec<(ParamId, f32, bool, bool)> = Vec::new();
+        arp_row(app, ui, instance_id, &mut arp);
+        apply_edits(app, instance_id, arp);
+        ui.separator();
         let mut basics: Vec<(ParamId, f32, bool, bool)> = Vec::new();
         if ui.available_width() >= TWO_COLUMNS_FROM {
             ui.columns(2, |cols| {
@@ -286,6 +290,76 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     keyboard::show(app, ui);
+}
+
+/// The arpeggiator's controls' tooltips, in the descriptors' order.
+const ARP_TIPS: [&str; 6] = [
+    "Switch the arpeggiator on: the keys you hold play one after another, in time with the song. It is part of the sound and saved with its presets",
+    "In what order the held keys play. Up-down and Down-up turn at the ends; As played follows the order you pressed them; Random picks; Chord repeats them all together",
+    "How long each step lasts: 1/16 is four steps a beat. T = triplet, D = dotted",
+    "How many octaves the pattern climbs before it starts over",
+    "How long each note lasts, as a share of its step",
+    "Keep playing after you let go of the keys, until you play a new chord (Escape stops it)",
+];
+
+/// Whether the arpeggiator of a channel's synth is on (the rack's ARP badge).
+pub(crate) fn arp_on(app: &App, instance: InstanceId) -> bool {
+    app.synth_mirrors.get(&instance).is_some_and(|s| s.patch().arp.on)
+}
+
+/// The arpeggiator (SYN-11) on one row: parameters of the synth like every other, live while they
+/// move, one undo step a gesture, with the parameter menu.
+fn arp_row(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId, edits: &mut Vec<(ParamId, f32, bool, bool)>) {
+    use rawdawg_synthesizer::arp;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Arp").strong()).on_hover_text("The synth's arpeggiator. Right-click a control for MIDI learn and automation");
+        for (d, tip) in arp::DESCRIPTORS.iter().zip(ARP_TIPS) {
+            let current = app.synth_mirrors[&instance_id].param(d.id).unwrap_or(d.default_normalized);
+            let short = d.name.trim_start_matches("Arp ");
+            let labels: Vec<String> = d.labels.unwrap_or_default().iter().map(|l| (*l).to_owned()).collect();
+            let toggle = matches!(d.mapping, ParamMapping::Toggle);
+            if !toggle {
+                ui.label(egui::RichText::new(short).color(theme::TEXT_SECONDARY));
+            }
+            let (resp, n) = if toggle {
+                let mut on = current >= 0.5;
+                let r = ui.toggle_value(&mut on, short);
+                r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, d.name));
+                (r, if on { 1.0 } else { 0.0 })
+            } else if !labels.is_empty() {
+                let (r, n) = rawdawg_ui::params::step_combo(ui, ("arp", d.id.0, instance_id), d, &labels, current);
+                let shown = labels.get(d.to_physical(n).max(0.0) as usize).cloned().unwrap_or_default();
+                r.widget_info(|| {
+                    let mut info = egui::WidgetInfo::labeled(egui::Role::ComboBox, true, d.name);
+                    info.current_text_value = Some(shown.clone());
+                    info
+                });
+                (r, n)
+            } else if matches!(d.mapping, ParamMapping::Discrete { .. }) {
+                let (r, n) = rawdawg_ui::params::step_slider(ui, d, current);
+                r.widget_info(|| egui::WidgetInfo::slider(true, d.to_physical(n) + f64::from(d.display_offset), d.name));
+                (r, n)
+            } else {
+                let mut n = current;
+                let r = ui.add(rawdawg_ui::params::slider(ui, &mut n, 0.0..=1.0).show_value(false));
+                r.widget_info(|| egui::WidgetInfo::slider(true, f64::from(n), d.name));
+                ui.label(egui::RichText::new(d.format(n)).monospace().color(theme::TEXT_SECONDARY));
+                (r, n)
+            };
+            let resp = resp.on_hover_text(tip);
+            let resp = rawdawg_ui::params::context_menu(&resp, |ui| param_menu(app, ui, instance_id, d, edits)).map(|r| r.response).unwrap_or(resp);
+            let badges = param_badges(app, instance_id, d.id.0);
+            if !badges.is_empty() {
+                ui.label(egui::RichText::new(badges).small().color(theme::TEXT_SECONDARY));
+            }
+            if resp.changed() && (n - current).abs() > 1e-7 {
+                let started = resp.drag_started() || !app.synth_panel.gesture.as_ref().is_some_and(|(i, _)| *i == instance_id);
+                edits.push((d.id, n, started, !resp.dragged()));
+            } else if resp.drag_stopped() {
+                edits.push((d.id, n, false, true));
+            }
+        }
+    });
 }
 
 fn desc(pid: u32) -> Option<&'static ParamDescriptor> {
@@ -769,7 +843,9 @@ fn param_grid(
 /// The right-click menu of a synth parameter: randomize lock, reset, MIDI learn, automation.
 fn param_menu(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId, d: &ParamDescriptor, edits: &mut Vec<(ParamId, f32, bool, bool)>) {
     let locked = app.synth_panel.evolve.locks.params.contains(&d.id.0);
-    if ui.button(if locked { "Unlock for randomize" } else { "Lock for randomize" }).clicked() {
+    // (Randomize never touches the arpeggiator: nothing to lock)
+    let randomized = params::decode(d.id.0) != Some(ParamBlock::Arp);
+    if randomized && ui.button(if locked { "Unlock for randomize" } else { "Lock for randomize" }).clicked() {
         app.synth_panel.evolve.locks.set_param(d.id.0, !locked);
         ui.close();
     }

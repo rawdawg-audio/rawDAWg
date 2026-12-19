@@ -160,8 +160,10 @@ and exported plugins' event lists with it.
 
 Review 6365105478 (2026-12-16): the stage no longer sorts its output and keeps three hold pedals.
 Memory, from the same command: 20 744 B a channel, one output buffer an engine (210 048 B);
-`MAX_BLOCK_EVENTS` is 8754 (review 6365889652: a rack's stage keeps one more place, for a panic of
-the whole graph; one output buffer an engine of 8754 events, 210 096 B). Timings not re-measured: the run on 2026-12-16 shared the machine
+`MAX_BLOCK_EVENTS` was 8754 (review 6365889652: a rack's stage keeps one more place, for a panic of
+the whole graph; one output buffer an engine of 8754 events, 210 096 B); since PR #81's review
+6421030421 it is 8882, the stage keeping 64 places for owed releases too (213 168 B an engine; not
+re-measured). Timings not re-measured: the run on 2026-12-16 shared the machine
 with another build (load average 20–29 on 16 cores; 108 reference blocks over their deadline),
 so its figures are not evidence. The stage figures above stand until a run on an idle machine.
 
@@ -205,6 +207,14 @@ Review 6385555528 (2026-12-17): parameter writes queued between blocks keep one 
 (12 B: the latest value and its place in the order) in place of a queue of 512 writes (CLAP) or
 4096 (VST3). The CLAP list and the VST3 pool keep room for one queued write a parameter: the VST3
 pool is 210 096 B plus 24 B a parameter for the default budget. Not re-measured.
+
+## The synth's arpeggiator (SYN-11, ADR 0020, 2026-12-15)
+
+Same machine and command. Worst case: 32 keys in Chord mode, every one restarted at each 1/32T of
+400 BPM, through a synth of one voice (the voices' own cost is above): mean 16.9 µs a 256-frame
+block, p99 27.8 µs (0.5% of the deadline), against 12.2 µs and 19.8 µs for one held voice. The
+reference workload, whose synths have it off: 256 frames p50 0.723 ms, p99 1.248 ms; 128 frames p50
+0.363 ms, p99 0.664 ms; no block over its deadline.
 
 ## Not measured yet
 

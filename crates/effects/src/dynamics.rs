@@ -440,9 +440,10 @@ pub mod limiter {
             self.params.save(STATE_VERSION)
         }
         fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
-            self.params.load(bytes, STATE_VERSION)?;
-            self.configure();
-            Ok(())
+            // the lookahead, which sets the latency, takes effect at the next prepare, as a
+            // write's does: a state loaded into a running limiter keeps the latency it reported
+            // (review 6405732212)
+            self.params.load(bytes, STATE_VERSION)
         }
         fn tail(&self) -> Tail {
             Tail::Frames(self.lookahead as u32)

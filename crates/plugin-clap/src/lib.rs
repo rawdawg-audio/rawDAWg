@@ -25,7 +25,7 @@ use clack_extensions::state::{PluginState, PluginStateImpl};
 use clack_extensions::tail::{PluginTail, PluginTailImpl, TailLength};
 use clack_plugin::entry::prelude::*;
 use clack_plugin::prelude::*;
-use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, TransportView};
+use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, Tail, TransportSegment, TransportView};
 use rawdawg_dsp::{AudioBlock, BusLayout};
 use rawdawg_plugin_api::ExportedPlugin;
 use rawdawg_plugin_api::wrap::{EffectWrapper, parse_state, save_envelope, wrapper_descriptors};
@@ -43,6 +43,10 @@ pub use rawdawg_plugin_api::wrap::{WRAP_BYPASS, WRAP_MIX};
 /// Maximum events translated per process call (bounded, preallocated): other events and
 /// releases, each within its own allowance.
 const MAX_EVENTS: usize = rawdawg_types::limits::MAX_BLOCK_EVENTS + rawdawg_types::limits::RELEASE_ALLOWANCE;
+/// Transport segments taken from one block: its start and a segment for each transport event
+/// among the events inspected (review 6404702383: a cap of its own below that dropped a stop
+/// after 63 updates). Preallocated at activation.
+const MAX_SEGMENTS: usize = rawdawg_types::limits::MAX_INSPECTED_EVENTS + 1;
 /// Maximum frames per process call we prepare for; larger host blocks are split.
 const MAX_FRAMES: usize = 8192;
 /// Hard cap for host-provided state blobs.
@@ -410,6 +414,8 @@ impl AudioLink {
         self.loads.receive(|handoff| match handoff {
             Handoff::Play(loaded) => {
                 std::mem::swap(processor, &mut loaded.processor);
+                // (with the keys the player holds: an arpeggio goes on)
+                processor.keep_playing_from(loaded.processor.as_mut());
                 if let Some(w) = wrapper {
                     // a fresh activation's: no audio from before the load, the mix at once
                     w.bypass = loaded.bypass;
@@ -551,6 +557,9 @@ pub struct AudioProcessor<'a> {
     /// Scratch of the events' sort, as large as they can be: sorting allocates nothing on the
     /// audio thread (review 6323958831).
     sort_scratch: Vec<TimedEvent>,
+    /// The block's transport segments, and those of the chunk being played (preallocated).
+    segments: Vec<TransportSegment>,
+    chunk_segments: Vec<TransportSegment>,
     /// Scratch copies of the host inputs (handles in-place and mono hosts uniformly).
     in_l: Vec<f32>,
     in_r: Vec<f32>,
@@ -749,23 +758,19 @@ fn is_release(kind: &EventKind) -> bool {
 /// note-on, not a note-off); a raw MIDI note-on of velocity 0 is a release, as MIDI defines it.
 fn translate_one(ev: &clack_plugin::events::UnknownEvent, time: u32, discrete: &[(u32, f64, f64)]) -> Option<TimedEvent> {
     use clack_plugin::events::Match;
-    use clack_plugin::events::event_types::{MidiEvent, NoteChokeEvent, NoteExpressionEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent};
+    use clack_plugin::events::event_types::{MidiEvent, NoteExpressionEvent, NoteOnEvent, ParamValueEvent};
     if let Some(n) = ev.as_event::<NoteOnEvent>() {
         let raw = n.as_raw();
+        if raw.key < 0 || raw.channel < 0 {
+            // (a note-on has one key on one channel: a wildcard there addresses nothing)
+            return None;
+        }
         let pitch = raw.key.clamp(0, 127) as u8;
         let velocity = raw.velocity as f32;
         if !velocity.is_finite() {
             return None;
         }
         Some(TimedEvent::note_on(time, EventSource::Host, raw.channel.clamp(0, 15) as u8, note_id_of(raw.note_id, pitch), pitch, velocity.clamp(0.0, 1.0)))
-    } else if let Some(n) = ev.as_event::<NoteOffEvent>() {
-        let raw = n.as_raw();
-        let pitch = raw.key.clamp(0, 127) as u8;
-        Some(TimedEvent::note_off(time, EventSource::Host, raw.channel.clamp(0, 15) as u8, note_id_of(raw.note_id, pitch), pitch))
-    } else if let Some(n) = ev.as_event::<NoteChokeEvent>() {
-        let raw = n.as_raw();
-        let pitch = raw.key.clamp(0, 127) as u8;
-        Some(TimedEvent::note_off(time, EventSource::Host, raw.channel.clamp(0, 15) as u8, note_id_of(raw.note_id, pitch), pitch))
     } else if let Some(x) = ev.as_event::<NoteExpressionEvent>() {
         // a note by its id, or (no id) by its key on its channel; whole-channel wildcards are ignored
         let channel = match x.channel() {
@@ -793,6 +798,48 @@ fn translate_one(ev: &clack_plugin::events::UnknownEvent, time: u32, discrete: &
     }
 }
 
+/// A host's note-off or choke: its channel, key and note id (CLAP's wildcards, -1, kept), and
+/// whether it is a choke.
+fn note_end_of(ev: &clack_plugin::events::UnknownEvent) -> Option<(i16, i16, i32, bool)> {
+    use clack_plugin::events::event_types::{NoteChokeEvent, NoteOffEvent};
+    if let Some(n) = ev.as_event::<NoteOffEvent>() {
+        let raw = n.as_raw();
+        Some((raw.channel, raw.key, raw.note_id, false))
+    } else {
+        ev.as_event::<NoteChokeEvent>().map(|n| {
+            let raw = n.as_raw();
+            (raw.channel, raw.key, raw.note_id, true)
+        })
+    }
+}
+
+/// A host's note-off (`choke`: a choke) as the notes it addresses (CLAP's wildcards, -1, match
+/// every channel, key or note id): on its channel or on each of the 16; by its note id, or by its
+/// key when it gives no id. One that gives neither ends every note of the host on the channel:
+/// All Notes Off for a release (the pedal holds them, as it holds a note-off), All Sound Off for a
+/// choke. Review 6365021479.
+fn note_end(out: &mut Vec<TimedEvent>, time: u32, channel: i16, key: i16, note_id: i32, choke: bool) {
+    let channels = if channel < 0 {
+        0..16u8
+    } else {
+        let c = channel.min(15) as u8;
+        c..c + 1
+    };
+    for ch in channels {
+        let kind = if key < 0 && note_id < 0 {
+            EventKind::Control { cc: if choke { 120 } else { 123 }, value: 0.0 }
+        } else {
+            // a key without an id: every note on it (CLAP's wildcard, unlike MIDI's note-off, which
+            // ends one); an id without a key: the note with that id, whatever its key
+            use rawdawg_types::events::{ANY_KEY, any_note_id};
+            let pitch = if key < 0 { ANY_KEY } else { key.min(127) as u8 };
+            let note_id = if note_id >= 0 { note_id as u32 } else { any_note_id(pitch) };
+            if choke { EventKind::NoteChoke { note_id, pitch } } else { EventKind::NoteOff { note_id, pitch } }
+        };
+        out.push(TimedEvent::new(time, EventSource::Host, ch, kind));
+    }
+}
+
 fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, scratch: &mut Vec<TimedEvent>, frames: u32, discrete: &[(u32, f64, f64)]) {
     out.clear();
     // a bounded look at the host's list: past `MAX_INSPECTED_EVENTS` the rest is not read, and
@@ -804,6 +851,18 @@ fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, scratch:
     let (mut others, mut releases) = (0usize, 0usize);
     for ev in input.iter().take(rawdawg_types::limits::MAX_INSPECTED_EVENTS) {
         let time = ev.header().time().min(frames.saturating_sub(1));
+        if let Some((channel, key, note_id, choke)) = note_end_of(ev) {
+            // (a release on every channel is one on each)
+            let n = if channel < 0 { 16 } else { 1 };
+            if releases + n > rawdawg_types::limits::RELEASE_ALLOWANCE {
+                // a release with no room: the block ends every note instead
+                over = true;
+                continue;
+            }
+            releases += n;
+            note_end(out, time, channel, key, note_id, choke);
+            continue;
+        }
         // one reading of the event, for admission and delivery alike
         let Some(event) = translate_one(ev, time, discrete) else { continue };
         if is_release(&event.kind) {
@@ -832,7 +891,47 @@ fn translate_events(input: &InputEvents<'_>, out: &mut Vec<TimedEvent>, scratch:
     }
 }
 
-fn transport_view(process: &Process, sample_rate: f64) -> TransportView {
+/// Where a transport event leaves the song from `offset` on: moving from its position (playing,
+/// with a position), or standing still (stopped, or no position), at its tempo and tempo ramp.
+fn segment_of(tr: &clack_plugin::events::event_types::TransportEvent, offset: u32, last_tempo: f64) -> TransportSegment {
+    use clack_plugin::events::event_types::TransportFlags as F;
+    let position_quarters = tr.song_pos_beats.to_float();
+    let moves = tr.flags.contains(F::IS_PLAYING | F::HAS_BEATS_TIMELINE) && position_quarters.is_finite();
+    let has_tempo = tr.flags.contains(F::HAS_TEMPO) && tr.tempo.is_finite() && tr.tempo > 0.0;
+    let tempo_bpm = if has_tempo { tr.tempo.clamp(1.0, 999.0) } else { last_tempo };
+    let tempo_ramp = if has_tempo && tr.tempo_inc.is_finite() { tr.tempo_inc } else { 0.0 };
+    let s = if moves { TransportSegment::moving(offset, position_quarters, tempo_bpm) } else { TransportSegment::still(offset, tempo_bpm) };
+    TransportSegment { tempo_ramp, ..s }
+}
+
+/// The block's transport segments into `out`: the host's transport at its start, then every
+/// transport event inside it (a loop wrap, a tempo change or ramp, a stop or a start), at its
+/// sample offset, among the events the plugin inspects (`out` has room for all of them). The last
+/// update at an offset stands for it: it replaces those before it there.
+fn transport_segments(process: &Process, input: &InputEvents<'_>, out: &mut Vec<TransportSegment>) {
+    out.clear();
+    out.extend(process.transport.map(|tr| segment_of(tr, 0, 120.0)));
+    for ev in input.iter().take(rawdawg_types::limits::MAX_INSPECTED_EVENTS) {
+        let Some(tr) = ev.as_event::<clack_plugin::events::event_types::TransportEvent>() else { continue };
+        let at = ev.header().time();
+        let last = out.last().copied();
+        if last.is_some_and(|l| l.offset > at) {
+            // (out of order: the host's events are sorted by time)
+            continue;
+        }
+        let s = segment_of(tr, at, last.map_or(120.0, |l| l.tempo_after(f64::from(at - l.offset))));
+        if let Some(l) = out.last_mut().filter(|l| l.offset == at) {
+            *l = s;
+        } else if out.len() < out.capacity() {
+            out.push(s);
+        } else {
+            // (room for one a transport event inspected: never reached)
+            debug_assert!(false, "a transport segment for every inspected event");
+        }
+    }
+}
+
+fn transport_view(process: &Process, sample_rate: f64) -> TransportView<'static> {
     use clack_plugin::events::event_types::TransportFlags;
     let mut t = TransportView::stopped(sample_rate);
     t.block_start_frame = process.steady_time.map(|s| s.min(i64::MAX as u64) as i64).unwrap_or(0);
@@ -893,7 +992,9 @@ impl<'a> AudioProcessor<'a> {
 
     fn status(&self) -> ProcessStatus {
         if self.is_synth {
-            return if self.processor.active_voices() > 0 { ProcessStatus::Continue } else { ProcessStatus::ContinueIfNotQuiet };
+            // (an arpeggiator that is on starts notes after a silence of its own making)
+            let goes_on = self.processor.active_voices() > 0 || self.processor.tail() == Tail::Infinite;
+            return if goes_on { ProcessStatus::Continue } else { ProcessStatus::ContinueIfNotQuiet };
         }
         match self.wrapper.tail_frames(self.processor.as_ref()) {
             Some(0) => ProcessStatus::ContinueIfNotQuiet,
@@ -933,6 +1034,8 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
             // (`process`)
             events: Vec::with_capacity(MAX_EVENTS + 1 + shared.edits.len()),
             sort_scratch: Vec::with_capacity(MAX_EVENTS + 1),
+            segments: Vec::with_capacity(MAX_SEGMENTS),
+            chunk_segments: Vec::with_capacity(MAX_SEGMENTS),
             in_l: scratch(fx_len),
             in_r: scratch(fx_len),
             sc_l: scratch(fx_len),
@@ -986,7 +1089,8 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
         if !self.is_synth {
             self.wrapper.take_wrapper_events(&mut self.events);
         }
-        let transport = transport_view(&process, self.sample_rate);
+        let block_transport = transport_view(&process, self.sample_rate);
+        transport_segments(&process, events.input, &mut self.segments);
         // Split oversized host blocks into prepared chunks; events keep their offsets.
         let mut done = 0usize;
         let mut ev_cursor = 0usize;
@@ -1004,6 +1108,9 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
             // Borrow juggling: events are moved out of self for the chunk and restored after.
             let chunk_events = std::mem::take(&mut self.events);
             let chunk = &chunk_events[start_idx..slice_end];
+            let mut chunk_segments = std::mem::take(&mut self.chunk_segments);
+            TransportSegment::part(&self.segments, done as u32, end as u32, self.sample_rate, &mut chunk_segments);
+            let transport = TransportView { segments: &chunk_segments, ..block_transport.advanced(done) };
             if self.is_synth {
                 if let Some(mut port) = audio.output_port(0)
                     && let Some(mut channels) = port.channels()?.into_f32()
@@ -1055,6 +1162,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
                     self.out_r = or;
                 }
             }
+            self.chunk_segments = chunk_segments;
             self.events = chunk_events;
             done = end;
         }

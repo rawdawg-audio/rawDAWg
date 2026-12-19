@@ -249,7 +249,18 @@ pub fn run(root: &Path, minutes: f64, seed: u64) -> anyhow::Result<()> {
                         .map(|_| {
                             let dur = PPQ / 4 * (1 + rng.below(8) as i64);
                             let tick = (rng.below(((len - dur) / (PPQ / 4)).max(1) as usize) as i64) * (PPQ / 4);
-                            Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(dur), pitch: 36 + rng.below(48) as u8, velocity: 0.2 + 0.7 * rng.unit(), channel: 0 }
+                            Note {
+                                unlatch_keeps: false,
+                                unlatch: None,
+                                order: None,
+                                choke: None,
+                                id: NoteId::new(),
+                                tick: Tick(tick),
+                                duration_ticks: Tick(dur),
+                                pitch: 36 + rng.below(48) as u8,
+                                velocity: 0.2 + 0.7 * rng.unit(),
+                                channel: 0,
+                            }
                         })
                         .collect();
                     cmd = Some(Command::AddNotes { pattern_id: pattern, channel_id: ch, notes });
@@ -268,7 +279,9 @@ pub fn run(root: &Path, minutes: f64, seed: u64) -> anyhow::Result<()> {
                 if let Some(i) = project.instance(inst) {
                     let mut s = rawdawg_synthesizer::Synth::default();
                     if s.load_state(&serde_json::to_vec(&i.state)?).is_ok() {
-                        let d: Vec<_> = s.descriptors().iter().filter(|d| !d.flags.hidden && d.flags.automatable).collect();
+                        // (not Latch: a latched chord plays on after its keys and Stop by design, which
+                        // the stuck-note check would take for a stuck note)
+                        let d: Vec<_> = s.descriptors().iter().filter(|d| !d.flags.hidden && d.flags.automatable && d.id.0 != rawdawg_synthesizer::arp::P_LATCH).collect();
                         let pick = d[rng.below(d.len())];
                         s.set_param(pick.id, rng.unit());
                         cmd = Some(Command::SetInstanceState { instance_id: inst, state_version: 1, state: serde_json::from_slice(&s.save_state())? });
@@ -338,7 +351,20 @@ pub fn run(root: &Path, minutes: f64, seed: u64) -> anyhow::Result<()> {
                     cmds.push(Command::AddNotes {
                         pattern_id: pattern,
                         channel_id: id,
-                        notes: (0..4).map(|b| Note { id: NoteId::new(), tick: Tick(b * PPQ * 2), duration_ticks: Tick(PPQ / 2), pitch: 60, velocity: 0.7, channel: 0 }).collect(),
+                        notes: (0..4)
+                            .map(|b| Note {
+                                unlatch_keeps: false,
+                                unlatch: None,
+                                order: None,
+                                choke: None,
+                                id: NoteId::new(),
+                                tick: Tick(b * PPQ * 2),
+                                duration_ticks: Tick(PPQ / 2),
+                                pitch: 60,
+                                velocity: 0.7,
+                                channel: 0,
+                            })
+                            .collect(),
                     });
                     cmd = Some(Command::Batch { commands: cmds });
                 } else if !added_channels.is_empty() {

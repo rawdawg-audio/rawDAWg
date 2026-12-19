@@ -17,4 +17,5 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+rawdawg-transport = { path = "../transport" }
 rawdawg-rt = { path = "../rt", features = ["alloc-guard"] }

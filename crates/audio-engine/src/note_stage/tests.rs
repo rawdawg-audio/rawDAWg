@@ -405,8 +405,9 @@ fn the_releases_a_controller_gives_take_its_place_among_its_frames_events() {
 
 #[test]
 fn the_delivery_bound_is_what_hosts_and_plugins_take_and_a_full_block_meets_it() {
-    // a rack's stage: its capacity and the place it keeps for a panic of the whole graph
-    let input = rawdawg_types::limits::EngineLimits::DEFAULT.max_scheduled_events_per_block as usize + crate::engine::GLOBAL_PANIC_RESERVE;
+    // a rack's stage: its capacity and the places it keeps for a panic of the whole graph and
+    // for the releases owed from the last block
+    let input = rawdawg_types::limits::EngineLimits::DEFAULT.max_scheduled_events_per_block as usize + crate::engine::STAGE_RESERVE;
     assert_eq!(NoteStage::delivery_bound(input), rawdawg_types::limits::MAX_BLOCK_EVENTS);
     // the most a block can owe: 512 keys and every hold pedal on 16 channels carried in, given
     // up; then as many attacks and pedal presses as fit, given up again and again within the block
@@ -513,4 +514,101 @@ fn a_key_known_only_by_its_pitch_is_released_on_its_own_midi_channel() {
     let offs: Vec<(i64, u8)> = out.iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. })).map(|(t, e)| (*t, e.channel)).collect();
     assert_eq!(offs, [(2000, 2), (3000, 1)]);
     assert_eq!(stage.keys_held(), 0);
+}
+
+#[test]
+fn a_choke_ends_its_key_as_a_note_off_does_and_one_after_its_key_is_up_goes_by_its_own_id() {
+    let choke = |at: i64, pitch: u8| (at, TimedEvent::new(0, KB, 0, EventKind::NoteChoke { note_id: u32::from(pitch), pitch }));
+    let mut stage = NoteStage::new();
+    stage.set_receiver_keeps_note_ids(true);
+    let out = render(&mut stage, &[key(0, KB, 60), choke(100, 60), key_up(200, KB, 60), choke(300, 62)], true, 1000, 512);
+    let ends: Vec<(i64, EventKind)> = out.iter().filter(|(_, e)| !e.kind.is_note_on()).map(|(t, e)| (*t, e.kind)).collect();
+    // the key-up after the choke reaches nothing; a choke of a key that is up goes on under its
+    // own note id (the note may sound its release, or an arpeggiator play on: review 6404702383)
+    assert_eq!(ends, [(100, EventKind::NoteChoke { note_id: 60, pitch: 60 }), (300, EventKind::NoteChoke { note_id: 62, pitch: 62 })]);
+    assert_eq!(stage.keys_held(), 0);
+    // one known only by its pitch could name another attack on its key: it goes nowhere
+    let by_pitch = (300, TimedEvent::new(0, KB, 0, EventKind::NoteChoke { note_id: rawdawg_types::events::pitch_note_id(60), pitch: 60 }));
+    let mut stage = NoteStage::new();
+    let out = render(&mut stage, &[key(0, KB, 60), key_up(200, KB, 60), by_pitch], true, 1000, 512);
+    assert!(!out.iter().any(|(_, e)| matches!(e.kind, EventKind::NoteChoke { .. })), "{out:?}");
+}
+
+#[test]
+fn a_choke_after_its_key_is_up_reaches_only_an_instrument_that_keeps_note_ids() {
+    // review 6404863106 (2): A's C4 (id 7) up, then B's C4; a late choke of A's id 7. An
+    // instrument that takes notes by key (MIDI) would cut B's C4 with it: it gets nothing
+    let b = EventSource::MidiDevice(2);
+    let input = [
+        (0, TimedEvent::note_on(0, KB, 0, 7, 60, 0.8)),
+        (100, TimedEvent::note_off(0, KB, 0, 7, 60)),
+        (200, TimedEvent::note_on(0, b, 0, 7, 60, 0.8)),
+        (300, TimedEvent::new(0, KB, 0, EventKind::NoteChoke { note_id: 7, pitch: 60 })),
+    ];
+    for keeps in [false, true] {
+        let mut stage = NoteStage::new();
+        stage.set_receiver_keeps_note_ids(keeps);
+        let out = render(&mut stage, &input, true, 1000, 512);
+        let chokes: Vec<EventSource> = out.iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteChoke { .. })).map(|(_, e)| e.source).collect();
+        assert_eq!(chokes, if keeps { vec![KB] } else { vec![] }, "keeps ids {keeps}");
+        assert_eq!(stage.keys_held(), 1, "B's C4 is held");
+    }
+}
+
+#[test]
+fn a_release_is_addressed_at_the_rack_as_at_the_instrument() {
+    // review 6404863106 (3): C4 with id 42; a choke of D4 with id 42 names no note: C4 stays
+    // held, and the choke is not made one of C4
+    let c4 = (0, TimedEvent::note_on(0, KB, 0, 42, 60, 0.8));
+    for kind in [EventKind::NoteChoke { note_id: 42, pitch: 62 }, EventKind::NoteOff { note_id: 42, pitch: 62 }] {
+        let mut stage = NoteStage::new();
+        stage.set_receiver_keeps_note_ids(true);
+        let out = render(&mut stage, &[c4, (100, TimedEvent::new(0, KB, 0, kind))], true, 1000, 512);
+        assert_eq!(stage.keys_held(), 1, "{kind:?}: C4 is still held");
+        assert!(!out.iter().any(|(_, e)| matches!(e.kind, EventKind::NoteChoke { pitch: 60, .. } | EventKind::NoteOff { pitch: 60, .. })), "{kind:?}: {out:?}");
+    }
+    // one of every note on C4 (a CLAP host's wildcard) ends both presses there, each by its id;
+    // a pitch id (MIDI) the earliest
+    let any = rawdawg_types::events::any_note_id(60);
+    let presses = [(0, TimedEvent::note_on(0, KB, 0, 1, 60, 0.8)), (10, TimedEvent::note_on(0, KB, 0, 2, 60, 0.8)), (20, TimedEvent::note_on(0, KB, 0, 3, 62, 0.8))];
+    for choke in [true, false] {
+        let kind = if choke { EventKind::NoteChoke { note_id: any, pitch: 60 } } else { EventKind::NoteOff { note_id: any, pitch: 60 } };
+        let mut stage = NoteStage::new();
+        let out = render(&mut stage, &[presses[0], presses[1], presses[2], (100, TimedEvent::new(0, KB, 0, kind))], true, 1000, 512);
+        let ends: Vec<EventKind> = out.iter().filter(|(t, _)| *t == 100).map(|(_, e)| e.kind).collect();
+        let want = |id| if choke { EventKind::NoteChoke { note_id: id, pitch: 60 } } else { EventKind::NoteOff { note_id: id, pitch: 60 } };
+        assert_eq!(ends, [want(1), want(2)], "choke {choke}");
+        assert_eq!(stage.keys_held(), 1, "D4 stays");
+    }
+    let mut stage = NoteStage::new();
+    let pid = rawdawg_types::events::pitch_note_id(60);
+    let out = render(&mut stage, &[presses[0], presses[1], (100, TimedEvent::note_off(0, KB, 0, pid, 60))], true, 1000, 512);
+    let ends: Vec<EventKind> = out.iter().filter(|(t, _)| *t == 100).map(|(_, e)| e.kind).collect();
+    assert_eq!(ends, [EventKind::NoteOff { note_id: 1, pitch: 60 }]);
+}
+
+#[test]
+fn a_release_of_every_note_on_a_key_goes_whole_to_an_instrument_that_takes_it() {
+    // review 6405504064 (3): the instrument ends its sender's notes on the key itself, those
+    // whose keys are up too (a latched arpeggio): the stage retires its keys there and passes it
+    // on once. Another key, or another sender's C4, stays
+    let any = rawdawg_types::events::any_note_id(60);
+    let input = [
+        (0, TimedEvent::note_on(0, KB, 0, 1, 60, 0.8)),
+        (10, TimedEvent::note_on(0, KB, 0, 2, 60, 0.8)),
+        (20, TimedEvent::note_on(0, KB, 0, 3, 62, 0.8)),
+        (30, TimedEvent::note_on(0, EventSource::MidiDevice(2), 0, 4, 60, 0.8)),
+        (100, TimedEvent::new(0, KB, 0, EventKind::NoteChoke { note_id: any, pitch: 60 })),
+    ];
+    let mut stage = NoteStage::new();
+    stage.set_receiver_takes_wildcards(true);
+    let out = render(&mut stage, &input, true, 1000, 512);
+    let at_100: Vec<EventKind> = out.iter().filter(|(t, _)| *t == 100).map(|(_, e)| e.kind).collect();
+    assert_eq!(at_100, [EventKind::NoteChoke { note_id: any, pitch: 60 }]);
+    assert_eq!(stage.keys_held(), 2, "D4 and the other sender's C4");
+    // with no key held there it still goes: the instrument may sound notes of it
+    let mut stage = NoteStage::new();
+    stage.set_receiver_takes_wildcards(true);
+    let out = render(&mut stage, &[input[0], (50, TimedEvent::note_off(0, KB, 0, 1, 60)), input[4]], true, 1000, 512);
+    assert!(out.iter().any(|(t, e)| *t == 100 && e.kind == EventKind::NoteChoke { note_id: any, pitch: 60 }), "{out:?}");
 }

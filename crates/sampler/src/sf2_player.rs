@@ -322,10 +322,11 @@ impl Sf2Player {
         }
     }
 
-    fn note_off(&mut self, key: NoteKey) {
-        let pedal = self.sustain.is_down(key.channel);
+    /// The note `key` is released; `choke` (a choke): whether the pedal is down or not.
+    fn note_off(&mut self, key: NoteKey, choke: bool) {
+        let pedal = !choke && self.sustain.is_down(key.channel);
         for v in &mut self.voices {
-            if v.key == Some(key) && !v.released {
+            if v.key.is_some_and(|k| k.ended_by(&key)) && !v.released {
                 if pedal {
                     v.sustained = true;
                 } else {
@@ -433,7 +434,8 @@ impl Sf2Player {
         let source = source_slot(ev.source);
         match ev.kind {
             EventKind::NoteOn { note_id, pitch, velocity } => self.note_on(NoteKey { source, channel: ev.channel, note_id, pitch }, velocity),
-            EventKind::NoteOff { note_id, pitch } => self.note_off(NoteKey { source, channel: ev.channel, note_id, pitch }),
+            EventKind::NoteOff { note_id, pitch } => self.note_off(NoteKey { source, channel: ev.channel, note_id, pitch }, false),
+            EventKind::NoteChoke { note_id, pitch } => self.note_off(NoteKey { source, channel: ev.channel, note_id, pitch }, true),
             EventKind::Control { cc: 64, value } => {
                 let down = value >= 0.5;
                 self.sustain.set(source, ev.channel, down);
@@ -598,6 +600,18 @@ impl Processor for Sf2Player {
     }
     /// CC 123 releases the sender's notes on its MIDI channel together (`notes_off_channel`).
     fn takes_sender_all_notes_off(&self) -> bool {
+        true
+    }
+    /// A note is its sender's and note id's, whatever its key.
+    fn addresses_notes_by_id(&self) -> bool {
+        true
+    }
+    /// A release of every note on a key ends its sender's there (`NoteKey::ended_by`).
+    fn takes_note_wildcards(&self) -> bool {
+        true
+    }
+    /// All Sound Off and a reset silence its notes, latched ones too.
+    fn silences_at_hard_releases(&self) -> bool {
         true
     }
     fn active_voices(&self) -> u32 {

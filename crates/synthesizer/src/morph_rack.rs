@@ -191,6 +191,17 @@ impl Processor for MorphRack {
         self.y.continue_from(&old.y);
     }
 
+    /// Each corner's arpeggiator goes on with the keys held (a corner the old rack did not render
+    /// starts with the next key).
+    fn keep_playing_from(&mut self, old: &mut dyn Processor) -> bool {
+        let Some(old) = old.as_any_mut().downcast_mut::<MorphRack>() else { return false };
+        let mut took = false;
+        for (n, o) in self.synths.iter_mut().zip(old.synths.iter_mut()) {
+            took |= n.keep_playing_from(o);
+        }
+        took
+    }
+
     fn descriptors(&self) -> &'static [ParamDescriptor] {
         &DESCRIPTORS
     }
@@ -240,8 +251,10 @@ impl Processor for MorphRack {
         let (first, rest) = ctx.audio.outputs.split_at_mut(1);
         let out_l: &mut [f32] = &mut first[0][..frames];
         let out_r: &mut [f32] = &mut rest[0][..frames];
+        // (a corner whose arpeggiator is on plays every block, also without weight: its steps stay
+        // where they are however the pad moves)
         for (r, synth) in self.synths.iter_mut().enumerate() {
-            let silent_and_weightless = start[r] == 0.0 && end[r] == 0.0 && settled && synth.stats().active_voices == 0 && !has_events;
+            let silent_and_weightless = start[r] == 0.0 && end[r] == 0.0 && settled && synth.stats().active_voices == 0 && !has_events && !synth.arp_active();
             if silent_and_weightless {
                 continue;
             }
@@ -289,6 +302,32 @@ impl Processor for MorphRack {
 
     /// The corner synths take CC 123 as the sender's release (`Synth::takes_sender_all_notes_off`).
     fn takes_sender_all_notes_off(&self) -> bool {
+        true
+    }
+    /// A note is its sender's and note id's, whatever its key.
+    fn addresses_notes_by_id(&self) -> bool {
+        true
+    }
+    /// A release of every note on a key ends its sender's there (`NoteKey::ended_by`).
+    fn takes_note_wildcards(&self) -> bool {
+        true
+    }
+    /// Each corner's (a press two corners play is told twice).
+    fn arpeggiator_releases(&self, each: &mut dyn FnMut(rawdawg_dsp::processor::ArpRelease)) {
+        for s in &self.synths {
+            s.arpeggiator_releases(each);
+        }
+    }
+    fn clear_arpeggiator_releases(&mut self) {
+        for s in &mut self.synths {
+            s.clear_arpeggiator_releases();
+        }
+    }
+    fn arpeggiator_releases_lost(&self) -> u64 {
+        self.synths.iter().map(|s| s.arpeggiator_releases_lost()).sum()
+    }
+    /// All Sound Off and a reset silence its notes, latched ones too.
+    fn silences_at_hard_releases(&self) -> bool {
         true
     }
     fn active_voices(&self) -> u32 {

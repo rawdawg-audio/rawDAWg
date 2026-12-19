@@ -172,6 +172,29 @@ impl TempoMap {
         Tick(t)
     }
 
+    /// The stretches of constant tempo in the `len` frames from project frame `start`, in order:
+    /// `each(offset, position, bpm)` with the stretch's first frame (counted from `offset`), the
+    /// song position there in quarter notes, and its tempo. A stretch starts on the frame its
+    /// tempo change rounds to, and its position is counted from that change at the new tempo, so
+    /// a tick converted back from it lands where [`Self::tick_to_frame`] puts it.
+    pub fn for_each_segment(&self, start: i64, len: u32, offset: u32, rate: SampleRate, mut each: impl FnMut(u32, f64, f64)) {
+        let end = start + i64::from(len);
+        let first = self.segments.partition_point(|s| self.tick_to_frame(Tick(s.start_tick), rate) <= start).saturating_sub(1);
+        let mut from = start;
+        for (i, s) in self.segments.iter().enumerate().skip(first) {
+            if i > first {
+                from = self.tick_to_frame(Tick(s.start_tick), rate);
+            }
+            if from >= end {
+                break;
+            }
+            // exact until the last division
+            let num = i128::from(from) * i128::from(PPQ) * 1_000_000 - s.start_tick_us * i128::from(rate.0);
+            let ticks = s.start_tick as f64 + num as f64 / (s.us_per_quarter * i128::from(rate.0)) as f64;
+            each(offset + (from - start) as u32, ticks / PPQ as f64, 60e6 / s.us_per_quarter as f64);
+        }
+    }
+
     /// Fractional tick position at a frame (for display / smooth playhead).
     pub fn frame_to_tick_f64(&self, frame: i64, rate: SampleRate) -> f64 {
         let tick_us = frame as f64 * (PPQ as f64) * 1_000_000.0 / rate.as_f64();

@@ -12,11 +12,13 @@
 //! Threading: the host calls `process` on its audio thread and state/activation
 //! on the main thread, possibly overlapping. The audio state sits behind a mutex
 //! that `process` only `try_lock`s (never blocks): a block that collides with a
-//! state save passes the input through instead.
+//! state operation passes the input through instead, and keeps the host's events
+//! for the next block ([`Missed`]). A state load prepares its processor off the
+//! lock and holds it only to swap it in (review 6405504064).
 #![allow(non_snake_case, non_upper_case_globals, clippy::missing_safety_doc)]
 #![allow(clippy::unnecessary_cast, reason = "The VST3 binding's enum constants are `u32` on Linux and `i32` on MSVC: a cast that one platform needs is redundant on the other")]
 
-use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, TransportView};
+use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, Tail, TransportSegment, TransportView};
 use rawdawg_dsp::{AudioBlock, BusLayout};
 use rawdawg_plugin_api::wrap::{EffectWrapper, parse_state, save_envelope, wrapper_descriptors};
 use rawdawg_plugin_api::{ExportedPlugin, WRAP_BYPASS, WRAP_MIX};
@@ -177,6 +179,8 @@ struct AudioState {
     prepared: bool,
     /// Pending state from `setState` while inactive (applied on the next prepare).
     steady_frame: i64,
+    /// The transport segments of the chunk being played (preallocated, one).
+    segments: Vec<TransportSegment>,
     /// The host's attacks without a note id still open ([`UnnamedAttacks`]).
     unnamed: UnnamedAttacks,
 }
@@ -211,7 +215,8 @@ impl UnnamedAttacks {
         let id = if silent {
             // (at most `UNNAMED_ATTACKS` ids are open: one of the next `UNNAMED_ATTACKS + 1` is free)
             loop {
-                self.serial = (self.serial % 0xFF_FFFF) + 1;
+                // (1..=0xFF_FFFE: the last serial is the release wildcard's, `ANY_ATTACK_SERIAL`)
+                self.serial = (self.serial % (rawdawg_types::events::ANY_ATTACK_SERIAL - 1)) + 1;
                 let id = pitch_attack_id(pitch, self.serial);
                 if !self.open.iter().any(|a| a.2 == id) {
                     break id;
@@ -239,10 +244,94 @@ impl UnnamedAttacks {
     }
 }
 
+/// The host's events of blocks that collided with a state operation (the audio state was
+/// locked), for the next block that plays: a key-up there must not be lost (review 6405504064:
+/// a state load that kept a held key's arpeggio dropped its release). Each counts against that
+/// block's allowances; past them, the block ends every note. Only `process` and a reset touch it.
+struct Missed {
+    /// In the order they play: each skipped block's sorted on its own, then set at frame 0.
+    events: Vec<TimedEvent>,
+    /// Scratch of the sort (preallocated).
+    scratch: Vec<TimedEvent>,
+    others: usize,
+    releases: usize,
+    over: bool,
+}
+
+impl Missed {
+    fn clear(&mut self) {
+        self.events.clear();
+        (self.others, self.releases, self.over) = (0, 0, false);
+    }
+}
+
+/// The parameter values hosts flush with no samples (a call with no buffers), one current value
+/// a parameter (the effect wrapper's bypass and mix included), apart from the events of skipped
+/// blocks: bounded by the parameters, they take no block's event allowance, outlast a reset and
+/// reach the processor at the start of the next block (reviews 6421392492, 6421546961). One
+/// atomic place a parameter, no lock: the processing thread sets and takes them, a state save
+/// reads them, and none waits on another or fails (the adversarial pass on review 6421546961).
+struct Flushed {
+    ids: Vec<u32>,
+    /// `PRESENT` with the value's bits, or 0.
+    values: Vec<AtomicU64>,
+}
+
+const PRESENT: u64 = 1 << 32;
+
+impl Flushed {
+    fn new(ids: Vec<u32>) -> Self {
+        let values = ids.iter().map(|_| AtomicU64::new(0)).collect();
+        Self { ids, values }
+    }
+    fn slot(&self, id: u32) -> Option<&AtomicU64> {
+        self.ids.iter().position(|i| *i == id).map(|i| &self.values[i])
+    }
+    /// Keep `value` as `id`'s current value (an id the plugin does not have is no parameter).
+    fn set(&self, id: u32, value: f32) {
+        if let Some(s) = self.slot(id) {
+            s.store(PRESENT | u64::from(value.to_bits()), Ordering::Release);
+        }
+    }
+    /// [`Self::set`], unless a value is kept already (a newer one).
+    fn set_if_absent(&self, id: u32, value: f32) {
+        if let Some(s) = self.slot(id) {
+            let _ = s.compare_exchange(0, PRESENT | u64::from(value.to_bits()), Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+    /// Each value kept, `f` deciding whether to take it (it stays when not).
+    fn take_each(&self, mut f: impl FnMut(u32, f32) -> bool) {
+        for (i, s) in self.values.iter().enumerate() {
+            let x = s.load(Ordering::Acquire);
+            if x != 0 && f(self.ids[i], f32::from_bits(x as u32)) {
+                let _ = s.compare_exchange(x, 0, Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+    }
+    /// Each value kept, left in place.
+    fn each(&self, mut f: impl FnMut(u32, f32)) {
+        for (i, s) in self.values.iter().enumerate() {
+            let x = s.load(Ordering::Acquire);
+            if x != 0 {
+                f(self.ids[i], f32::from_bits(x as u32));
+            }
+        }
+    }
+    fn clear(&self) {
+        for s in &self.values {
+            s.store(0, Ordering::Release);
+        }
+    }
+}
+
 /// Audio component + processor for one exported plugin.
 pub struct Component {
     plugin: &'static ExportedPlugin,
     audio: Mutex<AudioState>,
+    /// Events of skipped blocks ([`Missed`]).
+    missed: Mutex<Missed>,
+    /// Parameter values flushed with no samples ([`Flushed`]).
+    flushed: Flushed,
     latency: AtomicU32,
     active: AtomicBool,
     processing: AtomicBool,
@@ -265,11 +354,14 @@ impl Component {
         let mut processor = plugin.make()?;
         let _ = processor.prepare(&PrepareSpec::new(48_000.0, 512, BusLayout::Stereo));
         let latency = processor.latency_frames();
+        // (a value for each parameter, the wrapper's two included)
+        let ids: Vec<u32> = processor.descriptors().iter().map(|d| d.id.0).chain([WRAP_BYPASS, WRAP_MIX]).collect();
+        let params = ids.len();
         let state = AudioState {
             processor,
             wrapper: EffectWrapper::new(plugin.has_mix),
-            events: Vec::with_capacity(MAX_EVENTS + 1),
-            sort_scratch: Vec::with_capacity(MAX_EVENTS + 1),
+            events: Vec::with_capacity(MAX_EVENTS + 1 + params),
+            sort_scratch: Vec::with_capacity(MAX_EVENTS + 1 + params),
             unnamed: UnnamedAttacks::new(),
             in_l: Vec::new(),
             in_r: Vec::new(),
@@ -281,10 +373,19 @@ impl Component {
             max_frames: 512,
             prepared: false,
             steady_frame: 0,
+            segments: Vec::with_capacity(1),
         };
         Ok(Self {
             plugin,
             audio: Mutex::new(state),
+            missed: Mutex::new(Missed {
+                events: Vec::with_capacity(MAX_EVENTS + 1 + params),
+                scratch: Vec::with_capacity(MAX_EVENTS + 1 + params),
+                others: 0,
+                releases: 0,
+                over: false,
+            }),
+            flushed: Flushed::new(ids),
             latency: AtomicU32::new(latency),
             active: AtomicBool::new(false),
             processing: AtomicBool::new(false),
@@ -314,68 +415,31 @@ impl Component {
         if dir as BusDirections == BusDirections_::kInput { if self.plugin.is_synth() { 0 } else { 1 + i32::from(self.plugin.has_sidechain) } } else { 1 }
     }
 
-    /// Translate the host's events and parameter queues into sorted [`TimedEvent`]s.
+    /// Translate the host's events and parameter queues into sorted [`TimedEvent`]s: first those
+    /// of blocks skipped since the last one played ([`Missed`]), at its start in the order they
+    /// played, then its own (review 6405732212: sorted together, a parameter at this block's
+    /// start went before a note of a skipped block).
     fn collect_events(&self, pd: &ProcessData, st: &mut AudioState, frames: u32) {
         st.events.clear();
-        let clamp_t = |t: i32| (t.max(0) as u32).min(frames.saturating_sub(1));
-        // a bounded look at the host's lists (events, parameter queues and their points): past
-        // `MAX_INSPECTED_EVENTS` the rest is not read, and the block ends every note instead (a
-        // release there would be missed), review 6322210675
-        let mut budget = rawdawg_types::limits::MAX_INSPECTED_EVENTS;
-        let mut over = false;
-        let (mut others, mut releases) = (0usize, 0usize);
-        if let Some(list) = unsafe { ComRef::from_raw(pd.inputEvents) } {
-            let n = unsafe { list.getEventCount() };
-            for i in 0..n.max(0) {
-                if budget == 0 {
-                    over = true;
-                    break;
-                }
-                budget -= 1;
-                let mut e: Event = unsafe { std::mem::zeroed() };
-                if unsafe { list.getEvent(i, &mut e) } != kResultOk {
-                    continue;
-                }
-                // one reading of the event, for admission and delivery alike: a release with no
-                // room ends every note at the end of the block instead
-                if !admit_event(&e, clamp_t(e.sampleOffset), &mut others, &mut releases, &mut st.events) {
-                    over = true;
-                }
-            }
+        let (mut others, mut releases, mut over) = (0usize, 0usize, false);
+        // (only the audio thread takes it, so it is free)
+        if let Ok(mut m) = self.missed.try_lock()
+            && (!m.events.is_empty() || m.over)
+        {
+            st.events.extend_from_slice(&m.events);
+            (others, releases, over) = (m.others, m.releases, m.over);
+            m.clear();
         }
-        if let Some(changes) = unsafe { ComRef::from_raw(pd.inputParameterChanges) } {
-            let n = unsafe { changes.getParameterCount() };
-            'queues: for i in 0..n.max(0) {
-                if budget == 0 {
-                    over = true;
-                    break;
-                }
-                budget -= 1;
-                let Some(q) = (unsafe { ComRef::from_raw(changes.getParameterData(i)) }) else { continue };
-                let id = unsafe { q.getParameterId() };
-                let points = unsafe { q.getPointCount() };
-                for p in 0..points.max(0) {
-                    if others >= rawdawg_types::limits::MAX_BLOCK_EVENTS {
-                        // parameter points past the allowance are dropped unread
-                        continue 'queues;
-                    }
-                    if budget == 0 {
-                        over = true;
-                        break 'queues;
-                    }
-                    budget -= 1;
-                    let mut off = 0;
-                    let mut v = 0.0;
-                    if unsafe { q.getPoint(p, &mut off, &mut v) } == kResultTrue && v.is_finite() {
-                        others += 1;
-                        st.events.push(TimedEvent::new(clamp_t(off), EventSource::Host, 0, EventKind::Param { id: ParamId(id), value: (v as f32).clamp(0.0, 1.0) }));
-                    }
-                }
-            }
-        }
+        // then the values flushed since (no allowance of the block's: they are no events of it)
+        self.flushed.take_each(|id, value| {
+            st.events.push(TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(id), value }));
+            true
+        });
+        let missed = st.events.len();
+        over |= read_host_events(pd, frames, &mut st.events, &mut others, &mut releases);
         // in time, keeping the host's order within a frame (parameter values first): a mono
         // patch lets the notes of a frame go in the order they come, not by key
-        sort_delivery_with(&mut st.events, &mut st.sort_scratch);
+        sort_delivery_with(&mut st.events[missed..], &mut st.sort_scratch);
         // then, in that order, the notes without a host id resolved and the silent ones expanded,
         // through the scratch (as large as the list can grow: no allocation)
         resolve_notes(&st.events, &mut st.unnamed, &mut st.sort_scratch);
@@ -388,7 +452,251 @@ impl Component {
         }
     }
 
-    fn transport(&self, pd: &ProcessData, st: &AudioState) -> TransportView {
+    /// Load a state (`setState`). The synth's processor is made and prepared here, off the lock,
+    /// and the lock is held only to swap it in, between two blocks. It goes on from silence with the keys
+    /// the player holds (`keep_playing_from`), as the engine and the CLAP plugin do: a held key's
+    /// release that comes later reaches it (review 6405504064).
+    fn load_bytes(&self, bytes: Vec<u8>) -> tresult {
+        // (values flushed or queued before a state loads are older than it: they go, review
+        // 6421546961's adversarial pass; the queued notes stay)
+        let forget_older_values = || {
+            self.flushed.clear();
+            if let Ok(mut m) = self.missed.lock() {
+                let before = m.events.len();
+                m.events.retain(|e| !matches!(e.kind, EventKind::Param { .. }));
+                m.others = m.others.saturating_sub(before - m.events.len());
+            }
+        };
+        let parsed = if self.plugin.is_synth() {
+            rawdawg_plugin_api::wrap::ParsedState { processor: bytes, bypass: None, mix: None }
+        } else {
+            match parse_state(self.plugin.native_type_id, &bytes) {
+                Ok(p) => p,
+                Err(_) => return kResultFalse,
+            }
+        };
+        if !self.plugin.is_synth() {
+            // an effect takes the state where it runs: its latency and the wrapper's dry and
+            // bypass delay stay those of its activation, as the host was told (a prepared
+            // replacement could change its latency with no `restartComponent`, review
+            // 6405732212). It holds no keys
+            forget_older_values();
+            let Ok(mut st) = self.audio.lock() else { return kResultFalse };
+            if st.processor.load_state(&parsed.processor).is_err() {
+                return kResultFalse;
+            }
+            if let Some(b) = parsed.bypass {
+                self.bypass.store(b, Ordering::Relaxed);
+                st.wrapper.bypass = b;
+            }
+            if let Some(m) = parsed.mix {
+                self.mix_bits.store(m.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+                st.wrapper.set_mix(m);
+            }
+            return kResultOk;
+        }
+        let spec = |st: &AudioState| st.prepared.then(|| PrepareSpec::new(st.sample_rate, st.max_frames, BusLayout::Stereo));
+        let Some(wanted) = self.audio.lock().ok().map(|st| spec(&st)) else { return kResultFalse };
+        let Ok(mut next) = self.plugin.make() else { return kResultFalse };
+        if next.load_state(&parsed.processor).is_err() || wanted.as_ref().is_some_and(|w| next.prepare(w).is_err()) {
+            return kResultFalse;
+        }
+        forget_older_values();
+        let Ok(mut guard) = self.audio.lock() else { return kResultFalse };
+        let st = &mut *guard;
+        let now = spec(st);
+        if now != wanted
+            && let Some(w) = &now
+            && next.prepare(w).is_err()
+        {
+            // (the host changed the setup meanwhile: rare, prepared under the lock)
+            return kResultFalse;
+        }
+        std::mem::swap(&mut st.processor, &mut next);
+        if now.is_some() {
+            st.processor.keep_playing_from(next.as_mut());
+            self.latency.store(st.processor.latency_frames(), Ordering::Relaxed);
+        }
+        if let Some(b) = parsed.bypass {
+            self.bypass.store(b, Ordering::Relaxed);
+            st.wrapper.bypass = b;
+        }
+        if let Some(m) = parsed.mix {
+            self.mix_bits.store(m.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+            st.wrapper.set_mix(m);
+        }
+        drop(guard);
+        // (the processor it replaced is freed here, on the host's thread)
+        drop(next);
+        kResultOk
+    }
+
+    /// A block that collided with a state operation: its events wait for the next one played.
+    /// The state `getState` saves: the processor's, with the values flushed since its last block
+    /// applied to a copy, never to the processor that sounds (whose queued notes and writes keep
+    /// their order, review 6421546961). Under the audio lock alone, which no block holds meanwhile:
+    /// the processor and the flushed values are read at one moment, and a block locked out keeps
+    /// its events in the skipped blocks' list, which this does not touch (the adversarial pass on
+    /// review 6421546961). Main thread.
+    fn state_bytes(&self) -> Option<Vec<u8>> {
+        let mut pending: Vec<(u32, f32)> = Vec::new();
+        let raw = {
+            let st = self.audio.lock().ok()?;
+            self.flushed.each(|id, value| pending.push((id, value)));
+            st.processor.save_state()
+        };
+        let (mut bypass, mut mix) = (self.bypass.load(Ordering::Relaxed), self.mix());
+        let raw = if pending.iter().any(|(id, _)| *id != WRAP_BYPASS && *id != WRAP_MIX) {
+            let mut copy = self.plugin.make().ok()?;
+            copy.load_state(&raw).ok()?;
+            for &(id, value) in &pending {
+                copy.set_param(ParamId(id), value);
+            }
+            copy.save_state()
+        } else {
+            raw
+        };
+        for &(id, value) in &pending {
+            match id {
+                WRAP_BYPASS => bypass = value >= 0.5,
+                WRAP_MIX => mix = value,
+                _ => {}
+            }
+        }
+        if self.plugin.is_synth() { Some(raw) } else { save_envelope(self.plugin.native_type_id, &raw, bypass, mix).ok() }
+    }
+
+    /// A call with no samples: its parameters' last values kept ([`Flushed`]), its other events
+    /// with the skipped blocks'.
+    fn keep_flushed(&self, pd: &ProcessData) {
+        if let Some(changes) = unsafe { ComRef::from_raw(pd.inputParameterChanges) } {
+            let n = unsafe { changes.getParameterCount() }.clamp(0, rawdawg_types::limits::MAX_INSPECTED_EVENTS as i32);
+            for i in 0..n {
+                let Some(q) = (unsafe { ComRef::from_raw(changes.getParameterData(i)) }) else { continue };
+                let id = unsafe { q.getParameterId() };
+                let points = unsafe { q.getPointCount() };
+                let (mut off, mut v) = (0, 0.0);
+                // (the last point: the value the parameter is left at)
+                if points > 0 && unsafe { q.getPoint(points - 1, &mut off, &mut v) } == kResultTrue && v.is_finite() {
+                    self.flushed.set(id, (v as f32).clamp(0.0, 1.0));
+                }
+            }
+        }
+        if unsafe { ComRef::from_raw(pd.inputEvents) }.is_some_and(|l| unsafe { l.getEventCount() } > 0) {
+            let mut events_only = *pd;
+            events_only.inputParameterChanges = std::ptr::null_mut();
+            self.keep_missed(&events_only, 1);
+        }
+    }
+
+    /// A reset ends the skipped blocks' notes; their parameter values stay, as flushed ones (the
+    /// latest of each, unless a newer one is flushed), so a value moved there from a flush
+    /// outlasts the reset as a flush does (the adversarial pass on review 6421546961). No
+    /// allocation (a host may reset on its processing thread).
+    fn reset_missed(&self, m: &mut Missed) {
+        for e in m.events.iter().rev() {
+            if let EventKind::Param { id, value } = e.kind {
+                self.flushed.set_if_absent(id.0, value);
+            }
+        }
+        m.clear();
+    }
+
+    fn keep_missed(&self, pd: &ProcessData, frames: u32) {
+        if let Ok(mut guard) = self.missed.try_lock() {
+            let m = &mut *guard;
+            // values flushed before this block go before its events, within the skipped blocks'
+            // allowance as their other events (so the list keeps its room; past it they stay)
+            self.flushed.take_each(|id, value| {
+                let room = m.others < rawdawg_types::limits::MAX_BLOCK_EVENTS && m.events.len() < m.events.capacity();
+                if room {
+                    m.events.push(TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(id), value }));
+                    m.others += 1;
+                }
+                room
+            });
+            let (mut others, mut releases) = (m.others, m.releases);
+            let from = m.events.len();
+            m.over |= read_host_events(pd, frames, &mut m.events, &mut others, &mut releases);
+            (m.others, m.releases) = (others, releases);
+            // in the order the block plays them, after the blocks skipped before it: then at the
+            // start of the block that plays them
+            sort_delivery_with(&mut m.events[from..], &mut m.scratch);
+            for e in &mut m.events[from..] {
+                e.frame = 0;
+            }
+        }
+    }
+}
+
+/// Read the host's events and parameter queues of a block into `out`, unsorted, each within the
+/// allowances `others` and `releases` count. Returns whether the block must end every note
+/// instead of a release it could not take.
+fn read_host_events(pd: &ProcessData, frames: u32, out: &mut Vec<TimedEvent>, others: &mut usize, releases: &mut usize) -> bool {
+    let clamp_t = |t: i32| (t.max(0) as u32).min(frames.saturating_sub(1));
+    // a bounded look at the host's lists (events, parameter queues and their points): past
+    // `MAX_INSPECTED_EVENTS` the rest is not read, and the block ends every note instead (a
+    // release there would be missed), review 6322210675
+    let mut budget = rawdawg_types::limits::MAX_INSPECTED_EVENTS;
+    let mut over = false;
+    if let Some(list) = unsafe { ComRef::from_raw(pd.inputEvents) } {
+        let n = unsafe { list.getEventCount() };
+        for i in 0..n.max(0) {
+            if budget == 0 {
+                over = true;
+                break;
+            }
+            budget -= 1;
+            let mut e: Event = unsafe { std::mem::zeroed() };
+            if unsafe { list.getEvent(i, &mut e) } != kResultOk {
+                continue;
+            }
+            // one reading of the event, for admission and delivery alike: a release with no
+            // room ends every note at the end of the block instead
+            if !admit_event(&e, clamp_t(e.sampleOffset), others, releases, out) {
+                over = true;
+            }
+        }
+    }
+    if let Some(changes) = unsafe { ComRef::from_raw(pd.inputParameterChanges) } {
+        let n = unsafe { changes.getParameterCount() };
+        'queues: for i in 0..n.max(0) {
+            if budget == 0 {
+                over = true;
+                break;
+            }
+            budget -= 1;
+            let Some(q) = (unsafe { ComRef::from_raw(changes.getParameterData(i)) }) else { continue };
+            let id = unsafe { q.getParameterId() };
+            let points = unsafe { q.getPointCount() };
+            for p in 0..points.max(0) {
+                if *others >= rawdawg_types::limits::MAX_BLOCK_EVENTS {
+                    // parameter points past the allowance are dropped unread
+                    continue 'queues;
+                }
+                if budget == 0 {
+                    over = true;
+                    break 'queues;
+                }
+                budget -= 1;
+                let mut off = 0;
+                let mut v = 0.0;
+                if unsafe { q.getPoint(p, &mut off, &mut v) } == kResultTrue && v.is_finite() {
+                    *others += 1;
+                    out.push(TimedEvent::new(clamp_t(off), EventSource::Host, 0, EventKind::Param { id: ParamId(id), value: (v as f32).clamp(0.0, 1.0) }));
+                }
+            }
+        }
+    }
+    over
+}
+
+impl Component {
+    /// The host's transport at the block's start, and where the song position goes from there
+    /// (nowhere while stopped or where the host reports no position). VST3 tells one position and
+    /// tempo a block, so a loop wrap inside one is followed from the next block on.
+    fn transport(&self, pd: &ProcessData, st: &AudioState) -> (TransportView<'static>, Option<TransportSegment>) {
+        let mut segment = None;
         let mut t = TransportView::stopped(st.sample_rate);
         t.block_start_frame = st.steady_frame;
         if let Some(ctx) = unsafe { pd.processContext.as_ref() } {
@@ -401,6 +709,8 @@ impl Component {
             }
             if s & F::kProjectTimeMusicValid as u32 != 0 && ctx.projectTimeMusic.is_finite() {
                 t.position_quarters = ctx.projectTimeMusic.max(0.0);
+                // (negative in a pre-roll: the position itself, not clamped)
+                segment = t.playing.then_some(TransportSegment::moving(0, ctx.projectTimeMusic, t.tempo_bpm));
             }
             if s & F::kTimeSigValid as u32 != 0 && ctx.timeSigNumerator > 0 && ctx.timeSigDenominator > 0 {
                 t.meter_numerator = ctx.timeSigNumerator.min(32) as u8;
@@ -410,7 +720,7 @@ impl Component {
                 t.block_start_frame = ctx.projectTimeSamples;
             }
         }
-        t
+        (t, segment)
     }
 }
 
@@ -496,6 +806,9 @@ impl IComponentTrait for Component {
             st.processor.reset();
             st.unnamed.clear();
             st.prepared = false;
+            if let Ok(mut m) = self.missed.lock() {
+                self.reset_missed(&mut m);
+            }
         }
         self.active.store(on, Ordering::Relaxed);
         kResultOk
@@ -503,44 +816,11 @@ impl IComponentTrait for Component {
     unsafe fn setState(&self, state: *mut IBStream) -> tresult {
         let Some(stream) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
         let Some(bytes) = read_stream(&stream) else { return kResultFalse };
-        let parsed = if self.plugin.is_synth() {
-            rawdawg_plugin_api::wrap::ParsedState { processor: bytes, bypass: None, mix: None }
-        } else {
-            match parse_state(self.plugin.native_type_id, &bytes) {
-                Ok(p) => p,
-                Err(_) => return kResultFalse,
-            }
-        };
-        // State may arrive while processing: the lock is held briefly; a colliding
-        // block passes through (see `process`).
-        let Ok(mut st) = self.audio.lock() else { return kResultFalse };
-        if st.processor.load_state(&parsed.processor).is_err() {
-            return kResultFalse;
-        }
-        if let Some(b) = parsed.bypass {
-            self.bypass.store(b, Ordering::Relaxed);
-            st.wrapper.bypass = b;
-        }
-        if let Some(m) = parsed.mix {
-            self.mix_bits.store(m.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
-            st.wrapper.set_mix(m);
-        }
-        kResultOk
+        self.load_bytes(bytes)
     }
     unsafe fn getState(&self, state: *mut IBStream) -> tresult {
         let Some(stream) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
-        let bytes = {
-            let Ok(st) = self.audio.lock() else { return kResultFalse };
-            let raw = st.processor.save_state();
-            if self.plugin.is_synth() {
-                raw
-            } else {
-                match save_envelope(self.plugin.native_type_id, &raw, self.bypass.load(Ordering::Relaxed), self.mix()) {
-                    Ok(b) => b,
-                    Err(_) => return kResultFalse,
-                }
-            }
-        };
+        let Some(bytes) = self.state_bytes() else { return kResultFalse };
         if write_stream(&stream, &bytes) { kResultOk } else { kResultFalse }
     }
 }
@@ -592,6 +872,11 @@ impl IAudioProcessorTrait for Component {
     unsafe fn setProcessing(&self, state: TBool) -> tresult {
         self.processing.store(state != 0, Ordering::Relaxed);
         if state == 0 {
+            // what skipped blocks left ends with the reset: none of it plays after (a block
+            // taking them holds this briefly; then they stay, as if they came before)
+            if let Ok(mut m) = self.missed.try_lock() {
+                self.reset_missed(&mut m);
+            }
             // a host may call this on its processing thread (rawDAWg does at a panic): never wait
             // for a state operation there
             match self.audio.try_lock() {
@@ -604,6 +889,11 @@ impl IAudioProcessorTrait for Component {
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
         let pd = unsafe { &*data };
         if pd.numSamples <= 0 {
+            // a call with no samples flushes parameters (VST3 allows it, with no buffers): their
+            // last values are kept, one a parameter, for the start of the next block (reviews
+            // 6421392492, 6421546961: they were dropped, Arp On with them), and its other
+            // events with the skipped blocks'
+            self.keep_flushed(pd);
             return kResultOk;
         }
         let total = pd.numSamples as usize;
@@ -623,9 +913,10 @@ impl IAudioProcessorTrait for Component {
         let in0 = main_in.and_then(|b| chan(b, 0));
         let in1 = main_in.and_then(|b| chan(b, 1)).or(in0);
         // Never block the audio thread: a colliding main-thread state call wins and this
-        // block passes the input through (counted).
+        // block passes the input through (counted); its events play in the next block
         let Ok(mut st) = self.audio.try_lock() else {
             self.skipped_blocks.fetch_add(1, Ordering::Relaxed);
+            self.keep_missed(pd, total as u32);
             let ol = unsafe { std::slice::from_raw_parts_mut(o0, total) };
             match in0 {
                 Some(i) if !std::ptr::eq(i, o0) => ol.copy_from_slice(unsafe { std::slice::from_raw_parts(i, total) }),
@@ -673,7 +964,7 @@ impl IAudioProcessorTrait for Component {
             self.bypass.store(st.wrapper.bypass, Ordering::Relaxed);
             self.mix_bits.store(st.wrapper.mix_target().to_bits(), Ordering::Relaxed);
         }
-        let transport = self.transport(pd, st);
+        let (transport, segment) = self.transport(pd, st);
         let mut done = 0usize;
         let mut ev_cursor = 0usize;
         while done < total {
@@ -689,7 +980,9 @@ impl IAudioProcessorTrait for Component {
             }
             let chunk_events = std::mem::take(&mut st.events);
             let chunk = &chunk_events[start_idx..slice_end];
-            let AudioState { processor, wrapper, in_l, in_r, sc_l, sc_r, out_l, out_r, .. } = st;
+            TransportSegment::part(segment.as_slice(), done as u32, end as u32, st.sample_rate, &mut st.segments);
+            let AudioState { segments, processor, wrapper, in_l, in_r, sc_l, sc_r, out_l, out_r, .. } = st;
+            let transport = TransportView { segments, ..transport.advanced(done) };
             if self.plugin.is_synth() {
                 {
                     let mut outs: [&mut [f32]; 2] = [&mut out_l[..n], &mut out_r[..n]];
@@ -747,10 +1040,16 @@ impl IAudioProcessorTrait for Component {
         kResultOk
     }
     unsafe fn getTailSamples(&self) -> u32 {
-        if self.plugin.is_synth() {
-            return 0;
-        }
         let Ok(st) = self.audio.try_lock() else { return kInfiniteTail };
+        if self.plugin.is_synth() {
+            // (an arpeggiator that is on starts notes after a silence of its own making: infinite;
+            // off, the release of the notes still sounding, review 6421392492)
+            return match st.processor.tail() {
+                Tail::None => 0,
+                Tail::Frames(n) => n.min(kInfiniteTail - 1),
+                Tail::Unknown | Tail::Infinite => kInfiniteTail,
+            };
+        }
         match st.wrapper.tail_frames(st.processor.as_ref()) {
             Some(n) => n,
             None => kInfiniteTail,
@@ -1446,5 +1745,535 @@ mod tests {
                 assert!((back - v).abs() < 0.006, "{id}: {v} → {shown:?} → {back}");
             }
         }
+    }
+
+    /// The host's events of one block.
+    struct HostEvents {
+        events: Vec<Event>,
+    }
+    impl Class for HostEvents {
+        type Interfaces = (IEventList,);
+    }
+    impl IEventListTrait for HostEvents {
+        unsafe fn getEventCount(&self) -> int32 {
+            self.events.len() as int32
+        }
+        unsafe fn getEvent(&self, index: int32, e: *mut Event) -> tresult {
+            let Some(ev) = self.events.get(index as usize) else { return kResultFalse };
+            unsafe { *e = *ev };
+            kResultOk
+        }
+        unsafe fn addEvent(&self, _e: *mut Event) -> tresult {
+            kNotImplemented
+        }
+    }
+
+    /// One parameter's points in a block.
+    struct HostQueue {
+        id: u32,
+        points: Vec<(i32, f64)>,
+    }
+    impl Class for HostQueue {
+        type Interfaces = (IParamValueQueue,);
+    }
+    impl IParamValueQueueTrait for HostQueue {
+        unsafe fn getParameterId(&self) -> ParamID {
+            self.id
+        }
+        unsafe fn getPointCount(&self) -> int32 {
+            self.points.len() as int32
+        }
+        unsafe fn getPoint(&self, index: int32, offset: *mut int32, value: *mut ParamValue) -> tresult {
+            let Some(&(o, v)) = self.points.get(index as usize) else { return kResultFalse };
+            // SAFETY: the plugin passes valid out-pointers.
+            unsafe {
+                *offset = o;
+                *value = v;
+            }
+            kResultTrue
+        }
+        unsafe fn addPoint(&self, _o: int32, _v: ParamValue, _i: *mut int32) -> tresult {
+            kNotImplemented
+        }
+    }
+
+    /// The parameter changes of a block.
+    struct HostChanges {
+        queues: Vec<vst3::ComPtr<IParamValueQueue>>,
+    }
+    impl Class for HostChanges {
+        type Interfaces = (IParameterChanges,);
+    }
+    impl IParameterChangesTrait for HostChanges {
+        unsafe fn getParameterCount(&self) -> int32 {
+            self.queues.len() as int32
+        }
+        unsafe fn getParameterData(&self, index: int32) -> *mut IParamValueQueue {
+            self.queues.get(index as usize).map_or(std::ptr::null_mut(), |q| q.as_ptr())
+        }
+        unsafe fn addParameterData(&self, _id: *const ParamID, _index: *mut int32) -> *mut IParamValueQueue {
+            std::ptr::null_mut()
+        }
+    }
+
+    /// One block of `frames` through `c`, playing at 120 BPM from `beats`; the left output's peak.
+    fn block(c: &Component, events: Vec<Event>, beats: f64, frames: usize) -> f32 {
+        block_with(c, events, vec![], beats, frames)
+    }
+
+    /// [`block`] with parameter changes `(id, [(offset, normalized)])`.
+    fn block_with(c: &Component, events: Vec<Event>, params: Vec<(u32, Vec<(i32, f64)>)>, beats: f64, frames: usize) -> f32 {
+        let list = ComWrapper::new(HostEvents { events });
+        let list = list.to_com_ptr::<IEventList>().unwrap();
+        let queues = params.into_iter().map(|(id, points)| ComWrapper::new(HostQueue { id, points }).to_com_ptr::<IParamValueQueue>().unwrap()).collect();
+        let changes = ComWrapper::new(HostChanges { queues }).to_com_ptr::<IParameterChanges>().unwrap();
+        let (mut l, mut r) = (vec![0.0f32; frames], vec![0.0f32; frames]);
+        let mut channels = [l.as_mut_ptr(), r.as_mut_ptr()];
+        // SAFETY: plain C structs; every field the plugin reads is written below.
+        let mut out: AudioBusBuffers = unsafe { std::mem::zeroed() };
+        out.numChannels = 2;
+        out.__field0.channelBuffers32 = channels.as_mut_ptr();
+        // SAFETY: as above.
+        let mut ctx: vst3::Steinberg::Vst::ProcessContext = unsafe { std::mem::zeroed() };
+        use ProcessContext_::StatesAndFlags_ as F;
+        ctx.state = (F::kPlaying | F::kTempoValid | F::kProjectTimeMusicValid) as u32;
+        ctx.sampleRate = 48_000.0;
+        ctx.tempo = 120.0;
+        ctx.projectTimeMusic = beats;
+        // SAFETY: as above.
+        let mut data: ProcessData = unsafe { std::mem::zeroed() };
+        data.symbolicSampleSize = SymbolicSampleSizes_::kSample32 as i32;
+        data.numSamples = frames as i32;
+        data.numOutputs = 1;
+        data.outputs = &mut out;
+        data.inputEvents = list.as_ptr();
+        data.inputParameterChanges = changes.as_ptr();
+        data.processContext = &mut ctx;
+        // SAFETY: every pointer in `data` lives to the end of the call.
+        assert_eq!(unsafe { c.process(&mut data) }, kResultOk);
+        l.iter().fold(0.0f32, |m, v| m.max(v.abs()))
+    }
+
+    #[test]
+    fn a_key_up_in_a_block_a_state_load_blocks_ends_the_key_the_new_state_keeps() {
+        // review 6405504064 (1): C4 held, the arpeggiator on (Latch off); its key-up comes in a
+        // block that finds the audio state locked (a state operation on the main thread), then
+        // another arpeggiating preset loads: the key-up plays in the next block, and the key the
+        // new preset kept comes up
+        let synth = catalogue().iter().find(|p| p.is_synth()).expect("synth");
+        let state = |mode: f32| {
+            let mut p = synth.make().unwrap();
+            p.set_param(ParamId(rawdawg_synthesizer::arp::P_ON), 1.0);
+            p.set_param(ParamId(rawdawg_synthesizer::arp::P_MODE), mode);
+            p.save_state()
+        };
+        let c = Component::new(synth).unwrap();
+        assert_eq!(c.load_bytes(state(0.0)), kResultOk);
+        let mut setup = ProcessSetup {
+            processMode: ProcessModes_::kRealtime as i32,
+            symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
+            maxSamplesPerBlock: 256,
+            sampleRate: 48_000.0,
+        };
+        // SAFETY: the host's calls, in their order.
+        unsafe {
+            assert_eq!(c.setupProcessing(&mut setup), kResultOk);
+            assert_eq!(c.setActive(1), kResultOk);
+            assert_eq!(c.setProcessing(1), kResultOk);
+        }
+        let beats = |b: usize| b as f64 * 256.0 / 24_000.0;
+        block(&c, vec![note(true, 60, 1, 0.8)], 0.0, 256);
+        let mut heard = 0.0f32;
+        for b in 1..40 {
+            heard = heard.max(block(&c, vec![], beats(b), 256));
+        }
+        assert!(heard > 0.01, "the arpeggio plays");
+        {
+            let _held = c.audio.lock().unwrap();
+            assert_eq!(block(&c, vec![note(false, 60, 1, 0.0)], beats(40), 256), 0.0, "the block is skipped");
+        }
+        assert_eq!(c.skipped_blocks(), 1);
+        assert_eq!(c.load_bytes(state(0.5)), kResultOk);
+        let mut last = 0.0f32;
+        for b in 41..160 {
+            let p = block(&c, vec![], beats(b), 256);
+            if b >= 100 {
+                last = last.max(p);
+            }
+        }
+        assert_eq!(last, 0.0, "the key came up: the arpeggio ended");
+        // a key held through a load plays on with the new preset's arpeggiator, to its key-up
+        block(&c, vec![note(true, 62, 2, 0.8)], beats(160), 256);
+        for b in 161..180 {
+            block(&c, vec![], beats(b), 256);
+        }
+        assert_eq!(c.load_bytes(state(0.0)), kResultOk);
+        let mut heard = 0.0f32;
+        for b in 180..220 {
+            heard = heard.max(block(&c, vec![], beats(b), 256));
+        }
+        assert!(heard > 0.01, "the key held through the load arpeggiates");
+        block(&c, vec![note(false, 62, 2, 0.0)], beats(220), 256);
+        let mut last = 0.0f32;
+        for b in 221..340 {
+            let p = block(&c, vec![], beats(b), 256);
+            if b >= 280 {
+                last = last.max(p);
+            }
+        }
+        assert_eq!(last, 0.0, "and ends at its key-up");
+    }
+
+    /// A call with no samples and no buffers through `c`, flushing the parameter changes
+    /// `(id, [(offset, normalized)])`.
+    fn flush(c: &Component, params: Vec<(u32, Vec<(i32, f64)>)>) {
+        let queues = params.into_iter().map(|(id, points)| ComWrapper::new(HostQueue { id, points }).to_com_ptr::<IParamValueQueue>().unwrap()).collect();
+        let changes = ComWrapper::new(HostChanges { queues }).to_com_ptr::<IParameterChanges>().unwrap();
+        // SAFETY: a plain C struct; every field the plugin reads is written below.
+        let mut data: ProcessData = unsafe { std::mem::zeroed() };
+        data.symbolicSampleSize = SymbolicSampleSizes_::kSample32 as i32;
+        data.numSamples = 0;
+        data.inputParameterChanges = changes.as_ptr();
+        // SAFETY: every pointer in `data` lives to the end of the call.
+        assert_eq!(unsafe { c.process(&mut data) }, kResultOk);
+    }
+
+    #[test]
+    fn a_parameter_flush_with_no_samples_reaches_the_next_block() {
+        // review 6421392492 (4) and its adversarial pass: a host flushes Arp On in a call with no
+        // samples, then plays a chord without sending it again: the synth arpeggiates it. The
+        // same when the flush comes while processing is off and the host deactivates and
+        // activates again before playing, and a state saved after the flush keeps it
+        let synth = catalogue().iter().find(|p| p.is_synth()).expect("synth");
+        let setup = || ProcessSetup {
+            processMode: ProcessModes_::kRealtime as i32,
+            symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
+            maxSamplesPerBlock: 256,
+            sampleRate: 48_000.0,
+        };
+        let on = |c: &Component| c.audio.lock().unwrap().processor.param(ParamId(rawdawg_synthesizer::arp::P_ON));
+        let arp_on = vec![(rawdawg_synthesizer::arp::P_ON, vec![(0, 1.0)])];
+        for reactivated in [false, true] {
+            let c = Component::new(synth).unwrap();
+            // SAFETY: the host's calls, in their order.
+            unsafe {
+                assert_eq!(c.setupProcessing(&mut setup()), kResultOk);
+                assert_eq!(c.setActive(1), kResultOk);
+                assert_eq!(c.setProcessing(1), kResultOk);
+            }
+            assert_eq!(on(&c), Some(0.0), "off at first");
+            if reactivated {
+                // SAFETY: as above.
+                unsafe { assert_eq!(c.setProcessing(0), kResultOk) };
+                flush(&c, arp_on.clone());
+                // SAFETY: as above.
+                unsafe {
+                    assert_eq!(c.setActive(0), kResultOk);
+                    assert_eq!(c.setActive(1), kResultOk);
+                    assert_eq!(c.setProcessing(1), kResultOk);
+                }
+            } else {
+                flush(&c, arp_on.clone());
+                // a state saved before the next block keeps the flushed value
+                let saved = c.state_bytes().expect("state");
+                let mut fresh = synth.make().unwrap();
+                fresh.load_state(&saved).unwrap();
+                assert_eq!(fresh.param(ParamId(rawdawg_synthesizer::arp::P_ON)), Some(1.0), "the saved state keeps Arp On");
+            }
+            block(&c, vec![note(true, 60, 1, 0.8), note(true, 64, 2, 0.8)], 0.0, 256);
+            assert_eq!(on(&c), Some(1.0), "reactivated {reactivated}: the flushed Arp On took effect in the first block");
+        }
+    }
+
+    /// An active, processing component of `plugin` with blocks of up to 256.
+    fn running(plugin: &'static ExportedPlugin) -> Component {
+        let c = Component::new(plugin).unwrap();
+        let mut setup = ProcessSetup {
+            processMode: ProcessModes_::kRealtime as i32,
+            symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
+            maxSamplesPerBlock: 256,
+            sampleRate: 48_000.0,
+        };
+        // SAFETY: the host's calls, in their order.
+        unsafe {
+            assert_eq!(c.setupProcessing(&mut setup), kResultOk);
+            assert_eq!(c.setActive(1), kResultOk);
+            assert_eq!(c.setProcessing(1), kResultOk);
+        }
+        c
+    }
+
+    #[test]
+    fn many_idle_flushes_keep_the_last_value_and_the_next_blocks_room() {
+        // review 6421546961 (4): 20 000 flushes of the gate while stopped, then a last, distinct
+        // value, then the first audio block with a key: the gate is the last value, and the key
+        // sounds, nothing refused for want of room
+        use rawdawg_synthesizer::arp::P_GATE;
+        let synth = catalogue().iter().find(|p| p.is_synth()).expect("synth");
+        let c = running(synth);
+        for k in 0..20_000 {
+            flush(&c, vec![(P_GATE, vec![(0, f64::from(k % 7) / 10.0)])]);
+        }
+        flush(&c, vec![(P_GATE, vec![(0, 0.95)])]);
+        let heard = block(&c, vec![note(true, 60, 1, 0.8)], 0.0, 256);
+        let gate = c.audio.lock().unwrap().processor.param(ParamId(P_GATE)).unwrap();
+        // (stored as the gate it means, read back normalized: within a step; the others were 0.6 at most)
+        assert!((gate - 0.95).abs() < 0.01, "the last value: {gate}");
+        assert!(heard > 0.01, "the key sounds");
+    }
+
+    #[test]
+    fn a_state_save_leaves_the_sounding_processor_and_what_is_queued_alone() {
+        // review 6421546961 (1): the arpeggiator on (Latch off), C4 held. A block a state
+        // operation locked out holds C4's key-up, then Latch On. A state saved before the next
+        // block saves the processor as it is (Latch off: the queued Latch On reaches it in order,
+        // and the next save), and leaves it so: replayed in order, the key-up comes before Latch
+        // On, and C4 goes
+        use rawdawg_synthesizer::arp::P_LATCH;
+        let synth = catalogue().iter().find(|p| p.is_synth()).expect("synth");
+        let mut p = synth.make().unwrap();
+        p.set_param(ParamId(rawdawg_synthesizer::arp::P_ON), 1.0);
+        let c = running(synth);
+        assert_eq!(c.load_bytes(p.save_state()), kResultOk);
+        let beats = |b: usize| b as f64 * 256.0 / 24_000.0;
+        block(&c, vec![note(true, 60, 1, 0.8)], 0.0, 256);
+        let mut heard = 0.0f32;
+        for b in 1..40 {
+            heard = heard.max(block(&c, vec![], beats(b), 256));
+        }
+        assert!(heard > 0.01, "the arpeggio plays");
+        {
+            let _held = c.audio.lock().unwrap();
+            block_with(&c, vec![note(false, 60, 1, 0.0)], vec![(P_LATCH, vec![(100, 1.0)])], beats(40), 256);
+        }
+        let saved = c.state_bytes().expect("state");
+        let mut fresh = synth.make().unwrap();
+        fresh.load_state(&saved).unwrap();
+        assert_eq!(fresh.param(ParamId(P_LATCH)), Some(0.0), "the save is the processor's as it is");
+        assert_eq!(c.audio.lock().unwrap().processor.param(ParamId(P_LATCH)), Some(0.0), "the sounding processor waits for it in order");
+        let mut last = 0.0f32;
+        for b in 41..160 {
+            let p = block(&c, vec![], beats(b), 256);
+            if b >= 100 {
+                last = last.max(p);
+            }
+        }
+        assert_eq!(last, 0.0, "C4's key-up came before Latch On: it went");
+    }
+
+    #[test]
+    fn a_flushed_wrapper_value_is_saved_and_a_flush_during_a_save_is_kept() {
+        // review 6421546961 (1): an effect's flushed mix is in a state saved before the next
+        // block; a flush while a save holds the audio state is kept, and reaches the processor
+        let effect = catalogue().iter().find(|p| !p.is_synth() && p.has_mix).expect("an effect with a mix");
+        let c = running(effect);
+        flush(&c, vec![(WRAP_MIX, vec![(0, 0.25)])]);
+        let saved = c.state_bytes().expect("state");
+        let parsed = rawdawg_plugin_api::wrap::parse_state(effect.native_type_id, &saved).unwrap();
+        assert_eq!(parsed.mix, Some(0.25), "the flushed mix is saved");
+        let synth = catalogue().iter().find(|p| p.is_synth()).expect("synth");
+        let c = running(synth);
+        {
+            let _saving = c.audio.lock().unwrap();
+            flush(&c, vec![(rawdawg_synthesizer::arp::P_ON, vec![(0, 1.0)])]);
+        }
+        block(&c, vec![], 0.0, 256);
+        assert_eq!(c.audio.lock().unwrap().processor.param(ParamId(rawdawg_synthesizer::arp::P_ON)), Some(1.0), "the flush reached the processor");
+    }
+
+    #[test]
+    fn a_flushed_value_outlasts_a_reset_and_a_loaded_state_outlasts_older_flushes() {
+        // the adversarial pass on review 6421546961: Arp On flushed, then a block a state
+        // operation locked out (the value goes with its events), then a reset (processing off and
+        // on): Arp On still reaches the processor. And a gate flushed before a state loads with
+        // another gate: the loaded gate plays
+        use rawdawg_synthesizer::arp::{P_GATE, P_ON};
+        let synth = catalogue().iter().find(|p| p.is_synth()).expect("synth");
+        let c = running(synth);
+        flush(&c, vec![(P_ON, vec![(0, 1.0)])]);
+        {
+            let _held = c.audio.lock().unwrap();
+            block(&c, vec![], 0.0, 256);
+        }
+        // SAFETY: the host's calls, in their order.
+        unsafe {
+            assert_eq!(c.setProcessing(0), kResultOk);
+            assert_eq!(c.setProcessing(1), kResultOk);
+        }
+        block(&c, vec![], 0.0, 256);
+        assert_eq!(c.audio.lock().unwrap().processor.param(ParamId(P_ON)), Some(1.0), "Arp On outlasts the reset");
+        let c = running(synth);
+        flush(&c, vec![(P_GATE, vec![(0, 0.9)])]);
+        let mut p = synth.make().unwrap();
+        p.set_param(ParamId(P_GATE), 0.2);
+        let loaded = p.param(ParamId(P_GATE)).unwrap();
+        assert_eq!(c.load_bytes(p.save_state()), kResultOk);
+        block(&c, vec![], 0.0, 256);
+        assert_eq!(c.audio.lock().unwrap().processor.param(ParamId(P_GATE)), Some(loaded), "the loaded gate, not the older flush");
+    }
+
+    #[test]
+    fn the_tail_is_the_release_once_the_arpeggiator_is_off() {
+        // review 6421392492 (5): the arpeggiator on, the tail is infinite (it starts notes after
+        // silences of its own); switched off with a note sounding, the tail is the amp release
+        // still to sound, not none
+        let synth = catalogue().iter().find(|p| p.is_synth()).expect("synth");
+        let mut p = synth.make().unwrap();
+        p.set_param(ParamId(rawdawg_synthesizer::arp::P_ON), 1.0);
+        let c = Component::new(synth).unwrap();
+        assert_eq!(c.load_bytes(p.save_state()), kResultOk);
+        let mut setup = ProcessSetup {
+            processMode: ProcessModes_::kRealtime as i32,
+            symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
+            maxSamplesPerBlock: 256,
+            sampleRate: 48_000.0,
+        };
+        // SAFETY: the host's calls, in their order.
+        unsafe {
+            assert_eq!(c.setupProcessing(&mut setup), kResultOk);
+            assert_eq!(c.setActive(1), kResultOk);
+            assert_eq!(c.setProcessing(1), kResultOk);
+        }
+        block(&c, vec![note(true, 60, 1, 0.8)], 0.0, 256);
+        // SAFETY: a host's query.
+        assert_eq!(unsafe { c.getTailSamples() }, kInfiniteTail, "on: infinite");
+        block_with(&c, vec![], vec![(rawdawg_synthesizer::arp::P_ON, vec![(0, 0.0)])], 256.0 / 24_000.0, 256);
+        // SAFETY: as above.
+        let tail = unsafe { c.getTailSamples() };
+        assert!(tail > 0 && tail < kInfiniteTail, "off: the release still to sound: {tail}");
+    }
+
+    #[test]
+    fn a_skipped_blocks_events_play_before_the_next_blocks_own() {
+        // review 6405732212 (1): the arpeggiator on, C4's note-on in a block a state operation
+        // locked out, then Off at the start of the next block: C4 went into the arpeggiator,
+        // and Off ended it there (the key stays silent until pressed again). Played after Off,
+        // it would sound on as a direct note
+        let synth = catalogue().iter().find(|p| p.is_synth()).expect("synth");
+        let mut p = synth.make().unwrap();
+        p.set_param(ParamId(rawdawg_synthesizer::arp::P_ON), 1.0);
+        let c = Component::new(synth).unwrap();
+        assert_eq!(c.load_bytes(p.save_state()), kResultOk);
+        let mut setup = ProcessSetup {
+            processMode: ProcessModes_::kRealtime as i32,
+            symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
+            maxSamplesPerBlock: 256,
+            sampleRate: 48_000.0,
+        };
+        // SAFETY: the host's calls, in their order.
+        unsafe {
+            assert_eq!(c.setupProcessing(&mut setup), kResultOk);
+            assert_eq!(c.setActive(1), kResultOk);
+            assert_eq!(c.setProcessing(1), kResultOk);
+        }
+        let beats = |b: usize| b as f64 * 256.0 / 24_000.0;
+        block(&c, vec![], 0.0, 256);
+        {
+            let _held = c.audio.lock().unwrap();
+            block(&c, vec![note(true, 60, 1, 0.8)], beats(1), 256);
+        }
+        block_with(&c, vec![], vec![(rawdawg_synthesizer::arp::P_ON, vec![(0, 0.0)])], beats(2), 256);
+        let mut last = 0.0f32;
+        for b in 3..80 {
+            let p = block(&c, vec![], beats(b), 256);
+            if b >= 50 {
+                last = last.max(p);
+            }
+        }
+        assert_eq!(last, 0.0, "the key went into the arpeggiator, and Off ended it");
+        // the same when the operation was a state load with other arpeggiator settings (the
+        // synth then takes them at the next block's start, with the parameters that lead it)
+        let mut q = synth.make().unwrap();
+        q.set_param(ParamId(rawdawg_synthesizer::arp::P_ON), 1.0);
+        q.set_param(ParamId(rawdawg_synthesizer::arp::P_MODE), 0.5);
+        block_with(&c, vec![], vec![(rawdawg_synthesizer::arp::P_ON, vec![(0, 1.0)])], beats(80), 256);
+        {
+            let _held = c.audio.lock().unwrap();
+            block(&c, vec![note(true, 64, 2, 0.8)], beats(81), 256);
+        }
+        assert_eq!(c.load_bytes(q.save_state()), kResultOk);
+        block_with(&c, vec![], vec![(rawdawg_synthesizer::arp::P_ON, vec![(0, 0.0)])], beats(82), 256);
+        let mut last = 0.0f32;
+        for b in 83..160 {
+            let p = block(&c, vec![], beats(b), 256);
+            if b >= 130 {
+                last = last.max(p);
+            }
+        }
+        assert_eq!(last, 0.0, "after a state load too");
+    }
+
+    /// One block of `input` (both channels) through the effect `c`; its left output.
+    fn effect_block(c: &Component, input: &[f32]) -> Vec<f32> {
+        let frames = input.len();
+        let (mut il, mut ir) = (input.to_vec(), input.to_vec());
+        let (mut l, mut r) = (vec![0.0f32; frames], vec![0.0f32; frames]);
+        let mut ins = [il.as_mut_ptr(), ir.as_mut_ptr()];
+        let mut outs = [l.as_mut_ptr(), r.as_mut_ptr()];
+        // SAFETY: plain C structs; every field the plugin reads is written below.
+        let mut in_bus: AudioBusBuffers = unsafe { std::mem::zeroed() };
+        in_bus.numChannels = 2;
+        in_bus.__field0.channelBuffers32 = ins.as_mut_ptr();
+        // SAFETY: as above.
+        let mut out_bus: AudioBusBuffers = unsafe { std::mem::zeroed() };
+        out_bus.numChannels = 2;
+        out_bus.__field0.channelBuffers32 = outs.as_mut_ptr();
+        // SAFETY: as above.
+        let mut data: ProcessData = unsafe { std::mem::zeroed() };
+        data.symbolicSampleSize = SymbolicSampleSizes_::kSample32 as i32;
+        data.numSamples = frames as i32;
+        data.numInputs = 1;
+        data.inputs = &mut in_bus;
+        data.numOutputs = 1;
+        data.outputs = &mut out_bus;
+        // SAFETY: every pointer in `data` lives to the end of the call.
+        assert_eq!(unsafe { c.process(&mut data) }, kResultOk);
+        l
+    }
+
+    #[test]
+    fn an_effects_state_loaded_while_active_keeps_the_latency_the_host_was_told() {
+        // review 6405732212 (2): the limiter active with 1 ms of lookahead (48 frames), bypassed;
+        // a bypassed state with 10 ms loaded while active. The host was told 48 frames, and the
+        // bypass path delays by 48: both stay so (a new latency needs the host's restart)
+        let limiter = catalogue().iter().find(|p| p.native_type_id == rawdawg_effects::dynamics::limiter::TYPE_ID).expect("limiter");
+        let state_with = |lookahead: f32, bypass: bool| {
+            let mut p = limiter.make().unwrap();
+            p.set_param(ParamId(rawdawg_effects::dynamics::limiter::P_LOOKAHEAD), lookahead);
+            save_envelope(limiter.native_type_id, &p.save_state(), bypass, 1.0).unwrap()
+        };
+        let state = |lookahead: f32| state_with(lookahead, true);
+        let c = Component::new(limiter).unwrap();
+        assert_eq!(c.load_bytes(state(0.0)), kResultOk);
+        let mut setup = ProcessSetup {
+            processMode: ProcessModes_::kRealtime as i32,
+            symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
+            maxSamplesPerBlock: 256,
+            sampleRate: 48_000.0,
+        };
+        // SAFETY: the host's calls, in their order.
+        let told = unsafe {
+            assert_eq!(c.setupProcessing(&mut setup), kResultOk);
+            assert_eq!(c.setActive(1), kResultOk);
+            assert_eq!(c.setProcessing(1), kResultOk);
+            c.getLatencySamples()
+        };
+        assert_eq!(told, 48);
+        effect_block(&c, &[0.0; 256]);
+        assert_eq!(c.load_bytes(state(1.0)), kResultOk);
+        // SAFETY: a host's query.
+        assert_eq!(unsafe { c.getLatencySamples() }, told, "the latency the host was told");
+        let mut impulse = vec![0.0f32; 256];
+        impulse[0] = 0.5;
+        let out = effect_block(&c, &impulse);
+        let at = out.iter().position(|v| v.abs() > 0.25).expect("the impulse comes through the bypass");
+        assert_eq!(at as u32, told, "delayed by the latency the host was told");
+        // and through the limiter itself (not bypassed): its lookahead stays the one reported
+        // until the host restarts it (the review's adversarial pass: it moved to 480 frames)
+        assert_eq!(c.load_bytes(state_with(1.0, false)), kResultOk);
+        effect_block(&c, &[0.0; 1024]);
+        let out = effect_block(&c, &impulse);
+        let at = out.iter().position(|v| v.abs() > 0.1).expect("the impulse comes through the limiter");
+        assert_eq!(at as u32, told, "the limiter delays by the latency the host was told");
     }
 }

@@ -55,6 +55,9 @@ fn mutable_descriptors(patch: &Patch, locks: &Locks) -> Vec<&'static ParamDescri
             Some(ParamBlock::Layer { layer, .. }) => layer < patch.layers.len(),
             Some(ParamBlock::Gen { layer, offset }) => patch.layers.get(layer).is_some_and(|l| gen_offset_applies(l.generator.kind_index(), offset)),
             Some(ParamBlock::Mod { route, .. }) => route < patch.mod_routes.len(),
+            // how the keys are played is the player's, not the sound's: a child keeps its parent's
+            // arpeggiator (SYN-11), and the seeds of sounds made before it existed give them again
+            Some(ParamBlock::Arp) => false,
             Some(ParamBlock::Global) => !matches!(d.id.0, params::MAX_VOICES | params::VOICE_MODE),
             _ => true,
         })
@@ -359,7 +362,7 @@ pub fn breed(a: &Patch, b: &Patch, seed: u64, locks: &Locks) -> Patch {
     // continuous parameters: lerp with a random t per parameter; discrete: pick a parent
     let _ = synth_a.set_patch(child.clone());
     for d in DESCRIPTORS.iter() {
-        if d.flags.read_only || locks.is_param_locked(d) {
+        if d.flags.read_only || locks.is_param_locked(d) || params::decode(d.id.0) == Some(ParamBlock::Arp) {
             continue;
         }
         let (Some(va), Some(vb)) = (synth_a.param(d.id), synth_b.param(d.id)) else { continue };

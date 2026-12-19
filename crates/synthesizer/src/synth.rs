@@ -1,10 +1,11 @@
 //! The `native.synth` processor.
 
+use crate::arp::{Arp, Out};
 use crate::graph::{self, CompiledGraph, GraphState, Workspace};
 use crate::modulation::LfoState;
 use crate::params::{self, DESCRIPTORS, ParamBlock};
 use crate::patch::{FmAlgorithm, Generator, GrainWindow, Layer, LfoShape, MAX_LAYERS, MAX_LFOS, MAX_MOD_ROUTES, ModRoute, ModSource, ModTarget, Patch, VoiceMode};
-use crate::registry::{HeldNotes, NoteKey, SustainTable, source_slot};
+use crate::registry::{ARP_SLOT, HeldNotes, NoteKey, Origin, SustainTable, source_slot};
 use crate::tables::TableInbox;
 use crate::voice::{CONTROL_INTERVAL, LayerEngine, NoteExpr, Voice, lfo_defs};
 use rawdawg_dsp::math::sanitize;
@@ -40,6 +41,16 @@ fn addresses(key: NoteKey, source: u8, channel: u8, note_id: u32) -> bool {
         }
 }
 
+/// What a mono patch keeps of a held key while another holds the voice: its expression, and the
+/// press the arpeggiator played it for ([`Voice::origin`]).
+#[derive(Clone, Copy, Default, Debug)]
+struct Kept {
+    expr: NoteExpr,
+    origin: Option<Origin>,
+    /// The exact sender of a key played directly ([`Voice::sender`]).
+    sender: Option<EventSource>,
+}
+
 /// Health counters readable off-thread after `process` (copied, not shared).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SynthStats {
@@ -47,10 +58,14 @@ pub struct SynthStats {
     pub stolen_voices: u64,
     pub nonfinite_samples: u64,
     pub rejected_events: u64,
+    /// Key presses the arpeggiator had no room for (128 presses, 32 distinct pitches).
+    pub arp_refused_presses: u64,
 }
 
 pub struct Synth {
     patch: Patch,
+    /// Between the events and the voices (SYN-11). Taken out while it plays a block.
+    arp: Option<Box<Arp>>,
     /// The voice count asked for (by the patch set, or a write within the voice pool). The patch
     /// plays this many, or fewer when its layers' unison leaves the oscillator budget fewer
     /// ([`Patch::voice_limit`]): the patch stays valid whatever writes come, and in any order,
@@ -69,7 +84,7 @@ pub struct Synth {
     voices: Vec<Voice>,
     sustain: SustainTable,
     /// Mono modes' held keys, each with its expression while another holds the voice.
-    held: HeldNotes<NoteExpr>,
+    held: HeldNotes<Kept>,
     bend: [f32; 16],
     mod_wheel: [f32; 16],
     aftertouch: [f32; 16],
@@ -82,6 +97,9 @@ pub struct Synth {
     stats: SynthStats,
     /// Mono-mode note id of the voice currently sounding (slot 0).
     mono_active: Option<NoteKey>,
+    /// The exact sender of the host event being handled ([`Self::handle_event`]); `None` for the
+    /// arpeggiator's own notes.
+    sender: Option<EventSource>,
     global_lfo: [LfoState; MAX_LFOS],
     global_lfo_values: [f32; MAX_LFOS],
     lfo_rng: DeterministicRng,
@@ -113,6 +131,7 @@ impl Synth {
     pub fn new(patch: Patch) -> Self {
         let layers = std::array::from_fn(|_| LayerEngine::disabled());
         Self {
+            arp: Some(Box::new(Arp::new(patch.arp))),
             asked_voices: patch.max_voices,
             voices_to_check: false,
             patch,
@@ -134,6 +153,7 @@ impl Synth {
             prepared: false,
             stats: SynthStats::default(),
             mono_active: None,
+            sender: None,
             global_lfo: [LfoState::default(); MAX_LFOS],
             global_lfo_values: [0.0; MAX_LFOS],
             lfo_rng: DeterministicRng::new(0x1F0, 0),
@@ -146,6 +166,12 @@ impl Synth {
             #[cfg(test)]
             before_admission: None,
         }
+    }
+
+    /// Whether the arpeggiator is on, or a note it started still sounds: the synth must go on
+    /// being processed although no voice sounds.
+    pub fn arp_active(&self) -> bool {
+        self.patch.arp.on || self.arp.as_ref().is_some_and(|a| a.is_active())
     }
 
     /// Compiled voice/global graphs (for tests and UI diagnostics).
@@ -181,6 +207,7 @@ impl Synth {
 
     pub fn stats(&self) -> SynthStats {
         let mut s = self.stats;
+        s.arp_refused_presses = self.arp.as_ref().map_or(0, |a| a.refused());
         s.active_voices = self.voices.iter().filter(|v| v.is_active()).count() as u32;
         s
     }
@@ -223,6 +250,10 @@ impl Synth {
                 v.set_envelopes(self.patch.amp_env, self.patch.filter_env);
                 v.set_graph(self.voice_graph.as_ref());
             }
+        }
+        // the voices are gone; the keys the player holds are not (a preset loaded into a plugin)
+        if let Some(a) = &mut self.arp {
+            a.voices_gone();
         }
         self.master.snap(rawdawg_dsp::math::db_to_lin(self.patch.master_db));
         self.master.set_time(0.01, self.sample_rate as f32);
@@ -329,7 +360,8 @@ impl Synth {
         f32::from(pitch) + self.patch.tuning.transpose_semitones as f32 + self.patch.tuning.detune_cents / 100.0
     }
 
-    fn handle_note_on(&mut self, key: NoteKey, velocity: f32) {
+    /// `origin`: for a note the arpeggiator plays, the press it plays it for ([`Voice::origin`]).
+    fn handle_note_on(&mut self, key: NoteKey, velocity: f32, origin: Option<Origin>) {
         self.age += 1;
         let age = self.age;
         let target = self.target_pitch(key.pitch);
@@ -339,7 +371,10 @@ impl Synth {
         let timbre = self.timbre[ch];
         match self.patch.voice_mode {
             VoiceMode::Poly => {
-                let slot = match self.voices.iter().position(|v| v.key == Some(key)) {
+                // (a retrigger of its sender's own note: another sender sharing its voice slot gets
+                // a voice of its own, review 6421546961)
+                let sender = self.sender;
+                let slot = match self.voices.iter().position(|v| v.key == Some(key) && v.sender == sender) {
                     Some(i) => i,
                     None => self.allocate_voice(),
                 };
@@ -349,6 +384,8 @@ impl Synth {
                 v.set_controllers(mw, at);
                 v.set_timbre(timbre);
                 v.note_on(key, velocity, age, target, self.patch.portamento_s, true, layers);
+                v.origin = origin;
+                v.sender = self.sender;
                 // a retrigger of a voice fading out, or a steal, adds a voice or a fade: what
                 // renders stays within the count
                 self.keep_voices_within_the_count();
@@ -357,7 +394,8 @@ impl Synth {
                 let was_sounding = self.mono_active.is_some_and(|k| self.voices[0].key == Some(k) && !self.voices[0].released);
                 // each held key keeps its expression (`NoteExpression` updates it whether or not
                 // the key holds the voice), for when it takes the voice back
-                self.held.push_with(key, velocity, NoteExpr::default());
+                let sender = self.sender;
+                self.held.push_with_if(key, velocity, Kept { expr: NoteExpr::default(), origin, sender }, |k| k.sender == sender);
                 let legato = self.patch.voice_mode == VoiceMode::MonoLegato && was_sounding;
                 let layers = &self.layers;
                 let v = &mut self.voices[0];
@@ -365,42 +403,86 @@ impl Synth {
                 v.set_controllers(mw, at);
                 v.set_timbre(timbre);
                 v.note_on(key, velocity, age, target, self.patch.portamento_s, !legato, layers);
+                v.origin = origin;
+                v.sender = self.sender;
                 self.mono_active = Some(key);
             }
         }
     }
 
     fn handle_note_off(&mut self, key: NoteKey) {
-        let pedal = self.sustain.is_down(key.channel);
+        self.end_note(key, false);
+    }
+
+    /// The notes `key` addresses end ([`NoteKey::ended_by`]): released (the pedal of their channel
+    /// may hold them), or, `choke`, cut at once with no release, pedal or not.
+    fn end_note(&mut self, key: NoteKey, choke: bool) {
+        let pedal = !choke && self.sustain.is_down(key.channel);
+        // (of its sender only: two MIDI devices may share a voice slot, review 6421546961)
+        let sender = self.sender;
+        let same = move |of: Option<EventSource>| sender.is_none_or(|s| of.is_none_or(|v| v == s));
+        let end = |v: &mut Voice| {
+            if choke {
+                v.steal();
+            } else if pedal {
+                v.sustained = true;
+            } else {
+                v.note_off();
+            }
+        };
         match self.patch.voice_mode {
             VoiceMode::Poly => {
                 for v in self.voices.iter_mut() {
-                    if v.key == Some(key) && !v.released {
-                        if pedal {
-                            v.sustained = true;
-                        } else {
-                            v.note_off();
-                        }
+                    // (a choke also cuts a release or a pedal's hold)
+                    if v.key.is_some_and(|k| k.ended_by(&key)) && same(v.sender) && (!v.released || choke) {
+                        end(v);
                     }
                 }
             }
             _ => {
-                self.held.remove(key);
-                if self.mono_active == Some(key) {
-                    if let Some((prev, vel, expr)) = self.held.top_with() {
+                self.held.remove_ended_by_if(key, |kept| same(kept.sender));
+                if self.mono_active.is_some_and(|k| k.ended_by(&key)) && same(self.voices[0].sender) {
+                    if let Some((prev, vel, kept)) = self.held.top_with() {
                         let age = self.age;
                         let target = self.target_pitch(prev.pitch);
                         let legato = self.patch.voice_mode == VoiceMode::MonoLegato;
                         let layers = &self.layers;
                         self.voices[0].note_on(prev, vel, age, target, self.patch.portamento_s, !legato, layers);
-                        self.voices[0].restore_expression(expr);
+                        self.voices[0].restore_expression(kept.expr);
+                        self.voices[0].origin = kept.origin;
+                        self.voices[0].sender = kept.sender;
                         self.mono_active = Some(prev);
-                    } else if pedal {
-                        self.voices[0].sustained = true;
                     } else {
-                        self.voices[0].note_off();
-                        self.mono_active = None;
+                        end(&mut self.voices[0]);
+                        if !self.voices[0].sustained {
+                            self.mono_active = None;
+                        }
                     }
+                }
+                if choke {
+                    // a note it addresses that is no longer the held key sounds on in the voice
+                    // too: its release, or a voice a poly patch left. The choke cuts it (review
+                    // 6404702383); a key the voice went back to is another note
+                    for v in self.voices.iter_mut() {
+                        if v.key.is_some_and(|k| k.ended_by(&key)) && same(v.sender) {
+                            v.steal();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A choke `by` reached the arpeggiator: the notes it played for the presses `by` addresses
+    /// that are past their gate, in their release (or held by the pedal), are cut at once. Those
+    /// still within their gate it cut itself ([`Out::Choke`]); a released note is in no held
+    /// stack.
+    fn cut_released(&mut self, by: Origin) {
+        for v in self.voices.iter_mut() {
+            if v.key.is_some() && (v.released || v.sustained) && v.origin.is_some_and(|o| o.ended_by(&by)) {
+                v.steal();
+                if self.patch.voice_mode != VoiceMode::Poly && self.mono_active == v.key {
+                    self.mono_active = None;
                 }
             }
         }
@@ -463,13 +545,15 @@ impl Synth {
                 self.held.remove_source(source);
                 if let Some(active) = self.mono_active.filter(|k| k.source == source) {
                     match self.held.top_with() {
-                        Some((prev, vel, expr)) => {
+                        Some((prev, vel, kept)) => {
                             let age = self.age;
                             let target = self.target_pitch(prev.pitch);
                             let legato = self.patch.voice_mode == VoiceMode::MonoLegato;
                             let layers = &self.layers;
                             self.voices[0].note_on(prev, vel, age, target, self.patch.portamento_s, !legato, layers);
-                            self.voices[0].restore_expression(expr);
+                            self.voices[0].restore_expression(kept.expr);
+                            self.voices[0].origin = kept.origin;
+                            self.voices[0].sender = kept.sender;
                             self.mono_active = Some(prev);
                         }
                         None if self.sustain.is_down(active.channel) => self.voices[0].sustained = true,
@@ -525,13 +609,15 @@ impl Synth {
                 self.held.remove_source_channel(source, channel);
                 if self.mono_active.is_some_and(addressed) {
                     match self.held.top_with() {
-                        Some((prev, vel, expr)) => {
+                        Some((prev, vel, kept)) => {
                             let age = self.age;
                             let target = self.target_pitch(prev.pitch);
                             let legato = self.patch.voice_mode == VoiceMode::MonoLegato;
                             let layers = &self.layers;
                             self.voices[0].note_on(prev, vel, age, target, self.patch.portamento_s, !legato, layers);
-                            self.voices[0].restore_expression(expr);
+                            self.voices[0].restore_expression(kept.expr);
+                            self.voices[0].origin = kept.origin;
+                            self.voices[0].sender = kept.sender;
                             self.mono_active = Some(prev);
                         }
                         None if pedal => self.voices[0].sustained = true,
@@ -573,6 +659,10 @@ impl Synth {
     }
 
     fn hard_reset(&mut self) {
+        // (taken out while it plays a block: it resets itself before it passes a reset on)
+        if let Some(a) = &mut self.arp {
+            a.reset();
+        }
         for v in self.voices.iter_mut() {
             v.kill();
         }
@@ -586,7 +676,36 @@ impl Synth {
         self.mono_active = None;
     }
 
+    /// What the arpeggiator hands the voices.
+    fn take_from_arp(&mut self, out: Out<'_>) {
+        let key = |channel: u8, note_id: u32, pitch: u8| NoteKey { source: ARP_SLOT, channel, note_id, pitch };
+        match out {
+            Out::Pass(ev) => self.handle_event(ev),
+            Out::Pedal { channel, source, down } => {
+                self.sustain.set(source_slot(source), channel, down);
+                if !down {
+                    self.release_sustained(channel);
+                }
+            }
+            // (its own notes have ended: every voice still held is played directly)
+            Out::EndDirect => self.all_notes_off(None),
+            Out::Start { channel, id, pitch, velocity, from } => {
+                let origin = Origin { source: from.source, channel, note_id: from.note_id, pitch: from.pitch };
+                self.handle_note_on(key(channel, id, pitch), velocity, Some(origin))
+            }
+            Out::End { channel, id, pitch } => self.handle_note_off(key(channel, id, pitch)),
+            Out::Choke { channel, id, pitch } => self.end_note(key(channel, id, pitch), true),
+            Out::CutReleased { channel, by } => self.cut_released(Origin { source: by.source, channel, note_id: by.note_id, pitch: by.pitch }),
+        }
+    }
+
     fn handle_event(&mut self, ev: &TimedEvent) {
+        self.sender = Some(ev.source);
+        self.handle_host_event(ev);
+        self.sender = None;
+    }
+
+    fn handle_host_event(&mut self, ev: &TimedEvent) {
         if !ev.kind.is_valid() || ev.channel > 15 {
             self.stats.rejected_events += 1;
             return;
@@ -595,11 +714,12 @@ impl Synth {
         let ch = usize::from(ev.channel);
         match ev.kind {
             EventKind::NoteOn { note_id, pitch, velocity } => {
-                self.handle_note_on(NoteKey { source, channel: ev.channel, note_id, pitch }, velocity);
+                self.handle_note_on(NoteKey { source, channel: ev.channel, note_id, pitch }, velocity, None);
             }
             EventKind::NoteOff { note_id, pitch } => {
                 self.handle_note_off(NoteKey { source, channel: ev.channel, note_id, pitch });
             }
+            EventKind::NoteChoke { note_id, pitch } => self.end_note(NoteKey { source, channel: ev.channel, note_id, pitch }, true),
             EventKind::Control { cc, value } => match cc {
                 CC_MOD_WHEEL => {
                     self.mod_wheel[ch] = value;
@@ -710,11 +830,12 @@ impl Synth {
                 // voice from, for when they take the voice back (review 6386807115)
                 self.held.for_each_kept(|k, kept| {
                     if addresses(k, source, ev.channel, note_id) {
-                        kept.apply(expression, value);
+                        kept.expr.apply(expression, value);
                     }
                 });
             }
-            EventKind::ParamMod { .. } => {}
+            // (an arpeggiator's latch only: no voice is played for it)
+            EventKind::ParamMod { .. } | EventKind::NoteUnlatch { .. } => {}
         }
     }
 
@@ -730,6 +851,8 @@ impl Synth {
         let mut mode_changed = false;
         let mut voices_changed = false;
         match block {
+            // (the arpeggiator reads the patch; a change inside a block reached it first)
+            ParamBlock::Arp => return self.patch.arp.set_normalized(id.0, normalized),
             ParamBlock::Global => {
                 let p = &mut self.patch;
                 match id.0 {
@@ -1048,7 +1171,16 @@ impl Processor for Synth {
     /// instance's fresh (silent) state and is retired by the worker.
     fn migrate_from(&mut self, old: &mut dyn Processor) {
         let Some(old) = old.as_any_mut().downcast_mut::<Synth>() else { return };
-        if !old.prepared || !self.prepared || old.sample_rate != self.sample_rate || old.voices.len() != self.voices.len() {
+        if !old.prepared || !self.prepared || old.sample_rate != self.sample_rate {
+            return;
+        }
+        // the arpeggiator plays on: keys held or latched, the cycle, the clock, its notes still to
+        // end. It takes on this patch's settings at the next block, as parameter changes there
+        std::mem::swap(&mut self.arp, &mut old.arp);
+        if old.voices.len() != self.voices.len() {
+            if let Some(a) = &mut self.arp {
+                a.voices_gone();
+            }
             return;
         }
         // Voice graph state: carry over when the node layout is unchanged, otherwise move the
@@ -1095,6 +1227,19 @@ impl Processor for Synth {
         }
     }
 
+    /// Keys held or latched go on arpeggiating (or start to) with this patch's arpeggiator.
+    fn keep_playing_from(&mut self, old: &mut dyn Processor) -> bool {
+        let Some(old) = old.as_any_mut().downcast_mut::<Synth>() else { return false };
+        if !(old.prepared && self.prepared && old.sample_rate == self.sample_rate) {
+            return false;
+        }
+        std::mem::swap(&mut self.arp, &mut old.arp);
+        let Some(a) = &mut self.arp else { return false };
+        a.voices_gone();
+        // (no key held: nothing of the player's goes on, and the synth starts as any rebuilt one)
+        a.holds_keys()
+    }
+
     fn descriptors(&self) -> &'static [rawdawg_types::ParamDescriptor] {
         &DESCRIPTORS
     }
@@ -1112,6 +1257,9 @@ impl Processor for Synth {
         self.sample_rate = spec.sample_rate;
         self.prepared = true;
         self.voices.clear();
+        if let Some(a) = &mut self.arp {
+            a.reset();
+        }
         self.rebuild_engines();
         Ok(())
     }
@@ -1130,13 +1278,16 @@ impl Processor for Synth {
         let out_l: &mut [f32] = &mut first[0][..frames];
         let out_r: &mut [f32] = &mut rest[0][..frames];
         let mut pos = 0usize;
-        for ev in ctx.events {
-            let at = (ev.frame as usize).min(frames);
-            if at > pos {
-                self.render_span(&mut out_l[pos..at], &mut out_r[pos..at]);
-                pos = at;
-            }
-            self.handle_event(ev);
+        if let Some(mut arp) = self.arp.take() {
+            arp.run(ctx.events, self.patch.arp, frames as u32, ctx.transport, self.sample_rate, &mut |frame, out| {
+                let at = (frame as usize).min(frames);
+                if at > pos {
+                    self.render_span(&mut out_l[pos..at], &mut out_r[pos..at]);
+                    pos = at;
+                }
+                self.take_from_arp(out);
+            });
+            self.arp = Some(arp);
         }
         if pos < frames {
             self.render_span(&mut out_l[pos..], &mut out_r[pos..]);
@@ -1158,11 +1309,45 @@ impl Processor for Synth {
     }
 
     fn tail(&self) -> Tail {
+        // between two steps no voice may sound, and more notes come
+        if self.arp_active() {
+            return Tail::Infinite;
+        }
+        // a delay of the global graph may feed back, ringing past every voice: no bound (the
+        // adversarial pass on review 6421392492, now that the VST3 synth reports a finite tail)
+        if self.patch.graph.global.nodes.iter().any(|n| matches!(n.kind, crate::graph::NodeKind::Delay)) {
+            return Tail::Unknown;
+        }
         Tail::Frames((self.patch.amp_env.release_s * self.sample_rate as f32).ceil() as u32 + 64)
     }
 
     /// CC 123 releases the sender's notes on its MIDI channel together (`all_notes_off_channel`).
     fn takes_sender_all_notes_off(&self) -> bool {
+        true
+    }
+    /// A note is its sender's and note id's, whatever its key.
+    fn addresses_notes_by_id(&self) -> bool {
+        true
+    }
+    /// A release of every note on a key ends its sender's there (`NoteKey::ended_by`).
+    fn takes_note_wildcards(&self) -> bool {
+        true
+    }
+    fn arpeggiator_releases(&self, each: &mut dyn FnMut(rawdawg_dsp::processor::ArpRelease)) {
+        if let Some(arp) = &self.arp {
+            arp.releases(each);
+        }
+    }
+    fn clear_arpeggiator_releases(&mut self) {
+        if let Some(arp) = &mut self.arp {
+            arp.clear_releases();
+        }
+    }
+    fn arpeggiator_releases_lost(&self) -> u64 {
+        self.arp.as_ref().map_or(0, |a| a.releases_lost())
+    }
+    /// All Sound Off and a reset silence its notes, latched ones too.
+    fn silences_at_hard_releases(&self) -> bool {
         true
     }
     fn active_voices(&self) -> u32 {
@@ -1173,6 +1358,7 @@ impl Processor for Synth {
         let d = find_descriptor(&DESCRIPTORS, id)?;
         let p = &self.patch;
         let phys: f64 = match params::decode(id.0)? {
+            ParamBlock::Arp => return p.arp.normalized(id.0),
             ParamBlock::Global => match id.0 {
                 params::MASTER_GAIN => p.master_db.into(),
                 params::VELOCITY_SENS => p.velocity_sensitivity.into(),

@@ -493,3 +493,42 @@ fn a_looping_one_shot_ends_at_its_note_end_live_and_in_replay() {
     assert!(rms(&live[8_000..20_000]) > 0.05, "a one-shot plays out");
     assert_eq!(live, played);
 }
+
+/// Review 6366749168 (3): a choke ends a note whatever holds it (the pedal, a one-shot sample),
+/// in the sample instrument and the SoundFont player alike; a note-off under the pedal does not.
+#[test]
+fn a_choke_ends_a_note_the_pedal_holds() {
+    let pedal = |at: usize| (at, TimedEvent::new(0, EventSource::TypingKeyboard, 0, EventKind::Control { cc: 64, value: 1.0 }));
+    let choke = TimedEvent::new(0, EventSource::TypingKeyboard, 0, EventKind::NoteChoke { note_id: 1, pitch: 69 });
+    let looped = SamplerPatch {
+        root_pitch: 69,
+        loop_mode: rawdawg_sampler::sampler::LoopMode::Forward,
+        loop_start: 0.1,
+        loop_end: 0.9,
+        env: rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, decay_s: 0.0, sustain: 1.0, release_s: 0.02 },
+        ..SamplerPatch::default()
+    };
+    let one_shot = SamplerPatch { one_shot: true, loop_mode: rawdawg_sampler::sampler::LoopMode::Off, ..looped.clone() };
+    for patch in [looped, one_shot] {
+        let held = run(&mut sampler(patch.clone(), sine_asset()), 24_000, 256, &[pedal(0), (0, on(1, 69)), (2000, off(1, 69))]);
+        assert!(rms(&held[8000..10_000]) > 0.1, "the pedal holds a note-off ({patch:?})");
+        let cut = run(&mut sampler(patch.clone(), sine_asset()), 24_000, 256, &[pedal(0), (0, on(1, 69)), (2000, choke)]);
+        assert_eq!(peak(&cut[6000..]), 0.0, "a choke ends it ({patch:?})");
+    }
+    let sf2 = || {
+        let mut p = Sf2Player::new(Sf2Patch::default(), Some(fixture_font()));
+        p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+        p
+    };
+    let held = run(&mut sf2(), 48_000, 256, &[pedal(0), (0, on(1, 69)), (2000, off(1, 69))]);
+    assert!(rms(&held[20_000..24_000]) > 0.05, "the pedal holds a SoundFont note-off");
+    let cut = run(&mut sf2(), 48_000, 256, &[pedal(0), (0, on(1, 69)), (2000, choke)]);
+    assert!(rms(&cut[40_000..]) < rms(&held[40_000..]) * 0.1, "a choke ends the SoundFont note");
+    // a choke of every note on the key (they take it whole, review 6405504064) ends it too
+    let any = TimedEvent::new(0, EventSource::TypingKeyboard, 0, EventKind::NoteChoke { note_id: rawdawg_types::events::any_note_id(69), pitch: 69 });
+    let looped = SamplerPatch { root_pitch: 69, loop_mode: rawdawg_sampler::sampler::LoopMode::Forward, loop_start: 0.1, loop_end: 0.9, ..SamplerPatch::default() };
+    let cut = run(&mut sampler(looped, sine_asset()), 24_000, 256, &[pedal(0), (0, on(1, 69)), (2000, any)]);
+    assert_eq!(peak(&cut[12_000..]), 0.0, "a wildcard choke ends the sample note");
+    let cut = run(&mut sf2(), 48_000, 256, &[pedal(0), (0, on(1, 69)), (2000, any)]);
+    assert!(rms(&cut[40_000..]) < rms(&held[40_000..]) * 0.1, "a wildcard choke ends the SoundFont note");
+}
