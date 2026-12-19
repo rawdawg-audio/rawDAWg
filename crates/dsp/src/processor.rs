@@ -204,15 +204,20 @@ pub enum ArpReleaseBy {
 }
 
 /// What such a message did, in an arpeggiator, to one press, at a frame of the block just
-/// processed ([`Processor::arpeggiator_releases`]): the steps of it sounding ended, and, when
-/// `removed`, the press left (else the pedal kept it). A take keeps exactly that (reviews
-/// 6418551113 to 6420564261).
+/// processed ([`Processor::arpeggiator_releases`]). A take keeps exactly that, in time order
+/// with the events (reviews 6418551113 to 6420913777).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArpRelease {
     pub frame: u32,
     pub by: ArpReleaseBy,
     pub press: PressId,
-    pub removed: bool,
+    /// Its key was down, and the message let it go: its key-up, there.
+    pub key_up: bool,
+    /// The steps of it sounding ended.
+    pub steps: bool,
+    /// It took the press, which its key up already, Latch or a pedal would have kept otherwise
+    /// (else it left as its key-up would, or the pedal keeps it).
+    pub took: bool,
 }
 
 /// The native processor contract.

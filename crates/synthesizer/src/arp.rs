@@ -1161,14 +1161,13 @@ impl Arp {
         self.releases_lost = 0;
     }
 
-    /// Note what the message `by` at `f` does, before it does it: to each press `key` selects,
-    /// and to the steps sounding `step` selects of presses gone already. A press it takes
-    /// (`removes`) is noted where something would have kept it otherwise: its key up already, or
-    /// Latch, or a pedal still down on its channel after the message (`pedal_after`); a held key
-    /// that goes as its own key-up would is not (a release stored for it could cut its step in a
-    /// trimmed take, the adversarial pass on review 6420564261). A press whose steps it ends is
-    /// noted too (a step whose gate ends at `f` is over). Bounded, no allocation; what does not
-    /// fit is counted ([`Self::releases_lost`]).
+    /// Note what the message `by` at `f` does, before it does it, to each press `key` selects
+    /// and to the presses gone already whose steps sounding `step` selects: a held key it lets
+    /// go (every message does: its key-up, there; review 6420913777), the steps it ends (a step
+    /// whose gate ends at `f` is over), and a press it takes (`removes`) where something would
+    /// have kept it otherwise: its key up already, Latch, or a pedal still down on its channel
+    /// after the message (`pedal_after`), the arpeggiator on or off. Bounded, no allocation;
+    /// what does not fit is counted ([`Self::releases_lost`]).
     fn log_releases(
         &mut self,
         f: u32,
@@ -1185,18 +1184,18 @@ impl Arp {
         let latch = self.settings.on && self.settings.latch;
         let (keys, pending, sounding) = (&self.keys, &self.pending, self.n_pending > 0);
         let (log, n, lost) = (&mut self.releases, &mut self.n_releases, &mut self.releases_lost);
-        let mut push = |press: PressId, removed: bool| match log.get_mut(*n) {
+        let mut push = |press: PressId, key_up: bool, steps: bool, took: bool| match log.get_mut(*n) {
             Some(slot) => {
-                *slot = Some(ArpRelease { frame: f, by, press, removed });
+                *slot = Some(ArpRelease { frame: f, by, press, key_up, steps, took });
                 *n += 1;
             }
             None => *lost += 1,
         };
         for k in keys.iter().filter(|k| key(k)) {
-            let removed = removes(k);
-            let kept_otherwise = !k.held || latch || pedal_after(k.channel);
-            if (removed && kept_otherwise) || (sounding && pending.iter().flatten().any(|p| step(p) && owner(p) == id(k))) {
-                push(id(k), removed);
+            let took = removes(k) && (!k.held || latch || pedal_after(k.channel));
+            let steps = sounding && pending.iter().flatten().any(|p| step(p) && owner(p) == id(k));
+            if k.held || took || steps {
+                push(id(k), k.held, steps, took);
             }
         }
         if !sounding {
@@ -1206,7 +1205,7 @@ impl Arp {
             let Some(p) = p.as_ref().filter(|p| step(p)) else { continue };
             let gone = !keys.iter().any(|k| key(k) && id(k) == owner(p));
             if gone && !pending[..i].iter().flatten().any(|q| step(q) && owner(q) == owner(p)) {
-                push(owner(p), false);
+                push(owner(p), false, true, false);
             }
         }
     }

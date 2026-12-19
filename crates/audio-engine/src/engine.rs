@@ -721,6 +721,11 @@ impl EventStage {
         let panicked = self.panicked.get(channel).copied().unwrap_or(false);
         self.events.get(channel).is_some_and(|v| v.iter().filter(|ev| survives_cancel(ev, source) || (panicked && is_graph_panic(ev))).count() < self.capacity)
     }
+    /// Whether `channel`'s stage takes a release of a source ([`Self::push`]) or, `panic`, of
+    /// the whole graph ([`Self::push_panic`]).
+    fn takes_release(&self, channel: usize, panic: bool) -> bool {
+        self.events.get(channel).is_some_and(|v| v.len() < if panic { v.capacity() } else { self.capacity })
+    }
     /// Push without growing; returns false when full.
     #[inline]
     fn push(&mut self, channel: usize, ev: TimedEvent) -> bool {
@@ -833,6 +838,28 @@ const ECHO_CAPACITY: usize = 2 * MAX_INPUTS_PER_BLOCK + MAX_PENDING_LIVE + OWED_
 
 /// The channel of an echoed release staged on every channel.
 const ECHO_ALL_CHANNELS: usize = usize::MAX;
+
+/// A source whose notes a take records: a live performer's.
+fn live_performer(source: EventSource) -> bool {
+    matches!(source, EventSource::MidiDevice(_) | EventSource::TypingKeyboard)
+}
+
+/// Send the recorder what the arpeggiators of `channels` did to live performers' presses at the
+/// frames `frames` of the block that began at transport clock `block_clock` (each rack's in
+/// order; a press is one rack's), counting in `lost` what does not fit. No allocation.
+fn publish_releases(channels: &[crate::plan::ChannelNode], record: &mut QueueProducer<Recorded>, lost: &Counter, block_clock: i64, frames: std::ops::Range<u32>) {
+    for c in channels {
+        c.processor.arpeggiator_releases(&mut |r| {
+            let rawdawg_dsp::processor::ArpRelease { frame, press, key_up, steps, took, .. } = r;
+            if frames.contains(&frame)
+                && live_performer(press.source)
+                && record.push(Recorded::ArpRelease { clock: block_clock + i64::from(frame), press, key_up, steps, took }).is_err()
+            {
+                lost.incr();
+            }
+        });
+    }
+}
 
 /// Panic boundaries an engine keeps at once ([`Engine::release_fences`]). When full, they merge
 /// per channel and, if that frees nothing (as many distinct channels as entries: held releases
@@ -1748,32 +1775,35 @@ impl Engine {
 
     /// Stage the release of `source`'s notes (all when `None`) at the start of this block on
     /// every channel, and echo it to the recorder. When a channel's stage is full the release
-    /// is owed instead: staged first in the next block (whose stage is still empty then), with
-    /// the source's later events waiting in the hold behind it (`place_live`). Never dropped.
-    /// A panic of every source takes its own place ([`EventStage::push_panic`]). Returns whether
-    /// it was staged on every channel.
+    /// is owed instead, on every channel: staged first in the next block (whose stage is still
+    /// empty then), with the source's later events waiting in the hold behind it
+    /// (`place_live`). Never dropped, and never split across blocks: every rack takes it in the
+    /// block it is echoed in, so a take keeps it where every rack played it (the adversarial
+    /// pass on review 6420913777: one rack taking it a block before another let go of keys and
+    /// lifted pedals there while the take heard it a block later). A panic of every source takes
+    /// its own place ([`EventStage::push_panic`]). Returns whether it was staged.
     fn release(&mut self, source: Option<EventSource>) -> bool {
         let ev = match source {
             None => graph_panic(),
             Some(s) => TimedEvent::new(0, s, 0, EventKind::AllNotesOff { source }),
         };
-        let mut staged = true;
         // the channels the stage has room for: one beyond it is staged nothing at all (counted
         // where its events are refused; issue #60), this release included, and counting it as
         // "full" owed the release again every block, for good, cutting every other channel's
         // notes each block (independent review of 6180048666; more racks than the stage)
-        for ci in 0..self.plan.channels.len().min(self.stage.events.len()) {
+        let racks = self.plan.channels.len().min(self.stage.events.len());
+        if !(0..racks).all(|ci| self.stage.takes_release(ci, source.is_none())) {
+            self.owe_release(source);
+            return false;
+        }
+        for ci in 0..racks {
             let on_rack = if source.is_none() { self.stage.push_panic(ci, ev) } else { self.stage.push(ci, ev) };
+            debug_assert!(on_rack, "the stage had room for the release");
             // (the transport's release, a command's or one owed, ends the schedule's notes on
             // that rack: they leave the pool with it, review 6382386841)
             if on_rack {
                 self.note_staged_release(ci, &ev);
             }
-            staged &= on_rack;
-        }
-        if !staged {
-            self.owe_release(source);
-            return false;
         }
         match source {
             None => self.owed_releases.clear(),
@@ -1951,28 +1981,31 @@ impl Engine {
                 for c in &self.plan.channels {
                     self.status.record_overflows.add(c.processor.arpeggiator_releases_lost());
                 }
+                // with the events, in time order, what each arpeggiator's All Notes Off,
+                // cancellations and panics did in this block, press by press, at its own frame:
+                // published where it happened, whatever the message's echo (a cancellation one
+                // rack took while another was full is echoed only when all took it; reviews
+                // 6420769437, 6420913777). An entry goes after the events of its frame (its
+                // message's echo first). A take keeps only live performers' notes
+                let mut entries = 0usize;
+                for c in &self.plan.channels {
+                    c.processor.arpeggiator_releases(&mut |r| entries += usize::from(live_performer(r.press.source)));
+                }
+                let mut from = 0u32;
                 for i in 0..self.echo.len() {
                     let ev = self.echo[i].1;
+                    if entries > 0 && ev.frame > from {
+                        publish_releases(&self.plan.channels, &mut self.record, &self.status.record_overflows, block_clock, from..ev.frame);
+                        from = ev.frame;
+                    }
                     let at = ev.frame as usize;
                     let frame = self.block_map.frame_at(at);
                     if self.record.push(Recorded::Event(RecordedEvent { frame, clock: block_clock + at as i64, event: ev })).is_err() {
                         self.status.record_overflows.incr();
                     }
                 }
-                // what each arpeggiator's All Notes Off, cancellations and panics did in this block,
-                // press by press, at their own clock, after the block's events: published where
-                // they happened, whatever the message's echo (a cancellation one rack took while
-                // another was full is echoed only when all took it; review 6420769437). A take
-                // keeps only live performers' notes
-                let (record, lost) = (&mut self.record, &self.status.record_overflows);
-                for c in &self.plan.channels {
-                    c.processor.arpeggiator_releases(&mut |r| {
-                        if matches!(r.press.source, EventSource::MidiDevice(_) | EventSource::TypingKeyboard)
-                            && record.push(Recorded::ArpRelease { clock: block_clock + i64::from(r.frame), press: r.press, removed: r.removed }).is_err()
-                        {
-                            lost.incr();
-                        }
-                    });
+                if entries > 0 {
+                    publish_releases(&self.plan.channels, &mut self.record, &self.status.record_overflows, block_clock, from..u32::MAX);
                 }
             } else {
                 // no room for the start (or an end still waits): the block is not recorded, nor what
@@ -1980,7 +2013,7 @@ impl Engine {
                 self.status.record_overflows.add((self.echo.len() + self.echo_lost) as u64);
                 for c in &self.plan.channels {
                     let mut live = 0u64;
-                    c.processor.arpeggiator_releases(&mut |r| live += u64::from(matches!(r.press.source, EventSource::MidiDevice(_) | EventSource::TypingKeyboard)));
+                    c.processor.arpeggiator_releases(&mut |r| live += u64::from(live_performer(r.press.source)));
                     self.status.record_overflows.add(live + c.processor.arpeggiator_releases_lost());
                 }
             }

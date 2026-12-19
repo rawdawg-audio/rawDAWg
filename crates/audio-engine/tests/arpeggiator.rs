@@ -1062,24 +1062,24 @@ fn a_long_run_of_release_messages_keeps_each_ones_releases() {
     }
 }
 
-#[test]
-fn a_cancellation_one_rack_takes_while_another_is_full_stops_the_latched_arpeggio_in_the_take() {
-    // review 6420769437 and its adversarial pass: stages of 16 events. Device A plays C4 into
-    // rack 1 (Latch on) and lets go, Latch keeping it, or holds it. Rack 2's next block is filled
-    // by device B's 16 pitch bends, then A is cancelled: rack 1 takes the cancellation (C4 leaves,
-    // its arpeggio stops), rack 2 owes it to the next block, where it is echoed. The take stops C4
-    // where rack 1 did, nothing lost or counted
-    for held in [false, true] {
-        cancellation_partly_staged(held);
-    }
-}
-
-fn cancellation_partly_staged(held: bool) {
-    use rawdawg_audio_engine::{Recorded, Take};
-    let latching = ArpSettings { latch: true, ..on_with(Mode::Up) };
+/// Two racks with stages of 16 events: device A plays C4 into rack 1 (`arp`) from 0, its pedal
+/// down from 0 when `pedal`, the key let go at `released` or held; at `cancel_at` (a block start)
+/// rack 2's block is filled by device B's 16 pitch bends, A's note-off is queued for
+/// `staged_off` if any, then A is cancelled. Recorded in blocks of `block`: the live output, what
+/// was recorded, the take, and the take replayed.
+#[allow(clippy::type_complexity, reason = "a test rig's results")]
+fn cancellation_under_a_full_stage(
+    arp: ArpSettings,
+    pedal: bool,
+    released: Option<u64>,
+    staged_off: Option<u64>,
+    block: usize,
+    cancel_at: usize,
+) -> (Vec<f32>, Vec<rawdawg_audio_engine::Recorded>, rawdawg_audio_engine::Take, Vec<f32>) {
+    use rawdawg_audio_engine::Take;
     let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..Patch::default().amp_env };
-    let mut p = project(latching, &[]);
-    p.channels[0].instrument.state = serde_json::to_value(Patch { amp_env: short, arp: latching, ..Patch::default() }).unwrap();
+    let mut p = project(arp, &[]);
+    p.channels[0].instrument.state = serde_json::to_value(Patch { amp_env: short, arp, ..Patch::default() }).unwrap();
     let mut second = p.channels[0].clone();
     second.id = rawdawg_types::ChannelId::new();
     second.instrument.id = InstanceId::new();
@@ -1097,37 +1097,34 @@ fn cancellation_partly_staged(held: bool) {
     let mut left = Vec::new();
     let mut run = |engine: &mut Engine, to: usize| {
         while left.len() < to {
-            let (mut l, mut r) = ([0.0f32; 256], [0.0f32; 256]);
+            let (mut l, mut r) = (vec![0.0f32; block], vec![0.0f32; block]);
             engine.render_block(&mut l, &mut r);
             left.extend_from_slice(&l);
         }
     };
     handle.send(EngineCommand::SetRecording(true)).unwrap();
     handle.send(EngineCommand::Play).unwrap();
-    assert!(live.send_event(ch1, TimedEvent::note_on(0, a, 0, 1, 60, 0.8), 0));
-    if !held {
-        assert!(live.send_event(ch1, TimedEvent::note_off(0, a, 0, 1, 60), 3000));
+    if pedal {
+        assert!(live.send_event(ch1, TimedEvent::new(0, a, 0, EventKind::Control { cc: 64, value: 1.0 }), 0));
     }
-    run(&mut engine, 12_032);
+    assert!(live.send_event(ch1, TimedEvent::note_on(0, a, 0, 1, 60, 0.8), 0));
+    if let Some(at) = released {
+        assert!(live.send_event(ch1, TimedEvent::note_off(0, a, 0, 1, 60), at));
+    }
+    run(&mut engine, cancel_at);
     for _ in 0..16 {
         assert!(live.send_event(ch2, TimedEvent::new(0, b, 0, EventKind::PitchBend { value: 0.0 }), 0));
     }
+    if let Some(at) = staged_off {
+        assert!(live.send_event(ch1, TimedEvent::note_off(0, a, 0, 1, 60), at));
+    }
     assert!(live.send_cancel(a));
     run(&mut engine, 48_000);
-    assert!(peak(&left[6000..9000]) > 0.02 && peak(&left[14_000..48_000]) == 0.0, "held {held}: live, the cancellation stops C4's arpeggio");
-    assert_eq!(engine.status().record_overflows.get(), 0, "held {held}: nothing lost to the take");
+    assert_eq!(engine.status().record_overflows.get(), 0, "nothing lost to the take");
     let recorded: Vec<_> = std::iter::from_fn(|| handle.poll_record()).collect();
-    // (rack 1 took it a block before its echo: the staging was partial)
-    let released = recorded.iter().find(|r| matches!(r, Recorded::ArpRelease { .. }));
-    let echoed = recorded.iter().find_map(|r| match r {
-        Recorded::Event(ev) if matches!(ev.event.kind, EventKind::AllNotesOff { source: Some(_) }) => Some(ev.clock),
-        _ => None,
-    });
-    let Some(&Recorded::ArpRelease { clock, removed: true, .. }) = released else { panic!("held {held}: C4's release: {released:?}") };
-    assert_eq!(echoed, Some(clock + 256), "held {held}: echoed a block after rack 1 took it");
     let mut take = Take::new(p.patterns[0].id, ch1, p.patterns[0].length_ticks.0, 0, true, p.tempo_map().unwrap(), SR, 0.0);
-    for r in recorded {
-        take.read(r);
+    for r in &recorded {
+        take.read(*r);
     }
     take.finish(48_000);
     let mut q = p.clone();
@@ -1137,10 +1134,50 @@ fn cancellation_partly_staged(held: bool) {
     let mut replay = Rig::new(&q);
     replay.send(EngineCommand::Play);
     replay.run_to(48_000, 256);
-    assert!(peak(&replay.left[6000..9000]) > 0.02, "held {held}: the take arpeggiates C4");
-    assert_eq!(peak(&replay.left[12_400..48_000]), 0.0, "held {held}: and stops where rack 1 did");
-    let (heard, played) = (last_sound(&left), last_sound(&replay.left));
-    assert!(played <= heard + 64, "held {held}: the take's last sound at {played}, live's at {heard}");
+    (left, recorded, take, replay.left)
+}
+
+#[test]
+fn a_cancellation_under_a_full_stage_waits_for_every_rack_and_the_take_hears_it_where_they_did() {
+    // reviews 6420769437, 6420913777 and its adversarial pass: stages of 16 events, rack 2's
+    // block filled by device B's pitch bends when device A is cancelled: the cancellation waits
+    // for the next block, every rack takes it there, and it is echoed there; the take hears what
+    // it did where every rack did it. Cases: C4 latched (let go at 3000) or held, sixteenths;
+    // C4 held between half gates of quarter-note steps, Latch off, the pedal up or down (its
+    // lift comes with the cancellation); C4 held at a full gate, Latch on, blocks of 1024, its
+    // note-off queued for later in the block that cannot take the cancellation
+    use rawdawg_audio_engine::Recorded;
+    let latched = ArpSettings { latch: true, ..on_with(Mode::Up) };
+    let quarters = ArpSettings { rate: Rate::Quarter, gate: 0.5, ..on_with(Mode::Up) };
+    let full = ArpSettings { latch: true, rate: Rate::Quarter, gate: 1.0, ..on_with(Mode::Up) };
+    for (what, arp, pedal, released, staged_off, block, cancel_at) in [
+        ("latched", latched, false, Some(3000), None, 256, 12_032),
+        ("held", latched, false, None, None, 256, 12_032),
+        ("held between gates", quarters, false, None, None, 256, 23_808),
+        ("held between gates, the pedal down", quarters, true, None, None, 256, 23_808),
+        ("a note-off later in the block", full, false, None, Some(13_248), 1024, 12_288),
+    ] {
+        let (live, recorded, take, replay) = cancellation_under_a_full_stage(arp, pedal, released, staged_off, block, cancel_at);
+        let echoed = recorded.iter().find_map(|r| match r {
+            Recorded::Event(ev) if matches!(ev.event.kind, EventKind::AllNotesOff { source: Some(_) }) => Some(ev.clock),
+            _ => None,
+        });
+        assert_eq!(echoed, Some((cancel_at + block) as i64), "{what}: the cancellation waits a block");
+        let released_at: Vec<_> = recorded
+            .iter()
+            .filter_map(|r| match r {
+                Recorded::ArpRelease { clock, .. } => Some(*clock),
+                _ => None,
+            })
+            .collect();
+        assert!(released_at.iter().all(|c| Some(*c) == echoed), "{what}: every rack took it there: {released_at:?}");
+        let c4 = take.notes.iter().find(|n| n.pitch == 60).expect("C4");
+        assert!(c4.tick.0 + c4.duration_ticks.0 <= echoed.unwrap() / 25 + 1, "{what}: C4 ends by the cancellation");
+        assert!(peak(&live[1000..5000]) > 0.02 && peak(&replay[1000..5000]) > 0.02, "{what}: it arpeggiates, live and in the take");
+        let (heard, played) = (last_sound(&live), last_sound(&replay));
+        assert!(heard.abs_diff(played) <= 64, "{what}: the take's last sound at {played}, live's at {heard}");
+        assert!(heard < echoed.unwrap() as usize + 400, "{what}: live, it stops at the cancellation: {heard}");
+    }
 }
 
 #[test]
@@ -1231,7 +1268,7 @@ fn a_panic_is_recorded_with_what_it_did_in_the_rack_the_notes_went_to() {
         let after: Vec<_> = recorded[at + 1..]
             .iter()
             .filter_map(|r| match r {
-                Recorded::ArpRelease { clock, press, removed } => Some((*clock, *press, *removed)),
+                Recorded::ArpRelease { clock, press, took, .. } => Some((*clock, *press, *took)),
                 _ => None,
             })
             .collect();

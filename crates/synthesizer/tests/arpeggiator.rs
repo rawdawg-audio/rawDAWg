@@ -422,14 +422,15 @@ fn it_tells_what_its_release_messages_did_press_by_press() {
     };
     let c4 = PressId { source: KB, channel: 0, note_id: 1, key: 60 };
     let cc123 = ArpReleaseBy::AllNotesOff { source: KB, channel: 0 };
-    let release = |frame, by, removed| ArpRelease { frame, by, press: c4, removed };
+    // (its key let go, its steps ended, the press taken)
+    let release = |frame, by, (key_up, steps, took)| ArpRelease { frame, by, press: c4, key_up, steps, took };
     // C4 played at 100 and let go at 1000 (Latch off: it leaves, its step sounds on to its gate
     // at 3050); All Notes Off at 2000 ends the step: told, the press gone already
     let mut s = prepared(with(on_with(Mode::Up)));
     render(&mut s, 0, 1024, 1024, true, &[on(100, 1, 60), off(1000, 1, 60)]);
     s.clear_arpeggiator_releases();
     render(&mut s, 1024, 3072, 2048, true, &[cc(2000, 123, 0.0)]);
-    assert_eq!(told(&s), [release(976, cc123, false)], "the step it ended");
+    assert_eq!(told(&s), [release(976, cc123, (false, true, false))], "the step it ended");
     // past the gate's end (3050), it ends nothing: nothing told
     s.clear_arpeggiator_releases();
     render(&mut s, 3072, 4096, 1024, true, &[cc(3100, 123, 0.0)]);
@@ -441,13 +442,13 @@ fn it_tells_what_its_release_messages_did_press_by_press() {
     s.clear_arpeggiator_releases();
     render(&mut s, 1024, 3072, 2048, true, &[cc(2000, 120, 0.0), cc(2010, 123, 0.0)]);
     assert_eq!(told(&s), [], "All Sound Off had ended it");
-    // Latch on (by a write): the latched press leaves at the All Notes Off; under the pedal it
-    // stays, its step ended; a cancellation or a panic takes it
-    for (pedal, message, by, removed) in [
-        (false, cc(2000, 123, 0.0), cc123, true),
-        (true, cc(2000, 123, 0.0), cc123, false),
-        (true, (2000, TimedEvent::new(0, KB, 0, EventKind::AllNotesOff { source: Some(KB) })), ArpReleaseBy::Cancel(KB), true),
-        (false, panic_at(2000), ArpReleaseBy::Panic, true),
+    // Latch on (by a write): the latched press leaves at the All Notes Off, its step ended; under
+    // the pedal it stays; a cancellation or a panic takes it
+    for (pedal, message, by, did) in [
+        (false, cc(2000, 123, 0.0), cc123, (false, true, true)),
+        (true, cc(2000, 123, 0.0), cc123, (false, true, false)),
+        (true, (2000, TimedEvent::new(0, KB, 0, EventKind::AllNotesOff { source: Some(KB) })), ArpReleaseBy::Cancel(KB), (false, true, true)),
+        (false, panic_at(2000), ArpReleaseBy::Panic, (false, true, true)),
     ] {
         let mut s = prepared(with(on_with(Mode::Up)));
         let mut first = vec![param(0, P_LATCH, 1.0), on(100, 1, 60), off(1000, 1, 60)];
@@ -457,7 +458,7 @@ fn it_tells_what_its_release_messages_did_press_by_press() {
         render(&mut s, 0, 1024, 1024, true, &first);
         s.clear_arpeggiator_releases();
         render(&mut s, 1024, 3072, 2048, true, &[message]);
-        assert_eq!(told(&s), [release(976, by, removed)], "pedal {pedal}, {by:?}");
+        assert_eq!(told(&s), [release(976, by, did)], "pedal {pedal}, {by:?}");
     }
     // the arpeggiator off: nothing told
     let mut s = prepared(Patch::default());
@@ -473,16 +474,17 @@ fn it_tells_what_its_release_messages_did_press_by_press() {
     s.clear_arpeggiator_releases();
     render(&mut s, 1024, 2048, 1024, true, &[(1500, TimedEvent::new(0, a, 0, EventKind::AllNotesOff { source: Some(a) }))]);
     let a_c4 = PressId { source: a, channel: 0, note_id: 1, key: 60 };
-    assert_eq!(told(&s), [ArpRelease { frame: 476, by: ArpReleaseBy::Cancel(a), press: a_c4, removed: true }], "off: B's pedal kept it");
+    assert_eq!(told(&s), [ArpRelease { frame: 476, by: ArpReleaseBy::Cancel(a), press: a_c4, key_up: false, steps: false, took: true }], "off: B's pedal kept it");
     // a key still held at its device's cancellation, B's pedal down: its key-up would leave it
     // to B's pedal: told
     let mut s = prepared(with(ArpSettings { on: false, ..on_with(Mode::Up) }));
     render(&mut s, 0, 1024, 1024, true, &events[..2]);
     s.clear_arpeggiator_releases();
     render(&mut s, 1024, 2048, 1024, true, &[(1500, TimedEvent::new(0, a, 0, EventKind::AllNotesOff { source: Some(a) }))]);
-    assert_eq!(told(&s), [ArpRelease { frame: 476, by: ArpReleaseBy::Cancel(a), press: a_c4, removed: true }], "held, B's pedal down");
+    assert_eq!(told(&s), [ArpRelease { frame: 476, by: ArpReleaseBy::Cancel(a), press: a_c4, key_up: true, steps: false, took: true }], "held, B's pedal down");
     // a held key that goes as its own key-up would (Latch off, no pedal), no step of it sounding:
-    // nothing told; one whose step's gate ends on the message's frame: nothing either
+    // its key-up told, nothing more (review 6420913777); a key up already whose step's gate ends
+    // on the message's frame: nothing
     let quarter = with(ArpSettings { rate: Rate::Quarter, ..on_with(Mode::Up) });
     for (message, held) in [(18_000, true), (12_000, false)] {
         let mut s = prepared(quarter.clone());
@@ -493,7 +495,8 @@ fn it_tells_what_its_release_messages_did_press_by_press() {
         render(&mut s, 0, message - 900, 1024, true, &first);
         s.clear_arpeggiator_releases();
         render(&mut s, message - 900, message + 124, 1024, true, &[cc(message, 123, 0.0)]);
-        assert_eq!(told(&s), [], "held {held}: at {message}");
+        let key_up = held.then_some(release(900, cc123, (true, false, false)));
+        assert_eq!(told(&s), Vec::from_iter(key_up), "held {held}: at {message}");
     }
     // a rack tells each corner's
     let mut rack =
@@ -505,7 +508,9 @@ fn it_tells_what_its_release_messages_did_press_by_press() {
     let view = TransportView { playing: true, segments: &segments, ..TransportView::stopped(SR) };
     let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
     rack.process(&mut ProcessContext { audio: AudioBlock::output_only(1000, &mut outs), events: &evs, transport: &view });
-    assert_eq!(told(&rack), [release(500, cc123, true), release(500, cc123, true)], "each corner's C4 (held: it leaves)");
+    // (the plain corners' synth, its arpeggiator off, lets the key go too)
+    let (arpeggiated, plain) = (release(500, cc123, (true, true, false)), release(500, cc123, (true, false, false)));
+    assert_eq!(told(&rack), [arpeggiated, arpeggiated, plain], "each corner's C4: its key let go, its step ended");
     rack.clear_arpeggiator_releases();
     assert_eq!(told(&rack), [], "cleared");
 }

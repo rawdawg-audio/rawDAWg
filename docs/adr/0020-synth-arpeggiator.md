@@ -66,21 +66,26 @@ review rounds. The owner decided that the arpeggiator is a feature of the native
   stays; review 6418551113). Nothing is cut. Hosted plugins ignore it (live, they get each key's
   note-off, and a panic resets them). The take keeps exactly what the arpeggiator did, never a
   guess (reviews 6418077480 to 6420564261): as it plays a block, the arpeggiator notes, for each
-  such message, the presses whose steps it ended (a step whose gate ends on the message's frame
-  is over) or that it took, and whether it took each; a press it took is noted only where
-  something would have kept it otherwise (its key up already, Latch, or a pedal still down on
-  its channel after the message, whoever pressed it, the arpeggiator on or off): a held key that
-  goes as its own key-up would is not, as a release stored for it could cut its step in a
-  trimmed take (`Processor::arpeggiator_releases`, a bounded log the engine clears before each block;
-  a morph rack tells each corner's); after the block the engine sends every rack's entries for
-  live performers' presses, each at its own clock, after the block's events
-  (`Recorded::ArpRelease`): where the release happened, whatever the message's echo (a source's
-  cancellation one rack took while another rack's stage was full is echoed a block later, when
-  every rack took it; review 6420769437); and the take gives each the note of that press (by
+  such message, press by press, three things apart (review 6420913777): the held key it let go
+  (its key-up there; every message lets the keys it addresses go), the steps it ended (a step
+  whose gate ends on the message's frame is over), and the press it took where something would
+  have kept it otherwise (its key up already, Latch, or a pedal still down on its channel after
+  the message, whoever pressed it, the arpeggiator on or off); a held key that goes as its own
+  key-up would gets its key-up only, no unlatch unless the message ended a step of it, as one
+  could cut its step in a trimmed take
+  (`Processor::arpeggiator_releases`, a bounded log the engine clears before each block; a
+  morph rack tells each corner's); after the block the engine sends every rack's entries for
+  live performers' presses, each at its own clock, in time order with the block's events (an
+  entry after the events of its frame, its message's echo first; `Recorded::ArpRelease`): where
+  the release happened (review 6420769437); and the take gives each the note of that press (by
   sender, MIDI channel, note id and key: the note stage passes live note ids through, and a MIDI
-  device and the typing keyboard give each press its own; a note still open, its message's echo
-  to come, ends there when its press left, so its arpeggio stops where that rack stopped it,
-  else keeps it for its end). So the saved patch, automation, another device's pedal, a step started under
+  device and the typing keyboard give each press its own): a key let go ends the note there if
+  it is still open, so a later key-up changes nothing, and ended steps or a taken press give it
+  the unlatch. A source's cancellation, and a panic, is staged on every rack in one block or owed
+  whole to the next, never split across blocks (ADR 0019; the adversarial pass on review
+  6420913777: a rack that took it a block before another let go of keys and lifted the source's
+  pedals there, while the take heard the pedal lift with the echo a block later, so a pedal still
+  down in the take kept a press the rack had let go). So the saved patch, automation, another device's pedal, a step started under
   the pedal after the key-up, an All Sound Off that ended a step first, all count as they did
   live. A Song take's pattern and clip reach its last unlatch; one told nothing (an arpeggiator
   off, nothing sounding or kept) keeps nothing. A note keeps one unlatch: the first, or a later

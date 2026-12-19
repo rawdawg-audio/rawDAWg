@@ -92,7 +92,11 @@ attack of (512 a channel, every source and MIDI channel together).
   would start after it, and keeps those due later. A cancellation of one source, its sender's
   included, keeps it (it ends more notes than the cancellation), and that source's input sent
   after the cancellation waits for it, as for a kept all-notes-off of every source (ADR 0011). A
-  panic of the whole graph drops it.
+  panic of the whole graph drops it. A source's cancellation, and a panic of the whole graph,
+  is staged on every rack in one block or owed whole to the next (staged first there, while the
+  stage is still empty), never on some racks a block before the others: every rack takes it in
+  the block it is echoed in, so a take keeps its key-ups and pedal lifts where every rack played
+  them (amended by the adversarial pass on PR #81's review 6420913777, ADR 0020).
   Recorded in a take, it is no controller a restore brings back (an action), so it is never left
   to one (review 6378680775): it takes any room in its rack's stage, past the recorded
   controllers' quarter and past the block's controller budget, and with none it is owed to the
