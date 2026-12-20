@@ -15,7 +15,7 @@ const BLOCK: usize = 256;
 
 struct Harness {
     synth: Synth,
-    transport: TransportView,
+    transport: TransportView<'static>,
 }
 
 impl Harness {

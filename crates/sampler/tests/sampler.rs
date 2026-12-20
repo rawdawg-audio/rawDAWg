@@ -493,3 +493,108 @@ fn a_looping_one_shot_ends_at_its_note_end_live_and_in_replay() {
     assert!(rms(&live[8_000..20_000]) > 0.05, "a one-shot plays out");
     assert_eq!(live, played);
 }
+
+/// Review 6366749168 (3): a choke ends a note whatever holds it (the pedal, a one-shot sample),
+/// in the sample instrument and the SoundFont player alike; a note-off under the pedal does not.
+#[test]
+fn a_choke_ends_a_note_the_pedal_holds() {
+    let pedal = |at: usize| (at, TimedEvent::new(0, EventSource::TypingKeyboard, 0, EventKind::Control { cc: 64, value: 1.0 }));
+    let choke = TimedEvent::new(0, EventSource::TypingKeyboard, 0, EventKind::NoteChoke { note_id: 1, pitch: 69 });
+    let looped = SamplerPatch {
+        root_pitch: 69,
+        loop_mode: rawdawg_sampler::sampler::LoopMode::Forward,
+        loop_start: 0.1,
+        loop_end: 0.9,
+        env: rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, decay_s: 0.0, sustain: 1.0, release_s: 0.02 },
+        ..SamplerPatch::default()
+    };
+    let one_shot = SamplerPatch { one_shot: true, loop_mode: rawdawg_sampler::sampler::LoopMode::Off, ..looped.clone() };
+    for patch in [looped, one_shot] {
+        let held = run(&mut sampler(patch.clone(), sine_asset()), 24_000, 256, &[pedal(0), (0, on(1, 69)), (2000, off(1, 69))]);
+        assert!(rms(&held[8000..10_000]) > 0.1, "the pedal holds a note-off ({patch:?})");
+        let cut = run(&mut sampler(patch.clone(), sine_asset()), 24_000, 256, &[pedal(0), (0, on(1, 69)), (2000, choke)]);
+        assert_eq!(peak(&cut[6000..]), 0.0, "a choke ends it ({patch:?})");
+    }
+    let sf2 = || {
+        let mut p = Sf2Player::new(Sf2Patch::default(), Some(fixture_font()));
+        p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+        p
+    };
+    let held = run(&mut sf2(), 48_000, 256, &[pedal(0), (0, on(1, 69)), (2000, off(1, 69))]);
+    assert!(rms(&held[20_000..24_000]) > 0.05, "the pedal holds a SoundFont note-off");
+    let cut = run(&mut sf2(), 48_000, 256, &[pedal(0), (0, on(1, 69)), (2000, choke)]);
+    assert!(rms(&cut[40_000..]) < rms(&held[40_000..]) * 0.1, "a choke ends the SoundFont note");
+    // a choke of every note on the key (they take it whole, review 6405504064) ends it too
+    let any = TimedEvent::new(0, EventSource::TypingKeyboard, 0, EventKind::NoteChoke { note_id: rawdawg_types::events::any_note_id(69), pitch: 69 });
+    let looped = SamplerPatch { root_pitch: 69, loop_mode: rawdawg_sampler::sampler::LoopMode::Forward, loop_start: 0.1, loop_end: 0.9, ..SamplerPatch::default() };
+    let cut = run(&mut sampler(looped, sine_asset()), 24_000, 256, &[pedal(0), (0, on(1, 69)), (2000, any)]);
+    assert_eq!(peak(&cut[12_000..]), 0.0, "a wildcard choke ends the sample note");
+    let cut = run(&mut sf2(), 48_000, 256, &[pedal(0), (0, on(1, 69)), (2000, any)]);
+    assert!(rms(&cut[40_000..]) < rms(&held[40_000..]) * 0.1, "a wildcard choke ends the SoundFont note");
+}
+
+/// [`fixture_font`]'s A4 and A5, with a release of two seconds.
+fn ringing_font() -> Arc<sf2::SoundFont> {
+    let release = vec![(Gen::ReleaseVolEnv as u16, 1200)];
+    let bytes = sf2::build_fixture(
+        "Ringing",
+        0,
+        0,
+        &[
+            FixtureSample { name: "a4", data: sine_i16(44_100, 100), rate: 44_100, root: 69, loop_start: 100, loop_end: 44_000 },
+            FixtureSample { name: "a5", data: sine_i16(22_050, 50), rate: 44_100, root: 81, loop_start: 50, loop_end: 22_000 },
+        ],
+        &[
+            FixtureZone { sample: 0, key_lo: 0, key_hi: 75, vel_lo: 0, vel_hi: 127, loop_mode: 1, extra: release.clone() },
+            FixtureZone { sample: 1, key_lo: 76, key_hi: 127, vel_lo: 0, vel_hi: 127, loop_mode: 1, extra: release },
+        ],
+    );
+    Arc::new(sf2::parse(&bytes).unwrap())
+}
+
+#[test]
+fn a_choke_stops_a_note_at_once_held_or_ringing_and_only_its_senders() {
+    // review 6426295402: a choke stops the note with no release, held or after its key-up, in the
+    // sampler and the SoundFont player. Two MIDI devices sharing a voice slot (0 and 27) each
+    // play a note with note id 1: device 0's choke leaves device 27's
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(27));
+    let choke = |src, pitch| TimedEvent::new(0, src, 0, EventKind::NoteChoke { note_id: 1, pitch });
+    let long = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, decay_s: 0.0, sustain: 1.0, release_s: 2.0 };
+    for after_key_up in [false, true] {
+        let mut events = vec![(0, TimedEvent::note_on(0, a, 0, 1, 69, 1.0)), (0, TimedEvent::note_on(0, b, 0, 1, 81, 1.0))];
+        if after_key_up {
+            events.push((2_400, TimedEvent::note_off(0, a, 0, 1, 69)));
+        }
+        events.push((4_800, choke(a, 69)));
+        let patch = SamplerPatch { root_pitch: 69, env: long, loop_mode: rawdawg_sampler::sampler::LoopMode::Forward, ..SamplerPatch::default() };
+        let mut s = sampler(patch, sine_asset());
+        let buf = run(&mut s, 12_000, 256, &events);
+        assert!(tone(&buf[3_000..4_600], 440.0) > 0.05, "sampler, after key-up {after_key_up}: A4 sounds before the choke");
+        assert!(tone(&buf[5_400..9_000], 440.0) < 0.002, "sampler, after key-up {after_key_up}: the choke stopped A4 at once: {}", tone(&buf[5_400..9_000], 440.0));
+        assert!(tone(&buf[5_400..9_000], 880.0) > 0.05, "sampler, after key-up {after_key_up}: device 27's A5 plays on");
+        // (the SoundFont player against the same notes with no choke: its A4 is all that differs)
+        let sf2 = |events: &[(usize, TimedEvent)]| {
+            let mut p = Sf2Player::new(Sf2Patch::default(), Some(ringing_font()));
+            p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+            run(&mut p, 12_000, 256, events)
+        };
+        let (cut, kept) = (sf2(&events), sf2(&events[..events.len() - 1]));
+        let a4 = |buf: &[f32]| tone(&buf[5_400..9_000], 441.0);
+        assert!(a4(&kept) > 0.01, "sf2, after key-up {after_key_up}: A4 sounds there with no choke: {}", a4(&kept));
+        assert!(a4(&cut) < 0.2 * a4(&kept), "sf2, after key-up {after_key_up}: the choke stopped A4 at once: {} of {}", a4(&cut), a4(&kept));
+        assert!(tone(&cut[5_400..9_000], 882.0) > 0.01, "sf2, after key-up {after_key_up}: device 27's A5 plays on");
+    }
+    // both devices on A4 with note id 1: device 0's choke leaves device 27's, half the level
+    let both = [(0, TimedEvent::note_on(0, a, 0, 1, 69, 1.0)), (0, TimedEvent::note_on(0, b, 0, 1, 69, 1.0)), (4_800, choke(a, 69))];
+    let patch = SamplerPatch { root_pitch: 69, env: long, loop_mode: rawdawg_sampler::sampler::LoopMode::Forward, ..SamplerPatch::default() };
+    let level = |events: &[(usize, TimedEvent)]| tone(&run(&mut sampler(patch.clone(), sine_asset()), 12_000, 256, events)[5_400..9_000], 440.0);
+    let (cut, kept) = (level(&both), level(&both[..2]));
+    assert!((0.3..0.7).contains(&(cut / kept)), "sampler: one of the two A4s left: {cut} of {kept}");
+    let level = |events: &[(usize, TimedEvent)]| {
+        let mut p = Sf2Player::new(Sf2Patch::default(), Some(ringing_font()));
+        p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+        tone(&run(&mut p, 12_000, 256, events)[5_400..9_000], 441.0)
+    };
+    let (cut, kept) = (level(&both), level(&both[..2]));
+    assert!((0.3..0.7).contains(&(cut / kept)), "sf2: one of the two A4s left: {cut} of {kept}");
+}

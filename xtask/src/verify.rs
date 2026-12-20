@@ -90,6 +90,11 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
         let mut p = rawdawg_project::Project::new_default("a4", serde_json::to_value(rawdawg_synthesizer::Patch::default())?);
         let ch = p.channels[0].id;
         p.patterns[0].lanes[0].notes.push(rawdawg_project::Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
             id: rawdawg_types::NoteId::new(),
             tick: rawdawg_types::units::Tick(0),
             duration_ticks: rawdawg_types::units::Tick(3840),
@@ -124,6 +129,55 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
             }
         }
         Ok((format!("max abs error {worst:.2e} ≤ 1e-5"), None))
+    }));
+    checks.push(check("HL-ARP arpeggiator demo renders its steps on the grid, as the notes written out would", &["SYN-11", "T-ARP", "QUAL-01"], || {
+        use rawdawg_project::Note;
+        use rawdawg_types::NoteId;
+        use rawdawg_types::units::Tick;
+        let dir = root.join("fixtures/demo-arp.rawdawg");
+        let p = rawdawg_project::load_project_dir(&dir)?;
+        let path = out.join("demo-arp.wav");
+        let stats = render_project_to_wav(&p, &OfflineOptions { tail_seconds: 0.5, ..Default::default() }, WavFormat::Float32, &path)?;
+        if stats.nonfinite_blocks > 0 || stats.dropped_events > 0 || stats.peak <= 0.01 {
+            bail!("render: nonfinite {} dropped {} peak {}", stats.nonfinite_blocks, stats.dropped_events, stats.peak);
+        }
+        let arpeggiated = render_project(&p, &OfflineOptions { tail_seconds: 0.5, ..Default::default() })?;
+        // the oracle: no arpeggiator, the steps it should play written out as notes on the grid
+        // lines of the tempo map (eighths, half an eighth long). Up-down over two octaves: C E G C'
+        // for the C major half bar, then the A minor chord starts over: A C E A'
+        let mut oracle = p.clone();
+        let mut patch: rawdawg_synthesizer::Patch = serde_json::from_value(oracle.channels[0].instrument.state.clone())?;
+        patch.arp = Default::default();
+        oracle.channels[0].instrument.state = serde_json::to_value(patch)?;
+        let steps = [60u8, 64, 67, 72, 57, 60, 64, 69];
+        oracle.patterns[0].lanes[0].notes = steps
+            .iter()
+            .enumerate()
+            .map(|(k, &pitch)| Note {
+                unlatch_keeps: false,
+                unlatch_spares_steps: false,
+                unlatch: None,
+                order: None,
+                choke: None,
+                id: NoteId::new(),
+                tick: Tick(k as i64 * 480),
+                duration_ticks: Tick(240),
+                pitch,
+                velocity: 0.8,
+                channel: 0,
+            })
+            .collect();
+        let written = render_project(&oracle, &OfflineOptions { tail_seconds: 0.5, ..Default::default() })?;
+        if arpeggiated.0 != written.0 || arpeggiated.1 != written.1 {
+            bail!("the arpeggiated render differs from the render of its steps written out");
+        }
+        for block in [37usize, 1000, 4096] {
+            let opts = || OfflineOptions { block_frames: block, tail_seconds: 0.5, ..Default::default() };
+            if render_project(&p, &opts())?.0 != render_project(&oracle, &opts())?.0 {
+                bail!("block {block}: the render differs");
+            }
+        }
+        Ok((format!("{} steps, bit-identical to the notes written out and at blocks 37/256/1000/4096; peak {:.3}", steps.len(), stats.peak), Some(path.display().to_string())))
     }));
     checks.push(check("HL-05 repeated render identical (determinism)", &["DATA-02", "QUAL-01"], || {
         let p = rawdawg_project::load_project_dir(&demo)?;
@@ -302,7 +356,19 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
                     Command::AddNotes {
                         pattern_id: drums,
                         channel_id: ch,
-                        notes: vec![Note { id: NoteId::new(), tick: Tick(step * 240), duration_ticks: Tick(240), pitch: 36, velocity: 0.9, channel: 0 }],
+                        notes: vec![Note {
+                            unlatch_keeps: false,
+                            unlatch_spares_steps: false,
+                            unlatch: None,
+                            order: None,
+                            choke: None,
+                            id: NoteId::new(),
+                            tick: Tick(step * 240),
+                            duration_ticks: Tick(240),
+                            pitch: 36,
+                            velocity: 0.9,
+                            channel: 0,
+                        }],
                     },
                 )?;
             }
@@ -314,9 +380,35 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
                     pattern: Pattern { id: melody, name: "Melody".into(), color: None, length_ticks: Tick(PPQ * 4), steps: 16, step_ticks: Tick(240), lanes: vec![] },
                 },
             )?;
-            let chord: Vec<Note> =
-                [60u8, 64, 67].iter().map(|p| Note { id: NoteId::new(), tick: Tick(PPQ * 2), duration_ticks: Tick(PPQ), pitch: *p, velocity: 0.6, channel: 0 }).collect();
-            let lead = Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(PPQ), pitch: 72, velocity: 0.5, channel: 0 };
+            let chord: Vec<Note> = [60u8, 64, 67]
+                .iter()
+                .map(|p| Note {
+                    unlatch_keeps: false,
+                    unlatch_spares_steps: false,
+                    unlatch: None,
+                    order: None,
+                    choke: None,
+                    id: NoteId::new(),
+                    tick: Tick(PPQ * 2),
+                    duration_ticks: Tick(PPQ),
+                    pitch: *p,
+                    velocity: 0.6,
+                    channel: 0,
+                })
+                .collect();
+            let lead = Note {
+                unlatch_keeps: false,
+                unlatch_spares_steps: false,
+                unlatch: None,
+                order: None,
+                choke: None,
+                id: NoteId::new(),
+                tick: Tick(0),
+                duration_ticks: Tick(PPQ),
+                pitch: 72,
+                velocity: 0.5,
+                channel: 0,
+            };
             history.apply(&mut project, Command::AddNotes { pattern_id: melody, channel_id: ch, notes: vec![lead] })?;
             history.apply(&mut project, Command::AddNotes { pattern_id: melody, channel_id: ch, notes: chord.clone() })?;
             history.apply(&mut project, Command::UpdateNotes { pattern_id: melody, channel_id: ch, notes: vec![Note { velocity: 1.0, ..lead }] })?;
@@ -386,6 +478,7 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
                 &mut project,
                 Command::AddClip {
                     clip: Clip {
+                        split_from: None,
                         id: ClipId::new(),
                         track_id: t1,
                         start_tick: Tick(0),
@@ -399,6 +492,7 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
                 &mut project,
                 Command::AddClip {
                     clip: Clip {
+                        split_from: None,
                         id: ClipId::new(),
                         track_id: t2,
                         start_tick: Tick(0),
@@ -413,6 +507,7 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
                 &mut project,
                 Command::AddClip {
                     clip: Clip {
+                        split_from: None,
                         id: second,
                         track_id: t2,
                         start_tick: Tick(PPQ * 8),
@@ -431,6 +526,7 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
                         Command::AddPattern { pattern: unique },
                         Command::UpdateClip {
                             clip: Clip {
+                                split_from: None,
                                 id: second,
                                 track_id: t2,
                                 start_tick: Tick(PPQ * 8),
@@ -447,6 +543,7 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
                 &mut project,
                 Command::UpdateClip {
                     clip: Clip {
+                        split_from: None,
                         id: second,
                         track_id: t2,
                         start_tick: Tick(PPQ * 9),
@@ -562,12 +659,12 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
             history.apply(&mut project, Command::AddPattern { pattern: Pattern { id: pid, name: "motif".into(), color: None, length_ticks: imp.length_ticks, steps: 16, step_ticks: Tick(240), lanes } })?;
             let tid = TrackId::new();
             history.apply(&mut project, Command::AddTrack { track: Track { id: tid, name: "motif".into(), color: None, mute: false, solo: false, height: None, mixer_id: None }, index: None })?;
-            history.apply(&mut project, Command::AddClip { clip: Clip { id: ClipId::new(), track_id: tid, start_tick: Tick(0), length_ticks: imp.length_ticks, muted: false, content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick::ZERO, looped: false } } })?;
+            history.apply(&mut project, Command::AddClip { clip: Clip { split_from: None, id: ClipId::new(), track_id: tid, start_tick: Tick(0), length_ticks: imp.length_ticks, muted: false, content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick::ZERO, looped: false } } })?;
             history.apply(&mut project, Command::Batch { commands: vec![Command::SetTempoMap { tempo: imp.tempo.clone() }, Command::SetMeterMap { meter: imp.meter.clone() }] })?;
             // the WAV as an audio clip on its own track
             let at = TrackId::new();
             history.apply(&mut project, Command::AddTrack { track: Track { id: at, name: "Audio".into(), color: None, mute: false, solo: false, height: None, mixer_id: None }, index: None })?;
-            history.apply(&mut project, Command::AddClip { clip: Clip { id: ClipId::new(), track_id: at, start_tick: Tick(0), length_ticks: Tick(3840), muted: false, content: ClipContent::Audio { asset_id: wav.id.clone(), source_offset_frames: 0, source_length_frames: 96_000, gain_db: Db(-6.0), fade_in_frames: 0, fade_out_frames: 0, playback_rate: 1.0, fade_in_offset_frames: 0, fade_out_offset_frames: 0 } } })?;
+            history.apply(&mut project, Command::AddClip { clip: Clip { split_from: None, id: ClipId::new(), track_id: at, start_tick: Tick(0), length_ticks: Tick(3840), muted: false, content: ClipContent::Audio { asset_id: wav.id.clone(), source_offset_frames: 0, source_length_frames: 96_000, gain_db: Db(-6.0), fade_in_frames: 0, fade_out_frames: 0, playback_rate: 1.0, fade_in_offset_frames: 0, fade_out_offset_frames: 0 } } })?;
             rawdawg_project::save_project_dir(&dir, &project)?;
             let reloaded = rawdawg_project::load_project_dir(&dir)?;
             if reloaded.tempo != imp.tempo || reloaded.meter != imp.meter {
@@ -658,11 +755,11 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
                 &mut project,
                 Command::AddChannel { channel: Channel { id: ch_b, name: "B".into(), color: None, instrument: inst_b, gain_db: Db(0.0), pan: Pan(0.0), mute: false, solo: false, mixer_id: mix_b }, index: None },
             )?;
-            let eighths: Vec<Note> = (0..8).map(|k| Note { id: NoteId::new(), tick: Tick(k * PPQ / 2), duration_ticks: Tick(PPQ / 4), pitch: 72, velocity: 0.9, channel: 0 }).collect();
+            let eighths: Vec<Note> = (0..8).map(|k| Note { unlatch_keeps: false, unlatch_spares_steps: false, unlatch: None, order: None, choke: None, id: NoteId::new(), tick: Tick(k * PPQ / 2), duration_ticks: Tick(PPQ / 4), pitch: 72, velocity: 0.9, channel: 0 }).collect();
             history.apply(&mut project, Command::AddNotes { pattern_id: pattern, channel_id: ch_a, notes: eighths })?;
             history.apply(
                 &mut project,
-                Command::AddNotes { pattern_id: pattern, channel_id: ch_b, notes: vec![Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(PPQ * 4), pitch: 36, velocity: 0.8, channel: 0 }] },
+                Command::AddNotes { pattern_id: pattern, channel_id: ch_b, notes: vec![Note { unlatch_keeps: false, unlatch_spares_steps: false, unlatch: None, order: None, choke: None, id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(PPQ * 4), pitch: 36, velocity: 0.8, channel: 0 }] },
             )?;
             // 1. insert chain on A: EQ (band 0 "dragged" to 300 Hz / +6 dB) then a latency-bearing effect (1 000 frames)
             let mut eq_inst = Instance::native(eq::TYPE_ID, fx_state(eq::TYPE_ID, &[("band0.on", 1.0), ("band0.freq", 300.0), ("band0.gain", 6.0)])?);
@@ -716,7 +813,7 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
             history.apply(
                 &mut project,
                 Command::AddClip {
-                    clip: Clip { id: ClipId::new(), track_id: track, start_tick: Tick(0), length_ticks: Tick(PPQ * 8), muted: false, content: ClipContent::Pattern { pattern_id: pattern, source_offset_ticks: Tick::ZERO, looped: true } },
+                    clip: Clip { split_from: None, id: ClipId::new(), track_id: track, start_tick: Tick(0), length_ticks: Tick(PPQ * 8), muted: false, content: ClipContent::Pattern { pattern_id: pattern, source_offset_ticks: Tick::ZERO, looped: true } },
                 },
             )?;
             let gain_param = eq::band_param(0, eq::B_GAIN);
@@ -735,7 +832,7 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
             let curve_id = curve.id;
             history.apply(&mut project, Command::Batch { commands: vec![
                 Command::AddAutomationCurve { curve },
-                Command::AddClip { clip: Clip { id: ClipId::new(), track_id: track, start_tick: Tick(0), length_ticks: Tick(PPQ * 8), muted: false, content: ClipContent::Automation { curve_id, source_offset_ticks: Tick::ZERO, looped: false } } },
+                Command::AddClip { clip: Clip { split_from: None, id: ClipId::new(), track_id: track, start_tick: Tick(0), length_ticks: Tick(PPQ * 8), muted: false, content: ClipContent::Automation { curve_id, source_offset_ticks: Tick::ZERO, looped: false } } },
             ] })?;
             let opts = OfflineOptions { mode: TransportMode::Song, end_tick: Some(Tick(PPQ * 8)), tail_seconds: 0.3, project_dir: Some(dir.clone()), ..Default::default() };
             // full mix: finite, no clipped samples, under full scale (master protection on)

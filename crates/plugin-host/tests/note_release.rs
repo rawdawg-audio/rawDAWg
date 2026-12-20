@@ -1391,3 +1391,235 @@ fn vst3_queued_parameter_writes_go_on_with_the_running_plugin() {
     assert!(levels[1] > 0.01, "VST3: A4 sounds at full gain: {levels:?}");
     assert!((levels[0] - levels[1]).abs() <= 0.01 * levels[1], "VST3: the replacement delivered the write: {levels:?}");
 }
+
+/// Review 6366749168 (3): a held C4 through a note stage, then a choke of it sent live, then its
+/// key-up. The stage takes the choke as the key's end (the key-up reaches nothing after it), so
+/// the plugin must get it: as a choke in CLAP, which cuts the note at once, as a note-off in VST3,
+/// which has none (the release plays, then nothing sounds).
+fn a_choke_through_a_note_stage_ends_the_hosted_note(format: &str, rt: &mut dyn Processor, delivered: &mut Delivered, cut: bool) {
+    let transport = TransportView::stopped(SR);
+    let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+    let mut run = |rt: &mut dyn Processor, stage: &mut Stage, input: &[TimedEvent]| {
+        let events = stage.run(input, false).to_vec();
+        let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+        rt.process(&mut ProcessContext { audio: AudioBlock::output_only(BLOCK, &mut outs), events: &events, transport: &transport });
+        l.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+    };
+    let a = EventSource::MidiDevice(0);
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::AMP_RELEASE).unwrap();
+    let release = TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id: ParamId(d.id.0), value: d.to_normalized(0.5) });
+    for by_pitch in [false, true] {
+        let what = format!("{format}, the attack by its pitch {by_pitch}");
+        let id = if by_pitch { rawdawg_types::events::pitch_note_id(60) } else { 7 };
+        let mut stage = Stage::new();
+        run(rt, &mut stage, &[release, TimedEvent::note_on(0, a, 0, id, 60, 0.8)]);
+        let sent = delivered(rt).iter().find(|n| n.0 && n.1 == 60).expect("the C4").2;
+        let mut heard = 0.0f32;
+        for _ in 0..20 {
+            heard = run(rt, &mut stage, &[]);
+        }
+        assert!(heard > 0.01, "{what}: C4 sounds");
+        run(rt, &mut stage, &[TimedEvent::new(0, a, 0, EventKind::NoteChoke { note_id: id, pitch: 60 })]);
+        let ends: Vec<(i16, i32)> = delivered(rt).iter().filter(|n| !n.0).map(|n| (n.1, n.2)).collect();
+        assert_eq!(ends, [(60, sent)], "{what}: the plugin gets the end of that note");
+        run(rt, &mut stage, &[TimedEvent::note_off(0, a, 0, id, 60)]);
+        // a choke is silent within a few blocks; a release (0.5 s) within 100
+        for _ in 0..if cut { 8 } else { 100 } {
+            heard = run(rt, &mut stage, &[]);
+        }
+        assert!(heard < 1e-4, "{what}: nothing sounds after: {heard}");
+    }
+}
+
+#[test]
+fn clap_a_choke_through_a_note_stage_ends_the_hosted_note() {
+    let module = built_module("rawdawg-plugin-clap", "rawdawg_clap");
+    // SAFETY: our own freshly built module.
+    let library = unsafe { rawdawg_plugin_host::describe::describe_clap_library(&module) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.plugin_id == "rawdawg.synth").expect("synth").clone();
+    let mut cache = ModuleCache::default();
+    // SAFETY: the module passed the description above.
+    let loaded = unsafe { cache.load(&library.path) }.expect("load");
+    let mut synth = ClapInstance::new(loaded, &desc).expect("instantiate");
+    assert!(synth.use_clap_dialect_only());
+    let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+    a_choke_through_a_note_stage_ends_the_hosted_note(
+        "CLAP",
+        &mut rt,
+        &mut |p| {
+            let clap = p.as_any_mut().downcast_mut::<rawdawg_plugin_host::clap::ClapProcessor>().expect("CLAP");
+            clap.delivered_notes().into_iter().map(|n| (n.0 == "on", n.2, n.3)).collect()
+        },
+        true,
+    );
+}
+
+#[test]
+fn vst3_a_choke_through_a_note_stage_ends_the_hosted_note() {
+    let bundle = vst3_bundle();
+    // SAFETY: our own freshly built module.
+    let library = unsafe { describe_vst3_module(&bundle) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.name == "rawDAWg Synth").expect("synth").clone();
+    let mut cache = Vst3ModuleCache::default();
+    // SAFETY: the module was described above.
+    let loaded = unsafe { cache.load(&library.path) }.expect("load");
+    let mut synth = Vst3Instance::new(loaded, &desc).expect("instantiate");
+    let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+    a_choke_through_a_note_stage_ends_the_hosted_note(
+        "VST3",
+        &mut rt,
+        &mut |p| {
+            let vst3 = p.as_any_mut().downcast_mut::<rawdawg_plugin_host::vst3::Vst3Processor>().expect("VST3");
+            let on = vst3::Steinberg::Vst::Event_::EventTypes_::kNoteOnEvent as u16;
+            vst3.delivered_notes().into_iter().map(|n| (n.0 == on, n.2, n.3)).collect()
+        },
+        false,
+    );
+}
+
+/// Review 6404863106 (2): A's C4 (id 7) and its key-up, then B's C4, then a late choke of A's id
+/// 7, through a note stage told what the plugin keeps. With CLAP notes the choke names A's note
+/// alone; with MIDI only it would be a note-off of C4, which ends B's note: it is not sent. B's C4
+/// sounds on to its own key-up either way.
+#[test]
+fn clap_a_late_choke_never_ends_another_senders_note_on_its_key() {
+    let module = built_module("rawdawg-plugin-clap", "rawdawg_clap");
+    // SAFETY: our own freshly built module.
+    let library = unsafe { rawdawg_plugin_host::describe::describe_clap_library(&module) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.plugin_id == "rawdawg.synth").expect("synth").clone();
+    let mut cache = ModuleCache::default();
+    // SAFETY: the module passed the description above.
+    let loaded = unsafe { cache.load(&library.path) }.expect("load");
+    let transport = TransportView::stopped(SR);
+    let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+    for midi_only in [false, true] {
+        let mut synth = ClapInstance::new(loaded.clone(), &desc).expect("instantiate");
+        if midi_only {
+            assert!(synth.use_midi_dialect());
+        } else {
+            assert!(synth.use_clap_dialect_only());
+        }
+        let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+        assert_eq!(rt.addresses_notes_by_id(), !midi_only);
+        let mut stage = NoteStage::new();
+        stage.set_receiver_keeps_note_ids(rt.addresses_notes_by_id());
+        let mut out = Vec::with_capacity(NoteStage::delivery_bound(8));
+        let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+        let mut run = |rt: &mut dyn Processor, input: &[TimedEvent]| {
+            stage.run_into(input, false, &mut out);
+            let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+            rt.process(&mut ProcessContext { audio: AudioBlock::output_only(BLOCK, &mut outs), events: &out, transport: &transport });
+            l.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+        };
+        run(&mut rt, &[TimedEvent::note_on(0, a, 0, 7, 60, 0.8)]);
+        run(&mut rt, &[TimedEvent::note_off(0, a, 0, 7, 60)]);
+        for _ in 0..80 {
+            run(&mut rt, &[]);
+        }
+        run(&mut rt, &[TimedEvent::note_on(0, b, 0, 9, 60, 0.8)]);
+        run(&mut rt, &[TimedEvent::new(0, a, 0, EventKind::NoteChoke { note_id: 7, pitch: 60 })]);
+        let mut heard = 0.0f32;
+        for _ in 0..40 {
+            heard = run(&mut rt, &[]);
+        }
+        assert!(heard > 0.01, "MIDI only {midi_only}: B's C4 sounds on");
+        run(&mut rt, &[TimedEvent::note_off(0, b, 0, 9, 60)]);
+        for _ in 0..80 {
+            heard = run(&mut rt, &[]);
+        }
+        assert!(heard < 1e-4, "MIDI only {midi_only}: and ends at its key-up: {heard}");
+    }
+}
+
+/// Review 6405504064 (2): C4 under id 7 with a long release, its key-up, then a choke of id 7 on
+/// any key (`ANY_KEY`) through a note stage: the hosted synth gets CLAP's key wildcard and cuts
+/// C4's release.
+#[test]
+fn clap_a_late_choke_by_id_on_any_key_cuts_the_hosted_notes_release() {
+    let module = built_module("rawdawg-plugin-clap", "rawdawg_clap");
+    // SAFETY: our own freshly built module.
+    let library = unsafe { rawdawg_plugin_host::describe::describe_clap_library(&module) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.plugin_id == "rawdawg.synth").expect("synth").clone();
+    let mut cache = ModuleCache::default();
+    // SAFETY: the module passed the description above.
+    let loaded = unsafe { cache.load(&library.path) }.expect("load");
+    let mut synth = ClapInstance::new(loaded, &desc).expect("instantiate");
+    assert!(synth.use_clap_dialect_only());
+    let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+    let transport = TransportView::stopped(SR);
+    let a = EventSource::MidiDevice(0);
+    let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::AMP_RELEASE).unwrap();
+    let release = TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id: ParamId(d.id.0), value: d.to_normalized(2.0) });
+    for choke in [false, true] {
+        rt.reset();
+        let mut stage = NoteStage::new();
+        stage.set_receiver_keeps_note_ids(rt.addresses_notes_by_id());
+        let mut out = Vec::with_capacity(NoteStage::delivery_bound(8));
+        let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+        let mut run = |rt: &mut dyn Processor, input: &[TimedEvent]| {
+            stage.run_into(input, false, &mut out);
+            let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+            rt.process(&mut ProcessContext { audio: AudioBlock::output_only(BLOCK, &mut outs), events: &out, transport: &transport });
+            l.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+        };
+        run(&mut rt, &[release, TimedEvent::note_on(0, a, 0, 7, 60, 0.8)]);
+        for _ in 0..20 {
+            run(&mut rt, &[]);
+        }
+        run(&mut rt, &[TimedEvent::note_off(0, a, 0, 7, 60)]);
+        let late = if choke { vec![TimedEvent::new(0, a, 0, EventKind::NoteChoke { note_id: 7, pitch: rawdawg_types::events::ANY_KEY })] } else { vec![] };
+        run(&mut rt, &late);
+        let mut heard = 0.0f32;
+        for _ in 0..10 {
+            heard = run(&mut rt, &[]);
+        }
+        assert_eq!(heard < 1e-4, choke, "choke {choke}: {heard}");
+    }
+}
+
+/// Review 6415184228 (1): the hosted rawDAWg CLAP synth arpeggiating C4 with Latch on; C4's
+/// key-up, then a release the plugin is never told (a cancellation of the transport, or All Sound
+/// Off for a plugin that takes CLAP notes), then the note's late choke through the note stage:
+/// the choke reaches the plugin and stops the arpeggio. Without it the arpeggio would play on.
+#[test]
+fn clap_a_late_choke_after_a_release_the_plugin_never_got_stops_its_arpeggio() {
+    let module = built_module("rawdawg-plugin-clap", "rawdawg_clap");
+    // SAFETY: our own freshly built module.
+    let library = unsafe { rawdawg_plugin_host::describe::describe_clap_library(&module) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.plugin_id == "rawdawg.synth").expect("synth").clone();
+    let mut cache = ModuleCache::default();
+    // SAFETY: the module passed the description above.
+    let loaded = unsafe { cache.load(&library.path) }.expect("load");
+    let transport = TransportView::stopped(SR);
+    let t = EventSource::Transport;
+    let param = |id: u32, v: f32| TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id: ParamId(id), value: v });
+    let cancel = TimedEvent::new(0, t, 0, EventKind::AllNotesOff { source: Some(t) });
+    let sound_off = TimedEvent::new(0, t, 0, EventKind::Control { cc: 120, value: 0.0 });
+    for (what, between) in [("a cancellation", cancel), ("All Sound Off", sound_off)] {
+        for choke in [false, true] {
+            let mut synth = ClapInstance::new(loaded.clone(), &desc).expect("instantiate");
+            assert!(synth.use_clap_dialect_only());
+            let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+            let mut stage = NoteStage::new();
+            stage.set_receiver_keeps_note_ids(rt.addresses_notes_by_id());
+            let mut out = Vec::with_capacity(NoteStage::delivery_bound(8));
+            let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+            let mut run = |rt: &mut dyn Processor, input: &[TimedEvent]| {
+                stage.run_into(input, false, &mut out);
+                let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+                rt.process(&mut ProcessContext { audio: AudioBlock::output_only(BLOCK, &mut outs), events: &out, transport: &transport });
+                l.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+            };
+            run(&mut rt, &[param(rawdawg_synthesizer::arp::P_ON, 1.0), param(rawdawg_synthesizer::arp::P_LATCH, 1.0), TimedEvent::note_on(0, t, 0, 7, 60, 0.8)]);
+            run(&mut rt, &[TimedEvent::note_off(0, t, 0, 7, 60)]);
+            run(&mut rt, &[between]);
+            let late = if choke { vec![TimedEvent::new(0, t, 0, EventKind::NoteChoke { note_id: 7, pitch: 60 })] } else { vec![] };
+            run(&mut rt, &late);
+            let mut heard = 0.0f32;
+            for _ in 0..200 {
+                heard = heard.max(run(&mut rt, &[]));
+            }
+            assert_eq!(heard < 1e-4, choke, "{what}, choke {choke}: {heard}");
+        }
+    }
+}

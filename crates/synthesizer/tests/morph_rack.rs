@@ -8,6 +8,7 @@ use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, TransportVi
 use rawdawg_dsp::{AudioBlock, BusLayout};
 use rawdawg_rt::alloc_guard::{GuardAllocator, measure_rt};
 use rawdawg_synthesizer::Synth;
+use rawdawg_synthesizer::arp::{ArpSettings, Mode, Rate};
 use rawdawg_synthesizer::morph::compatible;
 use rawdawg_synthesizer::morph_rack::{MorphRack, MorphRackState, PARAM_X, PARAM_Y};
 use rawdawg_synthesizer::patch::{Generator, Layer, Patch, PluckSettings};
@@ -206,4 +207,95 @@ fn every_event_of_a_crowded_block_reaches_every_corner() {
     // long enough for every release to finish
     render(r.as_mut(), 400, |_| vec![]);
     assert_eq!(r.active_voices(), 0, "every note was released in every corner");
+}
+
+// ---- SYN-11: each renderer owns its arpeggiator ----
+
+/// Frames at which the output starts to sound after being silent for 500 frames or more.
+fn onsets(x: &[f32]) -> Vec<usize> {
+    let mut quiet = 500;
+    let mut out = Vec::new();
+    for (i, s) in x.iter().enumerate() {
+        if s.abs() > 1e-5 {
+            if quiet >= 500 {
+                out.push(i);
+            }
+            quiet = 0;
+        } else {
+            quiet += 1;
+        }
+    }
+    out
+}
+
+#[test]
+fn each_corner_keeps_its_own_arpeggio_in_time_wherever_the_pad_is_and_however_it_moves() {
+    // corner A arpeggiates sixteenths, corner D quarters, with short notes and silence between;
+    // B and C hold the chord's keys. Stopped, 120 BPM: steps 6000 and 24 000 frames apart
+    let short = |rate: Rate, pitch_up: i32| {
+        let mut p = sine();
+        p.layers[0].coarse_semitones = pitch_up;
+        p.amp_env.release_s = 0.005;
+        p.amp_env.attack_s = 0.0;
+        p.arp = ArpSettings { on: true, mode: Mode::Up, rate, octaves: 1, gate: 0.2, latch: true };
+        p
+    };
+    let corners = || [short(Rate::Sixteenth, 0), sine(), sine(), short(Rate::Quarter, 12)];
+    let blocks = 600; // 3.2 s
+    let chord = |b: usize| match b {
+        0 => vec![TimedEvent::note_on(0, EventSource::Mouse, 0, 1, 60, 0.8), TimedEvent::note_on(0, EventSource::Mouse, 0, 2, 64, 0.8)],
+        2 => vec![TimedEvent::note_off(0, EventSource::Mouse, 0, 1, 60), TimedEvent::note_off(0, EventSource::Mouse, 0, 2, 64)],
+        _ => vec![],
+    };
+    let alone = |i: usize| {
+        let mut s = prepared(Box::new(Synth::new(corners()[i].clone())));
+        render(s.as_mut(), blocks, chord).0
+    };
+    let (a, d) = (alone(0), alone(3));
+    let grid = |n: usize, step: usize| (0..n).map(|k| k * step).collect::<Vec<_>>();
+    let near = |got: &[usize], want: &[usize]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.abs_diff(*w) < 8);
+    assert!(near(&onsets(&a), &grid(26, 6000)), "{:?}", onsets(&a));
+    assert!(near(&onsets(&d), &grid(7, 24_000)), "{:?}", onsets(&d));
+    // a corner with all the weight sounds as it does alone, whatever the others play
+    for (i, x, y, reference) in [(0, 0.0, 0.0, &a), (3, 1.0, 1.0, &d)] {
+        let (got, _) = render(rack(corners(), x, y).as_mut(), blocks, chord);
+        assert!(got == *reference, "corner {i}");
+    }
+    // the pad away from A (no weight at all, silent between its steps) for a second and back: A's
+    // steps fall where they always did, and D's where they do alone
+    let moves = |b: usize| {
+        let mut e = chord(b);
+        for (at, v) in [(100, 1.0), (300, 0.0), (400, 1.0)] {
+            if b == at {
+                e.extend([param(PARAM_X, v), param(PARAM_Y, v)]);
+            }
+        }
+        e
+    };
+    let (got, _) = render(rack(corners(), 0.0, 0.0).as_mut(), blocks, moves);
+    // (the pad glides for a few blocks after each move)
+    let window = |from: usize, to: usize| from * BLOCK..to * BLOCK;
+    // (exact but for the pad's last thousandth)
+    for (what, from, to, reference) in [("A", 0, 100, &a), ("D, A without weight", 120, 300, &d), ("A back", 320, 400, &a), ("D back", 420, blocks, &d)] {
+        let diff = got[window(from, to)].iter().zip(&reference[window(from, to)]).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(diff < 1e-3, "{what}: in time, as it plays alone (max difference {diff})");
+    }
+}
+
+#[test]
+fn a_panic_stops_every_corners_latched_arpeggio_and_different_arpeggiators_are_not_blended() {
+    let arp = |on: bool| Patch { arp: ArpSettings { on, latch: true, ..ArpSettings::default() }, ..sine() };
+    assert!(compatible(&[&arp(true), &arp(true), &arp(true), &arp(true)]));
+    assert!(!compatible(&[&arp(true), &arp(false), &arp(true), &arp(true)]), "they keep their own in a rack");
+    let gate = Patch { arp: ArpSettings { gate: 0.9, ..ArpSettings::default() }, ..sine() };
+    assert!(compatible(&[&arp(false), &gate, &arp(false), &gate]), "off, their settings do not matter");
+    let mut r = rack([arp(true), arp(false), arp(true), arp(true)], 0.5, 0.5);
+    let (out, _) = render(r.as_mut(), 400, |b| match b {
+        0 => vec![note_on(60)],
+        2 => vec![note_off(60)],
+        200 => vec![TimedEvent::new(9, EventSource::Mouse, 0, EventKind::AllNotesOff { source: None })],
+        _ => vec![],
+    });
+    assert!(rms(&out[150 * BLOCK..200 * BLOCK]) > 0.01, "latched");
+    assert_eq!(rms(&out[300 * BLOCK..]), 0.0, "stopped");
 }

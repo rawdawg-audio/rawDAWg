@@ -307,9 +307,9 @@ impl App {
                     self.finish_take(clock);
                     self.start_take(frame, rate, mode, revision);
                 }
-                Recorded::Event(ev) => {
+                Recorded::Event(_) | Recorded::ArpRelease { .. } => {
                     if let Some(take) = self.record.take.as_mut() {
-                        take.push(ev);
+                        take.read(r);
                     }
                 }
                 Recorded::End { clock } => self.finish_take(clock),
@@ -336,7 +336,7 @@ impl App {
     /// transport `mode` with the plan of `revision` (the mode and tempo it recorded with, not the
     /// toolbar's and the project's now; the project's tempo when that revision is no longer
     /// kept).
-    fn start_take(&mut self, frame: i64, sr: rawdawg_types::units::SampleRate, mode: TransportMode, revision: u64) {
+    pub(crate) fn start_take(&mut self, frame: i64, sr: rawdawg_types::units::SampleRate, mode: TransportMode, revision: u64) {
         if self.held_for_saving() {
             return;
         }
@@ -370,7 +370,7 @@ impl App {
     }
 
     /// Finish the MIDI take at transport clock `clock`.
-    fn finish_take(&mut self, clock: i64) {
+    pub(crate) fn finish_take(&mut self, clock: i64) {
         let Some(mut take) = self.record.take.take() else { return };
         take.finish(clock);
         if take.is_empty() {
@@ -394,7 +394,17 @@ impl App {
                 // brought the playhead back before it; the pattern is whole bars covering the take
                 let bar = self.project.meter_map().ok().map(|m| m.bar_start_tick(1).0).filter(|t| *t > 0).unwrap_or(PPQ * 4);
                 let origin = take.song_origin(bar);
-                let last = take.notes.iter().map(|n| n.tick.0 + n.duration_ticks.0).chain(take.controllers.iter().map(|c| c.tick.0)).max().unwrap_or(0);
+                // (a note's choke too: past the pattern's end it would never be sent, review
+                // 6406164792)
+                // (and its unlatch: a recorded All Notes Off stopping a latched arpeggio, review
+                // 6417011446's adversarial pass)
+                let last = take
+                    .notes
+                    .iter()
+                    .map(|n| n.tick.0 + n.duration_ticks.0.max(n.choke.map_or(0, |c| c.0)).max(n.unlatch.map_or(0, |u| u.0)))
+                    .chain(take.controllers.iter().map(|c| c.tick.0))
+                    .max()
+                    .unwrap_or(0);
                 let length = ((last / bar) + 1).max(1) * bar;
                 let steps = (length / (PPQ / 4)).clamp(1, 1024) as u16;
                 let pattern = Pattern {
@@ -421,6 +431,7 @@ impl App {
                 };
                 batch.push(Command::AddClip {
                     clip: Clip {
+                        split_from: None,
                         id: ClipId::new(),
                         track_id,
                         start_tick: Tick(origin),
@@ -566,6 +577,7 @@ impl App {
             .unwrap_or(PPQ)
             .max(1);
         let clip = Clip {
+            split_from: None,
             id: ClipId::new(),
             track_id: track,
             start_tick: Tick(start_tick),

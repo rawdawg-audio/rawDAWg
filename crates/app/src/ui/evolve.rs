@@ -431,7 +431,7 @@ fn morph_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
         let refs: [&Patch; 4] = std::array::from_fn(|i| corners[i].as_ref().expect("checked"));
         if !morph::compatible(&refs) {
             ui.label(
-                egui::RichText::new("These corners have different structures (layer kinds or counts), so they cannot be blended into one sound. A morph rack plays all four and crossfades them instead.")
+                egui::RichText::new("These corners have different structures (layer kinds or counts) or arpeggiators, so they cannot be blended into one sound. A morph rack plays all four and crossfades them instead.")
                     .color(theme::TEXT_SECONDARY),
             );
             if ui.button("Crossfade them in a morph rack").on_hover_text("Replaces this channel's instrument with a morph rack holding the four corners (undoable); X and Y can be automated").clicked() {

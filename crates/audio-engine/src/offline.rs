@@ -182,10 +182,14 @@ pub fn render_project_with(
     let mut right = vec![0.0f32; total];
     let mut pos = 0usize;
     let mut stopped = false;
+    // (the musical range, in frames: the transport plays from `start_frame`, never looping)
+    let range = (end_frame - start_frame) as usize;
     while pos < total {
-        let n = block.min(total - pos);
+        // the last musical block ends at the range's end: nothing of the transport (an
+        // arpeggiator's next step) plays past it, whatever the block size (review 6426295402)
+        let n = if stopped || pos >= range { block.min(total - pos) } else { block.min(range - pos) };
         // stop the transport (release notes) once the musical range is done; the tail continues
-        if !stopped && engine.position_frame() >= end_frame {
+        if !stopped && (pos >= range || engine.position_frame() >= end_frame) {
             handle.send(EngineCommand::Pause).ok();
             stopped = true;
         }

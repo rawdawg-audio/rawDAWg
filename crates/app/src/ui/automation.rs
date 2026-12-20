@@ -187,6 +187,7 @@ fn place_curve(app: &mut App, target: AutomationTarget, points: Vec<AutomationPo
     };
     batch.push(Command::AddClip {
         clip: Clip {
+            split_from: None,
             id: ClipId::new(),
             track_id,
             start_tick: Tick(at),
@@ -442,6 +443,7 @@ pub(crate) fn bake_morph_gesture(app: &mut App, instance: InstanceId, corners: [
         batch.push(Command::AddAutomationCurve { curve });
         batch.push(Command::AddClip {
             clip: Clip {
+                split_from: None,
                 id: ClipId::new(),
                 track_id,
                 start_tick: Tick(at),

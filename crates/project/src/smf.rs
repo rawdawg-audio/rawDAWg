@@ -180,7 +180,19 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
                 MidiMessage::NoteOn { key, .. } | MidiMessage::NoteOff { key, .. } => {
                     if let Some((on, vel)) = open[*ch as usize * 128 + key.as_int() as usize].pop_front() {
                         let dur = (*tick - on).max(1);
-                        notes.push(Note { id: NoteId::new(), tick: Tick(on), duration_ticks: Tick(dur), pitch: key.as_int(), velocity: vel.max(1.0 / 127.0), channel: *ch });
+                        notes.push(Note {
+                            unlatch_keeps: false,
+                            unlatch_spares_steps: false,
+                            unlatch: None,
+                            order: None,
+                            choke: None,
+                            id: NoteId::new(),
+                            tick: Tick(on),
+                            duration_ticks: Tick(dur),
+                            pitch: key.as_int(),
+                            velocity: vel.max(1.0 / 127.0),
+                            channel: *ch,
+                        });
                         end_tick = end_tick.max(on + dur);
                     }
                 }
@@ -194,7 +206,19 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
                             while q.front().is_some_and(|(on, _)| on < tick) {
                                 let (on, vel) = q.pop_front().expect("just checked");
                                 let dur = *tick - on;
-                                notes.push(Note { id: NoteId::new(), tick: Tick(on), duration_ticks: Tick(dur), pitch: key as u8, velocity: vel.max(1.0 / 127.0), channel: *ch });
+                                notes.push(Note {
+                                    unlatch_keeps: false,
+                                    unlatch_spares_steps: false,
+                                    unlatch: None,
+                                    order: None,
+                                    choke: None,
+                                    id: NoteId::new(),
+                                    tick: Tick(on),
+                                    duration_ticks: Tick(dur),
+                                    pitch: key as u8,
+                                    velocity: vel.max(1.0 / 127.0),
+                                    channel: *ch,
+                                });
                                 end_tick = end_tick.max(on + dur);
                             }
                         }
@@ -231,7 +255,19 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
         for (slot, q) in open.iter_mut().enumerate() {
             while let Some((on, vel)) = q.pop_front() {
                 let dur = (end_tick - on).max(PPQ / 4);
-                notes.push(Note { id: NoteId::new(), tick: Tick(on), duration_ticks: Tick(dur), pitch: (slot % 128) as u8, velocity: vel, channel: (slot / 128) as u8 });
+                notes.push(Note {
+                    unlatch_keeps: false,
+                    unlatch_spares_steps: false,
+                    unlatch: None,
+                    order: None,
+                    choke: None,
+                    id: NoteId::new(),
+                    tick: Tick(on),
+                    duration_ticks: Tick(dur),
+                    pitch: (slot % 128) as u8,
+                    velocity: vel,
+                    channel: (slot / 128) as u8,
+                });
                 warnings.push(format!("note {} without note-off closed at the end", slot % 128));
             }
         }
@@ -250,11 +286,15 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
 }
 
 /// Notes of the song arrangement in absolute ticks per channel: pattern clips expanded
-/// (loops unrolled, offsets applied, muted clips/tracks skipped).
+/// (loops unrolled, offsets applied, muted clips/tracks skipped), each note ending where Song
+/// playback ends it ([`crate::arrangement::SplitLinks`]).
 pub fn song_notes(project: &Project) -> Vec<(rawdawg_types::ChannelId, Note)> {
     let mut out = Vec::new();
-    for clip in &project.clips {
-        if clip.muted || project.tracks.iter().find(|t| t.id == clip.track_id).is_some_and(|t| t.mute) {
+    // which clips play, and how far their notes reach across a split: as Song playback has it
+    // (review 6426295402: a note playing on into a split's right half ended at the split here)
+    let links = crate::arrangement::SplitLinks::of(project);
+    for (i, clip) in project.clips.iter().enumerate() {
+        if !links.plays[i] {
             continue;
         }
         let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &clip.content else { continue };
@@ -268,7 +308,10 @@ pub fn song_notes(project: &Project) -> Vec<(rawdawg_types::ChannelId, Note)> {
                     if local_on < 0 || local_on >= clip.length_ticks.0 {
                         continue;
                     }
-                    let local_off = (n.end_tick().0 + rep * plen - source_offset_ticks.0).min(clip.length_ticks.0);
+                    // (cut where the song stops playing its source on: the clip's end, or that of
+                    // the clips that carry it on; the right half of a split, starting past the
+                    // note's start, does not start it again)
+                    let local_off = (n.end_tick().0 + rep * plen - source_offset_ticks.0).min(links.reach[i]);
                     out.push((lane.channel_id, Note { tick: Tick(clip.start_tick.0 + local_on), duration_ticks: Tick((local_off - local_on).max(1)), ..*n }));
                 }
             }
@@ -286,6 +329,7 @@ pub fn pattern_project(project: &Project, pattern_id: rawdawg_types::PatternId) 
     view.meter.truncate(1);
     let track = crate::model::Track { id: rawdawg_types::TrackId::new(), name: pat.name.clone(), color: None, mute: false, solo: false, height: None, mixer_id: None };
     view.clips = vec![crate::model::Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::new(),
         track_id: track.id,
         start_tick: Tick::ZERO,

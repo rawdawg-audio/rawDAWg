@@ -20,7 +20,19 @@ fn project_with_notes(notes: &[(i64, i64, u8)]) -> Project {
     let mut p = Project::new_default("t", serde_json::json!({}));
     let lane = &mut p.patterns[0].lanes[0];
     for (tick, dur, pitch) in notes {
-        lane.notes.push(Note { id: NoteId::new(), tick: Tick(*tick), duration_ticks: Tick(*dur), pitch: *pitch, velocity: 0.9, channel: 0 });
+        lane.notes.push(Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(*tick),
+            duration_ticks: Tick(*dur),
+            pitch: *pitch,
+            velocity: 0.9,
+            channel: 0,
+        });
     }
     p
 }
@@ -302,6 +314,7 @@ fn song_mode_renders_clips_with_tempo_map() {
     p.tracks.push(track);
     // clip at bar 2, one bar long, looped (pattern is one bar)
     p.clips.push(rawdawg_project::Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::new(),
         track_id: tid,
         start_tick: Tick(3840),
@@ -429,7 +442,19 @@ fn editing_notes_while_playing_keeps_note_offs_and_picks_up_new_notes() {
     // edit: the sounding note is deleted, a new note starts at beat 3 (tick 1920 = frame 48000)
     let mut p2 = p.clone();
     p2.patterns[0].lanes[0].notes.clear();
-    p2.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(1920), duration_ticks: Tick(480), pitch: 72, velocity: 0.9, channel: 0 });
+    p2.patterns[0].lanes[0].notes.push(Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: NoteId::new(),
+        tick: Tick(1920),
+        duration_ticks: Tick(480),
+        pitch: 72,
+        velocity: 0.9,
+        channel: 0,
+    });
     let second = compile(&p2, 2, 256, &limits, &live, &rawdawg_audio_engine::NoAssets).unwrap();
     assert!(second.plan.channels[0].carry_over, "instrument untouched: voices carry over");
     assert!(handle.publish_plan(second.plan).is_ok());
@@ -518,6 +543,7 @@ fn automation_song(points: Vec<(i64, f32, rawdawg_project::Interpolation)>, mode
     let tid = TrackId::new();
     p.tracks.push(Track { id: tid, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     p.clips.push(Clip {
+        split_from: None,
         id: ClipId::new(),
         track_id: tid,
         start_tick: Tick(0),
@@ -537,6 +563,7 @@ fn automation_song(points: Vec<(i64, f32, rawdawg_project::Interpolation)>, mode
     };
     p.automation.push(curve);
     p.clips.push(Clip {
+        split_from: None,
         id: ClipId::new(),
         track_id: tid,
         start_tick: Tick(0),
@@ -825,6 +852,7 @@ fn audio_clip_project(tag: &str) -> (std::path::PathBuf, Project, rawdawg_types:
     p.tracks.push(Track { id: tid, name: "Audio".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     let cid = rawdawg_types::ClipId::new();
     p.clips.push(Clip {
+        split_from: None,
         id: cid,
         track_id: tid,
         start_tick: Tick(3840),
@@ -1121,6 +1149,7 @@ fn long_clip_project(tag: &str) -> (std::path::PathBuf, Project, rawdawg_types::
     // bar 1: the first 2 s of the file; bar 2: 2 s from 100 s into the file (880 Hz region)
     for (bar, offset) in [(0i64, 0u64), (1, 100 * 48_000)] {
         p.clips.push(Clip {
+            split_from: None,
             id: rawdawg_types::ClipId::new(),
             track_id: tid,
             start_tick: Tick(bar * 3840),
@@ -1328,7 +1357,19 @@ fn swap_test_project() -> Project {
     second.instrument.id = rawdawg_types::InstanceId::new();
     second.name = "Second".into();
     second.mixer_id = plain;
-    let notes = [(480, 1440, 48), (2400, 1200, 55)].map(|(t, d, k)| Note { id: NoteId::new(), tick: Tick(t), duration_ticks: Tick(d), pitch: k, velocity: 0.8, channel: 0 });
+    let notes = [(480, 1440, 48), (2400, 1200, 55)].map(|(t, d, k)| Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: NoteId::new(),
+        tick: Tick(t),
+        duration_ticks: Tick(d),
+        pitch: k,
+        velocity: 0.8,
+        channel: 0,
+    });
     p.patterns[0].lanes.push(Lane { channel_id: second.id, notes: notes.to_vec(), controllers: vec![] });
     p.channels.push(second);
     rawdawg_project::validate(&p).unwrap();
@@ -1442,7 +1483,19 @@ fn gain_test_project() -> Project {
     second.instrument.id = rawdawg_types::InstanceId::new();
     second.name = "Second".into();
     second.mixer_id = strip_b;
-    let note = Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(3600), pitch: 55, velocity: 0.8, channel: 0 };
+    let note = Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: NoteId::new(),
+        tick: Tick(0),
+        duration_ticks: Tick(3600),
+        pitch: 55,
+        velocity: 0.8,
+        channel: 0,
+    };
     p.patterns[0].lanes.push(Lane { channel_id: second.id, notes: vec![note], controllers: vec![] });
     p.channels.push(second);
     rawdawg_project::validate(&p).unwrap();
@@ -2030,6 +2083,7 @@ fn pattern_automation_loops_with_the_pattern_and_follows_its_clips_in_song_mode(
     p.tracks.push(Track { id: tid, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     let pid = p.patterns[0].id;
     p.clips.push(Clip {
+        split_from: None,
         id: ClipId::new(),
         track_id: tid,
         start_tick: Tick(7680),
@@ -2305,7 +2359,8 @@ fn a_burst_of_direct_input_is_rendered_without_allocating_and_in_bounded_batches
         let pitch = 36 + (k % 48) as u8;
         let event = match k % 3 {
             0 => TimedEvent::note_on(0, src, 0, k, pitch, 0.5),
-            1 => TimedEvent::note_off(0, src, 0, k - 1, pitch),
+            // (the release of the note before, on its key)
+            1 => TimedEvent::note_off(0, src, 0, k - 1, 36 + ((k - 1) % 48) as u8),
             _ => TimedEvent::new(0, src, 0, rawdawg_types::events::EventKind::Control { cc: 1, value: (k % 128) as f32 / 127.0 }),
         };
         // a device's timestamps only move forward: spread over the next block in order
@@ -3218,7 +3273,7 @@ fn pattern_mode_converts_ticks_and_frames_with_the_tempo_its_schedule_plays() {
 }
 
 /// A processor that keeps the transport it was last given (tests of what hosted plugins see).
-struct TransportSpy(std::sync::Arc<std::sync::Mutex<Option<rawdawg_dsp::processor::TransportView>>>);
+struct TransportSpy(std::sync::Arc<std::sync::Mutex<Option<rawdawg_dsp::processor::TransportView<'static>>>>);
 
 impl rawdawg_dsp::processor::Processor for TransportSpy {
     fn type_id(&self) -> &'static str {
@@ -3234,7 +3289,7 @@ impl rawdawg_dsp::processor::Processor for TransportSpy {
         Ok(())
     }
     fn process(&mut self, ctx: &mut rawdawg_dsp::processor::ProcessContext<'_>) {
-        *self.0.lock().unwrap() = Some(*ctx.transport);
+        *self.0.lock().unwrap() = Some(rawdawg_dsp::processor::TransportView { segments: &[], ..*ctx.transport });
     }
     fn reset(&mut self) {}
     fn param(&self, _id: rawdawg_types::ParamId) -> Option<f32> {
@@ -3562,7 +3617,7 @@ fn a_take_saves_a_note_played_on_a_rounded_tick_at_that_tick() {
                 }
                 take.push(ev);
             }
-            Recorded::End { .. } => {}
+            Recorded::End { .. } | Recorded::ArpRelease { .. } => {}
         }
     }
     take.finish(100 * 256);
@@ -3675,6 +3730,7 @@ fn recorded_controllers_play_back_in_pattern_and_song_mode() {
     let track = rawdawg_types::TrackId::new();
     song.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     song.clips.push(Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::new(),
         track_id: track,
         start_tick: Tick(3840),
@@ -3763,6 +3819,7 @@ fn a_song_clip_entering_its_pattern_late_starts_with_the_expression_recorded_bef
     let track = rawdawg_types::TrackId::new();
     p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     p.clips.push(Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::new(),
         track_id: track,
         start_tick: Tick(3840),
@@ -3867,6 +3924,7 @@ fn a_song_whose_clips_repeat_a_tiny_pattern_too_often_is_refused_before_anything
     let track = rawdawg_types::TrackId::new();
     p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     p.clips.push(Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::new(),
         track_id: track,
         start_tick: Tick(0),
@@ -3973,6 +4031,7 @@ fn a_muted_track_does_not_count_toward_the_songs_size() {
     let track = rawdawg_types::TrackId::new();
     p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     p.clips.push(Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::new(),
         track_id: track,
         start_tick: Tick(0),
@@ -4006,12 +4065,25 @@ fn a_late_clip_entry_carries_in_states_but_not_commands() {
     let mut held = p.patterns[0].clone();
     held.id = rawdawg_types::PatternId::new();
     held.lanes[0].controllers.clear();
-    held.lanes[0].notes = vec![Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3000), pitch: 48, velocity: 0.9, channel: 0 }];
+    held.lanes[0].notes = vec![Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: rawdawg_types::NoteId::new(),
+        tick: Tick(0),
+        duration_ticks: Tick(3000),
+        pitch: 48,
+        velocity: 0.9,
+        channel: 0,
+    }];
     let held_id = held.id;
     p.patterns.push(held);
     let track = rawdawg_types::TrackId::new();
     p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     let clip = |start: i64, len: i64, pattern_id, offset: i64| Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::new(),
         track_id: track,
         start_tick: Tick(start),
@@ -4091,6 +4163,7 @@ fn splitting_a_looped_clip_charges_each_half_only_for_the_passes_it_plays() {
     let track = rawdawg_types::TrackId::new();
     p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     let clip = |start: i64, len: i64, offset: i64, pattern_id| Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::new(),
         track_id: track,
         start_tick: Tick(start),
@@ -4134,6 +4207,7 @@ fn a_clip_split_where_a_controller_reset_preceded_it_sounds_as_the_whole_clip() 
         let track = rawdawg_types::TrackId::new();
         p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
         let clip = |start: i64, len: i64, offset: i64, pattern_id| Clip {
+            split_from: None,
             id: rawdawg_types::ClipId::new(),
             track_id: track,
             start_tick: Tick(start),
@@ -4213,6 +4287,7 @@ fn the_songs_size_counts_what_partial_passes_keep_and_one_entry_value_per_contro
     let track = rawdawg_types::TrackId::new();
     p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     let clip = |start: i64, len: i64, offset: i64, pattern_id| Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::new(),
         track_id: track,
         start_tick: Tick(start),
@@ -4253,6 +4328,7 @@ fn a_note_the_pedal_holds_across_a_split_rings_on_as_in_the_whole_clip() {
     let track = rawdawg_types::TrackId::new();
     p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     let clip = |start: i64, len: i64, offset: i64, pattern_id| Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::new(),
         track_id: track,
         start_tick: Tick(start),
@@ -4289,6 +4365,7 @@ fn a_controller_at_the_patterns_end_counts_and_walks_no_pass() {
     let track = rawdawg_types::TrackId::new();
     p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     p.clips.push(Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::new(),
         track_id: track,
         start_tick: Tick(0),
@@ -4347,6 +4424,7 @@ fn a_reset_before_the_first_bend_is_restored_at_a_seek_and_at_a_late_entry() {
     let track = rawdawg_types::TrackId::new();
     p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     p.clips.push(Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::new(),
         track_id: track,
         start_tick: Tick(3840),
@@ -4376,6 +4454,7 @@ fn placing_a_loop_walks_only_its_playable_controllers() {
     let track = rawdawg_types::TrackId::new();
     p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     p.clips.push(Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::new(),
         track_id: track,
         start_tick: Tick(0),
@@ -4415,6 +4494,7 @@ fn a_split_continues_the_songs_controller_state_without_a_snapshot_at_the_seam()
         p.tracks.push(Track { id: t, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     }
     let clip = |track, start: i64, len: i64, offset: i64, pattern_id| Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::new(),
         track_id: track,
         start_tick: Tick(start),
@@ -4500,6 +4580,7 @@ fn a_large_arrangement_compiles_without_a_scan_per_clip() {
     p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     let pid = p.patterns[0].id;
     let clip = |i: i64, offset: i64, looped: bool| Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::new(),
         track_id: track,
         start_tick: Tick(i * 10),
@@ -4596,6 +4677,7 @@ fn a_loop_wrap_inside_a_block_restores_the_controllers_at_the_wrap() {
     let track = rawdawg_types::TrackId::new();
     p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     p.clips.push(Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::new(),
         track_id: track,
         start_tick: Tick(0),
@@ -4713,6 +4795,7 @@ fn undoing_or_rolling_back_a_track_removal_keeps_the_clip_order_and_the_winning_
         p.tracks.push(Track { id: t, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     }
     let clip = |track, pattern_id| Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::new(),
         track_id: track,
         start_tick: Tick(0),
@@ -6213,5 +6296,182 @@ fn the_latest_direct_install_wins_over_one_deferred_by_the_preflight() {
     for _ in 0..3 {
         engine.render_block(&mut l, &mut r);
         assert_eq!(engine.plan().revision, 3, "the blocks after play the latest install");
+    }
+}
+
+#[test]
+fn a_choke_is_placed_in_song_clips_with_their_offset_and_repeats_and_cut_with_the_clip() {
+    // the adversarial pass on review 6405732212: a note at tick 960 (480 long) choked 1440 ticks
+    // from its start, in a looped clip at bar 3 entering 480 ticks into the pattern. 25 frames a
+    // tick (120 BPM, 48 kHz)
+    use rawdawg_audio_engine::schedule::{Owes, Schedule};
+    use rawdawg_project::{Clip, ClipContent, Track};
+    use rawdawg_types::{ClipId, TrackId};
+    let mut p = Project::new_default("t", serde_json::json!({}));
+    let pid = p.patterns[0].id;
+    p.patterns[0].lanes[0].notes = vec![Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: Some(Tick(1440)),
+        id: NoteId::new(),
+        tick: Tick(960),
+        duration_ticks: Tick(480),
+        pitch: 60,
+        velocity: 0.8,
+        channel: 0,
+    }];
+    let tid = TrackId::new();
+    p.tracks.push(Track { id: tid, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    let clip = |length: i64| Clip {
+        split_from: None,
+        id: ClipId::new(),
+        track_id: tid,
+        start_tick: Tick(7680),
+        length_ticks: Tick(length),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(480), looped: true },
+    };
+    let ends = |p: &Project| -> Vec<(i64, i64, Owes)> {
+        let s = Schedule::for_song(p, &p.tempo_map().unwrap(), SampleRate(48_000)).unwrap();
+        s.notes.iter().map(|n| (n.on_frame, n.off_frame, n.owes)).collect()
+    };
+    // two passes: each choke after its key-up, placed as its note is
+    p.clips.push(clip(7680));
+    assert_eq!(ends(&p), [(8160 * 25, 8640 * 25, Owes::ReleaseThenChoke(9600 * 25)), (12_000 * 25, 12_480 * 25, Owes::ReleaseThenChoke(13_440 * 25))]);
+    // a clip that ends before the second pass's key-up and choke cuts the note there, with its
+    // choke (what still sounds of it stops with the clip)
+    p.clips[0] = clip(4500);
+    assert_eq!(ends(&p), [(8160 * 25, 8640 * 25, Owes::ReleaseThenChoke(9600 * 25)), (12_000 * 25, 12_180 * 25, Owes::Choke)]);
+    // one that ends after a key-up but before its choke: the choke at the clip's end
+    p.clips[0] = clip(1500);
+    assert_eq!(ends(&p), [(8160 * 25, 8640 * 25, Owes::ReleaseThenChoke(9180 * 25))]);
+    // a note lengthened past its choke is choked at its new end (a choke at or before the end
+    // makes the end a choke, wherever it was recorded)
+    use rawdawg_audio_engine::schedule::ScheduledNote;
+    assert_eq!(ScheduledNote::ends(0, 1000, Some(500), None), (1000, Owes::Choke));
+    assert_eq!(ScheduledNote::ends(0, 1000, Some(1500), None), (1000, Owes::ReleaseThenChoke(1500)));
+    // an unlatch (a recorded All Notes Off) after the key-up; the earlier of it and a choke
+    assert_eq!(ScheduledNote::ends(0, 1000, None, Some(1000)), (1000, Owes::ReleaseThenUnlatch(1000)));
+    assert_eq!(ScheduledNote::ends(0, 1000, Some(1500), Some(1200)), (1000, Owes::ReleaseThenUnlatch(1200)));
+    assert_eq!(ScheduledNote::ends(0, 1000, Some(1200), Some(1500)), (1000, Owes::ReleaseThenChoke(1200)));
+    assert_eq!(ScheduledNote::ends(0, 1000, Some(800), Some(1500)), (1000, Owes::Choke));
+    // the pattern on its own: the choke after the key-up, within the pattern
+    let s = Schedule::for_pattern(&p, pid, &p.tempo_map().unwrap(), SampleRate(48_000));
+    assert_eq!(s.notes.iter().map(|n| n.owes).collect::<Vec<_>>(), [Owes::ReleaseThenChoke(2400 * 25)]);
+    // review 6406164792 (4): a choke past its pattern's end (tick 3600, 240 long, choked 480 from
+    // its start: tick 4080) is never sent, in Pattern mode and in every pass of a Song clip
+    p.patterns[0].lanes[0].notes = vec![Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: Some(Tick(480)),
+        id: NoteId::new(),
+        tick: Tick(3600),
+        duration_ticks: Tick(240),
+        pitch: 60,
+        velocity: 0.8,
+        channel: 0,
+    }];
+    let s = Schedule::for_pattern(&p, pid, &p.tempo_map().unwrap(), SampleRate(48_000));
+    assert_eq!(s.notes.iter().map(|n| n.owes).collect::<Vec<_>>(), [Owes::Release]);
+    p.clips[0] = Clip { content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick::ZERO, looped: true }, ..clip(7680) };
+    assert_eq!(ends(&p).iter().map(|n| n.2).collect::<Vec<_>>(), [Owes::Release, Owes::Release]);
+}
+
+#[test]
+fn an_edit_that_moves_a_choke_past_its_pattern_leaves_a_project_that_saves() {
+    // the adversarial pass on review 6405732212: a note choked at its end, pasted near the
+    // pattern's end with its length cut there: its choke falls past the end. The project stays
+    // valid (it saves), and the choke is never sent
+    use rawdawg_audio_engine::schedule::{Owes, Schedule};
+    let mut p = Project::new_default("t", serde_json::json!({}));
+    let pid = p.patterns[0].id;
+    let ch = p.channels[0].id;
+    let pasted = Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: Some(Tick(480)),
+        id: NoteId::new(),
+        tick: Tick(3600),
+        duration_ticks: Tick(240),
+        pitch: 60,
+        velocity: 0.8,
+        channel: 0,
+    };
+    let mut h = rawdawg_project::History::new();
+    h.apply(&mut p, rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: ch, notes: vec![pasted] }).unwrap();
+    assert_eq!(rawdawg_project::validate(&p), Ok(()));
+    let s = Schedule::for_pattern(&p, pid, &p.tempo_map().unwrap(), SampleRate(48_000));
+    assert_eq!(s.notes[0].owes, Owes::Release, "the choke past the pattern's end is never sent");
+}
+
+#[test]
+fn clips_that_meet_without_a_split_keep_their_notes_to_their_own_ends() {
+    // review 6416545368: two clips of one pattern on one track, [0, 480) entering at 0 and
+    // [480, 960) entering at 480, placed and trimmed so (no split made them). A note from 100 to
+    // 800 ends at 480, at its clip's end, as in projects made before Split recorded its halves.
+    // When Split made them (the right half records the left), the note plays on to 800
+    use rawdawg_audio_engine::schedule::Schedule;
+    use rawdawg_project::{Clip, ClipContent, Track};
+    use rawdawg_types::{ClipId, TrackId};
+    let mut p = Project::new_default("t", serde_json::json!({}));
+    let pid = p.patterns[0].id;
+    p.patterns[0].lanes[0].notes = vec![Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: NoteId::new(),
+        tick: Tick(100),
+        duration_ticks: Tick(700),
+        pitch: 60,
+        velocity: 0.8,
+        channel: 0,
+    }];
+    let tid = TrackId::new();
+    p.tracks.push(Track { id: tid, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    let clip = |start: i64| Clip {
+        split_from: None,
+        id: ClipId::new(),
+        track_id: tid,
+        start_tick: Tick(start),
+        length_ticks: Tick(480),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(start), looped: false },
+    };
+    let (left, mut right) = (clip(0), clip(480));
+    p.clips = vec![left.clone(), right.clone()];
+    rawdawg_project::validate(&p).unwrap();
+    let off = |p: &Project| Schedule::for_song(p, &p.tempo_map().unwrap(), SampleRate(48_000)).unwrap().notes.iter().map(|n| n.off_frame).collect::<Vec<_>>();
+    assert_eq!(off(&p), [480 * 25], "placed clips: the note ends at its clip's end");
+    right.split_from = Some(left.id);
+    p.clips = vec![left.clone(), right.clone()];
+    assert_eq!(off(&p), [800 * 25], "Split's halves: it plays on into the right half");
+    // the right half moved away from its left half (or onto another track, or another pattern):
+    // a clip of its own again, the note ends at its clip's end
+    let other_track = TrackId::new();
+    p.tracks.push(Track { id: other_track, name: "U".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    // (another pattern: Make unique on a half; another loop flag; a source that does not go on)
+    let mut other = p.patterns[0].clone();
+    other.id = rawdawg_types::PatternId::new();
+    let other_pattern = other.id;
+    p.patterns.push(other);
+    let content = |pattern_id, offset: i64, looped| ClipContent::Pattern { pattern_id, source_offset_ticks: Tick(offset), looped };
+    for moved in [
+        Clip { start_tick: Tick(600), ..right.clone() },
+        Clip { track_id: other_track, ..right.clone() },
+        Clip { content: content(other_pattern, 480, false), ..right.clone() },
+        Clip { content: content(pid, 480, true), ..right.clone() },
+        Clip { content: content(pid, 500, false), ..right.clone() },
+        Clip { muted: true, ..right.clone() },
+    ] {
+        p.clips = vec![left.clone(), moved.clone()];
+        assert_eq!(off(&p), [480 * 25], "a right half that no longer carries on its left ({moved:?}): the note ends at 480");
     }
 }

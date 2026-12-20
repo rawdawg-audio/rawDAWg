@@ -22,7 +22,9 @@ use clack_extensions::latency::PluginLatency;
 use clack_extensions::note_ports::{NoteDialects, NotePortInfoBuffer, PluginNotePorts};
 use clack_extensions::params::{ParamInfoBuffer, ParamInfoFlags, PluginParams};
 use clack_extensions::state::PluginState;
-use clack_host::events::event_types::{MidiEvent, NoteExpressionEvent, NoteExpressionType, NoteOffEvent, NoteOnEvent, ParamValueEvent, TransportEvent, TransportFlags};
+use clack_host::events::event_types::{
+    MidiEvent, NoteChokeEvent, NoteExpressionEvent, NoteExpressionType, NoteOffEvent, NoteOnEvent, ParamValueEvent, TransportEvent, TransportFlags,
+};
 use clack_host::events::{EventFlags, EventHeader, Match};
 use clack_host::prelude::*;
 use clack_host::utils::{BeatTime, SecondsTime};
@@ -828,10 +830,13 @@ pub struct ClapProcessor {
 /// A note on `pitch`: with its id (one per source: `host_note_id`), or (a pitch id: the note
 /// has none) with "any id", as CLAP expects for notes without ids.
 fn note_target(ch: u16, pitch: u8, source: rawdawg_types::events::EventSource, note_id: u32) -> Pckn {
+    // a release of a note by its id on any key (`ANY_KEY`) is CLAP's key wildcard, -1, not key
+    // 255 (review 6405504064)
+    let key = if pitch == rawdawg_types::events::ANY_KEY { Match::<u16>::All } else { Match::Specific(u16::from(pitch & 0x7F)) };
     if note_id & rawdawg_types::events::PITCH_NOTE_ID != 0 {
-        Pckn::new(0u16, ch, u16::from(pitch), Match::<u32>::All)
+        Pckn::new(0u16, ch, key, Match::<u32>::All)
     } else {
-        Pckn::new(0u16, ch, u16::from(pitch), rawdawg_types::events::host_note_id(source, note_id))
+        Pckn::new(0u16, ch, key, rawdawg_types::events::host_note_id(source, note_id))
     }
 }
 
@@ -877,7 +882,7 @@ impl ClapProcessor {
         self.layout.accepts_midi = false;
     }
 
-    /// The note events the plugin got in the last block, in order: ("on" or "off", MIDI channel,
+    /// The note events the plugin got in the last block, in order: ("on", "off" or "choke", MIDI channel,
     /// key, note id; -1 for "any", as CLAP writes a wildcard), from CLAP note events and MIDI
     /// note messages alike. What the adapter delivered, for tests of its release rule.
     pub fn delivered_notes(&self) -> Vec<(&'static str, i16, i16, i32)> {
@@ -890,6 +895,9 @@ impl ClapProcessor {
                 } else if let Some(n) = e.as_event::<NoteOffEvent>() {
                     let r = n.as_raw();
                     Some(("off", r.channel, r.key, r.note_id))
+                } else if let Some(n) = e.as_event::<NoteChokeEvent>() {
+                    let r = n.as_raw();
+                    Some(("choke", r.channel, r.key, r.note_id))
                 } else if let Some(m) = e.as_event::<MidiEvent>() {
                     let d = m.data();
                     match d[0] & 0xF0 {
@@ -929,9 +937,18 @@ impl ClapProcessor {
                         }
                     }
                 }
-                EventKind::NoteOff { note_id, pitch } if self.layout.accepts_clap_notes && note_id & rawdawg_types::events::PITCH_NOTE_ID != 0 => {
+                // a choke goes as one to a plugin that takes CLAP notes (it cuts the note, release
+                // and all), and as a note-off in MIDI, which has none (review 6366749168)
+                EventKind::NoteOff { note_id, pitch } | EventKind::NoteChoke { note_id, pitch }
+                    if self.layout.accepts_clap_notes && note_id & rawdawg_types::events::PITCH_NOTE_ID != 0 =>
+                {
                     if let Some(id) = self.pitch_ids.release(e.source, ch as u8, pitch & 0x7F) {
-                        self.events_in.push(&NoteOffEvent::new(t, Pckn::new(0u16, ch, u16::from(pitch & 0x7F), id), 0.0));
+                        let at = Pckn::new(0u16, ch, u16::from(pitch & 0x7F), id);
+                        if matches!(e.kind, EventKind::NoteChoke { .. }) {
+                            self.events_in.push(&NoteChokeEvent::new(t, at));
+                        } else {
+                            self.events_in.push(&NoteOffEvent::new(t, at, 0.0));
+                        }
                     }
                 }
                 EventKind::NoteOn { note_id, pitch, velocity } if self.layout.accepts_clap_notes => {
@@ -943,12 +960,15 @@ impl ClapProcessor {
                 EventKind::NoteOff { note_id, pitch } if self.layout.accepts_clap_notes => {
                     self.events_in.push(&NoteOffEvent::new(t, note_target(ch, pitch, e.source, note_id), 0.0));
                 }
-                EventKind::NoteOff { pitch, .. } if self.layout.accepts_midi => {
+                EventKind::NoteChoke { note_id, pitch } if self.layout.accepts_clap_notes => {
+                    self.events_in.push(&NoteChokeEvent::new(t, note_target(ch, pitch, e.source, note_id)));
+                }
+                EventKind::NoteOff { pitch, .. } | EventKind::NoteChoke { pitch, .. } if self.layout.accepts_midi => {
                     self.events_in.push(&MidiEvent::new(t, 0, [0x80 | ch as u8, pitch & 0x7F, 0]));
                 }
                 // a plugin whose note input takes neither dialect we speak (or that has none)
                 // gets no note: none is addressed to a port it never declared (review 6366759220)
-                EventKind::NoteOn { .. } | EventKind::NoteOff { .. } => {}
+                EventKind::NoteOn { .. } | EventKind::NoteOff { .. } | EventKind::NoteChoke { .. } => {}
                 // one source's all-notes-off (a MIDI device ended) cannot be told to a plugin:
                 // CLAP addresses notes by channel and key, not by who played them, so passing
                 // it on would also cut the other devices' notes. The device's own note-offs
@@ -1105,6 +1125,10 @@ impl ClapProcessor {
 impl Processor for ClapProcessor {
     fn type_id(&self) -> &'static str {
         self.type_id
+    }
+    /// CLAP notes carry the sender's note id (`note_target`); MIDI only a key.
+    fn addresses_notes_by_id(&self) -> bool {
+        self.layout.accepts_clap_notes
     }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self

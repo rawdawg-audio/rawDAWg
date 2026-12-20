@@ -1692,7 +1692,9 @@ impl Vst3Processor {
                     list.push(ev);
                     self.sounding.push((ch, i16::from(pitch), id));
                 }
-                EventKind::NoteOff { note_id, pitch } if self.layout.event_input => {
+                // VST3 has no choke: a choke ends the note as a note-off does (its release plays;
+                // review 6366749168)
+                EventKind::NoteOff { note_id, pitch } | EventKind::NoteChoke { note_id, pitch } if self.layout.event_input => {
                     // (an attack known only by its pitch: the id it was given, which its release
                     // takes out of the table whether or not the note-off fits)
                     let id = if note_id & PITCH_NOTE_ID != 0 {

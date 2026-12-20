@@ -210,7 +210,19 @@ mod tests {
         let ch = b.channels[0].id;
         let lane = b.patterns[0].lanes.iter_mut().find(|l| l.channel_id == ch).unwrap();
         for t in [0, 480, 960] {
-            lane.notes.push(Note { id: NoteId::new(), tick: Tick(t), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0 });
+            lane.notes.push(Note {
+                unlatch_keeps: false,
+                unlatch_spares_steps: false,
+                unlatch: None,
+                order: None,
+                choke: None,
+                id: NoteId::new(),
+                tick: Tick(t),
+                duration_ticks: Tick(240),
+                pitch: 60,
+                velocity: 0.8,
+                channel: 0,
+            });
         }
         let master = b.mixer.master_id;
         b.mixer.channels.iter_mut().find(|m| m.id == master).unwrap().gain_db = rawdawg_types::units::Db(-6.0);

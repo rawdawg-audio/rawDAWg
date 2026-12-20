@@ -30,12 +30,57 @@ attack of (512 a channel, every source and MIDI channel together).
 
 - **N1, admission.** An attack is sent only with a place in the ledger. Otherwise it is refused and
   counted, never sent.
-- **N2, one release each.** Every attack sent gets exactly one release: at its key-up, or when the
-  stage gives the key up (CC 120 on its MIDI channel from any sender, its sender's CC 123 there,
+- **N2, one release each.** Every attack sent gets exactly one release: at its key-up (or a choke
+  of it), or when the stage gives the key up (CC 120 on its MIDI channel from any sender, its sender's CC 123 there,
   its source's cancellation, a panic). All Sound Off ends every source's notes on its channel in
   the instruments that take it, so the ledger lets them all go there: a key-up of one of them
   later would end another note on that key in a plugin that addresses notes by key (review
-  6365889652). Keys given up together go oldest press first, where a mono instrument
+  6365889652). A choke (`EventKind::NoteChoke`, sent live) ends its
+  key as its release: it leaves the ledger, so a key-up after it reaches nothing, and it goes on
+  as a choke under the key's own id. So every receiver ends the note at it (review 6366749168):
+  the native synth cuts the voice; the samplers release it whatever holds it (the pedal, a
+  one-shot sample); a hosted CLAP plugin gets a CLAP choke, or a MIDI note-off if it takes MIDI
+  only; a hosted VST3 plugin, which has no choke, a note-off (its release plays). The engine
+  treats a choke as a release where it owes or keeps one, and a take records it as the note's end.
+  A release or a choke addresses keys in the ledger as the instrument addresses notes
+  (`release_addresses`, review 6404863106): one with a note id of its own ends the key of that
+  id on its key (a choke of D4 under C4's id names no note, and is not made one of C4); one of
+  every note on a key (`any_note_id`, a CLAP host's) ends every press there, each by its own id,
+  and so does one of a note id on any key (`ANY_KEY`) every press with that id (one rule,
+  `releases_every_match`, for the stage, the take and the arpeggiator, review 6426295402: the
+  stage ended one press of it and the arpeggiator played the other on);
+  a key-up known only by its pitch ends the earliest press of that pitch. A choke of a key that
+  is up already (its note in its release, or kept playing by an arpeggiator's Latch) goes as it
+  came when it names its note by an id of its own and the instrument tells notes apart by sender
+  and id (`Processor::addresses_notes_by_id`: the native instruments, a hosted CLAP plugin taking
+  CLAP notes). One known only by its pitch could name another attack on that key, and an
+  instrument that takes notes by key (MIDI) would cut whatever sounds there, another sender's
+  note included: neither gets it (reviews 6404702383, 6404863106). The note it names has had its
+  one release; the choke only cuts what still sounds of it. A release or choke of every note on a
+  key (or of an id on any key) goes whole to an instrument that takes it for its sender's notes there, held or not
+  (`Processor::takes_note_wildcards`: the native instruments), so it also ends a latched
+  arpeggio's key or a sounding release; the stage retires its keys there. Any other instrument
+  gets one for each key the stage holds (review 6405504064). A take ends its notes by the same
+  rule (`note_stage::release_reaches`): the notes it records last as long as the rack plays them,
+  and a choke is saved with its note (`Note::choke`): the scheduler sends it as a choke, at the
+  note's end or after its key-up (`schedule::Owes`), keeping the note in its pool until then; a
+  note the schedule ends early (a stop, a seek, the loop's end) gets every end it still owes
+  there, its key-up and a choke that was to come after it together (reviews 6405732212,
+  6415184228). A note is admitted only with a place for every end it owes, its later
+  choke included, and one kept in the pool to a later choke counts twice there (its key-up and
+  its choke) for every admission after it; and a release of all of some keys that ends a note's
+  key (All Notes Off, All Sound Off, a cancellation) leaves the note its choke, which comes at
+  its time: an arpeggiator may keep the key (under the pedal, review 6406164792), or the
+  instrument never got that release (a hosted plugin is told no source's cancellation, and one
+  that takes CLAP notes no All Sound Off, review 6415184228), or its release tail still sounds
+  (a panic or a cancellation releases the voices; the choke cuts the tail). All Sound Off or a
+  reset reaching a native instrument, which silences every note it reaches itself, release tails
+  and latched keys too (`Processor::silences_at_hard_releases`), lets go of the note, choke and
+  all: its place is free for other racks' notes (review 6415820971). A panic of the whole
+  graph, which resets hosted plugins, lets go of the schedule's notes, chokes and all.
+  A hosted CLAP plugin gets a release of a note by its id on any key (`ANY_KEY`) as CLAP's key
+  wildcard (-1).
+  Keys given up together go oldest press first, where a mono instrument
   ends as one release of them all leaves it. The stage lifts the hold pedals it passed down
   (sustain CC 64, sostenuto CC 66, hold 2 CC 69: each holds a released note in an instrument that
   takes it, a plugin taking MIDI included) at their presser's cancellation and at a panic. Reset
@@ -50,7 +95,13 @@ attack of (512 a channel, every source and MIDI channel together).
   would start after it, and keeps those due later. A cancellation of one source, its sender's
   included, keeps it (it ends more notes than the cancellation), and that source's input sent
   after the cancellation waits for it, as for a kept all-notes-off of every source (ADR 0011). A
-  panic of the whole graph drops it.
+  panic of the whole graph drops it. A source's cancellation, and a panic of the whole graph,
+  is staged on every rack in one block or owed whole to the next, where it takes places every
+  rack's stage keeps for the releases owed from a block (`OWED_RELEASE_RESERVE`, as many as can
+  be owed: whatever else is staged or owed first, the schedule's owed note-offs included;
+  review 6421030421), never on some racks a block before the others: every rack takes it in
+  the block it is echoed in, so a take keeps its key-ups and pedal lifts where every rack played
+  them (amended by the adversarial pass on PR #81's review 6420913777, ADR 0020).
   Recorded in a take, it is no controller a restore brings back (an action), so it is never left
   to one (review 6378680775): it takes any room in its rack's stage, past the recorded
   controllers' quarter and past the block's controller budget, and with none it is owed to the
@@ -109,7 +160,13 @@ attack of (512 a channel, every source and MIDI channel together).
   with an empty ledger, and the scheduler retires that channel's sounding notes and deferred
   releases with the old one: a release of a note the new instrument never got would otherwise
   reach it, and a plugin that takes only MIDI would end its own note on that key and channel
-  (review 6365105478).
+  (review 6365105478). One exception: a native synth rebuilt from silence that takes its
+  predecessor's held keys (`Processor::keep_playing_from`, its arpeggiator's keys, ADR 0020) goes
+  on with them, so it keeps the ledger, the scheduled notes and the command boundary of its
+  releases (`ChannelNode::releases_from`): note-offs, chokes, all-notes-offs, CC 120/121/123 and
+  hold pedal lifts queued before the rebuild reach it (review 6404702383). Everything else sent
+  before it, attacks and parameter writes included, stays the old instrument's (`built_at`,
+  review 6404863106).
 
 **The scheduler owns its releases too.** It attacks a note only when it can keep or stage its
 release, gives each attack an id of its own for as long as it sounds, moves its sounding notes
@@ -153,6 +210,16 @@ It stands through the block: a rack's own all-notes-off later in the block drops
 earlier events but keeps the panic (review 6366759220: dropped, the rack played on to the later
 one, a hosted latch included, while the scheduler had let go of its notes). A panic of the whole
 graph later in the block replaces it.
+The releases of sources owed from the last block have places of their own too
+(`OWED_RELEASE_RESERVE`, 64, one per release that can be owed): an owed cancellation reaches
+every rack in the next block (PR #81's review 6421030421). They are staged apart from the rack's
+own events until it plays, and take none of the room its budget gives every other source: a
+note-off that fits still fits beside them (review 6421210740). Neither does the panic's place:
+an event after a panic in its block counts only the rack's own events. A cancellation of a
+source whose owed release is staged so takes that release's places, never put off again. A
+cancellation staged on every rack (owed or not) is kept apart from each rack's own events until
+the rack plays: a rack's own all-notes-off later in the block leaves it at its frame there, as on
+every other rack and in the take (review 6421349038).
 A panic of one rack frees those notes' places at once, counted from the events that really stay in
 the block.
 
@@ -183,7 +250,7 @@ on port 0, which it never declared). VST3: only with an event input bus.
 
 **The adapters and our plugins take what the stage sends.** A plan prepares its processors for
 the stage's delivery bound under the engine's configured event budget
-(`PrepareSpec::max_events`, `engine::delivery_bound`: 8754 for the default 4096 a block,
+(`PrepareSpec::max_events`, `engine::delivery_bound`: 8884 for the default 4096 a block,
 `rawdawg_types::limits::MAX_BLOCK_EVENTS`), and the hosting adapters size their event lists to it
 at activation, the CLAP list with room for the parameter writes queued between blocks as well
 (review 6384937060: the lists held the default's events whatever the budget, so with a larger
@@ -216,7 +283,8 @@ note expression raises it; our VST3 plugin plays it as an attack at full velocit
 then the volume's, whatever the velocity sensitivity) with a volume of 0 right after it, which is
 the attack's own: it takes no place of the host's allowance (review 6386807115: an added volume
 counted there took the place of the host's last parameter point) and is bounded by the attacks
-admitted. That volume reaches the attack alone: a silent note-on without a host id (`noteId`
+admitted. Through the synth's arpeggiator that volume stays the press's: each step it plays
+starts at it, so a silent note-on arpeggiates silently (ADR 0020). That volume reaches the attack alone: a silent note-on without a host id (`noteId`
 -1) gets an id of its own, a pitch id with an attack serial (`pitch_attack_id`), which the synth
 addresses as that one attack where a plain pitch id addresses every note at the pitch; a
 note-off without an id ends the oldest open attack at its key under the id it was given
@@ -408,7 +476,10 @@ with id 17, then a silent A4 without an id: A4 plays on at its level, and the no
 plugin's unit tests). Review 6403857368: a silent A4 without an id held, then A4 events without an
 id listed `off@64, on@32, off@0`: the new A4 ends at 64 (`tests/factory_roundtrip.rs`), each
 release under the id of the attack it follows
-(`notes_without_a_host_id_are_resolved_in_the_order_they_play`).
+(`notes_without_a_host_id_are_resolved_in_the_order_they_play`). Review 6366749168: a choke sent
+live through the stage ends a hosted note, CLAP and VST3, with the attack's own id and with a pitch
+id (`clap_a_choke_through_a_note_stage_ends_the_hosted_note`, `vst3_…`), and the samplers' notes
+under the pedal (`a_choke_ends_a_note_the_pedal_holds`).
 Cost: `docs/verification/benchmarks.md`. Open: an independent third-party instrument (PL-05),
 including a VST3 plugin whose latch outlives `setProcessing` (not available here: our exported
 VST3 resets in it; what such a plugin gets is the note-off of every note, checked by

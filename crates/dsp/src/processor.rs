@@ -3,7 +3,7 @@
 
 use crate::buffer::{AudioBlock, BusLayout};
 use rawdawg_types::ParamDescriptor;
-use rawdawg_types::events::TimedEvent;
+use rawdawg_types::events::{EventSource, TimedEvent};
 use serde::{Deserialize, Serialize};
 
 /// Non-RT preparation parameters.
@@ -48,9 +48,86 @@ pub enum PrepareError {
     InvalidState(String),
 }
 
+/// A stretch of one block over which the song position moves, or stands still, at one tempo or
+/// one tempo ramp. A loop wrap, a jump, a stop or a start, and a tempo change each start another.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransportSegment {
+    /// The block frame it starts at; it lasts to the next segment or the block's end.
+    pub offset: u32,
+    /// Whether the song position moves (playing, its position known). While it stands still,
+    /// `position_quarters` means nothing.
+    pub moving: bool,
+    /// Song position at `offset`, in quarter notes (negative in a host's pre-roll).
+    pub position_quarters: f64,
+    /// Tempo at `offset`.
+    pub tempo_bpm: f64,
+    /// How much the tempo changes each frame, in BPM (a CLAP host's `tempo_inc`); 0 for a steady
+    /// tempo.
+    pub tempo_ramp: f64,
+}
+
+impl TransportSegment {
+    /// The song moving from `position_quarters` at a steady tempo.
+    pub fn moving(offset: u32, position_quarters: f64, tempo_bpm: f64) -> Self {
+        Self { offset, moving: true, position_quarters, tempo_bpm, tempo_ramp: 0.0 }
+    }
+
+    /// The song standing still, at `tempo_bpm`.
+    pub fn still(offset: u32, tempo_bpm: f64) -> Self {
+        Self { offset, moving: false, position_quarters: 0.0, tempo_bpm, tempo_ramp: 0.0 }
+    }
+
+    /// The tempo `frames` after `offset`.
+    pub fn tempo_after(&self, frames: f64) -> f64 {
+        self.tempo_bpm + self.tempo_ramp * frames
+    }
+
+    /// Quarter notes the song moves in the `frames` after `offset` (the tempo's integral).
+    pub fn quarters_after(&self, frames: f64, sample_rate: f64) -> f64 {
+        if !self.moving {
+            return 0.0;
+        }
+        (self.tempo_bpm * frames + 0.5 * self.tempo_ramp * frames * frames) / (60.0 * sample_rate)
+    }
+
+    /// Frames after `offset` at which the song has moved `quarters` (negative: before it);
+    /// `None` when it never gets there (standing still, or a tempo ramping down first).
+    pub fn frames_to(&self, quarters: f64, sample_rate: f64) -> Option<f64> {
+        if !self.moving {
+            return None;
+        }
+        // the root of ramp/2·d² + tempo·d − 60·rate·quarters, in the form that stays exact for
+        // a ramp of zero
+        let k = 60.0 * sample_rate * quarters;
+        let disc = self.tempo_bpm * self.tempo_bpm + 2.0 * self.tempo_ramp * k;
+        let denom = self.tempo_bpm + disc.max(0.0).sqrt();
+        (disc >= 0.0 && denom > 0.0).then(|| 2.0 * k / denom)
+    }
+
+    /// The stretch as seen from block frame `frame`, where it is already under way.
+    fn from(&self, frame: u32, sample_rate: f64) -> Self {
+        let frames = f64::from(frame) - f64::from(self.offset);
+        Self { offset: frame, position_quarters: self.position_quarters + self.quarters_after(frames, sample_rate), tempo_bpm: self.tempo_after(frames), ..*self }
+    }
+
+    /// The part `start..end` of a block's `segments`, with offsets from `start`, into `out` (what
+    /// a block split into several `process` calls gives each). Pushes no more than `out` has room
+    /// for.
+    pub fn part(segments: &[Self], start: u32, end: u32, sample_rate: f64, out: &mut Vec<Self>) {
+        out.clear();
+        for (i, s) in segments.iter().enumerate() {
+            let until = segments.get(i + 1).map_or(end, |n| n.offset.min(end));
+            let from = s.offset.max(start);
+            if from < until && out.len() < out.capacity() {
+                out.push(Self { offset: from - start, ..s.from(from, sample_rate) });
+            }
+        }
+    }
+}
+
 /// Transport information visible to processors during `process`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TransportView {
+pub struct TransportView<'a> {
     pub playing: bool,
     /// Absolute frame of the first sample in this block (may be negative during count-in).
     pub block_start_frame: i64,
@@ -60,22 +137,30 @@ pub struct TransportView {
     pub meter_numerator: u8,
     pub meter_denominator: u8,
     pub sample_rate: f64,
+    /// Where the song position goes during the block, in order of offset. Empty while it stands
+    /// still (stopped, counting in) and where a host reports nothing; a block whose first segment
+    /// starts later stands still until then, at `tempo_bpm`. A host that stops inside a block
+    /// gives a segment that stands still from there.
+    pub segments: &'a [TransportSegment],
 }
 
-impl TransportView {
-    /// The view `frames` later in the block (the tempo going on as it is): what a block split
-    /// into several `process` calls gives each of them.
-    pub fn advanced(&self, frames: usize) -> Self {
-        let mut t = *self;
+impl TransportView<'_> {
+    /// The view `frames` later in the block, without its segments: what a hosted plugin is told
+    /// when a block is split into several `process` calls.
+    pub fn advanced(&self, frames: usize) -> TransportView<'static> {
+        let mut t = TransportView { segments: &[], ..*self };
         if self.playing && self.sample_rate > 0.0 {
             t.block_start_frame += frames as i64;
-            t.position_quarters += frames as f64 * self.tempo_bpm / (60.0 * self.sample_rate);
+            let here = TransportSegment::moving(0, self.position_quarters, self.tempo_bpm);
+            let under_way = self.segments.iter().rev().find(|s| s.offset as usize <= frames).unwrap_or(&here);
+            let now = under_way.from(frames as u32, self.sample_rate);
+            (t.position_quarters, t.tempo_bpm) = (now.position_quarters, now.tempo_bpm);
         }
         t
     }
 
     pub fn stopped(sample_rate: f64) -> Self {
-        Self { playing: false, block_start_frame: 0, tempo_bpm: 120.0, position_quarters: 0.0, meter_numerator: 4, meter_denominator: 4, sample_rate }
+        Self { playing: false, block_start_frame: 0, tempo_bpm: 120.0, position_quarters: 0.0, meter_numerator: 4, meter_denominator: 4, sample_rate, segments: &[] }
     }
 }
 
@@ -84,7 +169,7 @@ pub struct ProcessContext<'a> {
     pub audio: AudioBlock<'a>,
     /// Sorted by `frame`; every `frame < audio.frames`.
     pub events: &'a [TimedEvent],
-    pub transport: &'a TransportView,
+    pub transport: &'a TransportView<'a>,
 }
 
 /// Tail length after input stops.
@@ -100,6 +185,44 @@ pub enum Tail {
     Infinite,
 }
 
+/// A key press, by its sender, MIDI channel, note id and key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PressId {
+    pub source: EventSource,
+    pub channel: u8,
+    pub note_id: u32,
+    pub key: u8,
+}
+
+/// A message that releases an arpeggiator's presses: its sender's All Notes Off (CC 123) on a
+/// MIDI channel, a sender's cancellation, or a panic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArpReleaseBy {
+    AllNotesOff { source: EventSource, channel: u8 },
+    Cancel(EventSource),
+    Panic,
+}
+
+/// What such a message did, in an arpeggiator, to one press, at a frame of the block just
+/// processed ([`Processor::arpeggiator_releases`]). A take keeps exactly that, in time order
+/// with the events (reviews 6418551113 to 6420913777).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArpRelease {
+    pub frame: u32,
+    pub by: ArpReleaseBy,
+    pub press: PressId,
+    /// Its key was down, and the message let it go: its key-up, there.
+    pub key_up: bool,
+    /// The steps of it sounding ended.
+    pub steps: bool,
+    /// It took the press, which its key up already, Latch or a pedal would have kept otherwise
+    /// (else it left as its key-up would, or the pedal keeps it).
+    pub took: bool,
+    /// The press is still in the arpeggiator after the message (the pedal kept it): what a take
+    /// replays, not inferred from what the message took (review 6426105508).
+    pub kept: bool,
+}
+
 /// The native processor contract.
 ///
 /// `prepare` is non-RT and may allocate. `process`, `reset`, `latency_frames`
@@ -113,6 +236,14 @@ pub trait Processor: Send + std::any::Any {
     /// RT-safe, bounded: take over live state (voices, queues, tables) from `old`,
     /// an instance of the same type prepared with the same spec. Default: nothing.
     fn migrate_from(&mut self, _old: &mut dyn Processor) {}
+    /// RT-safe, bounded: `old` is this instrument before its sound was replaced (another preset, a
+    /// structural edit), and this instance starts silent. Take over what is the player's rather
+    /// than the sound's: the keys an arpeggiator holds. `true` when it took some: the channel's
+    /// note stage and scheduled notes then go on with this instance, so their releases reach it.
+    /// Default: nothing, `false`.
+    fn keep_playing_from(&mut self, _old: &mut dyn Processor) -> bool {
+        false
+    }
     /// `true` when the live audio state lives outside the plan and follows the main-thread
     /// instance regardless of the project's stored state (hosted plugins): the compiler then
     /// always migrates such a node instead of restarting it. Default: `false`.
@@ -139,6 +270,41 @@ pub trait Processor: Send + std::any::Any {
     fn takes_sender_all_notes_off(&self) -> bool {
         false
     }
+    /// `true` when the instrument tells notes apart by sender and note id, whatever their key: a
+    /// choke of a note whose key is up already reaches that note alone (the native instruments,
+    /// a hosted CLAP plugin that takes CLAP notes). `false` (one that takes notes by key, MIDI):
+    /// the channel's note stage sends it no such choke, which would end whatever sounds on that
+    /// key. Default: `false`.
+    fn addresses_notes_by_id(&self) -> bool {
+        false
+    }
+    /// `true` when the instrument takes a release of every note on a key (`any_note_id`) for its
+    /// sender's notes on that key and MIDI channel, whether their keys are down or not (the
+    /// native instruments). The channel's note stage then passes such a release on whole;
+    /// otherwise it sends one for each key it holds there. Default: `false`.
+    fn takes_note_wildcards(&self) -> bool {
+        false
+    }
+    /// `true` when the instrument itself silences every note that All Sound Off on its MIDI
+    /// channel or a reset reaches, voices, release tails and an arpeggiator's latched keys (the
+    /// native instruments): the schedule then lets go of a note whose key such a release ended,
+    /// its owed choke included, freeing its place. `false` (hosted plugins: a CLAP plugin that
+    /// takes CLAP notes is told no All Sound Off): the note keeps its choke to its time.
+    /// Default: `false`.
+    fn silences_at_hard_releases(&self) -> bool {
+        false
+    }
+    /// What the All Notes Off, cancellations and panics of the block just processed did in its
+    /// arpeggiator, press by press, in order ([`ArpRelease`]); bounded (what does not fit is
+    /// left out), no allocation. Default: nothing.
+    fn arpeggiator_releases(&self, _each: &mut dyn FnMut(ArpRelease)) {}
+    /// How many of those its log had no room for (left out; the engine counts them).
+    fn arpeggiator_releases_lost(&self) -> u64 {
+        0
+    }
+    /// Forget those, before a block is processed (a processor the engine does not run keeps
+    /// none from an older block).
+    fn clear_arpeggiator_releases(&mut self) {}
     /// Number of currently sounding voices (instruments), for status display.
     fn active_voices(&self) -> u32 {
         0

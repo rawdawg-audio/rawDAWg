@@ -37,6 +37,10 @@ struct Probe {
     /// unless a test sets it, so the probe is fed as a hosted plugin is (each note its own
     /// note-off), what the VST3 model below checks.
     takes_cc_123: bool,
+    /// Whether it passes on its instrument's ending every note at a hard release
+    /// (`silences_at_hard_releases`): `false` unless the rig is native, so the probe is fed as a
+    /// hosted plugin is (a note's choke kept through a release it may never get).
+    native: bool,
 }
 
 impl Processor for Probe {
@@ -70,6 +74,15 @@ impl Processor for Probe {
     }
     fn takes_sender_all_notes_off(&self) -> bool {
         self.takes_cc_123
+    }
+    fn addresses_notes_by_id(&self) -> bool {
+        self.inner.addresses_notes_by_id()
+    }
+    fn takes_note_wildcards(&self) -> bool {
+        self.inner.takes_note_wildcards()
+    }
+    fn silences_at_hard_releases(&self) -> bool {
+        self.native && self.inner.silences_at_hard_releases()
     }
     fn active_voices(&self) -> u32 {
         self.inner.active_voices()
@@ -131,6 +144,8 @@ struct Rig {
     max_frames: usize,
     left: Vec<f32>,
     limits: EngineLimits,
+    /// The probes pass on their native instruments' hard releases ([`Probe::native`]).
+    native: bool,
 }
 
 impl Rig {
@@ -140,7 +155,26 @@ impl Rig {
 
     fn with_limits(p: &Project, max_frames: usize, limits: EngineLimits) -> Self {
         let (engine, handle) = Engine::new(SR, max_frames, &limits);
-        let mut rig = Rig { engine, handle, log: Arc::default(), at: Arc::default(), live: HashMap::new(), revision: 0, max_frames, left: Vec::new(), limits };
+        let mut rig = Rig { engine, handle, log: Arc::default(), at: Arc::default(), live: HashMap::new(), revision: 0, max_frames, left: Vec::new(), limits, native: false };
+        rig.install(p);
+        rig
+    }
+
+    /// A rig whose probes pass on their native instruments' hard releases.
+    fn native(p: &Project, max_frames: usize) -> Self {
+        let (engine, handle) = Engine::new(SR, max_frames, &EngineLimits::DEFAULT);
+        let mut rig = Rig {
+            engine,
+            handle,
+            log: Arc::default(),
+            at: Arc::default(),
+            live: HashMap::new(),
+            revision: 0,
+            max_frames,
+            left: Vec::new(),
+            limits: EngineLimits::DEFAULT,
+            native: true,
+        };
         rig.install(p);
         rig
     }
@@ -154,7 +188,7 @@ impl Rig {
         for (ci, ch) in self.engine.plan_mut().channels.iter_mut().enumerate() {
             if !ch.processor.as_any_mut().is::<Probe>() {
                 let inner = std::mem::replace(&mut ch.processor, Box::new(Placeholder));
-                ch.processor = Box::new(Probe { inner, channel: ci, log: self.log.clone(), at: self.at.clone(), takes_cc_123: false });
+                ch.processor = Box::new(Probe { inner, channel: ci, log: self.log.clone(), at: self.at.clone(), takes_cc_123: false, native: self.native });
             }
         }
     }
@@ -199,7 +233,19 @@ impl Rig {
 fn project(notes: &[(i64, i64, u8)]) -> Project {
     let mut p = Project::new_default("t", serde_json::json!({}));
     for &(tick, dur, pitch) in notes {
-        p.patterns[0].lanes[0].notes.push(Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(dur), pitch, velocity: 0.8, channel: 0 });
+        p.patterns[0].lanes[0].notes.push(Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(tick),
+            duration_ticks: Tick(dur),
+            pitch,
+            velocity: 0.8,
+            channel: 0,
+        });
     }
     rawdawg_project::validate(&p).unwrap();
     p
@@ -287,7 +333,19 @@ fn the_scheduler_attacks_a_note_only_with_its_release_owned() {
         p.channels.push(c);
     }
     for k in 0..2049usize {
-        let note = Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(3000), pitch: (k % 128) as u8, velocity: 0.8, channel: ((k / 128) % 16) as u8 };
+        let note = Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(0),
+            duration_ticks: Tick(3000),
+            pitch: (k % 128) as u8,
+            velocity: 0.8,
+            channel: ((k / 128) % 16) as u8,
+        };
         p.patterns[0].lanes[k % 5].notes.push(note);
     }
     rawdawg_project::validate(&p).unwrap();
@@ -313,8 +371,21 @@ fn a_rack_plays_at_most_its_ledgers_notes_at_once_and_a_panic_releases_each_once
     // sounding at once on one rack, the 513th is refused (counted), never sent; a panic gives
     // each of the 512 its own release, and the schedule's own note-offs, later, reach nothing
     let mut p = project(&[]);
-    p.patterns[0].lanes[0].notes =
-        (0..513usize).map(|k| Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(3000), pitch: (k % 128) as u8, velocity: 0.8, channel: (k / 128) as u8 }).collect();
+    p.patterns[0].lanes[0].notes = (0..513usize)
+        .map(|k| Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(0),
+            duration_ticks: Tick(3000),
+            pitch: (k % 128) as u8,
+            velocity: 0.8,
+            channel: (k / 128) as u8,
+        })
+        .collect();
     rawdawg_project::validate(&p).unwrap();
     let mut rig = Rig::new(&p, 256);
     rig.send(EngineCommand::Play);
@@ -363,7 +434,19 @@ fn a_panic_of_one_rack_releases_its_notes_once_and_leaves_other_racks_playing() 
 /// Rack A (the default synth, row 0) with a note that ends at tick 960 and two that sound past
 /// tick 1600; rack B (a synth, row 1) with a note that sounds past it too.
 fn two_racks() -> Project {
-    let note = |tick: i64, dur: i64, pitch: u8| Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(dur), pitch, velocity: 0.8, channel: 0 };
+    let note = |tick: i64, dur: i64, pitch: u8| Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: NoteId::new(),
+        tick: Tick(tick),
+        duration_ticks: Tick(dur),
+        pitch,
+        velocity: 0.8,
+        channel: 0,
+    };
     let mut p = project(&[]);
     p.patterns[0].lanes[0].notes = vec![note(0, 960, 60), note(0, 3000, 64), note(0, 3000, 67)];
     let b = rawdawg_project::Channel {
@@ -433,7 +516,19 @@ fn an_edit_while_playing_never_gives_a_sounding_notes_id_to_another() {
     {
         {
             let what = "an edit while playing";
-            let c4 = |tick: i64, end: i64| Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(end - tick), pitch: 60, velocity: 0.8, channel: 0 };
+            let c4 = |tick: i64, end: i64| Note {
+                unlatch_keeps: false,
+                unlatch_spares_steps: false,
+                unlatch: None,
+                order: None,
+                choke: None,
+                id: NoteId::new(),
+                tick: Tick(tick),
+                duration_ticks: Tick(end - tick),
+                pitch: 60,
+                velocity: 0.8,
+                channel: 0,
+            };
             let mut p = project(&[]);
             p.patterns[0].lanes[0].notes = vec![c4(0, 2000), c4(300, 2600)];
             rawdawg_project::validate(&p).unwrap();
@@ -602,11 +697,35 @@ fn racks_after(empty: usize) -> Project {
         p.channels.push(c);
     }
     for k in 0..2048usize {
-        let note = Note { id: NoteId::new(), tick: Tick(12), duration_ticks: Tick(3000), pitch: (k % 128) as u8, velocity: 0.8, channel: ((k / 128) % 16) as u8 };
+        let note = Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(12),
+            duration_ticks: Tick(3000),
+            pitch: (k % 128) as u8,
+            velocity: 0.8,
+            channel: ((k / 128) % 16) as u8,
+        };
         p.patterns[0].lanes[empty + k % 4].notes.push(note);
     }
     // the fifth rack's note: tick 1000 (frame 25 000) for 500 ticks, over several blocks
-    p.patterns[0].lanes[empty + 4].notes.push(Note { id: NoteId::new(), tick: Tick(1000), duration_ticks: Tick(500), pitch: 72, velocity: 0.8, channel: 0 });
+    p.patterns[0].lanes[empty + 4].notes.push(Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: NoteId::new(),
+        tick: Tick(1000),
+        duration_ticks: Tick(500),
+        pitch: 72,
+        velocity: 0.8,
+        channel: 0,
+    });
     rawdawg_project::validate(&p).unwrap();
     p
 }
@@ -1311,7 +1430,19 @@ fn a_release_after_a_loop_wrap_frees_places_for_a_later_attack_in_its_block() {
         p.patterns[0].lanes.push(rawdawg_project::Lane { channel_id: c.id, notes: vec![], controllers: vec![] });
         p.channels.push(c);
     }
-    let note = |tick: i64, dur: i64, pitch: u8, channel: u8| Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(dur), pitch, velocity: 0.8, channel };
+    let note = |tick: i64, dur: i64, pitch: u8, channel: u8| Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: NoteId::new(),
+        tick: Tick(tick),
+        duration_ticks: Tick(dur),
+        pitch,
+        velocity: 0.8,
+        channel,
+    };
     for lane in &mut p.patterns[0].lanes[..4] {
         for n in &mut lane.notes {
             n.tick = Tick(0);
@@ -1371,9 +1502,34 @@ fn a_rack_past_its_ledger_leaves_the_pool_to_the_other_racks() {
     };
     p.patterns[0].lanes.push(rawdawg_project::Lane { channel_id: c.id, notes: vec![], controllers: vec![] });
     p.channels.push(c);
-    p.patterns[0].lanes[0].notes =
-        (0..2048usize).map(|k| Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(3000), pitch: (k % 128) as u8, velocity: 0.8, channel: (k / 128) as u8 }).collect();
-    p.patterns[0].lanes[1].notes = vec![Note { id: NoteId::new(), tick: Tick(100), duration_ticks: Tick(1000), pitch: 60, velocity: 0.8, channel: 0 }];
+    p.patterns[0].lanes[0].notes = (0..2048usize)
+        .map(|k| Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(0),
+            duration_ticks: Tick(3000),
+            pitch: (k % 128) as u8,
+            velocity: 0.8,
+            channel: (k / 128) as u8,
+        })
+        .collect();
+    p.patterns[0].lanes[1].notes = vec![Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: NoteId::new(),
+        tick: Tick(100),
+        duration_ticks: Tick(1000),
+        pitch: 60,
+        velocity: 0.8,
+        channel: 0,
+    }];
     rawdawg_project::validate(&p).unwrap();
     let mut rig = Rig::new(&p, 256);
     rig.send(EngineCommand::Play);
@@ -1433,4 +1589,197 @@ fn a_refused_attacks_put_off_release_never_takes_a_later_attacks_place() {
     }
     rig.run_to(10_496, &mut || 256);
     assert_eq!(sequenced(&rig), [(10_300, 101)], "the attack at tick 412 plays at its frame");
+}
+
+#[test]
+fn a_note_is_admitted_only_with_a_place_for_every_end_it_owes() {
+    // review 6406164792 (3): every place of the pool taken (2048 long notes on four racks); a
+    // short note on the fifth rack whose key-up falls in its attack's block and whose recorded
+    // choke comes 600 ticks later. Its key-up would fit, its choke would not: it is not admitted
+    // (an attack without its choke would leave a Latch playing). With places free it plays, and
+    // its choke comes at its time
+    let mut p = five_racks();
+    let fifth = p.patterns[0].lanes[4].notes[0].id;
+    for n in p.patterns[0].lanes[4].notes.iter_mut().filter(|n| n.id == fifth) {
+        // (tick 1000 is frame 25 000, in the block of frames 24 832 to 25 088: its key-up at
+        // frame 25 050 falls in that block too)
+        n.duration_ticks = Tick(2);
+        n.choke = Some(Tick(600));
+    }
+    rawdawg_project::validate(&p).unwrap();
+    let chokes = |rig: &Rig| rig.events(4).into_iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteChoke { .. })).map(|(t, _)| t).collect::<Vec<u64>>();
+    let mut rig = Rig::new(&p, 256);
+    rig.send(EngineCommand::Play);
+    rig.run_to(60_000, &mut || 256);
+    assert_eq!((0..4).map(|c| rig.ons(c).len()).sum::<usize>(), 2048, "every place taken");
+    assert!(rig.ons(4).is_empty() && chokes(&rig).is_empty(), "the note that could not keep its choke is not played: {:?} {:?}", rig.ons(4), chokes(&rig));
+    // places free: it plays, released in its block, choked at tick 1600 (frame 40 000)
+    for lane in 0..4 {
+        p.patterns[0].lanes[lane].notes.clear();
+    }
+    let mut rig = Rig::new(&p, 256);
+    rig.send(EngineCommand::Play);
+    rig.run_to(60_000, &mut || 256);
+    assert_eq!(rig.ons(4).len(), 1);
+    assert_eq!(chokes(&rig), [40_000], "the choke at its time");
+}
+
+#[test]
+fn a_notes_owed_choke_comes_at_its_time_whatever_release_came_between() {
+    // reviews 6406164792 and 6415184228: C4 released at tick 10 and choked at tick 400 (frame
+    // 10 000); a recorded All Sound Off (CC 120) or All Notes Off (CC 123), or a cancellation of
+    // the transport, at tick 100 ends its key, but an arpeggiator may keep it (the pedal), or the
+    // instrument never got that release (a hosted plugin): the choke still comes, at its time
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    // (the key up before the release, at tick 10, or still down at it, to tick 200)
+    for (between, key_up) in [("CC 120", 10), ("CC 123", 10), ("cancellation", 10), ("CC 120", 200), ("cancellation", 200)] {
+        let mut p = project(&[(0, key_up, 60)]);
+        p.patterns[0].lanes[0].notes[0].choke = Some(Tick(400));
+        let cc = match between {
+            "CC 120" => Some(120u8),
+            "CC 123" => Some(123),
+            _ => None,
+        };
+        p.patterns[0].lanes[0].controllers = cc
+            .map(|cc| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(100), channel: 0, kind: ControllerKind::Cc { cc, value: 0.0 } })
+            .into_iter()
+            .collect();
+        rawdawg_project::validate(&p).unwrap();
+        // a hosted instrument (which may never get the release) keeps the choke; a native one,
+        // which All Sound Off silences, needs it after All Notes Off (the pedal keeps the key)
+        // and after a cancellation (which releases the voice: the choke cuts its tail), reviews
+        // 6415820971 and its adversarial pass
+        for (native, block) in [(false, 256), (false, 64), (true, 256), (true, 64)] {
+            let mut rig = if native { Rig::native(&p, block) } else { Rig::new(&p, block) };
+            rig.send(EngineCommand::Play);
+            if cc.is_none() {
+                rig.run_to(2500, &mut || block);
+                rig.send(EngineCommand::Panic { source: Some(EventSource::Transport) });
+            }
+            rig.run_to(20_000, &mut || block);
+            let chokes: Vec<u64> = rig.events(0).into_iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteChoke { .. })).map(|(t, _)| t).collect();
+            let kept = !native || between != "CC 120";
+            assert_eq!(chokes, if kept { vec![10_000] } else { vec![] }, "{between}, key-up at {key_up}, native {native}, blocks of {block}");
+            // one release of the key, from the schedule or the stage, never a second
+            let offs = rig.events(0).iter().filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. })).count();
+            assert_eq!(offs, 1, "{between}, key-up at {key_up}, native {native}, blocks of {block}: one release");
+        }
+    }
+}
+
+#[test]
+fn a_note_ended_early_gets_its_key_up_and_its_choke() {
+    // review 6415184228's adversarial pass: C4 to tick 200, choked at tick 400; Stop at tick 100
+    // ends it early: its key-up and its choke come at the stop (a hosted plugin, told no stop,
+    // would keep its arpeggio otherwise)
+    let mut p = project(&[(0, 200, 60)]);
+    p.patterns[0].lanes[0].notes[0].choke = Some(Tick(400));
+    rawdawg_project::validate(&p).unwrap();
+    let ends = |rig: &Rig| {
+        rig.events(0)
+            .into_iter()
+            .filter(|(_, e)| matches!(e.kind, EventKind::NoteOff { .. } | EventKind::NoteChoke { .. }))
+            .map(|(t, e)| (t, matches!(e.kind, EventKind::NoteChoke { .. })))
+            .collect::<Vec<_>>()
+    };
+    let mut rig = Rig::new(&p, 256);
+    rig.send(EngineCommand::Play);
+    rig.run_to(2560, &mut || 256);
+    rig.send(EngineCommand::Stop);
+    rig.run_to(20_000, &mut || 256);
+    assert_eq!(ends(&rig), [(2560, false), (2560, true)], "at the stop: the key-up, then the choke");
+}
+
+#[test]
+fn notes_a_native_all_sound_off_silenced_free_their_places_whatever_chokes_they_owed() {
+    // review 6415820971 (2): 2048 long notes on four native racks, each released at tick 1012
+    // and to be choked at tick 3000, fill the pool; All Sound Off (CC 120) on every MIDI channel
+    // of those racks at tick 1500 silences them: their places are free, and the fifth rack's long
+    // note at tick 2000 plays. On instruments that may never get it (hosted), the notes keep
+    // their chokes and places: the fifth note finds none
+    use rawdawg_project::{ControllerEvent, ControllerKind};
+    let mut p = five_racks();
+    for lane in 0..4 {
+        for n in p.patterns[0].lanes[lane].notes.iter_mut() {
+            n.duration_ticks = Tick(1000);
+            n.choke = Some(Tick(2988));
+        }
+        p.patterns[0].lanes[lane].controllers = (0..16u8)
+            .map(|ch| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(1500), channel: ch, kind: ControllerKind::Cc { cc: 120, value: 0.0 } })
+            .collect();
+    }
+    let fifth = p.patterns[0].lanes[4].notes[0].id;
+    for n in p.patterns[0].lanes[4].notes.iter_mut().filter(|n| n.id == fifth) {
+        n.tick = Tick(2000);
+        n.duration_ticks = Tick(500);
+    }
+    rawdawg_project::validate(&p).unwrap();
+    for native in [true, false] {
+        let mut rig = if native { Rig::native(&p, 256) } else { Rig::new(&p, 256) };
+        rig.send(EngineCommand::Play);
+        rig.run_to(70_000, &mut || 256);
+        assert_eq!((0..4).map(|c| rig.ons(c).len()).sum::<usize>(), 2048, "native {native}: every place taken");
+        let fifth = rig.ons(4);
+        if native {
+            assert_eq!(fifth.len(), 1, "native: the fifth rack's note finds a place the silenced notes left: {fifth:?}");
+            assert!((50_000..50_256).contains(&fifth[0].0), "at its time: {fifth:?}");
+        } else {
+            assert!(fifth.is_empty(), "hosted: the notes keep their chokes and places: {fifth:?}");
+        }
+    }
+}
+
+#[test]
+fn a_racks_own_all_notes_off_later_in_its_block_leaves_a_cancellation_of_every_rack_at_its_frame() {
+    // review 6421349038: three racks, stages of 16 events; device A holds C4 on racks 1 and 3. A
+    // is cancelled, at once or owed (rack 2's block filled by device B's 16 pitch bends first);
+    // in the block it is staged on every rack, a rack-local All Notes Off of every source is
+    // timed 64 frames into rack 1. A's C4 ends at the cancellation's frame on both racks, as the
+    // take hears it: the rack-local release does not take the cancellation away there
+    use rawdawg_audio_engine::Recorded;
+    for owed in [false, true] {
+        let what = if owed { "owed" } else { "at once" };
+        let mut p = project(&[]);
+        for name in ["Second", "Third"] {
+            let mut c = p.channels[0].clone();
+            c.id = rawdawg_types::ChannelId::new();
+            c.instrument.id = InstanceId::new();
+            c.name = name.into();
+            p.channels.push(c);
+        }
+        rawdawg_project::validate(&p).unwrap();
+        let (ch1, ch2, ch3) = (p.channels[0].id, p.channels[1].id, p.channels[2].id);
+        let limits = EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT };
+        let mut rig = Rig::with_limits(&p, 256, limits);
+        let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+        rig.send(EngineCommand::SetRecording(true));
+        rig.send(EngineCommand::Play);
+        rig.send(EngineCommand::Live { channel: ch1, event: TimedEvent::note_on(0, a, 0, 1, 60, 0.8) });
+        rig.send(EngineCommand::Live { channel: ch3, event: TimedEvent::note_on(0, a, 0, 2, 60, 0.8) });
+        rig.run_to(4_096, &mut || 256);
+        let mut live = rig.handle.take_live_input().expect("live input");
+        if owed {
+            for _ in 0..16 {
+                assert!(live.send_event(ch2, TimedEvent::new(0, b, 0, EventKind::PitchBend { value: 0.0 }), 0));
+            }
+        }
+        assert!(live.send_cancel(a));
+        let staged = if owed { 4_096 + 256 } else { 4_096 };
+        if owed {
+            rig.run_to(staged, &mut || 256);
+        }
+        assert!(live.send_event(ch1, TimedEvent::new(0, EventSource::Mouse, 0, EventKind::AllNotesOff { source: None }), staged + 64));
+        rig.run_to(staged + 512, &mut || 256);
+        for rack in [0, 2] {
+            let ended: Vec<u64> = rig.events(rack).iter().filter(|(_, e)| e.source == a && matches!(e.kind, EventKind::NoteOff { pitch: 60, .. })).map(|(t, _)| *t).collect();
+            assert_eq!(ended, [staged], "{what}: rack {rack}'s C4 ends at the cancellation");
+        }
+        let echoed: Vec<i64> = std::iter::from_fn(|| rig.handle.poll_record())
+            .filter_map(|r| match r {
+                Recorded::Event(ev) if matches!(ev.event.kind, EventKind::AllNotesOff { source: Some(s) } if s == a) => Some(ev.clock),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(echoed, [staged as i64], "{what}: the take hears it there");
+    }
 }

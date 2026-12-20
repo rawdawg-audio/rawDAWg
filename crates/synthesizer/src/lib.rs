@@ -6,6 +6,7 @@
 //! source-isolated note registry with sustain, pitch bend, tuning.
 //! Later milestones add the remaining generators, modulation and mutation.
 
+pub mod arp;
 pub mod audition;
 pub mod expr;
 pub mod generators;
