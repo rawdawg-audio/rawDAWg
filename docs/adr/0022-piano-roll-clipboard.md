@@ -38,12 +38,15 @@ The tests passed because the `Harness` built the key events the window never sen
    key (`App::decide_editor_keys`, `piano_roll::takes_keys`: the roll is the editor shown, and
    the pointer is over its visible part with no window in front of it, as egui judges a hover,
    or it is the key target). The roll's key block follows that decision. The main window then
-   leaves Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y, and any Ctrl+S that comes after one of the roll's
-   commands, to it, so they run in that same order (an F7, a Paste and a Ctrl+Z undo the paste;
+   leaves Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y, and any Ctrl+S that comes after one of the roll's edits
+   (Copy and Select all change nothing a save writes, so they do not count), to it, so they run
+   in that same order (an F7, a Paste and a Ctrl+Z undo the paste;
    a Paste then a Ctrl+S saves it); a Ctrl+S before them is still read in the frame's logic, so
    a Ctrl+S in the frame File › Open… is clicked saves, then Open opens (ADR 0013). Any left to
    the roll that it did not take run at the frame's end (reviews 6446538227, 6446893811,
-   6447185166). While a menu or list is open, Escape and the arrows are left to it. The
+   6447185166, 6447610521). Each command acts on the pattern and lane the roll shows after the
+   ones before it (an Undo may select another pattern). While a menu or list is open, Escape and
+   the arrows are left to it. The
    key shortcuts for C, X and V are gone, so no path exists that only a test reaches.
 2. **The notes stay in the roll's own clipboard.** The text of a paste event is not read: Ctrl+V
    pastes the notes the roll copied last.

@@ -1477,6 +1477,55 @@ fn a_paste_then_ctrl_s_in_one_frame_saves_the_pasted_notes() {
 }
 
 #[test]
+fn an_undo_that_selects_another_pattern_moves_the_later_keys_with_it() {
+    // pattern A with a note, a copy of it as B, B chosen in the pattern chooser (an undoable
+    // selection): an Undo, a Select all and a Cut in one frame act on A, which the Undo selected
+    let (mut h, notes) = roll_with_selected(&[(0, 240, 60)]);
+    let a = h.app.project.selected_pattern.unwrap();
+    let b = h.app.project.pattern(a).unwrap().duplicate("B".into());
+    let b_id = b.id;
+    let b_notes: Vec<_> = b.lanes.iter().flat_map(|l| l.notes.clone()).collect();
+    h.app.apply(Command::AddPattern { pattern: b });
+    h.app.apply(Command::SelectPattern { id: Some(b_id) });
+    h.frame(vec![]);
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: ctrl };
+    h.frame(vec![key(egui::Key::Z), key(egui::Key::A), egui::Event::Cut]);
+    h.frame(vec![]);
+    assert_eq!(h.app.project.selected_pattern, Some(a), "the Undo selected A again");
+    let lane = |h: &Harness, id| h.app.project.pattern(id).unwrap().lanes.iter().flat_map(|l| l.notes.clone()).collect::<Vec<_>>();
+    assert!(lane(&h, a).is_empty(), "A's note was selected and cut");
+    assert_eq!(lane(&h, b_id), b_notes, "B, no longer shown, untouched");
+    let _ = notes;
+}
+
+#[test]
+fn a_copy_before_ctrl_s_in_the_frame_open_is_clicked_still_saves_first() {
+    // ADR 0013: a Ctrl+S in the frame File › Open… is clicked saves, then Open opens; a Copy
+    // before it changes nothing it writes
+    let music = save_as_fixture("copy-save-open");
+    let (mut h, _) = roll_with_a_chord();
+    h.app.save_project_as(music.join("Song"));
+    h.frame(vec![egui::Event::Copy]);
+    h.app.seek(1920);
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    assert!(h.app.history.is_dirty() && h.lane_notes().len() == 6);
+    h.frame(vec![]);
+    let file = h.node("File").expect("File menu");
+    h.click_at(file.center(), egui::PointerButton::Primary);
+    let item = h.node("Open…").expect("Open… in the File menu").center();
+    let button = |pressed| egui::Event::PointerButton { pos: item, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let ctrl_s = egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL };
+    h.frame(vec![egui::Event::PointerMoved(item), button(true)]);
+    h.frame(vec![button(false), egui::Event::Copy, ctrl_s]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open), "Open opened in that frame");
+    assert!(!h.app.history.is_dirty(), "the Ctrl+S saved before it");
+    let on_disk = rawdawg_project::load_project_dir(&music.join("Song.rawdawg")).unwrap();
+    assert_eq!(on_disk.patterns.iter().flat_map(|p| &p.lanes).map(|l| l.notes.len()).sum::<usize>(), 6, "with the pasted notes");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
 fn a_focused_text_field_keeps_its_clipboard_events_from_the_piano_roll() {
     let (mut h, notes) = roll_with_a_chord();
     h.frame_copied(vec![egui::Event::Copy]);

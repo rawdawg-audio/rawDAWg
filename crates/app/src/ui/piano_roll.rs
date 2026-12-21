@@ -778,18 +778,24 @@ fn key_action(e: &egui::Event, popup_open: bool) -> Option<KeyAction> {
     }
 }
 
-/// The Ctrl+S presses that come before any other of the roll's commands in this frame, taken out
+/// The Ctrl+S presses that come before any of the roll's edits in this frame, taken out
 /// of its input: they run where the main window reads Ctrl+S, before the frame draws anything
 /// (so a Ctrl+S in the frame File › Open… is clicked still saves, then Open opens); a Ctrl+S
 /// after one of the roll's edits stays in order with it. Returns how many were taken.
 pub(crate) fn take_leading_saves(i: &mut egui::InputState, popup_open: bool) -> usize {
+    // (Copy and Select all change nothing a save writes: a Save after them is still before any
+    // edit; review 6447610521)
     let mut taken = 0;
-    while let Some(at) = i.events.iter().position(|e| key_action(e, popup_open).is_some()) {
-        if key_action(&i.events[at], popup_open) != Some(KeyAction::Save) {
-            break;
+    let mut at = 0;
+    while at < i.events.len() {
+        match key_action(&i.events[at], popup_open) {
+            Some(KeyAction::Save) => {
+                i.events.remove(at);
+                taken += 1;
+            }
+            None | Some(KeyAction::Copy | KeyAction::SelectAll) => at += 1,
+            Some(_) => break,
         }
-        i.events.remove(at);
-        taken += 1;
     }
     taken
 }
@@ -1541,7 +1547,9 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
             if !app.main_window_takes_keys(ui.ctx()) {
                 break;
             }
-            // each command acts on the lane and the selection as the ones before it left them
+            // each command acts on the pattern, lane and selection as the ones before it left
+            // them: an Undo may have selected another pattern (review 6447610521)
+            let Some((pid, cid, _, _)) = target(app) else { break };
             let lane = lane_notes(app, pid, cid);
             let selected: Vec<Note> = lane.iter().filter(|n| app.piano_roll.selection.contains(&n.id)).copied().collect();
             let length = app.project.pattern(pid).map_or(length.0, |p| p.length_ticks.0);
