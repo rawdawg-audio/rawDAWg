@@ -2609,7 +2609,10 @@ mod tests {
         // review 6426295402: one thread plays blocks of an effect with a mix that each set its
         // first parameter and the wrapper's mix to the same value (each block plays, or is
         // skipped while a save holds the audio state and waits); another saves meanwhile. Every
-        // save has the two values of one block: never the parameter of one and the mix of another
+        // save has the two values of one block: never the parameter of one and the mix of another.
+        // The player plays at least 4000 blocks and goes on until one of them has met a save:
+        // whether a save holds the lock when a block comes depends on the scheduler (on one busy
+        // core 4000 blocks often met none), so the count alone did not make the test see one
         let effect = catalogue().iter().find(|p| !p.is_synth() && p.has_mix).expect("an effect with a mix");
         let id = effect.make().unwrap().descriptors()[0].id.0;
         let as_param = |v: f32| {
@@ -2621,7 +2624,10 @@ mod tests {
         let player = {
             let c = c.clone();
             std::thread::spawn(move || {
-                for k in 1..=4000u32 {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                let mut k = 0u32;
+                while k < 4000 || (c.skipped_blocks() == 0 && std::time::Instant::now() < deadline) {
+                    k += 1;
                     let v = f64::from(k % 97 + 1) / 128.0;
                     effect_block_with(&c, &[0.0; 16], vec![(id, vec![(0, v)]), (WRAP_MIX, vec![(0, v)])]);
                 }
