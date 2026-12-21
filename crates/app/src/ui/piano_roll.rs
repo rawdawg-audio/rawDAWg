@@ -342,18 +342,22 @@ impl PianoRollState {
         f32::from(pitch) + 1.0 > self.view_top - rows && f32::from(pitch) < self.view_top
     }
 
-    /// Scrolls vertically so the rows `lo..=hi` show, centred, unless one of them already does.
-    fn reveal_pitches(&mut self, lo: u8, hi: u8) {
+    /// Scrolls vertically, unless the row of one of `pitches` already shows, so the one nearest
+    /// to the view's middle shows in the middle (the notes between them may be anywhere).
+    fn reveal_pitches(&mut self, pitches: &[u8]) {
         let rows = self.grid_rect.height() / self.row_h;
         if !rows.is_finite() || rows <= 0.0 {
             return;
         }
         let shown = |p: u8| f32::from(p) + 1.0 > self.view_top - rows && f32::from(p) < self.view_top;
-        if (lo..=hi).any(shown) {
+        if pitches.iter().any(|p| shown(*p)) {
             return;
         }
-        let middle = (f32::from(lo) + f32::from(hi) + 1.0) / 2.0;
-        self.view_top = (middle + rows / 2.0).clamp(rows.min(128.0), 128.0);
+        let middle = self.view_top - rows / 2.0;
+        let Some(nearest) = pitches.iter().copied().min_by(|a, b| (f32::from(*a) + 0.5 - middle).abs().total_cmp(&(f32::from(*b) + 0.5 - middle).abs())) else {
+            return;
+        };
+        self.view_top = (f32::from(nearest) + 0.5 + rows / 2.0).clamp(rows.min(128.0), 128.0);
     }
 
     /// Notes sounding while the pointer draws or moves them.
@@ -583,36 +587,71 @@ fn quantize_notes(notes: &[Note], grid: i64, strength: f32) -> Vec<Note> {
         .collect()
 }
 
-/// The clipboard commands of one frame. Ctrl+C, Ctrl+X and Ctrl+V reach the app as these, never
-/// as keys: `egui-winit` turns them into `Event::Copy`, `Event::Cut` and `Event::Paste` (also the
-/// Copy/Cut/Paste keys and, on Windows, Ctrl+Insert, Shift+Delete and Shift+Insert). ADR 0022.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ClipboardKeys {
-    copy: bool,
-    cut: bool,
-    paste: bool,
+/// One editing command the roll takes from the keyboard. Ctrl+C, Ctrl+X and Ctrl+V reach the
+/// app as `Event::Copy`, `Event::Cut` and `Event::Paste`, never as keys: `egui-winit` turns them
+/// into those (also the Copy/Cut/Paste keys and, on Windows, Ctrl+Insert, Shift+Delete and
+/// Shift+Insert). ADR 0022.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyAction {
+    Copy,
+    Cut,
+    Paste,
+    Delete,
+    Duplicate,
+    SelectAll,
+    /// By `steps` grid steps and `semitones`.
+    Nudge {
+        steps: i64,
+        semitones: i32,
+    },
+    Escape,
 }
 
-/// Takes the frame's clipboard events out of its input, so nothing drawn after the roll acts on
-/// them too. A paste's text (or image) is not read: the roll pastes the notes it copied last.
-fn take_clipboard_events(i: &mut egui::InputState) -> ClipboardKeys {
-    let mut k = ClipboardKeys::default();
-    i.events.retain(|e| match e {
-        egui::Event::Copy => {
-            k.copy = true;
-            false
-        }
-        egui::Event::Cut => {
-            k.cut = true;
-            false
-        }
-        egui::Event::Paste(_) | egui::Event::PasteImage(_) => {
-            k.paste = true;
-            false
-        }
-        _ => true,
+/// Takes the roll's commands out of the frame's input, in the order they came: each acts on
+/// the lane and the selection the ones before it left (a Paste then a Cut cuts what was pasted).
+/// A paste's text (or image) is not read: the roll pastes the notes it copied last. Keys match
+/// as `consume_key` matches them (extra Shift and Alt ignored), repeats included.
+fn take_key_actions(i: &mut egui::InputState) -> Vec<KeyAction> {
+    use egui::{Key, Modifiers};
+    let mut actions = Vec::new();
+    i.events.retain(|e| {
+        let action = match e {
+            egui::Event::Copy => Some(KeyAction::Copy),
+            egui::Event::Cut => Some(KeyAction::Cut),
+            egui::Event::Paste(_) | egui::Event::PasteImage(_) => Some(KeyAction::Paste),
+            egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                let plain = modifiers.matches_logically(Modifiers::NONE);
+                let ctrl = modifiers.matches_logically(Modifiers::CTRL);
+                let octave = if modifiers.shift { 12 } else { 1 };
+                match key {
+                    Key::Delete | Key::Backspace if plain => Some(KeyAction::Delete),
+                    Key::D if ctrl => Some(KeyAction::Duplicate),
+                    Key::A if ctrl => Some(KeyAction::SelectAll),
+                    Key::ArrowLeft if plain => Some(KeyAction::Nudge { steps: -1, semitones: 0 }),
+                    Key::ArrowRight if plain => Some(KeyAction::Nudge { steps: 1, semitones: 0 }),
+                    Key::ArrowUp if plain => Some(KeyAction::Nudge { steps: 0, semitones: octave }),
+                    Key::ArrowDown if plain => Some(KeyAction::Nudge { steps: 0, semitones: -octave }),
+                    Key::Escape if plain => Some(KeyAction::Escape),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        actions.extend(action);
+        action.is_none()
     });
-    k
+    actions
+}
+
+/// The lane's notes as they are now.
+fn lane_notes(app: &App, pid: PatternId, cid: ChannelId) -> Vec<Note> {
+    app.project.pattern(pid).and_then(|p| p.lanes.iter().find(|l| l.channel_id == cid)).map(|l| l.notes.clone()).unwrap_or_default()
+}
+
+/// How far a move may take notes in a pattern `length` ticks long: up to the longest pattern
+/// drawing grows to, or the pattern's own end when it is longer (an imported MIDI file's).
+fn move_limit(length: i64, bar: i64) -> i64 {
+    length.max(MAX_GROWN_BARS * bar)
 }
 
 fn count_notes(n: usize) -> String {
@@ -676,6 +715,14 @@ fn paste_at(app: &mut App, pid: PatternId, cid: ChannelId, at: i64, length: i64)
         return;
     }
     let pasted: Vec<Note> = app.piano_roll.clipboard.iter().map(|n| Note { id: NoteId::new(), tick: Tick(at + n.tick.0), ..*n }).collect();
+    // a lane the project could not save is refused before anything changes (`AddNotes` does not
+    // count the notes; saving does)
+    let limit = rawdawg_project::validate::Limits::default().max_notes_per_lane;
+    let count = lane_notes(app, pid, cid).len();
+    if count + pasted.len() > limit {
+        app.status_line = format!("Not pasted: a lane holds at most {limit} notes ({count} here)");
+        return;
+    }
     let end = pasted.iter().map(|n| n.end_tick().0).max().unwrap_or(at);
     let grow = if end > length {
         match grown_length(&app.project, pid, end) {
@@ -694,8 +741,7 @@ fn paste_at(app: &mut App, pid: PatternId, cid: ChannelId, at: i64, length: i64)
     };
     let ids: HashSet<NoteId> = pasted.iter().map(|n| n.id).collect();
     let n = pasted.len();
-    let lo = pasted.iter().map(|n| n.pitch).min().unwrap_or(0);
-    let hi = pasted.iter().map(|n| n.pitch).max().unwrap_or(0);
+    let pitches: Vec<u8> = pasted.iter().map(|n| n.pitch).collect();
     let add = Command::AddNotes { pattern_id: pid, channel_id: cid, notes: pasted };
     let cmd = match grow {
         Some(g) => Command::Batch { commands: vec![g, add] },
@@ -705,7 +751,7 @@ fn paste_at(app: &mut App, pid: PatternId, cid: ChannelId, at: i64, length: i64)
         let bar = bar_ticks(&app.project);
         let st = &mut app.piano_roll;
         st.selection = ids;
-        st.reveal_pitches(lo, hi);
+        st.reveal_pitches(&pitches);
         app.key_target = super::KeyTarget::PianoRoll;
         let grew = grew_to.map(|t| format!("; the pattern grew to {} bars", t / bar)).unwrap_or_default();
         app.status_line = format!("Pasted {} at {}{grew}. Drag them where you want", count_notes(n), fmt_pos(at, bar, PPQ));
@@ -1216,7 +1262,8 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                     let dt = snap_tick(first + dt_raw, effective_grid) - first;
                     let scale = st.scale_snap.then_some((st.scale_root, st.scale_mode));
                     // past the end the pattern grows (preview_update), up to the longest one
-                    let updated = move_group(orig, dt, dp, MAX_GROWN_BARS * bar_ticks, scale);
+                    let limit = move_limit(start.map_or(length.0, |s| s.length.0), bar_ticks);
+                    let updated = move_group(orig, dt, dp, limit, scale);
                     let start = *start;
                     let changed_pitch = updated.first().map(|n| n.pitch) != st.audition.first().map(|a| a.1);
                     if changed_pitch && let Some(n) = updated.first() {
@@ -1229,13 +1276,14 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
             }
             Some(Gesture::Resize { orig, anchor_tick, start }) => {
                 let start = *start;
+                let limit = move_limit(start.map_or(length.0, |s| s.length.0), bar_ticks);
                 let dt = tick_at(p.x) - *anchor_tick;
                 let updated: Vec<Note> = orig
                     .iter()
                     .map(|n| {
                         let end = snap_round(n.end_tick().0 + dt, effective_grid).max(n.tick.0 + effective_grid.unwrap_or(PPQ / 32).max(1));
                         // stretching past the end grows the pattern (see preview_update)
-                        let end = end.min(MAX_GROWN_BARS * bar_ticks).max(n.tick.0 + 1);
+                        let end = end.min(limit).max(n.tick.0 + 1);
                         Note { duration_ticks: Tick(end - n.tick.0), ..*n }
                     })
                     .collect();
@@ -1318,93 +1366,68 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     // keys (when the roll is hovered or focused)
     let text_focused = ui.memory(|m| m.focused().is_some());
     // (none while a file window holds the main window: `main_window_takes_keys`)
-    if (hovered || app.key_target == super::KeyTarget::PianoRoll) && !text_focused && app.main_window_takes_keys(ui.ctx()) {
-        let clip = ui.input_mut(take_clipboard_events);
-        let (del, dup, all, left, right, up, down, esc) = ui.input_mut(|i| {
-            (
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Delete) || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace),
-                i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::D)),
-                i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::A)),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) || i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowUp),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) || i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowDown),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-            )
-        });
-        let shift = mods.shift;
-        let selected: Vec<Note> = notes.iter().filter(|n| app.piano_roll.selection.contains(&n.id)).cloned().collect();
-        if esc {
-            cancel_gesture(app);
-            app.piano_roll.selection.clear();
-        }
-        if all {
-            app.piano_roll.selection = notes.iter().map(|n| n.id).collect();
-        }
-        if del {
-            delete_selection(app, pid, cid, &selected);
-        }
-        if clip.copy {
-            copy_selection(app, ui.ctx(), &selected);
-        }
-        if clip.cut {
-            cut_selection(app, ui.ctx(), pid, cid, &selected);
-        }
-        if clip.paste {
-            // at the playhead (snapped) when it is in view, else at the view start
-            let visible = (scroll_tick as i64)..=((scroll_tick + grid_rect.width() / ppt.max(1e-6)) as i64);
-            let at = app.playhead_tick().map(|t| if length.0 > 0 { t.rem_euclid(length.0) } else { t }).filter(|t| visible.contains(t)).unwrap_or(scroll_tick as i64);
-            paste_at(app, pid, cid, snap_tick(at, grid).max(0), length.0);
-        }
-        if dup && !selected.is_empty() {
-            // duplicate after the selection, by its length rounded up to the grid
-            let first = selected.iter().map(|n| n.tick.0).min().unwrap_or(0);
-            let last = selected.iter().map(|n| n.end_tick().0).max().unwrap_or(0);
-            let span = match grid {
-                Some(g) => ((last - first + g - 1) / g).max(1) * g,
-                None => last - first,
-            };
-            let dupes: Vec<Note> = selected
-                .iter()
-                .filter(|n| n.tick.0 + span < length.0)
-                .map(|n| Note { id: NoteId::new(), tick: Tick(n.tick.0 + span), duration_ticks: Tick(n.duration_ticks.0.min(length.0 - n.tick.0 - span)), ..*n })
-                .collect();
-            if dupes.is_empty() {
-                app.status_line = "Nothing fits after the selection; lengthen the pattern".into();
-            } else {
-                app.piano_roll.selection = dupes.iter().map(|n| n.id).collect();
-                cmds.push(Command::AddNotes { pattern_id: pid, channel_id: cid, notes: dupes });
-            }
-        }
-        if (left || right || up || down) && !selected.is_empty() {
-            let dt = if left {
-                -grid.unwrap_or(PPQ / 4)
-            } else if right {
-                grid.unwrap_or(PPQ / 4)
-            } else {
-                0
-            };
-            let dp = if up {
-                if shift { 12 } else { 1 }
-            } else if down {
-                if shift { -12 } else { -1 }
-            } else {
-                0
-            };
-            // the selection as one block, as a drag moves it; past the end the pattern grows
-            let moved = move_group(&selected, dt, dp, MAX_GROWN_BARS * bar_ticks, None);
-            if moved != selected {
-                let end = moved.iter().map(|n| n.end_tick().0).max().unwrap_or(0);
-                let update = Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: moved };
-                cmds.push(match grown_length(&app.project, pid, end) {
-                    Some(grow) => Command::Batch { commands: vec![grow, update] },
-                    None => update,
-                });
-            }
-        }
-    }
-    for c in cmds {
+    // (the pointer's edits of this frame come first: the keys act on what they left)
+    for c in std::mem::take(&mut cmds) {
         app.apply(c);
+    }
+    if (hovered || app.key_target == super::KeyTarget::PianoRoll) && !text_focused && app.main_window_takes_keys(ui.ctx()) {
+        let actions = ui.input_mut(take_key_actions);
+        for action in actions {
+            // each command acts on the lane and the selection as the ones before it left them
+            let lane = lane_notes(app, pid, cid);
+            let selected: Vec<Note> = lane.iter().filter(|n| app.piano_roll.selection.contains(&n.id)).copied().collect();
+            let length = app.project.pattern(pid).map_or(length.0, |p| p.length_ticks.0);
+            match action {
+                KeyAction::Escape => {
+                    cancel_gesture(app);
+                    app.piano_roll.selection.clear();
+                }
+                KeyAction::SelectAll => app.piano_roll.selection = lane.iter().map(|n| n.id).collect(),
+                KeyAction::Delete => delete_selection(app, pid, cid, &selected),
+                KeyAction::Copy => copy_selection(app, ui.ctx(), &selected),
+                KeyAction::Cut => cut_selection(app, ui.ctx(), pid, cid, &selected),
+                KeyAction::Paste => {
+                    // at the playhead (snapped) when it is in view, else at the view start
+                    let visible = (scroll_tick as i64)..=((scroll_tick + grid_rect.width() / ppt.max(1e-6)) as i64);
+                    let at = app.playhead_tick().map(|t| if length > 0 { t.rem_euclid(length) } else { t }).filter(|t| visible.contains(t)).unwrap_or(scroll_tick as i64);
+                    paste_at(app, pid, cid, snap_tick(at, grid).max(0), length);
+                }
+                KeyAction::Duplicate if !selected.is_empty() => {
+                    // duplicate after the selection, by its length rounded up to the grid
+                    let first = selected.iter().map(|n| n.tick.0).min().unwrap_or(0);
+                    let last = selected.iter().map(|n| n.end_tick().0).max().unwrap_or(0);
+                    let span = match grid {
+                        Some(g) => ((last - first + g - 1) / g).max(1) * g,
+                        None => last - first,
+                    };
+                    let dupes: Vec<Note> = selected
+                        .iter()
+                        .filter(|n| n.tick.0 + span < length)
+                        .map(|n| Note { id: NoteId::new(), tick: Tick(n.tick.0 + span), duration_ticks: Tick(n.duration_ticks.0.min(length - n.tick.0 - span)), ..*n })
+                        .collect();
+                    let ids: HashSet<NoteId> = dupes.iter().map(|n| n.id).collect();
+                    if dupes.is_empty() {
+                        app.status_line = "Nothing fits after the selection; lengthen the pattern".into();
+                    } else if app.try_apply(Command::AddNotes { pattern_id: pid, channel_id: cid, notes: dupes }) {
+                        app.piano_roll.selection = ids;
+                    }
+                }
+                KeyAction::Duplicate => {}
+                KeyAction::Nudge { steps, semitones } => {
+                    // the selection as one block, as a drag moves it; past the end the pattern
+                    // grows (up to the longest pattern drawing makes, or its own end if longer)
+                    let moved = move_group(&selected, steps * grid.unwrap_or(PPQ / 4), semitones, move_limit(length, bar_ticks), None);
+                    if moved != selected {
+                        let end = moved.iter().map(|n| n.end_tick().0).max().unwrap_or(0);
+                        let update = Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: moved };
+                        app.apply(match grown_length(&app.project, pid, end) {
+                            Some(grow) => Command::Batch { commands: vec![grow, update] },
+                            None => update,
+                        });
+                    }
+                }
+            }
+        }
     }
     // the right-click menu: a right-click on empty grid that deleted nothing opens it (on a note
     // a right-click deletes it, and opens nothing; owner decision 2026-12-21)

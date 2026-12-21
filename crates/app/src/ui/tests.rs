@@ -978,10 +978,18 @@ fn a_press_on_notes_pasted_onto_their_originals_takes_the_pasted_ones() {
 /// The piano roll showing `notes` (tick, length, pitch) added to the lane, all of them selected,
 /// the roll the key target; the lane's notes.
 fn roll_with_selected(notes: &[(i64, i64, u8)]) -> (Harness, Vec<rawdawg_project::Note>) {
+    roll_with_selected_in(1, notes)
+}
+
+/// [`roll_with_selected`] in a pattern `bars` 4/4 bars long.
+fn roll_with_selected_in(bars: i64, notes: &[(i64, i64, u8)]) -> (Harness, Vec<rawdawg_project::Note>) {
     let mut h = Harness::new(None);
     h.app.editor_view = EditorView::PianoRoll;
     h.frame(vec![]);
     let (pid, cid) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    if bars != 1 {
+        assert!(h.app.try_apply(Command::SetPatternLength { id: pid, length_ticks: Tick(bars * 3840), steps: (bars * 16) as u16, step_ticks: Tick(240) }));
+    }
     let notes: Vec<_> = notes
         .iter()
         .map(|&(tick, len, pitch)| rawdawg_project::Note {
@@ -1243,6 +1251,70 @@ fn the_grid_menu_disables_what_has_nothing_to_act_on() {
     let paste = h.node("Paste here Ctrl+V").expect("Paste here in the menu");
     h.click_at(paste.center(), egui::PointerButton::Primary);
     assert!(h.lane_notes().is_empty() && !h.app.history.can_undo(), "a disabled item does nothing");
+}
+
+#[test]
+fn clipboard_commands_of_one_frame_act_in_their_order() {
+    // phrase B (C5) on the clipboard, phrase A (C4) selected
+    let (mut h, notes) = roll_with_selected(&[(0, 240, 60), (960, 240, 72)]);
+    let (a, b) = (notes[0], notes[1]);
+    h.app.piano_roll.selection = [b.id].into_iter().collect();
+    h.frame(vec![egui::Event::Copy]);
+    h.app.piano_roll.selection = [a.id].into_iter().collect();
+    // a Paste then a Cut in one frame: the paste selects the new copy of B, the cut takes it
+    h.app.seek(1920);
+    h.frame(vec![egui::Event::Paste("x".into()), egui::Event::Cut]);
+    assert_eq!(h.lane_notes(), notes, "A and B stay; the pasted copy was cut");
+    assert_eq!(h.app.piano_roll.clipboard.iter().map(|n| n.pitch).collect::<Vec<_>>(), vec![72], "the cut copy of B is on the clipboard");
+    // two pastes in one frame are two pastes
+    h.frame(vec![egui::Event::Paste("x".into()), egui::Event::Paste("x".into())]);
+    assert_eq!(h.lane_notes().iter().filter(|n| n.tick.0 == 1920 && n.pitch == 72).count(), 2, "{:?}", shapes(&h.lane_notes()));
+}
+
+#[test]
+fn nudging_in_a_pattern_longer_than_drawing_grows_keeps_the_notes_where_they_are() {
+    // an imported MIDI file can make a pattern longer than the 128 bars drawing grows to
+    let bar129 = 128 * 3840;
+    let (mut h, _) = roll_with_selected_in(130, &[(bar129, 240, 60)]);
+    h.key(egui::Key::ArrowUp, egui::Modifiers::NONE);
+    assert_eq!(shapes(&h.lane_notes()), vec![(bar129, 240, 61)], "a pitch-only nudge keeps the time");
+    h.key(egui::Key::ArrowRight, egui::Modifiers::NONE);
+    assert_eq!(shapes(&h.lane_notes()), vec![(bar129 + 240, 240, 61)], "right moves it right");
+    assert_eq!(pattern_length(&h).0, 130 * 3840, "the pattern as long as it was");
+}
+
+#[test]
+fn a_sparse_pasted_group_out_of_view_is_scrolled_to_one_of_its_notes() {
+    // two notes five octaves apart, and a view between them that shows neither
+    let (mut h, notes) = roll_with_selected(&[(0, 240, 36), (0, 240, 96)]);
+    h.frame(vec![egui::Event::Copy]);
+    assert!(!h.app.piano_roll.pitch_in_view(36) && !h.app.piano_roll.pitch_in_view(96) && h.app.piano_roll.pitch_in_view(66), "the view is between them");
+    h.app.seek(1920);
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    h.frame(vec![]);
+    let pasted: Vec<_> = h.lane_notes().into_iter().filter(|n| notes.iter().all(|o| o.id != n.id)).collect();
+    assert_eq!(pasted.len(), 2);
+    assert!(pasted.iter().any(|n| h.app.piano_roll.pitch_in_view(n.pitch)), "a pasted note is in view");
+}
+
+#[test]
+fn a_paste_past_the_lane_limit_changes_nothing() {
+    // two notes copied, then the lane filled to the limit saving allows
+    let (mut h, notes) = roll_with_selected(&[(0, 480, 60), (0, 480, 64)]);
+    h.frame(vec![egui::Event::Copy]);
+    let (pid, cid) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    let limit = rawdawg_project::validate::Limits::default().max_notes_per_lane;
+    let filler: Vec<_> = (0..limit - notes.len()).map(|_| rawdawg_project::Note { id: rawdawg_types::NoteId::new(), pitch: 20, ..notes[0] }).collect();
+    assert!(h.app.try_apply(Command::AddNotes { pattern_id: pid, channel_id: cid, notes: filler }));
+    // pasted where the pattern would have to grow
+    h.app.seek(3600);
+    h.frame(vec![]);
+    let (count, length, revision, selection) = (h.lane_notes().len(), pattern_length(&h), h.app.history.revision(), h.app.piano_roll.selection.clone());
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    assert_eq!((h.lane_notes().len(), pattern_length(&h), h.app.history.revision()), (count, length, revision), "nothing added, the pattern not grown");
+    assert_eq!(h.app.piano_roll.selection, selection, "the selection kept");
+    assert!(h.app.status_line.starts_with("Not pasted: a lane holds at most 200000 notes"), "{}", h.app.status_line);
+    assert!(rawdawg_project::validate(&h.app.project).is_ok(), "the project can still be saved");
 }
 
 #[test]

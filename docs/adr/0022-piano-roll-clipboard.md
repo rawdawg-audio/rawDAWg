@@ -30,8 +30,11 @@ The tests passed because the `Harness` built the key events the window never sen
 1. **The roll reads the clipboard events.** Where it already decides that it takes editing keys
    (the pointer over it or it is the key target, no text field focused, `main_window_takes_keys`),
    it takes `Event::Copy`, `Event::Cut`, `Event::Paste(_)` and `Event::PasteImage(_)` out of the
-   frame's events (`take_clipboard_events`) and runs copy, cut or paste. The key shortcuts for C,
-   X and V are gone, so no path exists that only a test reaches.
+   frame's events, with its other editing keys (Delete, Ctrl+D, Ctrl+A, arrows, Escape), as a list
+   in the order they came (`take_key_actions`), and runs each against the lane and the selection
+   the ones before it left: a Paste then a Cut in one frame cuts what was pasted, two Pastes paste
+   twice (review 6446201736). The key shortcuts for C, X and V are gone, so no path exists that
+   only a test reaches.
 2. **The notes stay in the roll's own clipboard.** The text of a paste event is not read: Ctrl+V
    pastes the notes the roll copied last.
 3. **Copy and cut also put one line of text on the system clipboard** (`3 notes from rawDAWg`,
@@ -40,6 +43,8 @@ The tests passed because the `Harness` built the key events the window never sen
 4. **One implementation per action** (`copy_selection`, `cut_selection`, `paste_at`,
    `delete_selection` in `piano_roll.rs`), for the keys now and the right-click menu of slice 4.
    Cut is one `RemoveNotes`; when the history refuses it nothing changes, the clipboard included.
+   A paste that would put more notes in the lane than saving allows (`Limits::max_notes_per_lane`)
+   is refused before anything changes, since `AddNotes` does not count them.
 
 ## Alternatives
 
