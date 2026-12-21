@@ -260,7 +260,11 @@ const QUANTIZE: rawdawg_project::GestureOwner = super::gesture_owner::QUANTIZE;
 /// pointer and telling whether a pasted note can be reached (review 6446538227).
 #[derive(Clone, Copy, Debug)]
 struct Geometry {
+    /// The grid as laid out (where its coordinates start).
     grid: Rect,
+    /// The part of it on screen: the editor's scroll area may clip a roll taller than it
+    /// (review 6448874705).
+    visible: Rect,
     scroll_tick: f32,
     ppt: f32,
     view_top: f32,
@@ -281,9 +285,9 @@ impl Geometry {
             pos2(self.x_of(n.end_tick().0).max(self.x_of(n.tick.0) + 3.0), self.y_of(f32::from(n.pitch))),
         )
     }
-    /// Whether some of `n` shows in the grid (where it is drawn and can be pressed).
+    /// Whether some of `n` is on screen (where it is drawn and can be pressed).
     fn shows(&self, n: &Note) -> bool {
-        self.note_rect(n).intersects(self.grid)
+        self.note_rect(n).intersects(self.visible)
     }
 }
 
@@ -308,8 +312,10 @@ pub(crate) struct PianoRollState {
     pub(crate) scroll_tick: f32,
     px_per_tick: f32,
     pub(crate) row_h: f32,
-    /// The note grid as last drawn (what a paste scrolls its notes into).
+    /// The note grid as last laid out, and the part of it on screen (what a paste scrolls its
+    /// notes into).
     grid_rect: Rect,
+    grid_visible: Rect,
     /// The visible part of the roll as last drawn, and the layer it was drawn on: whether the
     /// pointer is over it (and not over a window in front of it) before it is drawn again.
     surface: Rect,
@@ -353,6 +359,7 @@ impl Default for PianoRollState {
             px_per_tick: 80.0 / PPQ as f32,
             row_h: 14.0,
             grid_rect: Rect::NOTHING,
+            grid_visible: Rect::NOTHING,
             surface: Rect::NOTHING,
             surface_layer: None,
             takes_keys: false,
@@ -379,7 +386,7 @@ impl PianoRollState {
 
     /// The grid's mapping for the view as it is now (in the grid as last drawn).
     fn geometry(&self) -> Geometry {
-        Geometry { grid: self.grid_rect, scroll_tick: self.scroll_tick, ppt: self.px_per_tick, view_top: self.view_top, row_h: self.row_h }
+        Geometry { grid: self.grid_rect, visible: self.grid_visible, scroll_tick: self.scroll_tick, ppt: self.px_per_tick, view_top: self.view_top, row_h: self.row_h }
     }
 
     /// Whether some of `n` shows in the grid as last drawn (where it can be pressed).
@@ -388,32 +395,56 @@ impl PianoRollState {
         self.geometry().shows(n)
     }
 
-    /// Whether some of row `pitch` shows in the grid as last drawn.
+    /// Whether some of row `pitch` is on screen in the grid as last drawn.
     #[cfg(test)]
     pub(crate) fn pitch_in_view(&self, pitch: u8) -> bool {
-        let rows = self.grid_rect.height() / self.row_h;
-        f32::from(pitch) + 1.0 > self.view_top - rows && f32::from(pitch) < self.view_top
+        let geo = self.geometry();
+        let (top, bottom) = (geo.y_of(f32::from(pitch) + 1.0), geo.y_of(f32::from(pitch)));
+        bottom > self.grid_visible.min.y && top < self.grid_visible.max.y
     }
 
-    /// Scrolls, unless one of `notes` already shows, so the one nearest to the grid's middle
-    /// does: its row in the middle, and in time to the middle too if it is out of view there.
+    /// The grid as laid out and the part of it on screen, as last drawn (tests).
+    #[cfg(test)]
+    pub(crate) fn grid_rects(&self) -> (Rect, Rect) {
+        (self.grid_rect, self.grid_visible)
+    }
+
+    /// The range of `view_top` that keeps the grid's on-screen part within pitches 0–128: no
+    /// empty rows above the top one, nor below pitch 0 while there is room above.
+    fn view_top_range(&self) -> (f32, f32) {
+        let above = (self.grid_visible.min.y - self.grid_rect.min.y) / self.row_h;
+        let below = (self.grid_visible.max.y - self.grid_rect.min.y) / self.row_h;
+        let hi = 128.0 + above.max(0.0);
+        (below.min(hi), hi)
+    }
+
+    fn clamp_view_top(&mut self) {
+        let (lo, hi) = self.view_top_range();
+        if lo.is_finite() && hi.is_finite() {
+            self.view_top = self.view_top.clamp(lo, hi);
+        }
+    }
+
+    /// Scrolls, unless one of `notes` is on screen, so the one nearest to the middle of the
+    /// grid's on-screen part is: its row in that middle, and in time too if it is out of view
+    /// there.
     fn reveal_notes(&mut self, notes: &[Note]) {
         let geo = self.geometry();
-        let rows = self.grid_rect.height() / self.row_h;
-        let ticks = self.grid_rect.width() / self.px_per_tick;
-        if !(rows.is_finite() && rows > 0.0 && ticks.is_finite() && ticks > 0.0) || notes.iter().any(|n| geo.shows(n)) {
+        let vis = self.grid_visible;
+        if !(vis.is_positive() && self.row_h > 0.0 && self.px_per_tick > 0.0) || notes.iter().any(|n| geo.shows(n)) {
             return;
         }
-        let middle = self.grid_rect.center();
+        let middle = vis.center();
         let Some(n) = notes.iter().min_by(|a, b| geo.note_rect(a).center().distance(middle).total_cmp(&geo.note_rect(b).center().distance(middle))) else {
             return;
         };
         let r = geo.note_rect(n);
-        if r.max.y <= self.grid_rect.min.y || r.min.y >= self.grid_rect.max.y {
-            self.view_top = (f32::from(n.pitch) + 0.5 + rows / 2.0).clamp(rows.min(128.0), 128.0);
+        if r.max.y <= vis.min.y || r.min.y >= vis.max.y {
+            self.view_top = f32::from(n.pitch) + 0.5 + (middle.y - self.grid_rect.min.y) / self.row_h;
+            self.clamp_view_top();
         }
-        if r.max.x <= self.grid_rect.min.x || r.min.x >= self.grid_rect.max.x {
-            self.scroll_tick = ((n.tick.0 + n.duration_ticks.0 / 2) as f32 - ticks / 2.0).max(0.0);
+        if r.max.x <= vis.min.x || r.min.x >= vis.max.x {
+            self.scroll_tick = ((n.tick.0 + n.duration_ticks.0 / 2) as f32 - (middle.x - self.grid_rect.min.x) / self.px_per_tick).max(0.0);
         }
     }
 
@@ -1068,6 +1099,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     let expr_h = if controllers.is_empty() { 0.0 } else { EXPR_H };
     let grid_rect = Rect::from_min_max(pos2(full.min.x + KEYS_W, full.min.y + RULER_H), pos2(full.max.x, full.max.y - VEL_H - expr_h));
     app.piano_roll.grid_rect = grid_rect;
+    app.piano_roll.grid_visible = grid_rect.intersect(ui.clip_rect());
     let keys_rect = Rect::from_min_max(pos2(full.min.x, grid_rect.min.y), pos2(grid_rect.min.x, grid_rect.max.y));
     let ruler_rect = Rect::from_min_max(pos2(grid_rect.min.x, full.min.y), pos2(full.max.x, grid_rect.min.y));
     let vel_rect = Rect::from_min_max(pos2(grid_rect.min.x, grid_rect.max.y), pos2(full.max.x, full.max.y - expr_h));
@@ -1097,14 +1129,13 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                 st.view_top += scroll.y / st.row_h;
             }
         }
-        let rows = grid_rect.height() / st.row_h;
-        st.view_top = st.view_top.clamp(rows.min(128.0), 128.0);
+        st.clamp_view_top();
     }
     let (view_top, scroll_tick, ppt, row_h) = {
         let st = &app.piano_roll;
         (st.view_top, st.scroll_tick, st.px_per_tick, st.row_h)
     };
-    let geo = Geometry { grid: grid_rect, scroll_tick, ppt, view_top, row_h };
+    let geo = Geometry { grid: grid_rect, visible: app.piano_roll.grid_visible, scroll_tick, ppt, view_top, row_h };
     let x_of = |tick: i64| geo.x_of(tick);
     let y_of = |pitch_edge: f32| geo.y_of(pitch_edge);
     let tick_at = |x: f32| (scroll_tick + (x - grid_rect.min.x) / ppt).floor() as i64;

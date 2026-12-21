@@ -72,7 +72,9 @@ The tests passed because the `Harness` built the key events the window never sen
    `InsertLane` puts it back at its place) (reviews 6446538227, 6446893811, 6447185166).
 5. **Ctrl+V pastes at the playhead where the roll draws it** (one conversion for both: the
    position in the looping pattern in Pattern mode, the song position in Song mode), and a paste
-   ends with a pasted note on screen, judged by the rectangle the note is drawn and pressed in.
+   ends with a pasted note on screen, judged by the rectangle the note is drawn and pressed in
+   against the part of the grid on screen (the editor's scroll area clips a roll taller than it;
+   review 6448874705).
 
 ## Alternatives
 

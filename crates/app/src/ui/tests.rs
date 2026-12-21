@@ -1612,6 +1612,67 @@ fn an_undo_that_leaves_the_roll_without_a_pattern_still_runs_the_redo_after_it()
 }
 
 #[test]
+fn a_paste_in_a_shortened_editor_lands_on_the_part_of_the_grid_on_screen() {
+    // an editor made too short for the roll (its top edge dragged down): its scroll area shows
+    // only the top of the grid
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    // (the panel's edge is just above the editor's heading, the lower of the two "Piano roll")
+    let heading = h.drawn_nodes().into_iter().filter(|(t, _)| t == "Piano roll").map(|(_, r)| r).max_by(|a, b| a.min.y.total_cmp(&b.min.y)).expect("the editor's heading");
+    let clipped = |h: &Harness| {
+        let (grid, visible) = h.app.piano_roll.grid_rects();
+        visible.height() < grid.height() - 3.0 * h.app.piano_roll.row_h
+    };
+    for above in [8.0, 6.0, 10.0, 4.0, 12.0] {
+        let edge = egui::pos2(heading.max.x + 300.0, heading.min.y - above);
+        h.drag(edge, edge + egui::vec2(0.0, 320.0), egui::PointerButton::Primary);
+        h.frame(vec![]);
+        if clipped(&h) {
+            break;
+        }
+    }
+    let (grid, visible) = h.app.piano_roll.grid_rects();
+    let row_h = h.app.piano_roll.row_h;
+    assert!(visible.is_positive() && visible.height() < grid.height() - 2.0 * row_h, "the grid is clipped: {grid:?} {visible:?}");
+    // a pitch whose row is in the laid-out grid but below its part on screen
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let row = |p: u8| {
+        let top = super::piano_roll::grid_point(&h.app.piano_roll, surface, 0, f32::from(p) + 1.0).y;
+        (top, top + row_h)
+    };
+    let pitch = (0..=127u8).rev().find(|p| row(*p).0 >= visible.max.y && row(*p).1 <= grid.max.y).expect("a row laid out but off screen");
+    let (pid, cid) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    let note = rawdawg_project::Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: rawdawg_types::NoteId::new(),
+        tick: Tick(0),
+        duration_ticks: Tick(240),
+        pitch,
+        velocity: 0.8,
+        channel: 0,
+    };
+    h.app.apply(Command::AddNotes { pattern_id: pid, channel_id: cid, notes: vec![note] });
+    h.app.piano_roll.selection = [note.id].into_iter().collect();
+    h.app.key_target = super::KeyTarget::PianoRoll;
+    h.frame(vec![egui::Event::Copy]);
+    h.app.seek(1920);
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    h.frame(vec![]);
+    let pasted = *h.lane_notes().iter().find(|n| n.id != note.id).expect("pasted");
+    assert!(h.app.piano_roll.note_in_view(&pasted), "the pasted note is on screen");
+    // and it can be grabbed there: dragged two rows up
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let at = super::piano_roll::grid_point(&h.app.piano_roll, surface, pasted.tick.0 + 30, f32::from(pasted.pitch) + 0.5);
+    h.drag(at, at - egui::vec2(0.0, 2.0 * row_h), egui::PointerButton::Primary);
+    assert!(h.lane_notes().iter().any(|n| n.id == pasted.id && n.pitch == pasted.pitch + 2), "{:?}", shapes(&h.lane_notes()));
+}
+
+#[test]
 fn a_focused_text_field_keeps_its_clipboard_events_from_the_piano_roll() {
     let (mut h, notes) = roll_with_a_chord();
     h.frame_copied(vec![egui::Event::Copy]);
