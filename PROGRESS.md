@@ -8,6 +8,16 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - **Environment used:** Ubuntu 22.04 (WSL2, WSLg), Rust 1.99.0, 16 cores. Audio output available through WSLg's PulseAudio bridge via ALSA (`Default Audio Device`), which is *not* a real Ubuntu desktop/hardware device. No Windows machine, no display screenshots captured, no MIDI hardware, no independent plugin hosts or validators installed.
 - **Build label:** pre-release (version 0.1.0 in `Cargo.toml`; releases are versioned by tag through `.github/workflows/release.yml`).
 
+### Piano roll clipboard, slice 1 of 4 (2026-12-21, CORE-03, branch `feat/piano-roll-clipboard` from `main` at `c48524c`, ADR 0022, plan `docs/plans/piano-roll-clipboard.md`)
+
+- Found: Ctrl+C/X/V never reached the piano roll in the running app. `egui-winit` 0.37 turns them into `Event::Copy`/`Cut`/`Paste` and sends no key event; the roll read keys, and its tests injected key events the window never sends. Read from the `egui-winit` source, not observed with a real keyboard.
+- Done: the roll takes the clipboard events (`take_clipboard_events`), with copy, cut, paste and delete in shared functions for the right-click menu to come (slice 4); copy and cut put a one-line description on the system clipboard so the next Ctrl+V arrives; a refused cut changes nothing. Paste keeps today's placement rule (slice 2 changes it). User guide and CORE-03 evidence updated.
+- Owner decision (2026-12-21): a right-click on a note keeps deleting it; the menu opens on empty grid only.
+- Tests: three new UI tests and two rewritten to send the window's events (listed in ADR 0022). Mutation checks, all caught: keys read instead of events; no system clipboard text; cut without filling the clipboard; no text-focus check; image paste ignored.
+- Commands (WSL2, 2026-12-21), all exit 0: `cargo fmt --all -- --check`; `git diff --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; `DOCS_RS=1 cargo clippy … --target x86_64-pc-windows-msvc`; `ALSA_CONFIG_PATH=/dev/null cargo test --workspace --locked` (1396 passed, 0 failed, 6 ignored); `cargo xtask verify --suite headless`; `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` (PL-01/02, GUI-02, E2E-07/08, QA-01 PASS; PL-03/04/05 BLOCKED as before).
+- Open gate, NOT RUN: Ctrl+C, Ctrl+X, Ctrl+V with a real keyboard in the piano roll and in a text field, on Windows and Ubuntu.
+- Next action: slice 2 (paste the whole group or nothing, growing the pattern; pasted notes found first under the pointer).
+
 ### Arpeggiator in the native synth (2026-12-15, SYN-11, PR #81, branch `feat/arpeggiator`, ADR 0020, plan `docs/plans/synth-arpeggiator.md`)
 
 - Owner decision (2026-12-15): the arpeggiator is a feature of the native synth, not of every channel. Supersedes ADR 0018. The piano roll's Arpeggiate is gone (issue #83 for offline note transformations). Two prerequisites have PRs of their own and are merged into this branch: #85 (note release ownership, Panic resets hosted plugins) and #86 (exported CLAP state, issue #84). Merge them first.
@@ -2845,6 +2855,7 @@ The workflow had never run a step: `actions/checkout` and `Swatinem/rust-cache` 
 - 0008 fade offsets on audio clips (a split inside a fade continues the ramp) and autosaves owned by the window that wrote them.
 - 0014 the app icon is one committed ICO (`assets/icons/favicon.ico`); window, exe resource and packages use its entries.
 - 0015 per-oscillator Transpose (issue #40): a parameter of its own beside Coarse, patch version unchanged.
+- 0022 the piano roll reads the window's clipboard events (Ctrl+C/X/V never arrive as keys) and keeps its notes in its own clipboard.
 
 ## Open gates (not passed; do not mark as done)
 

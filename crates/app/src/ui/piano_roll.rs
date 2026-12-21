@@ -489,6 +489,113 @@ fn quantize_notes(notes: &[Note], grid: i64, strength: f32) -> Vec<Note> {
         .collect()
 }
 
+/// The clipboard commands of one frame. Ctrl+C, Ctrl+X and Ctrl+V reach the app as these, never
+/// as keys: `egui-winit` turns them into `Event::Copy`, `Event::Cut` and `Event::Paste` (also the
+/// Copy/Cut/Paste keys and, on Windows, Ctrl+Insert, Shift+Delete and Shift+Insert). ADR 0022.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ClipboardKeys {
+    copy: bool,
+    cut: bool,
+    paste: bool,
+}
+
+/// Takes the frame's clipboard events out of its input, so nothing drawn after the roll acts on
+/// them too. A paste's text (or image) is not read: the roll pastes the notes it copied last.
+fn take_clipboard_events(i: &mut egui::InputState) -> ClipboardKeys {
+    let mut k = ClipboardKeys::default();
+    i.events.retain(|e| match e {
+        egui::Event::Copy => {
+            k.copy = true;
+            false
+        }
+        egui::Event::Cut => {
+            k.cut = true;
+            false
+        }
+        egui::Event::Paste(_) | egui::Event::PasteImage(_) => {
+            k.paste = true;
+            false
+        }
+        _ => true,
+    });
+    k
+}
+
+fn count_notes(n: usize) -> String {
+    if n == 1 { "1 note".to_owned() } else { format!("{n} notes") }
+}
+
+/// What copy and cut put on the system clipboard: a description, not the notes. Some text must
+/// be there for the next Ctrl+V to arrive as a paste at all (`egui-winit` sends no event for an
+/// empty clipboard).
+pub(crate) fn clipboard_text(n: usize) -> String {
+    format!("{} from rawDAWg", count_notes(n))
+}
+
+/// The roll's clipboard: `selected`, their starts relative to the earliest of them.
+fn fill_clipboard(app: &mut App, ctx: &egui::Context, selected: &[Note]) {
+    let first = selected.iter().map(|n| n.tick.0).min().unwrap_or(0);
+    app.piano_roll.clipboard = selected.iter().map(|n| Note { tick: Tick(n.tick.0 - first), ..*n }).collect();
+    ctx.copy_text(clipboard_text(selected.len()));
+}
+
+/// Copy (Ctrl+C): the selected notes into the clipboard; the project is not touched. With
+/// nothing selected the clipboard keeps what it had.
+fn copy_selection(app: &mut App, ctx: &egui::Context, selected: &[Note]) {
+    if selected.is_empty() {
+        app.status_line = "Nothing to copy: select notes first".into();
+        return;
+    }
+    fill_clipboard(app, ctx, selected);
+    app.status_line = format!("{} copied", count_notes(selected.len()));
+}
+
+/// Cut (Ctrl+X): removes the selected notes in one undo step and puts them in the clipboard. A
+/// refused removal (another edit holds the history) changes nothing, the clipboard included.
+fn cut_selection(app: &mut App, ctx: &egui::Context, pid: PatternId, cid: ChannelId, selected: &[Note]) {
+    if selected.is_empty() {
+        app.status_line = "Nothing to cut: select notes first".into();
+        return;
+    }
+    if app.try_apply(Command::RemoveNotes { pattern_id: pid, channel_id: cid, note_ids: selected.iter().map(|n| n.id).collect() }) {
+        fill_clipboard(app, ctx, selected);
+        app.piano_roll.selection.clear();
+        app.status_line = format!("{} cut", count_notes(selected.len()));
+    }
+}
+
+/// Delete: removes the selected notes in one undo step.
+fn delete_selection(app: &mut App, pid: PatternId, cid: ChannelId, selected: &[Note]) {
+    if !selected.is_empty() && app.try_apply(Command::RemoveNotes { pattern_id: pid, channel_id: cid, note_ids: selected.iter().map(|n| n.id).collect() }) {
+        app.piano_roll.selection.clear();
+    }
+}
+
+/// Paste (Ctrl+V): the clipboard's notes under new ids, the earliest at `at`, in one undo step;
+/// the pasted notes become the selection.
+fn paste_at(app: &mut App, pid: PatternId, cid: ChannelId, at: i64, length: i64) {
+    if app.piano_roll.clipboard.is_empty() {
+        app.status_line = "Nothing to paste: copy notes in the piano roll first".into();
+        return;
+    }
+    let pasted: Vec<Note> = app
+        .piano_roll
+        .clipboard
+        .iter()
+        .filter(|n| at + n.tick.0 < length)
+        .map(|n| Note { id: NoteId::new(), tick: Tick(at + n.tick.0), duration_ticks: Tick(n.duration_ticks.0.min(length - at - n.tick.0)), ..*n })
+        .collect();
+    if pasted.is_empty() {
+        return;
+    }
+    let ids: HashSet<NoteId> = pasted.iter().map(|n| n.id).collect();
+    let n = pasted.len();
+    if app.try_apply(Command::AddNotes { pattern_id: pid, channel_id: cid, notes: pasted }) {
+        app.piano_roll.selection = ids;
+        app.status_line = format!("Pasted {}", count_notes(n));
+    }
+}
+
 pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     let Some((pid, cid, notes, _)) = target(app) else {
         ui.label("Add a channel and a pattern first.");
@@ -1078,13 +1185,11 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     let text_focused = ui.memory(|m| m.focused().is_some());
     // (none while a file window holds the main window: `main_window_takes_keys`)
     if (hovered || app.key_target == super::KeyTarget::PianoRoll) && !text_focused && app.main_window_takes_keys(ui.ctx()) {
-        let (del, dup, copy, cut, paste, all, left, right, up, down, esc) = ui.input_mut(|i| {
+        let clip = ui.input_mut(take_clipboard_events);
+        let (del, dup, all, left, right, up, down, esc) = ui.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Delete) || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace),
                 i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::D)),
-                i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::C)),
-                i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::X)),
-                i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::V)),
                 i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::A)),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight),
@@ -1102,35 +1207,20 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         if all {
             app.piano_roll.selection = notes.iter().map(|n| n.id).collect();
         }
-        if del && !selected.is_empty() {
-            cmds.push(Command::RemoveNotes { pattern_id: pid, channel_id: cid, note_ids: selected.iter().map(|n| n.id).collect() });
-            app.piano_roll.selection.clear();
+        if del {
+            delete_selection(app, pid, cid, &selected);
         }
-        if (copy || cut) && !selected.is_empty() {
-            let first = selected.iter().map(|n| n.tick.0).min().unwrap_or(0);
-            app.piano_roll.clipboard = selected.iter().map(|n| Note { tick: Tick(n.tick.0 - first), ..*n }).collect();
-            if cut {
-                cmds.push(Command::RemoveNotes { pattern_id: pid, channel_id: cid, note_ids: selected.iter().map(|n| n.id).collect() });
-                app.piano_roll.selection.clear();
-            }
-            app.status_line = format!("{} note(s) copied", app.piano_roll.clipboard.len());
+        if clip.copy {
+            copy_selection(app, ui.ctx(), &selected);
         }
-        if paste && !app.piano_roll.clipboard.is_empty() {
+        if clip.cut {
+            cut_selection(app, ui.ctx(), pid, cid, &selected);
+        }
+        if clip.paste {
             // at the playhead (snapped) when it is in view, else at the view start
             let visible = (scroll_tick as i64)..=((scroll_tick + grid_rect.width() / ppt.max(1e-6)) as i64);
             let at = app.playhead_tick().map(|t| if length.0 > 0 { t.rem_euclid(length.0) } else { t }).filter(|t| visible.contains(t)).unwrap_or(scroll_tick as i64);
-            let at = snap_tick(at, grid).max(0);
-            let pasted: Vec<Note> = app
-                .piano_roll
-                .clipboard
-                .iter()
-                .filter(|n| at + n.tick.0 < length.0)
-                .map(|n| Note { id: NoteId::new(), tick: Tick(at + n.tick.0), duration_ticks: Tick(n.duration_ticks.0.min(length.0 - at - n.tick.0)), ..*n })
-                .collect();
-            app.piano_roll.selection = pasted.iter().map(|n| n.id).collect();
-            if !pasted.is_empty() {
-                cmds.push(Command::AddNotes { pattern_id: pid, channel_id: cid, notes: pasted });
-            }
+            paste_at(app, pid, cid, snap_tick(at, grid).max(0), length.0);
         }
         if dup && !selected.is_empty() {
             // duplicate after the selection, by its length rounded up to the grid

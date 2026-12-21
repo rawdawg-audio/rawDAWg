@@ -1,0 +1,82 @@
+# ADR 0022 — The piano roll takes the window's clipboard events, and keeps its notes itself
+
+Status: accepted · Date: 2026-12-21 · Plan: `docs/plans/piano-roll-clipboard.md` (slice 1) ·
+Requirements: CORE-03 (piano roll clipboard); `docs/UI_UX.md` §4 ("copy/cut/paste relative to
+playhead") unchanged
+
+## Context
+
+The piano roll has had copy, cut and paste since M3: `consume_shortcut(CTRL, Key::C / X / V)`
+in its key block, a clipboard of its own (`PianoRollState::clipboard`), and headless tests that
+send `Event::Key { key: C, modifiers: CTRL }`. In the running application none of the three ever
+fired.
+
+`egui-winit` 0.37.0 (`State::on_keyboard_input`, `src/lib.rs` near line 1129) turns a pressed
+Ctrl+X, Ctrl+C or Ctrl+V into `egui::Event::Cut`, `Event::Copy` or `Event::Paste(text)` and
+returns without pushing the `Event::Key`, as long as `clipboard_shortcuts` is on, which is the
+default of `eframe::NativeOptions` and the app's (`native_options()` in `crates/app/src/ui/mod.rs`).
+The same applies to the dedicated Copy/Cut/Paste keys and, on Windows, to Ctrl+Insert,
+Shift+Delete and Shift+Insert. Two further facts from the same code:
+
+- `Event::Paste` is sent only when the system clipboard holds non-empty text. With an image and
+  no text it sends `Event::PasteImage`; with neither, nothing at all.
+- Without a system clipboard (`arboard` failed to start) `egui-winit` keeps copied text in a
+  string of its own (`src/clipboard.rs`), so copy then paste inside the app still produce events.
+
+The tests passed because the `Harness` built the key events the window never sends.
+
+## Decision
+
+1. **The roll reads the clipboard events.** Where it already decides that it takes editing keys
+   (the pointer over it or it is the key target, no text field focused, `main_window_takes_keys`),
+   it takes `Event::Copy`, `Event::Cut`, `Event::Paste(_)` and `Event::PasteImage(_)` out of the
+   frame's events (`take_clipboard_events`) and runs copy, cut or paste. The key shortcuts for C,
+   X and V are gone, so no path exists that only a test reaches.
+2. **The notes stay in the roll's own clipboard.** The text of a paste event is not read: Ctrl+V
+   pastes the notes the roll copied last.
+3. **Copy and cut also put one line of text on the system clipboard** (`3 notes from rawDAWg`,
+   through `Context::copy_text`). It is a description, not the notes; its purpose is that the next
+   Ctrl+V arrives as a paste event even if the system clipboard was empty before.
+4. **One implementation per action** (`copy_selection`, `cut_selection`, `paste_at`,
+   `delete_selection` in `piano_roll.rs`), for the keys now and the right-click menu of slice 4.
+   Cut is one `RemoveNotes`; when the history refuses it nothing changes, the clipboard included.
+
+## Alternatives
+
+- **`clipboard_shortcuts = false`**, so the keys arrive as keys. Rejected: every `TextEdit` in
+  every window then stops answering Ctrl+C/X/V unless the app re-sends them as viewport commands,
+  which changes all text entry for the sake of one editor.
+- **The notes as text on the system clipboard**, parsed back from the paste event. It would carry
+  notes between two running rawDAWg windows, but adds a parser of untrusted text, makes a menu
+  Paste wait a frame for the clipboard, and cannot tell when the menu is drawn whether there is
+  anything to paste. Not now; nothing in this decision prevents it later.
+
+## Compatibility
+
+No project, file-format, engine or command change. Text fields keep their own clipboard
+handling: the roll takes no event while one has the focus. A label whose text is selected does
+not copy it while the roll takes the Ctrl+C (the pointer over the roll, or the roll the key
+target).
+
+## Accepted limitations
+
+- Ctrl+V does nothing in the roll if the system clipboard was emptied (no text, no image) after
+  the copy: the window sends no event. The menu's Paste (slice 4) does not depend on it.
+- Copying text in another program after copying notes does not stop Ctrl+V in the roll from
+  pasting those notes.
+- Notes do not travel between two running rawDAWg windows and do not survive a restart.
+
+## Verification
+
+Headless UI tests in `crates/app/src/ui/tests.rs` inject the events the window sends:
+`piano_roll_copies_and_pastes_through_the_clipboard_events_the_window_sends`,
+`piano_roll_cuts_through_the_clipboard_event_in_one_undo_step`,
+`a_focused_text_field_keeps_its_clipboard_events_from_the_piano_roll`; the earlier
+`with_audio_off_the_toolbar_shows_the_playhead_and_paste_goes_into_view` and
+`the_editors_take_no_keys_while_a_file_window_holds_the_main_window` now send `Event::Paste` and
+`Event::Cut`. Mutation-checked: reading the keys instead of the events, no text on the system
+clipboard, a cut that does not fill the clipboard, no text-focus check, an image paste ignored.
+
+That the real windowing layer sends these events for a real keypress is read from its source,
+not observed: injected key input reaches no window on the development machine. A manual check
+with a real keyboard on Windows and on Ubuntu is an open gate.
