@@ -135,6 +135,19 @@ pub enum Command {
         channel_id: ChannelId,
         note_ids: Vec<NoteId>,
     },
+    /// Takes away a channel's lane that holds nothing: the undo of notes added into a lane the
+    /// pattern did not have (a saved pattern may omit a channel's lane), so the pattern is again
+    /// exactly as it was.
+    RemoveLane {
+        pattern_id: PatternId,
+        channel_id: ChannelId,
+    },
+    /// Puts an empty lane back at its place among the pattern's lanes (the undo of `RemoveLane`).
+    InsertLane {
+        pattern_id: PatternId,
+        lane: Lane,
+        index: usize,
+    },
     AddControllerEvents {
         pattern_id: PatternId,
         channel_id: ChannelId,
@@ -634,6 +647,17 @@ impl Command {
                         return Err(CommandError::Invalid(format!("note {} extends past pattern end", n.id)));
                     }
                 }
+                // ids checked against one index of the lane's (a paste of many notes into a long
+                // lane stays linear), an id twice in the batch refused too, all before anything
+                // changes: the lane is made only for a batch that goes in
+                let existing = p.pattern(pattern_id).expect("checked").lanes.iter().find(|l| l.channel_id == channel_id);
+                let mut taken: std::collections::HashSet<NoteId> = existing.map(|l| l.notes.iter().map(|e| e.id).collect()).unwrap_or_default();
+                for n in &notes {
+                    if !taken.insert(n.id) {
+                        return Err(CommandError::Invalid(format!("note id {} already exists", n.id)));
+                    }
+                }
+                let created = existing.is_none();
                 let pat = p.pattern_mut(pattern_id).expect("checked");
                 let lane = match pat.lanes.iter().position(|l| l.channel_id == channel_id) {
                     Some(i) => &mut pat.lanes[i],
@@ -643,24 +667,50 @@ impl Command {
                     }
                 };
                 let ids: Vec<NoteId> = notes.iter().map(|n| n.id).collect();
-                for n in &notes {
-                    if lane.notes.iter().any(|e| e.id == n.id) {
-                        return Err(CommandError::Invalid(format!("note id {} already exists", n.id)));
-                    }
-                }
                 lane.notes.extend(notes);
                 lane.notes.sort_by_key(|n| (n.tick, n.order, n.pitch, n.id));
-                Ok(Command::RemoveNotes { pattern_id, channel_id, note_ids: ids })
+                let remove = Command::RemoveNotes { pattern_id, channel_id, note_ids: ids };
+                // a lane made here goes again with the notes: the undo restores its absence
+                Ok(if created { Command::Batch { commands: vec![remove, Command::RemoveLane { pattern_id, channel_id }] } } else { remove })
             }
             Command::RemoveNotes { pattern_id, channel_id, note_ids } => {
                 let pat = p.pattern_mut(pattern_id).ok_or_else(|| unknown("pattern", pattern_id))?;
                 let lane = pat.lanes.iter_mut().find(|l| l.channel_id == channel_id).ok_or_else(|| unknown("lane", channel_id))?;
+                // every id checked against one index before anything is removed (linear, and a
+                // refused removal changes nothing); the inverse lists them in the order asked
+                let at: std::collections::HashMap<NoteId, usize> = lane.notes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+                let mut gone = std::collections::HashSet::with_capacity(note_ids.len());
                 let mut removed = Vec::with_capacity(note_ids.len());
                 for id in &note_ids {
-                    let i = lane.notes.iter().position(|n| n.id == *id).ok_or_else(|| unknown("note", id))?;
-                    removed.push(lane.notes.remove(i));
+                    let i = at.get(id).copied().filter(|_| gone.insert(*id)).ok_or_else(|| unknown("note", id))?;
+                    removed.push(lane.notes[i]);
                 }
+                lane.notes.retain(|n| !gone.contains(&n.id));
                 Ok(Command::AddNotes { pattern_id, channel_id, notes: removed })
+            }
+            Command::RemoveLane { pattern_id, channel_id } => {
+                let pat = p.pattern_mut(pattern_id).ok_or_else(|| unknown("pattern", pattern_id))?;
+                let index = pat.lanes.iter().position(|l| l.channel_id == channel_id).ok_or_else(|| unknown("lane", channel_id))?;
+                if !pat.lanes[index].notes.is_empty() || !pat.lanes[index].controllers.is_empty() {
+                    return Err(CommandError::Invalid("only an empty lane is taken away".into()));
+                }
+                let lane = pat.lanes.remove(index);
+                Ok(Command::InsertLane { pattern_id, lane, index })
+            }
+            Command::InsertLane { pattern_id, lane, index } => {
+                if p.channel(lane.channel_id).is_none() {
+                    return Err(unknown("channel", lane.channel_id));
+                }
+                let pat = p.pattern_mut(pattern_id).ok_or_else(|| unknown("pattern", pattern_id))?;
+                if !lane.notes.is_empty() || !lane.controllers.is_empty() {
+                    return Err(CommandError::Invalid("only an empty lane is put back".into()));
+                }
+                if pat.lanes.iter().any(|l| l.channel_id == lane.channel_id) {
+                    return Err(CommandError::Invalid("the channel has a lane already".into()));
+                }
+                let channel_id = lane.channel_id;
+                pat.lanes.insert(index.min(pat.lanes.len()), lane);
+                Ok(Command::RemoveLane { pattern_id, channel_id })
             }
             Command::UpdateNotes { pattern_id, channel_id, notes } => {
                 let length = p.pattern(pattern_id).ok_or_else(|| unknown("pattern", pattern_id))?.length_ticks;
@@ -671,10 +721,22 @@ impl Command {
                 }
                 let pat = p.pattern_mut(pattern_id).expect("checked");
                 let lane = pat.lanes.iter_mut().find(|l| l.channel_id == channel_id).ok_or_else(|| unknown("lane", channel_id))?;
+                // one index of the lane's ids, every id checked before any note changes; an id
+                // twice in the batch is refused (its inverse could not restore the note)
+                let at: std::collections::HashMap<NoteId, usize> = lane.notes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+                let mut seen = std::collections::HashSet::with_capacity(notes.len());
+                let slots: Vec<usize> = notes
+                    .iter()
+                    .map(|n| {
+                        if !seen.insert(n.id) {
+                            return Err(CommandError::Invalid(format!("note {} twice in one edit", n.id)));
+                        }
+                        at.get(&n.id).copied().ok_or_else(|| unknown("note", n.id))
+                    })
+                    .collect::<Result<_, _>>()?;
                 let mut old = Vec::with_capacity(notes.len());
-                for n in &notes {
-                    let slot = lane.notes.iter_mut().find(|e| e.id == n.id).ok_or_else(|| unknown("note", n.id))?;
-                    old.push(std::mem::replace(slot, *n));
+                for (n, i) in notes.iter().zip(slots) {
+                    old.push(std::mem::replace(&mut lane.notes[i], *n));
                 }
                 lane.notes.sort_by_key(|n| (n.tick, n.order, n.pitch, n.id));
                 Ok(Command::UpdateNotes { pattern_id, channel_id, notes: old })
@@ -1025,6 +1087,8 @@ impl Command {
             Command::SelectPattern { .. } => "Select pattern",
             Command::AddNotes { .. } => "Add notes",
             Command::RemoveNotes { .. } => "Delete notes",
+            Command::RemoveLane { .. } => "Remove lane",
+            Command::InsertLane { .. } => "Restore lane",
             Command::UpdateNotes { .. } => "Edit notes",
             Command::AddTrack { .. } => "Add track",
             Command::RemoveTrack { .. } => "Delete track",
@@ -1608,6 +1672,73 @@ mod tests {
         h.undo(&mut p).unwrap();
         assert_eq!(p.patterns[0].lanes[0].notes.len(), 3);
         assert!(p.patterns[0].lanes[0].notes.iter().any(|n| n.id == notes[1].id));
+    }
+
+    #[test]
+    fn note_commands_on_long_lanes_stay_linear_and_refuse_whole() {
+        // a paste of 100 000 notes into a lane of 100 000 (review 6446538227): with an id search
+        // per note this is 10^10 comparisons, seconds even optimized; with one index, milliseconds.
+        // The bound is generous so a loaded machine passes, and a quadratic search does not.
+        let mut p = proj();
+        let (pid, cid) = (p.patterns[0].id, p.channels[0].id);
+        let many = |n: usize| (0..n).map(|i| note((i % 16) as i64 * 240, 40 + (i % 40) as u8)).collect::<Vec<_>>();
+        let (first, second) = (many(100_000), many(100_000));
+        let started = std::time::Instant::now();
+        Command::AddNotes { pattern_id: pid, channel_id: cid, notes: first.clone() }.apply(&mut p).unwrap();
+        Command::AddNotes { pattern_id: pid, channel_id: cid, notes: second.clone() }.apply(&mut p).unwrap();
+        let moved: Vec<Note> = second.iter().map(|n| Note { pitch: n.pitch + 1, ..*n }).collect();
+        Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: moved }.apply(&mut p).unwrap();
+        let inverse = Command::RemoveNotes { pattern_id: pid, channel_id: cid, note_ids: second.iter().map(|n| n.id).collect() }.apply(&mut p).unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
+        assert_eq!(p.patterns[0].lanes[0].notes.len(), 100_000);
+        let Command::AddNotes { notes: back, .. } = inverse else { panic!("{inverse:?}") };
+        assert_eq!(back.iter().map(|n| n.id).collect::<Vec<_>>(), second.iter().map(|n| n.id).collect::<Vec<_>>(), "the inverse lists them in the order asked");
+        // refused as a whole: an id twice in one batch, an unknown or repeated id to remove or update
+        let before = p.clone();
+        let twice = note(0, 60);
+        assert!(Command::AddNotes { pattern_id: pid, channel_id: cid, notes: vec![twice, twice] }.apply(&mut p).is_err());
+        let known = first[0].id;
+        assert!(Command::RemoveNotes { pattern_id: pid, channel_id: cid, note_ids: vec![known, NoteId::new()] }.apply(&mut p).is_err());
+        assert!(Command::RemoveNotes { pattern_id: pid, channel_id: cid, note_ids: vec![known, known] }.apply(&mut p).is_err());
+        assert!(Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: vec![Note { pitch: 1, ..first[0] }, note(0, 60)] }.apply(&mut p).is_err());
+        // an id twice in one update (its inverse would restore the middle value, not the first)
+        assert!(Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: vec![Note { pitch: 61, ..first[0] }, Note { pitch: 62, ..first[0] }] }.apply(&mut p).is_err());
+        assert_eq!(p, before, "nothing changed by the refused commands");
+        // an add refused into a lane that does not exist yet makes no lane (a second channel,
+        // its lane in this pattern taken away)
+        let mut ch = p.channels[0].clone();
+        ch.id = ChannelId::new();
+        let other = ch.id;
+        Command::AddChannel { channel: ch, index: None }.apply(&mut p).unwrap();
+        p.patterns[0].lanes.retain(|l| l.channel_id != other);
+        let before = p.clone();
+        let again = note(0, 60);
+        assert!(Command::AddNotes { pattern_id: pid, channel_id: other, notes: vec![again, again] }.apply(&mut p).is_err());
+        assert_eq!(p, before, "no lane made for a refused add");
+        // an add into that missing lane is undone and redone exactly: the lane goes with the notes
+        // and comes back with them (review 6447185166)
+        let mut h = History::new();
+        h.apply(&mut p, Command::AddNotes { pattern_id: pid, channel_id: other, notes: vec![note(0, 60), note(240, 62)] }).unwrap();
+        assert!(p.patterns[0].lanes.iter().any(|l| l.channel_id == other && l.notes.len() == 2));
+        h.undo(&mut p).unwrap();
+        assert_eq!(p, before, "undone: no lane, as before");
+        h.redo(&mut p).unwrap();
+        let redone = p.clone();
+        assert!(redone.patterns[0].lanes.iter().any(|l| l.channel_id == other && l.notes.len() == 2));
+        h.undo(&mut p).unwrap();
+        assert_eq!(p, before, "undone again after the redo");
+        // into an existing empty lane: undo leaves it, empty, where it was
+        p.patterns[0].lanes.insert(0, Lane { channel_id: other, notes: vec![], controllers: vec![] });
+        let with_empty = p.clone();
+        h.apply(&mut p, Command::AddNotes { pattern_id: pid, channel_id: other, notes: vec![note(0, 60)] }).unwrap();
+        h.undo(&mut p).unwrap();
+        assert_eq!(p, with_empty, "the empty lane kept, at its place");
+        h.redo(&mut p).unwrap();
+        h.undo(&mut p).unwrap();
+        assert_eq!(p, with_empty);
+        // a lane that holds something is not taken away
+        assert!(Command::RemoveLane { pattern_id: pid, channel_id: cid }.apply(&mut p).is_err());
     }
 
     #[test]

@@ -1704,6 +1704,40 @@ impl App {
     /// window holding the main window takes none, also when that window closed earlier in the
     /// frame (a Save As that finished, its answer taken before this): only Escape counts, as
     /// that window's Cancel.
+    /// The frame's F-keys choose the editor shown, then one decision says whether the piano roll
+    /// takes the frame's keys (`piano_roll::takes_keys`), made before any reader takes a key: the
+    /// roll then runs Ctrl+S, Undo and Redo in the order they came with its own edits (reviews
+    /// 6446538227, 6446893811, 6447185166: a Paste then a Ctrl+S saves the paste; an F7, a Paste
+    /// and a Ctrl+Z undo the paste). No key is taken while a file window holds the main window
+    /// or a text field has the focus.
+    fn decide_editor_keys(&mut self, ctx: &egui::Context) {
+        self.piano_roll.takes_keys = false;
+        if !self.main_window_takes_keys(ctx) || ctx.memory(|m| m.focused().is_some()) {
+            return;
+        }
+        let (f6, f7, f8, f9) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::F6),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::F7),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::F8),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::F9),
+            )
+        });
+        if f6 {
+            self.editor_view = EditorView::Rack;
+        }
+        if f7 {
+            self.editor_view = EditorView::PianoRoll;
+        }
+        if f8 {
+            self.editor_view = EditorView::Synth;
+        }
+        if f9 {
+            self.editor_view = EditorView::Mixer;
+        }
+        self.piano_roll.takes_keys = piano_roll::takes_keys(self, ctx);
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         // Escape (a fresh press: holding it does not close one dialog after the other) cancels,
         // in this order: an editor gesture (the editor takes it), an open menu or list (egui
@@ -1737,23 +1771,27 @@ impl App {
         let alt = ctx.input(|i| i.modifiers.alt);
         // read before the input lock below (egui's memory and input share the context lock)
         let popup_open = egui::Popup::is_any_open(ctx);
-        let (redo, undo, space, f6, f7, f8, f9, esc) = ctx.input_mut(|i| {
+        let (space, esc) = ctx.input_mut(|i| {
             (
-                // redo first: egui matches Ctrl+Z "logically", so it also takes Ctrl+Shift+Z
-                !alt && (i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Z))
-                    || i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Y))),
-                !alt && i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Z)),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Space),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::F6),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::F7),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::F8),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::F9),
                 // Escape cancels a piano-roll gesture first; otherwise it is the panic key
                 if self.piano_roll.gesture_active() || self.playlist.gesture_active() || self.automation.gesture_active() || popup_open {
                     false
                 } else {
                     i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
                 },
+            )
+        });
+        // the piano roll, when it takes this frame's keys (`decide_editor_keys`), runs Undo and
+        // Redo in order with its own edits
+        let roll = self.piano_roll.takes_keys;
+        let (redo, undo) = ctx.input_mut(|i| {
+            let alt = alt || roll;
+            (
+                // redo first: egui matches Ctrl+Z "logically", so it also takes Ctrl+Shift+Z
+                !alt && (i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Z))
+                    || i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Y))),
+                !alt && i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Z)),
             )
         });
         if redo {
@@ -1767,18 +1805,6 @@ impl App {
             } else {
                 self.play_pressed();
             }
-        }
-        if f6 {
-            self.editor_view = EditorView::Rack;
-        }
-        if f7 {
-            self.editor_view = EditorView::PianoRoll;
-        }
-        if f8 {
-            self.editor_view = EditorView::Synth;
-        }
-        if f9 {
-            self.editor_view = EditorView::Mixer;
         }
         if esc {
             self.send(EngineCommand::Panic { source: None });
@@ -3205,7 +3231,28 @@ impl App {
         // a save around a mixer rename's Enter is a save like Ctrl+S: under the same rule
         self.deferred_save = self.main_window_takes_keys(ctx) && mixer::split_save_around_rename_enter(self, ctx);
         let waiting_for = if self.files.dialog == Some(project_files::FileDialog::Open) { "the Open window" } else { "Save As" };
-        if self.main_window_takes_keys(ctx) && !self.deferred_save && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S))) {
+        // which editor takes this frame's keys, before any of them is read: the piano roll, when
+        // it takes them, runs Ctrl+S, Undo and Redo in order with its own edits
+        self.decide_editor_keys(ctx);
+        if self.main_window_takes_keys(ctx) && !self.deferred_save && self.piano_roll.takes_keys {
+            // a Ctrl+S before any of the roll's edits, with the Copy and Select all before it, in
+            // their order; a later one stays in order with the roll's edits
+            let popup_open = egui::Popup::is_any_open(ctx);
+            let (saves, before) = ctx.input_mut(|i| piano_roll::take_leading_saves(i, popup_open));
+            if saves > 0 {
+                self.save_project_checked();
+                // the Save opened Save As (read, not predicted): its fence keeps the rest of the
+                // frame from the roll, so the Copy and Select all that came before it run now
+                if !self.main_window_takes_keys(ctx) {
+                    for action in before {
+                        piano_roll::run_leading_action(self, ctx, action);
+                    }
+                }
+            }
+        } else if self.main_window_takes_keys(ctx)
+            && !self.deferred_save
+            && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S)))
+        {
             self.save_project_checked();
         }
         if waiting && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
@@ -3391,6 +3438,8 @@ impl App {
             ui.ctx().options_mut(|o| o.input_options.surrender_focus_on = prev);
             layer
         });
+        // Undo or Redo left to a piano roll that did not take them this frame
+        piano_roll::run_left_history_keys(self, ui.ctx());
         // after this frame's input: a Save pressed in this frame started its write after `step`
         // answered the close request, so hold the close for it too; then a finished preset save
         // closes the window only if the close still stands
