@@ -1556,15 +1556,19 @@ fn a_nudge_after_an_undo_of_the_meter_snaps_to_the_restored_bar() {
 
 #[test]
 fn a_press_on_a_note_then_copy_copies_that_note_with_or_without_a_save() {
-    // a saved project, note A selected; a press on note B, a Copy (and a Ctrl+S) in one frame:
-    // the press selects B first, as the roll's pointer edits come before its keys
+    // note A selected; a press on note B, a Copy (and a Ctrl+S) in one frame: the press selects
+    // B first, as the roll's pointer edits come before its keys. In a saved project the Ctrl+S
+    // writes; in a never-saved one it would open Save As, which refuses to open with the button
+    // held (review 6448706220): the Copy still waits for the press
     let root = std::env::temp_dir().join(format!("rawdawg-ui-press-copy-save-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    for save in [false, true] {
+    for (save, saved) in [(false, true), (true, true), (true, false)] {
         let (mut h, notes) = roll_with_selected(&[(0, 240, 60), (960, 240, 64)]);
-        h.app.save_project_as(root.join(format!("Song{save}")));
-        assert!(!h.app.history.is_dirty());
+        if saved {
+            h.app.save_project_as(root.join(format!("Song{save}")));
+            assert!(!h.app.history.is_dirty());
+        }
         h.app.piano_roll.selection = [notes[0].id].into_iter().collect();
         let b = roll_point(&mut h, 960 + 60, 64.5);
         h.move_to(b);
@@ -1575,8 +1579,9 @@ fn a_press_on_a_note_then_copy_copies_that_note_with_or_without_a_save() {
         }
         h.frame(events);
         h.frame(vec![press(false)]);
-        assert_eq!(h.app.piano_roll.clipboard.iter().map(|n| n.pitch).collect::<Vec<_>>(), vec![64], "save {save}: B copied");
-        assert_eq!(h.app.piano_roll.selection, [notes[1].id].into_iter().collect(), "save {save}: B selected");
+        assert_eq!(h.app.piano_roll.clipboard.iter().map(|n| n.pitch).collect::<Vec<_>>(), vec![64], "save {save}, saved {saved}: B copied");
+        assert_eq!(h.app.piano_roll.selection, [notes[1].id].into_iter().collect(), "save {save}, saved {saved}: B selected");
+        assert!(h.app.files.dialog.is_none(), "save {save}, saved {saved}: no Save As");
     }
     let _ = std::fs::remove_dir_all(&root);
 }

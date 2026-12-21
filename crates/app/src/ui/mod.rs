@@ -3238,13 +3238,16 @@ impl App {
             // a Ctrl+S before any of the roll's edits, with the Copy and Select all before it, in
             // their order; a later one stays in order with the roll's edits
             let popup_open = egui::Popup::is_any_open(ctx);
-            let opens_window = self.save_opens_save_as();
-            for action in ctx.input_mut(|i| piano_roll::take_leading_actions(i, popup_open, opens_window)) {
-                // (a Save that opened Save As holds the main window: nothing after it runs)
+            let (saves, before) = ctx.input_mut(|i| piano_roll::take_leading_saves(i, popup_open));
+            if saves > 0 {
+                self.save_project_checked();
+                // the Save opened Save As (read, not predicted): its fence keeps the rest of the
+                // frame from the roll, so the Copy and Select all that came before it run now
                 if !self.main_window_takes_keys(ctx) {
-                    break;
+                    for action in before {
+                        piano_roll::run_leading_action(self, ctx, action);
+                    }
                 }
-                piano_roll::run_leading_action(self, ctx, action);
             }
         } else if self.main_window_takes_keys(ctx)
             && !self.deferred_save

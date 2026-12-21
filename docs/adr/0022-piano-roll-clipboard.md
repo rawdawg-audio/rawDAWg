@@ -41,10 +41,10 @@ The tests passed because the `Harness` built the key events the window never sen
    leaves Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y, and any Ctrl+S that comes after one of the roll's edits,
    to it, so they run in that same order. A Ctrl+S before the roll's edits (Copy and Select all
    may come before it: they change nothing a save writes) runs in the frame's logic
-   (`take_leading_actions`). The Copy and Select all before it stay with the roll, after the
-   frame's pointer edits, as without the Save; only when that Save opens Save As, whose input
-   fence keeps the rest of the frame from the roll, do they run with it, in order, before it
-   opens (an F7, a Paste and a Ctrl+Z undo the paste;
+   (`take_leading_saves`). The Copy and Select all before it stay with the roll, after the
+   frame's pointer edits, as without the Save; only when that Save did open Save As (read after
+   it, never predicted: Save As also refuses, for one, while a button is held), whose input fence
+   keeps the rest of the frame from the roll, does the main window run them at once (an F7, a Paste and a Ctrl+Z undo the paste;
    a Paste then a Ctrl+S saves it); a Ctrl+S before them is still read in the frame's logic, so
    a Ctrl+S in the frame File › Open… is clicked saves, then Open opens (ADR 0013). Any left to
    the roll that it did not take run at the frame's end (reviews 6446538227, 6446893811,

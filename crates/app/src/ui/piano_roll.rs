@@ -782,45 +782,46 @@ fn key_action(e: &egui::Event, popup_open: bool) -> Option<KeyAction> {
 /// all may come before them: they change nothing a save writes), taken out of the input to run
 /// where the main window reads Ctrl+S, before the frame draws anything: a Ctrl+S in the frame
 /// File › Open… is clicked still saves, then Open opens (ADR 0013). A Ctrl+S after one of the
-/// roll's edits stays in order with them.
-///
-/// The Copy and Select all before such a Save stay with the roll, after this frame's pointer
-/// edits, as without the Save (review 6448277943: a press on a note, then Copy, copies that
-/// note) — unless the Save opens Save As (`save_opens_window`): that window's input fence then
-/// keeps the frame's later input from the roll, pointer edits included, so they run here, in
-/// order, before it opens (review 6448002854).
-pub(crate) fn take_leading_actions(i: &mut egui::InputState, popup_open: bool, save_opens_window: bool) -> Vec<KeyAction> {
-    // the events taken, and how many of them run up to the last Save
-    let mut leading = Vec::new();
-    let mut through_save = 0;
+/// roll's edits stays in order with them. Returns how many were taken, and the Copy and Select
+/// all before the first of them, which stay in the input: they run with the roll, after the
+/// frame's pointer edits, as without the Save (review 6448277943); only if that Save does open
+/// Save As, whose input fence then keeps the rest of the frame from the roll, does the main
+/// window run them at once (`run_leading_action`; review 6448002854). Whether it opens is read
+/// after the Save, never predicted (review 6448706220).
+pub(crate) fn take_leading_saves(i: &mut egui::InputState, popup_open: bool) -> (usize, Vec<KeyAction>) {
+    let mut saves = Vec::new();
+    let mut before = Vec::new();
     for (at, e) in i.events.iter().enumerate() {
         match key_action(e, popup_open) {
             None => {}
-            Some(KeyAction::Save) => {
-                leading.push((at, KeyAction::Save));
-                through_save = leading.len();
-            }
+            Some(KeyAction::Save) => saves.push(at),
             Some(a @ (KeyAction::Copy | KeyAction::SelectAll)) => {
-                if save_opens_window {
-                    leading.push((at, a));
+                if saves.is_empty() {
+                    before.push(a);
                 }
             }
             Some(_) => break,
         }
     }
-    leading.truncate(through_save);
-    for (at, _) in leading.iter().rev() {
+    if saves.is_empty() {
+        before.clear();
+    }
+    for at in saves.iter().rev() {
         i.events.remove(*at);
     }
-    leading.into_iter().map(|(_, a)| a).collect()
+    (saves.len(), before)
 }
 
-/// Runs one of `take_leading_actions`'s commands: Copy and Select all on the lane the roll shows.
+/// Runs a Copy or Select all `take_leading_saves` found before a Save that opened Save As, on
+/// the lane the roll shows (and takes it out of the input, which the window's fence would drop).
 pub(crate) fn run_leading_action(app: &mut App, ctx: &egui::Context, action: KeyAction) {
-    match action {
-        KeyAction::Save => {
-            app.save_project_checked();
+    let popup_open = egui::Popup::is_any_open(ctx);
+    ctx.input_mut(|i| {
+        if let Some(at) = i.events.iter().position(|e| key_action(e, popup_open) == Some(action)) {
+            i.events.remove(at);
         }
+    });
+    match action {
         KeyAction::Copy | KeyAction::SelectAll => {
             let Some((pid, cid, _, _)) = target(app) else { return };
             let lane = lane_notes(app, pid, cid);
