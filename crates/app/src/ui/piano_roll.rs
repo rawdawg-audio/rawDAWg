@@ -269,6 +269,8 @@ pub(crate) struct PianoRollState {
     pub(crate) scroll_tick: f32,
     px_per_tick: f32,
     pub(crate) row_h: f32,
+    /// The note grid as last drawn (what a paste scrolls its notes into).
+    grid_rect: Rect,
     pub selection: HashSet<NoteId>,
     gesture: Option<Gesture>,
     /// Pattern/channel the gesture belongs to.
@@ -301,6 +303,7 @@ impl Default for PianoRollState {
             scroll_tick: 0.0,
             px_per_tick: 80.0 / PPQ as f32,
             row_h: 14.0,
+            grid_rect: Rect::NOTHING,
             selection: HashSet::new(),
             gesture: None,
             gesture_target: None,
@@ -319,6 +322,27 @@ impl Default for PianoRollState {
 impl PianoRollState {
     pub fn gesture_active(&self) -> bool {
         self.gesture.is_some()
+    }
+
+    /// Whether some of row `pitch` shows in the grid as last drawn.
+    #[cfg(test)]
+    pub(crate) fn pitch_in_view(&self, pitch: u8) -> bool {
+        let rows = self.grid_rect.height() / self.row_h;
+        f32::from(pitch) + 1.0 > self.view_top - rows && f32::from(pitch) < self.view_top
+    }
+
+    /// Scrolls vertically so the rows `lo..=hi` show, centred, unless one of them already does.
+    fn reveal_pitches(&mut self, lo: u8, hi: u8) {
+        let rows = self.grid_rect.height() / self.row_h;
+        if !rows.is_finite() || rows <= 0.0 {
+            return;
+        }
+        let shown = |p: u8| f32::from(p) + 1.0 > self.view_top - rows && f32::from(p) < self.view_top;
+        if (lo..=hi).any(shown) {
+            return;
+        }
+        let middle = (f32::from(lo) + f32::from(hi) + 1.0) / 2.0;
+        self.view_top = (middle + rows / 2.0).clamp(rows.min(128.0), 128.0);
     }
 
     /// Notes sounding while the pointer draws or moves them.
@@ -571,29 +595,56 @@ fn delete_selection(app: &mut App, pid: PatternId, cid: ChannelId, selected: &[N
     }
 }
 
-/// Paste (Ctrl+V): the clipboard's notes under new ids, the earliest at `at`, in one undo step;
-/// the pasted notes become the selection.
+/// Paste (Ctrl+V): the clipboard's notes under new ids, the earliest at `at`, the others at
+/// their distances from it, every one at its own length, pitch and velocity. The group goes in
+/// whole or not at all: past the pattern's end the pattern grows to the bar it ends in, in the
+/// same undo step, as drawing there does; past `MAX_GROWN_BARS` nothing is pasted. The pasted
+/// notes become the selection (and the roll the key target), scrolled into view if none shows.
 fn paste_at(app: &mut App, pid: PatternId, cid: ChannelId, at: i64, length: i64) {
     if app.piano_roll.clipboard.is_empty() {
         app.status_line = "Nothing to paste: copy notes in the piano roll first".into();
         return;
     }
-    let pasted: Vec<Note> = app
-        .piano_roll
-        .clipboard
-        .iter()
-        .filter(|n| at + n.tick.0 < length)
-        .map(|n| Note { id: NoteId::new(), tick: Tick(at + n.tick.0), duration_ticks: Tick(n.duration_ticks.0.min(length - at - n.tick.0)), ..*n })
-        .collect();
-    if pasted.is_empty() {
-        return;
-    }
+    let pasted: Vec<Note> = app.piano_roll.clipboard.iter().map(|n| Note { id: NoteId::new(), tick: Tick(at + n.tick.0), ..*n }).collect();
+    let end = pasted.iter().map(|n| n.end_tick().0).max().unwrap_or(at);
+    let grow = if end > length {
+        match grown_length(&app.project, pid, end) {
+            Some(g) => Some(g),
+            None => {
+                app.status_line = format!("Not pasted: the notes would reach past {MAX_GROWN_BARS} bars; paste them earlier or shorten them");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let grew_to = match &grow {
+        Some(Command::SetPatternLength { length_ticks, .. }) => Some(length_ticks.0),
+        _ => None,
+    };
     let ids: HashSet<NoteId> = pasted.iter().map(|n| n.id).collect();
     let n = pasted.len();
-    if app.try_apply(Command::AddNotes { pattern_id: pid, channel_id: cid, notes: pasted }) {
-        app.piano_roll.selection = ids;
-        app.status_line = format!("Pasted {}", count_notes(n));
+    let lo = pasted.iter().map(|n| n.pitch).min().unwrap_or(0);
+    let hi = pasted.iter().map(|n| n.pitch).max().unwrap_or(0);
+    let add = Command::AddNotes { pattern_id: pid, channel_id: cid, notes: pasted };
+    let cmd = match grow {
+        Some(g) => Command::Batch { commands: vec![g, add] },
+        None => add,
+    };
+    if app.try_apply(cmd) {
+        let bar = bar_ticks(&app.project);
+        let st = &mut app.piano_roll;
+        st.selection = ids;
+        st.reveal_pitches(lo, hi);
+        app.key_target = super::KeyTarget::PianoRoll;
+        let grew = grew_to.map(|t| format!("; the pattern grew to {} bars", t / bar)).unwrap_or_default();
+        app.status_line = format!("Pasted {} at {}{grew}. Drag them where you want", count_notes(n), fmt_pos(at, bar, PPQ));
     }
+}
+
+/// The length of a bar at the song's start (as `grown_length` measures patterns).
+fn bar_ticks(project: &rawdawg_project::Project) -> i64 {
+    project.meter_map().ok().map(|m| m.bar_start_tick(1).0).filter(|t| *t > 0).unwrap_or(PPQ * 4)
 }
 
 pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
@@ -690,6 +741,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         app.project.pattern(pid).and_then(|p| p.lanes.iter().find(|l| l.channel_id == cid)).map(|l| l.controllers.clone()).unwrap_or_default();
     let expr_h = if controllers.is_empty() { 0.0 } else { EXPR_H };
     let grid_rect = Rect::from_min_max(pos2(full.min.x + KEYS_W, full.min.y + RULER_H), pos2(full.max.x, full.max.y - VEL_H - expr_h));
+    app.piano_roll.grid_rect = grid_rect;
     let keys_rect = Rect::from_min_max(pos2(full.min.x, grid_rect.min.y), pos2(grid_rect.min.x, grid_rect.max.y));
     let ruler_rect = Rect::from_min_max(pos2(grid_rect.min.x, full.min.y), pos2(full.max.x, grid_rect.min.y));
     let vel_rect = Rect::from_min_max(pos2(grid_rect.min.x, grid_rect.max.y), pos2(full.max.x, full.max.y - expr_h));
@@ -811,9 +863,10 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         bar += 1;
     }
-    // notes
+    // notes: the selected ones last, on top (a paste onto the notes it was copied from shows the
+    // pasted ones, and a press takes them: `hit`)
     let selection = app.piano_roll.selection.clone();
-    for n in &notes {
+    for n in notes.iter().filter(|n| !selection.contains(&n.id)).chain(notes.iter().filter(|n| selection.contains(&n.id))) {
         let r = note_rect(n);
         if !r.intersects(grid_rect) {
             continue;
@@ -913,7 +966,11 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     let over = resp.contains_pointer();
     let pointer = ptr.pos;
     let effective_grid = if mods.alt { None } else { grid };
-    let hit = |p: Pos2| notes.iter().rev().find(|n| note_rect(n).contains(p)).cloned();
+    // the topmost note under `p`, as drawn: a selected one before any other
+    let hit = |p: Pos2| {
+        let under = |sel: bool| notes.iter().rev().find(|n| selection.contains(&n.id) == sel && note_rect(n).contains(p)).cloned();
+        under(true).or_else(|| under(false))
+    };
     app.piano_roll.hover_text.clear();
     if let Some(p) = resp.hover_pos()
         && grid_rect.contains(p)

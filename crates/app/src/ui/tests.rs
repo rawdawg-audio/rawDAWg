@@ -851,7 +851,7 @@ fn piano_roll_copies_and_pastes_through_the_clipboard_events_the_window_sends() 
     assert_eq!(pasted.iter().map(|n| (n.tick.0, n.pitch, n.duration_ticks.0)).collect::<Vec<_>>(), vec![(1920, 60, 240), (1920, 64, 240), (1920, 67, 240)]);
     assert!(notes.iter().all(|o| lane.contains(o)), "the copied notes are untouched");
     assert_eq!(h.app.piano_roll.selection, pasted.iter().map(|n| n.id).collect(), "the pasted notes, and only they, are selected");
-    assert_eq!(h.app.status_line, "Pasted 3 notes");
+    assert_eq!(h.app.status_line, "Pasted 3 notes at 1.3.000. Drag them where you want");
     // one undo step
     h.key(egui::Key::Z, egui::Modifiers::CTRL);
     assert_eq!(h.lane_notes(), notes, "one undo takes the whole paste back");
@@ -883,6 +883,96 @@ fn piano_roll_cuts_through_the_clipboard_event_in_one_undo_step() {
     assert!(h.frame_copied(vec![egui::Event::Copy]).is_empty());
     assert_eq!((h.lane_notes(), h.app.history.revision()), (lane, revision));
     assert_eq!(h.app.piano_roll.clipboard.len(), 3, "the clipboard keeps the cut notes");
+}
+
+/// The selected pattern's (length, steps, step size).
+fn pattern_length(h: &Harness) -> (i64, u16, i64) {
+    let p = h.app.project.pattern(h.app.project.selected_pattern.unwrap()).unwrap();
+    (p.length_ticks.0, p.steps, p.step_ticks.0)
+}
+
+#[test]
+fn a_paste_past_the_pattern_end_grows_the_pattern_and_keeps_every_note_whole() {
+    let (mut h, notes) = roll_with_a_chord();
+    // the chord a half note long, copied
+    let (pid, cid) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    h.app.apply(Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: notes.iter().map(|n| rawdawg_project::Note { duration_ticks: Tick(1920), ..*n }).collect() });
+    let notes = h.lane_notes();
+    h.frame(vec![egui::Event::Copy]);
+    let before = pattern_length(&h);
+    assert_eq!(before.0, 3840, "a one-bar pattern");
+    // pasted at beat 4: the notes cross the end by a bar's three quarters
+    h.app.seek(2880);
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    let lane = h.lane_notes();
+    let pasted: Vec<_> = lane.iter().filter(|n| notes.iter().all(|o| o.id != n.id)).map(|n| (n.tick.0, n.pitch, n.duration_ticks.0)).collect();
+    assert_eq!(pasted, vec![(2880, 60, 1920), (2880, 64, 1920), (2880, 67, 1920)], "every note pasted, none shortened");
+    assert_eq!(pattern_length(&h), (7680, before.1 * 2, before.2), "the pattern grew to the bar the notes end in");
+    assert!(h.app.status_line.starts_with("Pasted 3 notes at 1.4.000; the pattern grew to 2 bars"), "{}", h.app.status_line);
+    // one undo takes back the notes and the growth
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!((h.lane_notes(), pattern_length(&h)), (notes, before));
+}
+
+#[test]
+fn a_paste_that_would_pass_the_longest_pattern_pastes_nothing() {
+    let (mut h, notes) = roll_with_a_chord();
+    h.frame(vec![egui::Event::Copy]);
+    let (pid, cid) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    let bars = super::piano_roll::MAX_GROWN_BARS;
+    h.app.apply(Command::SetPatternLength { id: pid, length_ticks: Tick(bars * 3840), steps: (bars * 16) as u16, step_ticks: Tick(240) });
+    // the last notes stretched to the very end, so the copied chord pasted at the view's start
+    // (the playhead at 0 is out of view) would cross it
+    h.app.apply(Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: notes.iter().map(|n| rawdawg_project::Note { duration_ticks: Tick(480), ..*n }).collect() });
+    h.frame(vec![egui::Event::Copy]);
+    h.app.seek(0);
+    h.app.piano_roll.scroll_tick = (bars * 3840 - 240) as f32;
+    h.frame(vec![]);
+    let (lane, length, revision) = (h.lane_notes(), pattern_length(&h), h.app.history.revision());
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    assert_eq!((h.lane_notes(), pattern_length(&h), h.app.history.revision()), (lane, length, revision), "nothing pasted, not a part of it");
+    assert!(h.app.status_line.starts_with("Not pasted: the notes would reach past 128 bars"), "{}", h.app.status_line);
+}
+
+#[test]
+fn pasted_notes_out_of_view_are_scrolled_into_it() {
+    let (mut h, notes) = roll_with_a_chord();
+    h.frame(vec![egui::Event::Copy]);
+    // scrolled up to the highest octaves: the chord (C4 E4 G4) is out of view
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    h.scroll(super::piano_roll::grid_point(&h.app.piano_roll, surface, 1920, 70.0), 5000.0);
+    assert!(notes.iter().all(|n| !h.app.piano_roll.pitch_in_view(n.pitch)), "scrolled away from the chord");
+    h.app.seek(1920);
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    h.frame(vec![]);
+    let pasted: Vec<_> = h.lane_notes().into_iter().filter(|n| notes.iter().all(|o| o.id != n.id)).collect();
+    assert_eq!(pasted.iter().map(|n| n.pitch).collect::<Vec<_>>(), vec![60, 64, 67], "the pitches as copied");
+    assert!(pasted.iter().all(|n| h.app.piano_roll.pitch_in_view(n.pitch)), "the pasted notes are in view");
+}
+
+#[test]
+fn a_press_on_notes_pasted_onto_their_originals_takes_the_pasted_ones() {
+    // a paste at the playhead often lands exactly on the notes it was copied from; which of two
+    // such notes the lane lists first depends on their random ids, so this runs many pastes
+    let (mut h, notes) = roll_with_a_chord();
+    h.frame(vec![egui::Event::Copy]);
+    h.app.seek(0);
+    for run in 0..16 {
+        h.frame(vec![egui::Event::Paste("x".into())]);
+        let pasted = h.app.piano_roll.selection.clone();
+        assert_eq!(pasted.len(), 3);
+        let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+        let from = super::piano_roll::grid_point(&h.app.piano_roll, surface, 30, 64.5);
+        let to = super::piano_roll::grid_point(&h.app.piano_roll, surface, 960 + 30, 64.5);
+        h.drag(from, to, egui::PointerButton::Primary);
+        let lane = h.lane_notes();
+        assert!(notes.iter().all(|o| lane.contains(o)), "run {run}: the originals stay where they were");
+        assert!(lane.iter().filter(|n| pasted.contains(&n.id)).all(|n| n.tick.0 == 960), "run {run}: the pasted chord moved");
+        // back to the originals alone: the move, then the paste, undone
+        h.key(egui::Key::Z, egui::Modifiers::CTRL);
+        h.key(egui::Key::Z, egui::Modifiers::CTRL);
+        assert_eq!(h.lane_notes(), notes, "run {run}");
+    }
 }
 
 #[test]
