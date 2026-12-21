@@ -214,11 +214,15 @@ enum Gesture {
         anchor_tick: i64,
         anchor_pitch: i32,
         moved: bool,
+        /// The pattern's size when the gesture began (it grows while notes pass its end, and
+        /// shrinks back to this when they come back).
+        start: Option<PatternSize>,
     },
     /// Resize selected notes from their right edge.
     Resize {
         orig: Vec<Note>,
         anchor_tick: i64,
+        start: Option<PatternSize>,
     },
     Box {
         start: Pos2,
@@ -458,21 +462,80 @@ pub(crate) fn cancel_gesture(app: &mut App) {
     }
 }
 
-fn preview_update(app: &mut App, pid: PatternId, cid: ChannelId, notes: Vec<Note>) {
+/// A pattern's length, step count and step size (`Command::SetPatternLength`'s fields).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PatternSize {
+    length: Tick,
+    steps: u16,
+    step_ticks: Tick,
+}
+
+fn pattern_size(project: &rawdawg_project::Project, pid: PatternId) -> Option<PatternSize> {
+    project.pattern(pid).map(|p| PatternSize { length: p.length_ticks, steps: p.steps, step_ticks: p.step_ticks })
+}
+
+/// The size a pattern that was `start` at a gesture's beginning has while its notes end at
+/// `end`: `start` itself while they end inside it, else grown to the bar they end in (steps kept
+/// at their size, as `grown_length`); `None` past `MAX_GROWN_BARS`.
+fn size_for(project: &rawdawg_project::Project, start: PatternSize, end: i64) -> Option<PatternSize> {
+    if end <= start.length.0 {
+        return Some(start);
+    }
+    let bar = bar_ticks(project);
+    let bars = (end + bar - 1) / bar;
+    if bars > MAX_GROWN_BARS {
+        return None;
+    }
+    let length = Tick(bars * bar);
+    Some(PatternSize { length, steps: (length.0 / start.step_ticks.0.max(1)).clamp(1, 1024) as u16, step_ticks: start.step_ticks })
+}
+
+/// One step of a note gesture: `notes` replace theirs, and with `start` (a move or a resize)
+/// the pattern takes the size `size_for` gives, growing before the notes move past its end and
+/// shrinking after they came back (a length that notes cross is refused), all in the gesture.
+fn preview_update(app: &mut App, pid: PatternId, cid: ChannelId, notes: Vec<Note>, start: Option<PatternSize>) {
     // (refused while another edit's gesture is open: the previews below are then refused too)
     if !app.history.owns_gesture(OWNER) {
         let _ = app.history.begin_gesture(OWNER);
     }
-    // notes stretched past the end grow the pattern, in the same gesture (one undo step)
     let end = notes.iter().map(|n| n.end_tick().0).max().unwrap_or(0);
-    if let Some(grow) = grown_length(&app.project, pid, end)
-        && let Err(e) = app.history.preview(OWNER, &mut app.project, grow)
-    {
-        app.status_line = format!("Edit rejected: {e}");
+    let current = pattern_size(&app.project, pid);
+    let resize = start.and_then(|s| size_for(&app.project, s, end)).filter(|t| Some(*t) != current);
+    let grows = resize.zip(current).is_some_and(|(t, c)| t.length > c.length);
+    let set = resize.map(|t| Command::SetPatternLength { id: pid, length_ticks: t.length, steps: t.steps, step_ticks: t.step_ticks });
+    let mut steps = vec![Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes }];
+    if let Some(set) = set {
+        if grows { steps.insert(0, set) } else { steps.push(set) }
     }
-    if let Err(e) = app.history.preview(OWNER, &mut app.project, Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes }) {
-        app.status_line = format!("Edit rejected: {e}");
+    for cmd in steps {
+        if let Err(e) = app.history.preview(OWNER, &mut app.project, cmd) {
+            app.status_line = format!("Edit rejected: {e}");
+        }
     }
+}
+
+/// `orig` moved by `dt` ticks and `dp` semitones as one block: the offsets are limited for the
+/// whole group (its earliest start not before 0 nor its latest end past `max_end`, its pitches
+/// inside 0–127), so the distances between its notes never change. With `scale`, each moved
+/// pitch then lands on the scale.
+fn move_group(orig: &[Note], dt: i64, dp: i32, max_end: i64, scale: Option<(u8, ScaleMode)>) -> Vec<Note> {
+    let first = orig.iter().map(|n| n.tick.0).min().unwrap_or(0);
+    let last = orig.iter().map(|n| n.end_tick().0).max().unwrap_or(0);
+    let lo = orig.iter().map(|n| i32::from(n.pitch)).min().unwrap_or(0);
+    let hi = orig.iter().map(|n| i32::from(n.pitch)).max().unwrap_or(127);
+    let dt = dt.min(max_end - last).max(-first);
+    let dp = dp.clamp(-lo, 127 - hi);
+    orig.iter()
+        .map(|n| {
+            let mut pitch = i32::from(n.pitch) + dp;
+            if let Some((root, mode)) = scale
+                && dp != 0
+            {
+                pitch = snap_to_scale(pitch, root, mode);
+            }
+            Note { tick: Tick(n.tick.0 + dt), pitch: pitch.clamp(0, 127) as u8, ..*n }
+        })
+        .collect()
 }
 
 /// Patterns grow by themselves up to this many bars.
@@ -682,7 +745,8 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         });
         ui.selectable_value(&mut app.piano_roll.tool, Tool::Draw, "Draw")
             .on_hover_text("Click: add note · drag: move · right edge: resize · right-click: delete · right-drag: erase");
-        ui.selectable_value(&mut app.piano_roll.tool, Tool::Select, "Select").on_hover_text("Drag a box to select (Shift adds). Ctrl+drag does this in Draw mode too");
+        ui.selectable_value(&mut app.piano_roll.tool, Tool::Select, "Select")
+            .on_hover_text("Drag a box on empty grid to select (Shift adds); drag a note to move the selection. Ctrl+drag boxes in Draw mode too");
         ui.separator();
         ui.label("Chord");
         egui::ComboBox::from_id_salt("pr-chord").selected_text(app.piano_roll.chord.label()).show_ui(ui, |ui| {
@@ -726,6 +790,8 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     // the pattern may have changed through the selector
     let Some((pid2, cid2, notes, length)) = target(app).filter(|t| t.0 == pid && t.1 == cid).or_else(|| target(app)) else { return };
     let (pid, cid) = (pid2, cid2);
+    // the pattern's size before any gesture this frame starts
+    let size = pattern_size(&app.project, pid);
     if app.piano_roll.gesture_target.is_some_and(|t| t != (pid, cid)) {
         cancel_gesture(app);
     }
@@ -998,9 +1064,11 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     {
         app.key_target = super::KeyTarget::PianoRoll;
         let st = &mut app.piano_roll;
+        // a press on a note selects and moves (or resizes) it in both tools; the tools differ
+        // only on empty grid (Draw inserts, Select boxes), and Ctrl boxes from anywhere
         let box_mode = st.tool == Tool::Select || mods.command;
         match hit(p) {
-            Some(n) if !box_mode => {
+            Some(n) if !mods.command => {
                 if mods.shift {
                     if !st.selection.remove(&n.id) {
                         st.selection.insert(n.id);
@@ -1013,9 +1081,9 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                 let on_edge = p.x > note_rect(&n).max.x - 7.0 && note_rect(&n).width() > 10.0;
                 st.gesture_target = Some((pid, cid));
                 st.gesture = Some(if on_edge {
-                    Gesture::Resize { orig: sel, anchor_tick: tick_at(p.x) }
+                    Gesture::Resize { orig: sel, anchor_tick: tick_at(p.x), start: size }
                 } else {
-                    Gesture::Move { orig: sel, anchor_tick: tick_at(p.x), anchor_pitch: pitch_at(p.y), moved: false }
+                    Gesture::Move { orig: sel, anchor_tick: tick_at(p.x), anchor_pitch: pitch_at(p.y), moved: false, start: size }
                 });
                 let (pitch, vel) = (n.pitch, n.velocity);
                 audition_on(app, pitch, vel);
@@ -1081,7 +1149,9 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                     }
                     // dragging right after insertion resizes the new notes
                     app.piano_roll.gesture_target = Some((pid, cid));
-                    app.piano_roll.gesture = Some(Gesture::Resize { orig: new_notes, anchor_tick: tick });
+                    // (from the size before the insertion: a note drawn past the end and dragged
+                    // back inside gives the growth back)
+                    app.piano_roll.gesture = Some(Gesture::Resize { orig: new_notes, anchor_tick: tick, start: size });
                     for pitch in pitches {
                         audition_on(app, pitch, 0.8);
                     }
@@ -1124,7 +1194,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     {
         let st = &mut app.piano_roll;
         match st.gesture.as_mut() {
-            Some(Gesture::Move { orig, anchor_tick, anchor_pitch, moved }) => {
+            Some(Gesture::Move { orig, anchor_tick, anchor_pitch, moved, start }) => {
                 let dt_raw = tick_at(p.x) - *anchor_tick;
                 let dp = pitch_at(p.y) - *anchor_pitch;
                 if dt_raw != 0 || dp != 0 {
@@ -1133,42 +1203,35 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                 if *moved {
                     let first = orig.iter().map(|n| n.tick.0).min().unwrap_or(0);
                     let dt = snap_tick(first + dt_raw, effective_grid) - first;
-                    let (ssnap, root, mode) = (st.scale_snap, st.scale_root, st.scale_mode);
-                    let updated: Vec<Note> = orig
-                        .iter()
-                        .map(|n| {
-                            let mut pitch = (n.pitch as i32 + dp).clamp(0, 127);
-                            if ssnap && dp != 0 {
-                                pitch = snap_to_scale(pitch, root, mode);
-                            }
-                            let tick = (n.tick.0 + dt).clamp(0, (length.0 - n.duration_ticks.0).max(0));
-                            Note { tick: Tick(tick), pitch: pitch as u8, ..*n }
-                        })
-                        .collect();
+                    let scale = st.scale_snap.then_some((st.scale_root, st.scale_mode));
+                    // past the end the pattern grows (preview_update), up to the longest one
+                    let updated = move_group(orig, dt, dp, MAX_GROWN_BARS * bar_ticks, scale);
+                    let start = *start;
                     let changed_pitch = updated.first().map(|n| n.pitch) != st.audition.first().map(|a| a.1);
                     if changed_pitch && let Some(n) = updated.first() {
                         let (pitch, vel) = (n.pitch, n.velocity);
                         audition_off(app);
                         audition_on(app, pitch, vel);
                     }
-                    preview_update(app, pid, cid, updated);
+                    preview_update(app, pid, cid, updated, start);
                 }
             }
-            Some(Gesture::Resize { orig, anchor_tick }) => {
+            Some(Gesture::Resize { orig, anchor_tick, start }) => {
+                let start = *start;
                 let dt = tick_at(p.x) - *anchor_tick;
                 let updated: Vec<Note> = orig
                     .iter()
                     .map(|n| {
                         let end = snap_round(n.end_tick().0 + dt, effective_grid).max(n.tick.0 + effective_grid.unwrap_or(PPQ / 32).max(1));
                         // stretching past the end grows the pattern (see preview_update)
-                        let end = end.min(MAX_GROWN_BARS * PPQ * 4).max(n.tick.0 + 1);
+                        let end = end.min(MAX_GROWN_BARS * bar_ticks).max(n.tick.0 + 1);
                         Note { duration_ticks: Tick(end - n.tick.0), ..*n }
                     })
                     .collect();
                 if let Some(n) = updated.first() {
                     app.piano_roll.last_len = n.duration_ticks.0;
                 }
-                preview_update(app, pid, cid, updated);
+                preview_update(app, pid, cid, updated, start);
             }
             Some(Gesture::Box { start, .. }) => {
                 let r = Rect::from_two_pos(*start, p);
@@ -1201,7 +1264,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                         }
                     })
                     .collect();
-                preview_update(app, pid, cid, updated);
+                preview_update(app, pid, cid, updated, None);
             }
             None => {}
         }
@@ -1314,11 +1377,16 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
             } else {
                 0
             };
-            let moved: Vec<Note> = selected
-                .iter()
-                .map(|n| Note { tick: Tick((n.tick.0 + dt).clamp(0, (length.0 - n.duration_ticks.0).max(0))), pitch: (n.pitch as i32 + dp).clamp(0, 127) as u8, ..*n })
-                .collect();
-            cmds.push(Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: moved });
+            // the selection as one block, as a drag moves it; past the end the pattern grows
+            let moved = move_group(&selected, dt, dp, MAX_GROWN_BARS * bar_ticks, None);
+            if moved != selected {
+                let end = moved.iter().map(|n| n.end_tick().0).max().unwrap_or(0);
+                let update = Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: moved };
+                cmds.push(match grown_length(&app.project, pid, end) {
+                    Some(grow) => Command::Batch { commands: vec![grow, update] },
+                    None => update,
+                });
+            }
         }
     }
     for c in cmds {
@@ -1447,6 +1515,30 @@ mod tests {
         let none = quantize_notes(&notes, 240, 0.0);
         assert_eq!(none.iter().map(|x| x.tick.0).collect::<Vec<_>>(), vec![250, 470, 1000]);
         assert_eq!(full[0].id, notes[0].id, "ids survive quantization (undo exact)");
+    }
+
+    #[test]
+    fn a_group_moves_as_one_block() {
+        let n = |tick: i64, pitch: u8| Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(tick),
+            duration_ticks: Tick(240),
+            pitch,
+            velocity: 0.8,
+            channel: 0,
+        };
+        let group = vec![n(480, 60), n(960, 67)];
+        let shape = |v: &[Note]| v.iter().map(|x| (x.tick.0, x.pitch)).collect::<Vec<_>>();
+        assert_eq!(shape(&move_group(&group, 240, 2, 10_000, None)), vec![(720, 62), (1200, 69)], "inside the limits: as asked");
+        assert_eq!(shape(&move_group(&group, -5000, -100, 10_000, None)), vec![(0, 0), (480, 7)], "stopped at 0 and pitch 0 together");
+        assert_eq!(shape(&move_group(&group, 5000, 100, 1920, None)), vec![(1200, 120), (1680, 127)], "stopped at the end limit and pitch 127");
+        // the scale snaps each moved pitch
+        assert_eq!(shape(&move_group(&group, 0, 1, 10_000, Some((0, ScaleMode::Major)))), vec![(480, 60), (960, 67)]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Implementation plan — Copy, cut and paste in the piano roll, and dragging what was pasted
 
-Status: slices 1 and 2 implemented on branch `feat/piano-roll-clipboard` (ADR 0022); slices 3 and 4 to do; owner decision 1 taken 2026-12-21 (right-click on a note
+Status: slices 1–3 implemented on branch `feat/piano-roll-clipboard` (ADR 0022); slice 4 to do; owner decision 1 taken 2026-12-21 (right-click on a note
 keeps deleting it), decisions 2 and 3 at their defaults · Date: 2026-12-21 · Issue: none filed ·
 Requirements: CORE-03 (piano roll: clipboard, select, move), `docs/UI_UX.md` §4 ("copy/cut/paste
 relative to playhead", "right click deletes note under cursor; right-drag erase"), §1 (common

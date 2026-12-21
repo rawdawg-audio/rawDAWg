@@ -975,6 +975,159 @@ fn a_press_on_notes_pasted_onto_their_originals_takes_the_pasted_ones() {
     }
 }
 
+/// The piano roll showing `notes` (tick, length, pitch) added to the lane, all of them selected,
+/// the roll the key target; the lane's notes.
+fn roll_with_selected(notes: &[(i64, i64, u8)]) -> (Harness, Vec<rawdawg_project::Note>) {
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    let (pid, cid) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    let notes: Vec<_> = notes
+        .iter()
+        .map(|&(tick, len, pitch)| rawdawg_project::Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: rawdawg_types::NoteId::new(),
+            tick: Tick(tick),
+            duration_ticks: Tick(len),
+            pitch,
+            velocity: 0.8,
+            channel: 0,
+        })
+        .collect();
+    h.app.apply(Command::AddNotes { pattern_id: pid, channel_id: cid, notes });
+    h.app.key_target = super::KeyTarget::PianoRoll;
+    h.key(egui::Key::A, egui::Modifiers::CTRL);
+    let lane = h.lane_notes();
+    assert_eq!(h.app.piano_roll.selection, lane.iter().map(|n| n.id).collect(), "Ctrl+A selected them");
+    (h, lane)
+}
+
+/// The lane's notes as (tick, length, pitch).
+fn shapes(notes: &[rawdawg_project::Note]) -> Vec<(i64, i64, u8)> {
+    notes.iter().map(|n| (n.tick.0, n.duration_ticks.0, n.pitch)).collect()
+}
+
+/// Presses the primary button at `from`, moves through `path` and releases at its last point.
+fn drag_through(h: &mut Harness, from: egui::Pos2, path: &[egui::Pos2]) {
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.move_to(from);
+    h.frame(vec![button(from, true)]);
+    for p in path {
+        h.frame(vec![egui::Event::PointerMoved(*p)]);
+    }
+    let last = *path.last().unwrap_or(&from);
+    h.frame(vec![button(last, false)]);
+    h.frame(vec![]);
+}
+
+#[test]
+fn the_select_tool_drags_a_pasted_group_and_boxes_on_empty_grid() {
+    let (mut h, notes) = roll_with_a_chord();
+    h.frame(vec![egui::Event::Copy]);
+    h.app.seek(1920);
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    let pasted = h.app.piano_roll.selection.clone();
+    h.app.piano_roll.tool = super::piano_roll::Tool::Select;
+    // a press on a pasted note moves the whole pasted chord, a beat right and a tone up
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let from = super::piano_roll::grid_point(&h.app.piano_roll, surface, 1920 + 30, 64.5);
+    let to = super::piano_roll::grid_point(&h.app.piano_roll, surface, 2880 + 30, 66.5);
+    h.drag(from, to, egui::PointerButton::Primary);
+    let lane = h.lane_notes();
+    let moved: Vec<_> = lane.iter().filter(|n| pasted.contains(&n.id)).map(|n| (n.tick.0, n.pitch)).collect();
+    assert_eq!(moved, vec![(2880, 62), (2880, 66), (2880, 69)], "the pasted group moved as one");
+    assert!(notes.iter().all(|o| lane.contains(o)), "the originals stay");
+    assert_eq!(h.app.piano_roll.selection, pasted, "still the pasted notes selected, no box drawn");
+    // on empty grid the Select tool still boxes: around the originals
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let a = super::piano_roll::grid_point(&h.app.piano_roll, surface, 0, 69.0);
+    let b = super::piano_roll::grid_point(&h.app.piano_roll, surface, 480, 59.0);
+    h.drag(a + egui::vec2(1.0, 0.0), b, egui::PointerButton::Primary);
+    assert_eq!(h.app.piano_roll.selection, notes.iter().map(|n| n.id).collect(), "the box selected the originals");
+    assert_eq!(h.lane_notes().len(), 6, "no note drawn");
+}
+
+#[test]
+fn a_dragged_group_keeps_its_shape_against_the_edges() {
+    let (mut h, notes) = roll_with_selected(&[(480, 240, 60), (720, 240, 64), (960, 240, 67)]);
+    // two beats left from the middle note: the group stops with its first note at 0
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let from = super::piano_roll::grid_point(&h.app.piano_roll, surface, 750, 64.5);
+    let to = super::piano_roll::grid_point(&h.app.piano_roll, surface, 750 - 1920, 64.5);
+    h.drag(from, to, egui::PointerButton::Primary);
+    assert_eq!(shapes(&h.lane_notes()), vec![(0, 240, 60), (240, 240, 64), (480, 240, 67)], "distances kept in time");
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(h.lane_notes(), notes);
+    // far up: the group stops with its highest note at 127
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let from = super::piano_roll::grid_point(&h.app.piano_roll, surface, 750, 64.5);
+    let to = super::piano_roll::grid_point(&h.app.piano_roll, surface, 750, 64.5 + 90.0);
+    h.drag(from, to, egui::PointerButton::Primary);
+    assert_eq!(shapes(&h.lane_notes()), vec![(480, 240, 120), (720, 240, 124), (960, 240, 127)], "distances kept in pitch");
+}
+
+#[test]
+fn a_group_dragged_past_the_end_grows_the_pattern_in_one_undo_step() {
+    let (mut h, notes) = roll_with_a_chord();
+    let before = pattern_length(&h);
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let from = super::piano_roll::grid_point(&h.app.piano_roll, surface, 30, 64.5);
+    let to = super::piano_roll::grid_point(&h.app.piano_roll, surface, 3840 + 30, 64.5);
+    h.drag(from, to, egui::PointerButton::Primary);
+    assert_eq!(h.lane_notes().iter().map(|n| (n.tick.0, n.pitch)).collect::<Vec<_>>(), vec![(3840, 60), (3840, 64), (3840, 67)]);
+    assert_eq!(pattern_length(&h), (7680, before.1 * 2, before.2), "the pattern grew to the bar the notes end in");
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!((h.lane_notes(), pattern_length(&h)), (notes, before), "one undo takes back the move and the growth");
+}
+
+#[test]
+fn a_drag_past_the_end_and_back_leaves_the_pattern_as_it_was() {
+    let (mut h, _) = roll_with_a_chord();
+    let before = pattern_length(&h);
+    let at = |h: &mut Harness, tick: i64| {
+        let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+        super::piano_roll::grid_point(&h.app.piano_roll, surface, tick, 64.5)
+    };
+    // moved past the end (the pattern grows meanwhile), then back inside, released
+    let (from, out, back) = (at(&mut h, 30), at(&mut h, 3840 + 30), at(&mut h, 960 + 30));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.move_to(from);
+    h.frame(vec![button(from, true)]);
+    h.frame(vec![egui::Event::PointerMoved(out)]);
+    assert_eq!(pattern_length(&h).0, 7680, "grown while the notes are past the end");
+    h.frame(vec![egui::Event::PointerMoved(back)]);
+    h.frame(vec![button(back, false)]);
+    h.frame(vec![]);
+    assert_eq!(h.lane_notes().iter().map(|n| n.tick.0).collect::<Vec<_>>(), vec![960, 960, 960]);
+    assert_eq!(pattern_length(&h), before, "length, steps and step size as before the drag");
+    // the same for a resize: stretched past the end, then back
+    let (edge, far, near) = (at(&mut h, 960 + 230), at(&mut h, 3840 + 480), at(&mut h, 960 + 480));
+    drag_through(&mut h, edge, &[far, near]);
+    assert_eq!(shapes(&h.lane_notes()), vec![(960, 480, 60), (960, 480, 64), (960, 480, 67)], "stretched past the end, then back to half a beat");
+    assert_eq!(pattern_length(&h), before, "the resize gave the growth back too");
+}
+
+#[test]
+fn arrow_keys_move_a_group_as_one_block_and_grow_the_pattern() {
+    let (mut h, notes) = roll_with_selected(&[(0, 240, 60), (240, 240, 64)]);
+    let revision = h.app.history.revision();
+    // Left at the start: nothing moves, nothing squashed
+    h.key(egui::Key::ArrowLeft, egui::Modifiers::NONE);
+    assert_eq!((h.lane_notes(), h.app.history.revision()), (notes.clone(), revision));
+    // the group ending at the pattern's end, one step right: the pattern grows
+    let (mut h, notes) = roll_with_selected(&[(3360, 240, 60), (3600, 240, 64)]);
+    let before = pattern_length(&h);
+    h.key(egui::Key::ArrowRight, egui::Modifiers::NONE);
+    assert_eq!(shapes(&h.lane_notes()), vec![(3600, 240, 60), (3840, 240, 64)]);
+    assert_eq!(pattern_length(&h).0, 7680);
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!((h.lane_notes(), pattern_length(&h)), (notes, before), "one undo step");
+}
+
 #[test]
 fn a_focused_text_field_keeps_its_clipboard_events_from_the_piano_roll() {
     let (mut h, notes) = roll_with_a_chord();
