@@ -1409,6 +1409,74 @@ fn escape_closes_the_grid_menu_and_keeps_the_selection() {
 }
 
 #[test]
+fn a_window_in_front_of_the_roll_keeps_its_keys_from_it() {
+    // notes selected in the roll, the playlist the key target, the user guide over the roll
+    let (mut h, notes) = roll_with_a_chord();
+    h.app.key_target = super::KeyTarget::Playlist;
+    h.app.show_help = true;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    // (the only window open: the one area of the middle order)
+    let guide = |h: &Harness| {
+        h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().find(|l| l.order == egui::Order::Middle).and_then(|l| m.area_rect(l.id))).expect("the user guide window")
+    };
+    // its title bar dragged so the window covers the roll's middle
+    let title = guide(&h).center_top() + egui::vec2(0.0, 10.0);
+    h.drag(title, surface.center() - egui::vec2(0.0, 40.0), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    let window = guide(&h);
+    let covered = window.intersect(surface);
+    assert!(covered.is_positive(), "the guide covers part of the roll: {window:?} {surface:?}");
+    // Ctrl+X with the pointer on the guide where it covers the roll: nothing cut
+    h.move_to(covered.center());
+    h.frame(vec![egui::Event::Cut]);
+    assert_eq!(h.lane_notes(), notes, "no key reached the roll behind the window");
+    // the same with the pointer on the roll beside the guide: cut
+    let beside = [egui::pos2(surface.min.x + 70.0, surface.max.y - 100.0), egui::pos2(surface.max.x - 20.0, surface.max.y - 100.0)]
+        .into_iter()
+        .find(|p| !window.contains(*p))
+        .expect("a point of the roll the guide leaves free");
+    h.move_to(beside);
+    h.frame(vec![egui::Event::Cut]);
+    assert!(h.lane_notes().is_empty(), "the roll under the pointer takes the cut");
+}
+
+#[test]
+fn a_paste_then_ctrl_s_in_one_frame_saves_the_pasted_notes() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-paste-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let (mut h, notes) = roll_with_a_chord();
+    h.app.save_project_as(root.join("Song"));
+    let on_disk = |root: &std::path::Path| -> usize {
+        let p = rawdawg_project::load_project_dir(&root.join("Song.rawdawg")).unwrap();
+        p.patterns.iter().flat_map(|p| &p.lanes).map(|l| l.notes.len()).sum()
+    };
+    assert_eq!(on_disk(&root), 3);
+    h.frame(vec![egui::Event::Copy]);
+    h.app.seek(1920);
+    h.frame(vec![]);
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    let s = |pressed| egui::Event::Key { key: egui::Key::S, physical_key: None, pressed, repeat: false, modifiers: ctrl };
+    // Paste, then Ctrl+S: the save holds the pasted notes
+    h.frame(vec![egui::Event::Paste("x".into()), s(true)]);
+    h.frame(vec![s(false)]);
+    assert_eq!(h.lane_notes().len(), 6);
+    assert_eq!(on_disk(&root), 6, "saved after the paste");
+    assert!(!h.app.history.is_dirty());
+    // Ctrl+S, then Paste: saved before it, the paste unsaved
+    h.app.seek(2880);
+    h.frame(vec![]);
+    h.frame(vec![s(true), egui::Event::Paste("x".into())]);
+    h.frame(vec![s(false)]);
+    assert_eq!((h.lane_notes().len(), on_disk(&root)), (9, 6), "saved before the paste");
+    assert!(h.app.history.is_dirty());
+    let _ = notes;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn a_focused_text_field_keeps_its_clipboard_events_from_the_piano_roll() {
     let (mut h, notes) = roll_with_a_chord();
     h.frame_copied(vec![egui::Event::Copy]);

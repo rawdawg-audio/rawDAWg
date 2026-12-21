@@ -33,14 +33,17 @@ The tests passed because the `Harness` built the key events the window never sen
    frame's events, with its other editing keys (Delete, Ctrl+D, Ctrl+A, arrows, Escape), as a list
    in the order they came (`take_key_actions`), and runs each against the lane and the selection
    the ones before it left: a Paste then a Cut in one frame cuts what was pasted, two Pastes paste
-   twice (review 6446201736). Whether the roll takes a frame's keys is decided once, by the main
-   window's shortcuts after the frame's F-keys chose the editor and before any history key is
-   read (`piano_roll::takes_keys`: the roll is the editor shown, and the pointer is over it or
-   it is the key target). The roll's key block follows that decision, and the main window then
-   leaves Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y to it, so they run in that same order (an F7, a Paste
-   and a Ctrl+Z in one frame undo the paste); any the roll did not take run at the frame's end
-   (reviews 6446538227, 6446893811). While a menu or list is open, Escape and the arrows are
-   left to it. The
+   twice (review 6446201736). Whether the roll takes a frame's keys is decided once, at the
+   start of the frame's logic, after its F-keys chose the editor and before any reader takes a
+   key (`App::decide_editor_keys`, `piano_roll::takes_keys`: the roll is the editor shown, and
+   the pointer is over its visible part with no window in front of it, as egui judges a hover,
+   or it is the key target). The roll's key block follows that decision. The main window then
+   leaves Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y, and any Ctrl+S that comes after one of the roll's
+   commands, to it, so they run in that same order (an F7, a Paste and a Ctrl+Z undo the paste;
+   a Paste then a Ctrl+S saves it); a Ctrl+S before them is still read in the frame's logic, so
+   a Ctrl+S in the frame File › Open… is clicked saves, then Open opens (ADR 0013). Any left to
+   the roll that it did not take run at the frame's end (reviews 6446538227, 6446893811,
+   6447185166). While a menu or list is open, Escape and the arrows are left to it. The
    key shortcuts for C, X and V are gone, so no path exists that only a test reaches.
 2. **The notes stay in the roll's own clipboard.** The text of a paste event is not read: Ctrl+V
    pastes the notes the roll copied last.
@@ -55,8 +58,9 @@ The tests passed because the `Harness` built the key events the window never sen
    `RemoveNotes` and `UpdateNotes` check note ids against one index of the lane, so pasting,
    cutting or moving many notes in a long lane stays linear; each refuses an id twice in one
    batch, and checks everything before it changes anything, so a refused command changes nothing
-   (no lane made either) and every accepted one has an exact inverse (reviews 6446538227,
-   6446893811).
+   (no lane made either) and every accepted one has an exact inverse: notes added into a lane
+   the pattern did not have take the lane away again when undone (`RemoveLane`, whose inverse
+   `InsertLane` puts it back at its place) (reviews 6446538227, 6446893811, 6447185166).
 5. **Ctrl+V pastes at the playhead where the roll draws it** (one conversion for both: the
    position in the looping pattern in Pattern mode, the song position in Song mode), and a paste
    ends with a pasted note on screen, judged by the rectangle the note is drawn and pressed in.

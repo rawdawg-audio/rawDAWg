@@ -310,8 +310,10 @@ pub(crate) struct PianoRollState {
     pub(crate) row_h: f32,
     /// The note grid as last drawn (what a paste scrolls its notes into).
     grid_rect: Rect,
-    /// The whole roll as last drawn (whether the pointer is over it before it is drawn again).
+    /// The visible part of the roll as last drawn, and the layer it was drawn on: whether the
+    /// pointer is over it (and not over a window in front of it) before it is drawn again.
     surface: Rect,
+    surface_layer: Option<egui::LayerId>,
     /// The roll takes this frame's editing keys (`takes_keys`, decided by the main window's
     /// shortcuts before they read any): Undo and Redo are then left to it, run in order with its
     /// own commands, or at the frame's end if it did not take them.
@@ -352,6 +354,7 @@ impl Default for PianoRollState {
             row_h: 14.0,
             grid_rect: Rect::NOTHING,
             surface: Rect::NOTHING,
+            surface_layer: None,
             takes_keys: false,
             selection: HashSet::new(),
             gesture: None,
@@ -661,13 +664,21 @@ enum KeyAction {
     Escape,
     Undo,
     Redo,
+    Save,
 }
 
-/// Undo (Ctrl+Z) or Redo (Ctrl+Shift+Z, Ctrl+Y) as the main window's shortcut matches them; a
+/// The main window's shortcuts the roll takes in order with its edits, as the main window
+/// matches them: Save (Ctrl+S), Undo (Ctrl+Z), Redo (Ctrl+Shift+Z, Ctrl+Y). For Undo and Redo a
 /// Ctrl+Alt chord is AltGr typing on Windows, not a shortcut.
 fn history_key(e: &egui::Event) -> Option<KeyAction> {
     let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { return None };
-    if modifiers.alt || !modifiers.matches_logically(egui::Modifiers::CTRL) {
+    if !modifiers.matches_logically(egui::Modifiers::CTRL) {
+        return None;
+    }
+    if *key == egui::Key::S {
+        return Some(KeyAction::Save);
+    }
+    if modifiers.alt {
         return None;
     }
     match key {
@@ -683,12 +694,15 @@ fn history_key(e: &egui::Event) -> Option<KeyAction> {
 /// frame shows (after its F-keys), and the pointer is over it (where it was last drawn) or it is
 /// the key target. One decision, made before either reader takes a key.
 pub(crate) fn takes_keys(app: &App, ctx: &egui::Context) -> bool {
-    let over = ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| app.piano_roll.surface.contains(p));
+    // as egui judges a hover: inside the roll's visible part, and its layer the top one there
+    // (a window in front of the roll, such as the user guide, keeps the keys from it; review
+    // 6447185166)
+    let over = app.piano_roll.surface_layer.is_some_and(|layer| ctx.rect_contains_pointer(layer, app.piano_roll.surface));
     app.editor_view == super::EditorView::PianoRoll && (over || app.key_target == super::KeyTarget::PianoRoll)
 }
 
-/// The end of a frame whose Undo and Redo keys were left to the roll: the ones it did not take
-/// (it was not drawn, or did not take keys) run here, so none is lost.
+/// The end of a frame whose Save, Undo and Redo keys were left to the roll: the ones it did not
+/// take (it was not drawn) run here, so none is lost.
 pub(crate) fn run_left_history_keys(app: &mut App, ctx: &egui::Context) {
     if !std::mem::take(&mut app.piano_roll.takes_keys) || !app.main_window_takes_keys(ctx) || ctx.memory(|m| m.focused().is_some()) {
         return;
@@ -704,7 +718,17 @@ pub(crate) fn run_left_history_keys(app: &mut App, ctx: &egui::Context) {
         })
     });
     for a in left {
-        if a == KeyAction::Undo { app.undo() } else { app.redo() }
+        // (a Save that opens Save As holds the main window: the rest wait for it)
+        if !app.main_window_takes_keys(ctx) {
+            break;
+        }
+        match a {
+            KeyAction::Undo => app.undo(),
+            KeyAction::Redo => app.redo(),
+            _ => {
+                app.save_project_checked();
+            }
+        }
     }
 }
 
@@ -715,38 +739,59 @@ pub(crate) fn run_left_history_keys(app: &mut App, ctx: &egui::Context) {
 /// While a menu or list is open (`popup_open`), its dismissal and navigation keys (Escape, the
 /// arrows) are left to it.
 fn take_key_actions(i: &mut egui::InputState, popup_open: bool) -> Vec<KeyAction> {
-    use egui::{Key, Modifiers};
     let mut actions = Vec::new();
     i.events.retain(|e| {
-        let action = match e {
-            egui::Event::Copy => Some(KeyAction::Copy),
-            egui::Event::Cut => Some(KeyAction::Cut),
-            egui::Event::Paste(_) | egui::Event::PasteImage(_) => Some(KeyAction::Paste),
-            egui::Event::Key { .. } if history_key(e).is_some() => history_key(e),
-            egui::Event::Key { key, pressed: true, modifiers, .. } => {
-                let plain = modifiers.matches_logically(Modifiers::NONE);
-                let navigation = matches!(key, Key::Escape | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown);
-                let ctrl = modifiers.matches_logically(Modifiers::CTRL);
-                let octave = if modifiers.shift { 12 } else { 1 };
-                match key {
-                    _ if navigation && popup_open => None,
-                    Key::Delete | Key::Backspace if plain => Some(KeyAction::Delete),
-                    Key::D if ctrl => Some(KeyAction::Duplicate),
-                    Key::A if ctrl => Some(KeyAction::SelectAll),
-                    Key::ArrowLeft if plain => Some(KeyAction::Nudge { steps: -1, semitones: 0 }),
-                    Key::ArrowRight if plain => Some(KeyAction::Nudge { steps: 1, semitones: 0 }),
-                    Key::ArrowUp if plain => Some(KeyAction::Nudge { steps: 0, semitones: octave }),
-                    Key::ArrowDown if plain => Some(KeyAction::Nudge { steps: 0, semitones: -octave }),
-                    Key::Escape if plain => Some(KeyAction::Escape),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
+        let action = key_action(e, popup_open);
         actions.extend(action);
         action.is_none()
     });
     actions
+}
+
+/// The roll's command an input event is, if it is one.
+fn key_action(e: &egui::Event, popup_open: bool) -> Option<KeyAction> {
+    use egui::{Key, Modifiers};
+    match e {
+        egui::Event::Copy => Some(KeyAction::Copy),
+        egui::Event::Cut => Some(KeyAction::Cut),
+        egui::Event::Paste(_) | egui::Event::PasteImage(_) => Some(KeyAction::Paste),
+        egui::Event::Key { .. } if history_key(e).is_some() => history_key(e),
+        egui::Event::Key { key, pressed: true, modifiers, .. } => {
+            let plain = modifiers.matches_logically(Modifiers::NONE);
+            let navigation = matches!(key, Key::Escape | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown);
+            let ctrl = modifiers.matches_logically(Modifiers::CTRL);
+            let octave = if modifiers.shift { 12 } else { 1 };
+            match key {
+                _ if navigation && popup_open => None,
+                Key::Delete | Key::Backspace if plain => Some(KeyAction::Delete),
+                Key::D if ctrl => Some(KeyAction::Duplicate),
+                Key::A if ctrl => Some(KeyAction::SelectAll),
+                Key::ArrowLeft if plain => Some(KeyAction::Nudge { steps: -1, semitones: 0 }),
+                Key::ArrowRight if plain => Some(KeyAction::Nudge { steps: 1, semitones: 0 }),
+                Key::ArrowUp if plain => Some(KeyAction::Nudge { steps: 0, semitones: octave }),
+                Key::ArrowDown if plain => Some(KeyAction::Nudge { steps: 0, semitones: -octave }),
+                Key::Escape if plain => Some(KeyAction::Escape),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The Ctrl+S presses that come before any other of the roll's commands in this frame, taken out
+/// of its input: they run where the main window reads Ctrl+S, before the frame draws anything
+/// (so a Ctrl+S in the frame File › Open… is clicked still saves, then Open opens); a Ctrl+S
+/// after one of the roll's edits stays in order with it. Returns how many were taken.
+pub(crate) fn take_leading_saves(i: &mut egui::InputState, popup_open: bool) -> usize {
+    let mut taken = 0;
+    while let Some(at) = i.events.iter().position(|e| key_action(e, popup_open).is_some()) {
+        if key_action(&i.events[at], popup_open) != Some(KeyAction::Save) {
+            break;
+        }
+        i.events.remove(at);
+        taken += 1;
+    }
+    taken
 }
 
 /// Where the roll draws the playhead in a pattern `length` ticks long, and where Ctrl+V pastes
@@ -967,7 +1012,8 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     let avail = ui.available_size();
     let total_h = avail.y.max(220.0);
     let (full, _) = ui.allocate_exact_size(vec2(avail.x.max(300.0), total_h), Sense::hover());
-    app.piano_roll.surface = full;
+    app.piano_roll.surface = full.intersect(ui.clip_rect());
+    app.piano_roll.surface_layer = Some(ui.layer_id());
     let resp = ui.interact(full, egui::Id::unique("piano-roll-surface"), Sense::click_and_drag());
     let painter = ui.painter_at(full);
     painter.rect_filled(full, 3.0, theme::BACKGROUND);
@@ -1490,6 +1536,11 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     if app.piano_roll.takes_keys && !text_focused && app.main_window_takes_keys(ui.ctx()) {
         let actions = ui.input_mut(|i| take_key_actions(i, popup_open));
         for action in actions {
+            // a Save that opened Save As holds the main window: the commands after it are not
+            // taken, as the window's input fence would not have let them through
+            if !app.main_window_takes_keys(ui.ctx()) {
+                break;
+            }
             // each command acts on the lane and the selection as the ones before it left them
             let lane = lane_notes(app, pid, cid);
             let selected: Vec<Note> = lane.iter().filter(|n| app.piano_roll.selection.contains(&n.id)).copied().collect();
@@ -1532,6 +1583,9 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                 KeyAction::Duplicate => {}
                 KeyAction::Undo => app.undo(),
                 KeyAction::Redo => app.redo(),
+                KeyAction::Save => {
+                    app.save_project_checked();
+                }
                 KeyAction::Nudge { steps, semitones } => {
                     // the selection as one block, as a drag moves it; past the end the pattern
                     // grows (up to the longest pattern drawing makes, or its own end if longer)

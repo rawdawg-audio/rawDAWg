@@ -135,6 +135,19 @@ pub enum Command {
         channel_id: ChannelId,
         note_ids: Vec<NoteId>,
     },
+    /// Takes away a channel's lane that holds nothing: the undo of notes added into a lane the
+    /// pattern did not have (a saved pattern may omit a channel's lane), so the pattern is again
+    /// exactly as it was.
+    RemoveLane {
+        pattern_id: PatternId,
+        channel_id: ChannelId,
+    },
+    /// Puts an empty lane back at its place among the pattern's lanes (the undo of `RemoveLane`).
+    InsertLane {
+        pattern_id: PatternId,
+        lane: Lane,
+        index: usize,
+    },
     AddControllerEvents {
         pattern_id: PatternId,
         channel_id: ChannelId,
@@ -644,6 +657,7 @@ impl Command {
                         return Err(CommandError::Invalid(format!("note id {} already exists", n.id)));
                     }
                 }
+                let created = existing.is_none();
                 let pat = p.pattern_mut(pattern_id).expect("checked");
                 let lane = match pat.lanes.iter().position(|l| l.channel_id == channel_id) {
                     Some(i) => &mut pat.lanes[i],
@@ -655,7 +669,9 @@ impl Command {
                 let ids: Vec<NoteId> = notes.iter().map(|n| n.id).collect();
                 lane.notes.extend(notes);
                 lane.notes.sort_by_key(|n| (n.tick, n.order, n.pitch, n.id));
-                Ok(Command::RemoveNotes { pattern_id, channel_id, note_ids: ids })
+                let remove = Command::RemoveNotes { pattern_id, channel_id, note_ids: ids };
+                // a lane made here goes again with the notes: the undo restores its absence
+                Ok(if created { Command::Batch { commands: vec![remove, Command::RemoveLane { pattern_id, channel_id }] } } else { remove })
             }
             Command::RemoveNotes { pattern_id, channel_id, note_ids } => {
                 let pat = p.pattern_mut(pattern_id).ok_or_else(|| unknown("pattern", pattern_id))?;
@@ -671,6 +687,30 @@ impl Command {
                 }
                 lane.notes.retain(|n| !gone.contains(&n.id));
                 Ok(Command::AddNotes { pattern_id, channel_id, notes: removed })
+            }
+            Command::RemoveLane { pattern_id, channel_id } => {
+                let pat = p.pattern_mut(pattern_id).ok_or_else(|| unknown("pattern", pattern_id))?;
+                let index = pat.lanes.iter().position(|l| l.channel_id == channel_id).ok_or_else(|| unknown("lane", channel_id))?;
+                if !pat.lanes[index].notes.is_empty() || !pat.lanes[index].controllers.is_empty() {
+                    return Err(CommandError::Invalid("only an empty lane is taken away".into()));
+                }
+                let lane = pat.lanes.remove(index);
+                Ok(Command::InsertLane { pattern_id, lane, index })
+            }
+            Command::InsertLane { pattern_id, lane, index } => {
+                if p.channel(lane.channel_id).is_none() {
+                    return Err(unknown("channel", lane.channel_id));
+                }
+                let pat = p.pattern_mut(pattern_id).ok_or_else(|| unknown("pattern", pattern_id))?;
+                if !lane.notes.is_empty() || !lane.controllers.is_empty() {
+                    return Err(CommandError::Invalid("only an empty lane is put back".into()));
+                }
+                if pat.lanes.iter().any(|l| l.channel_id == lane.channel_id) {
+                    return Err(CommandError::Invalid("the channel has a lane already".into()));
+                }
+                let channel_id = lane.channel_id;
+                pat.lanes.insert(index.min(pat.lanes.len()), lane);
+                Ok(Command::RemoveLane { pattern_id, channel_id })
             }
             Command::UpdateNotes { pattern_id, channel_id, notes } => {
                 let length = p.pattern(pattern_id).ok_or_else(|| unknown("pattern", pattern_id))?.length_ticks;
@@ -1047,6 +1087,8 @@ impl Command {
             Command::SelectPattern { .. } => "Select pattern",
             Command::AddNotes { .. } => "Add notes",
             Command::RemoveNotes { .. } => "Delete notes",
+            Command::RemoveLane { .. } => "Remove lane",
+            Command::InsertLane { .. } => "Restore lane",
             Command::UpdateNotes { .. } => "Edit notes",
             Command::AddTrack { .. } => "Add track",
             Command::RemoveTrack { .. } => "Delete track",
@@ -1674,6 +1716,29 @@ mod tests {
         let again = note(0, 60);
         assert!(Command::AddNotes { pattern_id: pid, channel_id: other, notes: vec![again, again] }.apply(&mut p).is_err());
         assert_eq!(p, before, "no lane made for a refused add");
+        // an add into that missing lane is undone and redone exactly: the lane goes with the notes
+        // and comes back with them (review 6447185166)
+        let mut h = History::new();
+        h.apply(&mut p, Command::AddNotes { pattern_id: pid, channel_id: other, notes: vec![note(0, 60), note(240, 62)] }).unwrap();
+        assert!(p.patterns[0].lanes.iter().any(|l| l.channel_id == other && l.notes.len() == 2));
+        h.undo(&mut p).unwrap();
+        assert_eq!(p, before, "undone: no lane, as before");
+        h.redo(&mut p).unwrap();
+        let redone = p.clone();
+        assert!(redone.patterns[0].lanes.iter().any(|l| l.channel_id == other && l.notes.len() == 2));
+        h.undo(&mut p).unwrap();
+        assert_eq!(p, before, "undone again after the redo");
+        // into an existing empty lane: undo leaves it, empty, where it was
+        p.patterns[0].lanes.insert(0, Lane { channel_id: other, notes: vec![], controllers: vec![] });
+        let with_empty = p.clone();
+        h.apply(&mut p, Command::AddNotes { pattern_id: pid, channel_id: other, notes: vec![note(0, 60)] }).unwrap();
+        h.undo(&mut p).unwrap();
+        assert_eq!(p, with_empty, "the empty lane kept, at its place");
+        h.redo(&mut p).unwrap();
+        h.undo(&mut p).unwrap();
+        assert_eq!(p, with_empty);
+        // a lane that holds something is not taken away
+        assert!(Command::RemoveLane { pattern_id: pid, channel_id: cid }.apply(&mut p).is_err());
     }
 
     #[test]
