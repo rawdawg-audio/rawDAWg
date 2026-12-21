@@ -1128,6 +1128,123 @@ fn arrow_keys_move_a_group_as_one_block_and_grow_the_pattern() {
     assert_eq!((h.lane_notes(), pattern_length(&h)), (notes, before), "one undo step");
 }
 
+/// The piano roll grid point at (`tick`, `pitch`) as it is drawn now.
+fn roll_point(h: &mut Harness, tick: i64, pitch: f32) -> egui::Pos2 {
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    super::piano_roll::grid_point(&h.app.piano_roll, surface, tick, pitch)
+}
+
+/// The grid menu's items drawn now, with whether each is enabled.
+fn grid_menu_items(h: &mut Harness) -> Vec<(String, bool)> {
+    // (each labelled with its shortcut, as drawn: "Cut Ctrl+X"), top to bottom
+    let wanted = ["Cut Ctrl+X", "Copy Ctrl+C", "Paste here Ctrl+V", "Delete Del", "Select all Ctrl+A"];
+    let mut items: Vec<_> = h
+        .accessibility_nodes()
+        .iter()
+        .filter(|n| n.role() == egui::Role::Button && n.label().is_some_and(|l| wanted.contains(&l)))
+        .map(|n| (Harness::node_rect(n).min.y, n.label().unwrap_or_default().to_owned(), !n.is_disabled()))
+        .collect();
+    items.sort_by(|a, b| a.0.total_cmp(&b.0));
+    items.into_iter().map(|(_, l, e)| (l, e)).collect()
+}
+
+#[test]
+fn the_grid_menu_cuts_copies_and_pastes_at_the_clicked_grid_line() {
+    let (mut h, notes) = roll_with_a_chord();
+    // a right-click on empty grid opens the menu, the selection kept
+    let empty = roll_point(&mut h, 1920 + 100, 72.5);
+    h.click_at(empty, egui::PointerButton::Secondary);
+    assert_eq!(h.lane_notes(), notes, "a right-click on empty grid deletes nothing");
+    let items = grid_menu_items(&mut h);
+    assert_eq!(items.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), vec!["Cut Ctrl+X", "Copy Ctrl+C", "Paste here Ctrl+V", "Delete Del", "Select all Ctrl+A"], "{items:?}");
+    assert_eq!(items.iter().map(|(_, e)| *e).collect::<Vec<_>>(), vec![true, true, false, true, true], "Paste here waits for a copy");
+    // Copy from the menu
+    let copy = h.node("Copy Ctrl+C").expect("Copy in the menu");
+    h.click_at(copy.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.status_line, "3 notes copied");
+    assert!(grid_menu_items(&mut h).is_empty(), "the menu closed");
+    // Paste here: at the grid line at or before the right-click (1/16 grid: 1920)
+    h.click_at(empty, egui::PointerButton::Secondary);
+    let paste = h.node("Paste here Ctrl+V").expect("Paste here in the menu");
+    h.click_at(paste.center(), egui::PointerButton::Primary);
+    let pasted: Vec<_> = h.lane_notes().into_iter().filter(|n| notes.iter().all(|o| o.id != n.id)).collect();
+    assert_eq!(pasted.iter().map(|n| (n.tick.0, n.pitch)).collect::<Vec<_>>(), vec![(1920, 60), (1920, 64), (1920, 67)]);
+    assert_eq!(h.app.piano_roll.selection, pasted.iter().map(|n| n.id).collect(), "the pasted notes selected");
+    // Cut from the menu takes the pasted (selected) notes, in one undo step
+    h.click_at(empty, egui::PointerButton::Secondary);
+    let cut = h.node("Cut Ctrl+X").expect("Cut in the menu");
+    h.click_at(cut.center(), egui::PointerButton::Primary);
+    assert_eq!(h.lane_notes(), notes, "the pasted notes cut");
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(h.lane_notes().len(), 6, "one undo brings them back");
+    // Select all, then Delete
+    h.click_at(empty, egui::PointerButton::Secondary);
+    let all = h.node("Select all Ctrl+A").expect("Select all in the menu");
+    h.click_at(all.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.piano_roll.selection.len(), 6);
+    h.click_at(empty, egui::PointerButton::Secondary);
+    let delete = h.node("Delete Del").expect("Delete in the menu");
+    h.click_at(delete.center(), egui::PointerButton::Primary);
+    assert!(h.lane_notes().is_empty(), "every note deleted");
+}
+
+#[test]
+fn a_right_click_on_a_note_deletes_it_and_opens_no_menu() {
+    let (mut h, notes) = roll_with_a_chord();
+    let on_note = roll_point(&mut h, 30, 64.5);
+    h.click_at(on_note, egui::PointerButton::Secondary);
+    assert_eq!(h.lane_notes().iter().map(|n| n.pitch).collect::<Vec<_>>(), vec![60, 67], "the note under the pointer deleted");
+    assert!(grid_menu_items(&mut h).is_empty(), "and no menu");
+    // a right-drag that erases opens none either, also where it ends on empty grid
+    let from = roll_point(&mut h, 30, 60.5);
+    let to = roll_point(&mut h, 1920, 60.5);
+    h.drag(from, to, egui::PointerButton::Secondary);
+    assert_eq!(h.lane_notes().len(), 1);
+    assert!(grid_menu_items(&mut h).is_empty());
+    let _ = notes;
+}
+
+#[test]
+fn the_click_that_closes_the_grid_menu_edits_nothing() {
+    let (mut h, notes) = roll_with_a_chord();
+    {
+        let at = roll_point(&mut h, 1920 + 100, 72.5);
+        h.click_at(at, egui::PointerButton::Secondary);
+    }
+    assert!(!grid_menu_items(&mut h).is_empty(), "the menu is open");
+    // a left-click on empty grid with the Draw tool closes it and draws no note
+    let revision = h.app.history.revision();
+    {
+        let at = roll_point(&mut h, 2880 + 100, 62.5);
+        h.click_at(at, egui::PointerButton::Primary);
+    }
+    assert!(grid_menu_items(&mut h).is_empty(), "closed");
+    assert_eq!((h.lane_notes(), h.app.history.revision()), (notes.clone(), revision), "no note drawn");
+    // the next click draws
+    {
+        let at = roll_point(&mut h, 2880 + 100, 62.5);
+        h.click_at(at, egui::PointerButton::Primary);
+    }
+    assert_eq!(h.lane_notes().len(), 4);
+}
+
+#[test]
+fn the_grid_menu_disables_what_has_nothing_to_act_on() {
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    {
+        let at = roll_point(&mut h, 960, 60.5);
+        h.click_at(at, egui::PointerButton::Secondary);
+    }
+    let items = grid_menu_items(&mut h);
+    assert_eq!(items.len(), 5, "{items:?}");
+    assert!(items.iter().all(|(_, enabled)| !enabled), "nothing selected, nothing copied, no notes: {items:?}");
+    let paste = h.node("Paste here Ctrl+V").expect("Paste here in the menu");
+    h.click_at(paste.center(), egui::PointerButton::Primary);
+    assert!(h.lane_notes().is_empty() && !h.app.history.can_undo(), "a disabled item does nothing");
+}
+
 #[test]
 fn a_focused_text_field_keeps_its_clipboard_events_from_the_piano_roll() {
     let (mut h, notes) = roll_with_a_chord();

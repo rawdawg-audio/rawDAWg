@@ -1,6 +1,6 @@
 # Implementation plan — Copy, cut and paste in the piano roll, and dragging what was pasted
 
-Status: slices 1–3 implemented on branch `feat/piano-roll-clipboard` (ADR 0022); slice 4 to do; owner decision 1 taken 2026-12-21 (right-click on a note
+Status: slices 1–4 implemented on branch `feat/piano-roll-clipboard` (ADR 0022); owner decision 1 taken 2026-12-21 (right-click on a note
 keeps deleting it), decisions 2 and 3 at their defaults · Date: 2026-12-21 · Issue: none filed ·
 Requirements: CORE-03 (piano roll: clipboard, select, move), `docs/UI_UX.md` §4 ("copy/cut/paste
 relative to playhead", "right click deletes note under cursor; right-drag erase"), §1 (common
@@ -155,9 +155,9 @@ A right-click on a note deletes it and a right-drag erases, as today (owner deci
 neither opens the menu: `Gesture::Erase` records whether it removed a note, and the roll keeps
 the menu's position (`PianoRollState::menu_at`) only for a right-click that removed none, the
 way the playlist keeps `clip_menu`. A right-click leaves the selection as it is and makes the
-roll the key target. The press that closes the menu does nothing else: the roll reads
-`egui::Popup::is_any_open` before it handles presses (before any `input_mut` closure, see the
-egui pitfall in `AGENTS.md`) and starts no gesture in that frame.
+roll the key target. The press that closes the menu does nothing else: while a menu is open,
+egui reports no widget under the pointer outside it, so the roll's surface sees no press (found
+in slice 4; an own `Popup::is_any_open` check was redundant and is not there).
 
 ### Code shape
 

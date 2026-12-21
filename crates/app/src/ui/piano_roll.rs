@@ -228,7 +228,11 @@ enum Gesture {
         start: Pos2,
         additive: bool,
     },
-    Erase,
+    /// Right-button press: deletes the notes it passes over; `removed` once it deleted one (its
+    /// release then opens no menu).
+    Erase {
+        removed: bool,
+    },
     /// Velocity lane draw/ramp: (tick, velocity) of the press.
     Velocity {
         orig: Vec<Note>,
@@ -287,6 +291,8 @@ pub(crate) struct PianoRollState {
     /// Notes captured when a quantize preview starts (restored through the gesture).
     clipboard_preview: Vec<Note>,
     pub quantize: Option<QuantizeDialog>,
+    /// The right-click menu is open for the grid line at or before the point it was opened at.
+    menu_at: Option<i64>,
     /// Hovered-note tooltip text.
     hover_text: String,
     /// Channel shown when the selected channel is not a pattern lane target.
@@ -317,6 +323,7 @@ impl Default for PianoRollState {
             clipboard: Vec::new(),
             clipboard_preview: Vec::new(),
             quantize: None,
+            menu_at: None,
             hover_text: String::new(),
             channel: None,
         }
@@ -1028,6 +1035,8 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
 
     // --- interaction ---
     let mods = ui.input(|i| i.modifiers);
+    // (a press while a menu or list is open only closes it: egui reports no widget under the
+    // pointer outside the open popup, so `over` is false and no gesture starts)
     let ptr = PointerState::read(ui);
     let over = resp.contains_pointer();
     let pointer = ptr.pos;
@@ -1165,9 +1174,11 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         && let Some(p) = pointer
         && grid_rect.contains(p)
     {
-        app.piano_roll.gesture = Some(Gesture::Erase);
+        app.key_target = super::KeyTarget::PianoRoll;
+        let under = hit(p);
+        app.piano_roll.gesture = Some(Gesture::Erase { removed: under.is_some() });
         app.piano_roll.gesture_target = Some((pid, cid));
-        if let Some(n) = hit(p) {
+        if let Some(n) = under {
             app.piano_roll.selection.remove(&n.id);
             cmds.push(Command::RemoveNotes { pattern_id: pid, channel_id: cid, note_ids: vec![n.id] });
         }
@@ -1237,10 +1248,11 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                 let r = Rect::from_two_pos(*start, p);
                 painter.rect(r, 0.0, theme::ACCENT.linear_multiply(0.15), Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
             }
-            Some(Gesture::Erase) => {
+            Some(Gesture::Erase { removed }) => {
                 if grid_rect.contains(p)
                     && let Some(n) = hit(p)
                 {
+                    *removed = true;
                     st.selection.remove(&n.id);
                     cmds.push(Command::RemoveNotes { pattern_id: pid, channel_id: cid, note_ids: vec![n.id] });
                 }
@@ -1270,8 +1282,10 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     // release
+    let mut erased = false;
     if app.piano_roll.gesture.is_some() && (ptr.any_released() || !ptr.any_down()) {
         match app.piano_roll.gesture.take() {
+            Some(Gesture::Erase { removed }) => erased = removed,
             Some(Gesture::Box { start, additive }) => {
                 if let Some(p) = pointer {
                     let r = Rect::from_two_pos(start, p);
@@ -1392,10 +1406,65 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     for c in cmds {
         app.apply(c);
     }
+    // the right-click menu: a right-click on empty grid that deleted nothing opens it (on a note
+    // a right-click deletes it, and opens nothing; owner decision 2026-12-21)
+    if resp.secondary_clicked() {
+        app.piano_roll.menu_at = resp.interact_pointer_pos().filter(|p| !erased && grid_rect.contains(*p) && hit(*p).is_none()).map(|p| snap_tick(tick_at(p.x), grid).max(0));
+    }
+    if let Some(at) = app.piano_roll.menu_at {
+        grid_menu(app, &resp, pid, cid, at);
+    }
     if !app.piano_roll.hover_text.is_empty() {
         resp.clone().on_hover_text_at_pointer(app.piano_roll.hover_text.clone());
     }
     quantize_dialog(app, ui, pid, cid, grid.unwrap_or(PPQ / 4));
+}
+
+#[derive(Clone, Copy)]
+enum MenuChoice {
+    Cut,
+    Copy,
+    Paste,
+    Delete,
+    SelectAll,
+}
+
+/// The grid's right-click menu, open for the grid line `at`; what is chosen in it acts as its key.
+fn grid_menu(app: &mut App, resp: &egui::Response, pid: PatternId, cid: ChannelId, at: i64) {
+    let lane: Vec<Note> = app.project.pattern(pid).and_then(|p| p.lanes.iter().find(|l| l.channel_id == cid)).map(|l| l.notes.clone()).unwrap_or_default();
+    let selected: Vec<Note> = lane.iter().filter(|n| app.piano_roll.selection.contains(&n.id)).copied().collect();
+    let can_paste = !app.piano_roll.clipboard.is_empty();
+    let mut choice = None;
+    let shown = resp.context_menu(|ui| {
+        let items = [
+            (MenuChoice::Cut, "Cut", "Ctrl+X", !selected.is_empty()),
+            (MenuChoice::Copy, "Copy", "Ctrl+C", !selected.is_empty()),
+            (MenuChoice::Paste, "Paste here", "Ctrl+V", can_paste),
+            (MenuChoice::Delete, "Delete", "Del", !selected.is_empty()),
+            (MenuChoice::SelectAll, "Select all", "Ctrl+A", !lane.is_empty()),
+        ];
+        for (item, text, keys, enabled) in items {
+            if ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(keys)).clicked() {
+                choice = Some(item);
+                ui.close();
+            }
+        }
+    });
+    if shown.is_none() {
+        app.piano_roll.menu_at = None;
+    }
+    let length = app.project.pattern(pid).map(|p| p.length_ticks.0).unwrap_or(0);
+    match choice {
+        Some(MenuChoice::Cut) => cut_selection(app, &resp.ctx, pid, cid, &selected),
+        Some(MenuChoice::Copy) => copy_selection(app, &resp.ctx, &selected),
+        Some(MenuChoice::Paste) => paste_at(app, pid, cid, at, length),
+        Some(MenuChoice::Delete) => delete_selection(app, pid, cid, &selected),
+        Some(MenuChoice::SelectAll) => app.piano_roll.selection = lane.iter().map(|n| n.id).collect(),
+        None => {}
+    }
+    if choice.is_some() {
+        app.piano_roll.menu_at = None;
+    }
 }
 
 fn fmt_pos(tick: i64, bar_ticks: i64, beat_ticks: i64) -> String {
