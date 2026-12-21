@@ -1526,6 +1526,35 @@ fn a_copy_before_ctrl_s_in_the_frame_open_is_clicked_still_saves_first() {
 }
 
 #[test]
+fn a_copy_before_a_ctrl_s_that_opens_save_as_still_fills_the_clipboard() {
+    // a project never saved: Ctrl+S opens Save As, which holds the main window; the Copy before
+    // it in the same frame still copies
+    let (mut h, notes) = roll_with_a_chord();
+    assert!(h.app.piano_roll.clipboard.is_empty());
+    let ctrl_s = egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL };
+    h.frame(vec![egui::Event::Copy, ctrl_s]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Save As opened");
+    assert_eq!(h.app.piano_roll.clipboard.iter().map(|n| n.pitch).collect::<Vec<_>>(), notes.iter().map(|n| n.pitch).collect::<Vec<_>>(), "the chord copied");
+}
+
+#[test]
+fn a_nudge_after_an_undo_of_the_meter_snaps_to_the_restored_bar() {
+    // a note at the start selected, Bar snap, the time signature changed to 3/4 last
+    let (mut h, _) = roll_with_selected_in(2, &[(0, 240, 60)]);
+    h.app.piano_roll.snap = super::piano_roll::Snap::Bar;
+    let mut meter = h.app.project.meter.clone();
+    meter[0].numerator = 3;
+    assert!(h.app.try_apply(Command::SetMeterMap { meter }));
+    h.frame(vec![]);
+    // Undo (back to 4/4) and Right in one frame: one 4/4 bar right
+    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    h.frame(vec![key(egui::Key::Z, ctrl), key(egui::Key::ArrowRight, egui::Modifiers::NONE)]);
+    assert_eq!(h.app.project.meter[0].numerator, 4, "the meter undone");
+    assert_eq!(shapes(&h.lane_notes()), vec![(3840, 240, 60)], "moved by a 4/4 bar");
+}
+
+#[test]
 fn a_focused_text_field_keeps_its_clipboard_events_from_the_piano_roll() {
     let (mut h, notes) = roll_with_a_chord();
     h.frame_copied(vec![egui::Event::Copy]);

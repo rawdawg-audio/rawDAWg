@@ -3234,16 +3234,21 @@ impl App {
         // which editor takes this frame's keys, before any of them is read: the piano roll, when
         // it takes them, runs Ctrl+S, Undo and Redo in order with its own edits
         self.decide_editor_keys(ctx);
-        let saves = if !self.main_window_takes_keys(ctx) || self.deferred_save {
-            0
-        } else if self.piano_roll.takes_keys {
-            // the ones before any of the roll's edits; a later one stays in order with them
+        if self.main_window_takes_keys(ctx) && !self.deferred_save && self.piano_roll.takes_keys {
+            // a Ctrl+S before any of the roll's edits, with the Copy and Select all before it, in
+            // their order; a later one stays in order with the roll's edits
             let popup_open = egui::Popup::is_any_open(ctx);
-            ctx.input_mut(|i| piano_roll::take_leading_saves(i, popup_open))
-        } else {
-            usize::from(ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S))))
-        };
-        if saves > 0 {
+            for action in ctx.input_mut(|i| piano_roll::take_leading_actions(i, popup_open)) {
+                // (a Save that opened Save As holds the main window: nothing after it runs)
+                if !self.main_window_takes_keys(ctx) {
+                    break;
+                }
+                piano_roll::run_leading_action(self, ctx, action);
+            }
+        } else if self.main_window_takes_keys(ctx)
+            && !self.deferred_save
+            && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S)))
+        {
             self.save_project_checked();
         }
         if waiting && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {

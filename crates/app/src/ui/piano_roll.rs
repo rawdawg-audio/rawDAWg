@@ -649,7 +649,7 @@ fn quantize_notes(notes: &[Note], grid: i64, strength: f32) -> Vec<Note> {
 /// into those (also the Copy/Cut/Paste keys and, on Windows, Ctrl+Insert, Shift+Delete and
 /// Shift+Insert). ADR 0022.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum KeyAction {
+pub(crate) enum KeyAction {
     Copy,
     Cut,
     Paste,
@@ -778,26 +778,54 @@ fn key_action(e: &egui::Event, popup_open: bool) -> Option<KeyAction> {
     }
 }
 
-/// The Ctrl+S presses that come before any of the roll's edits in this frame, taken out
-/// of its input: they run where the main window reads Ctrl+S, before the frame draws anything
-/// (so a Ctrl+S in the frame File › Open… is clicked still saves, then Open opens); a Ctrl+S
-/// after one of the roll's edits stays in order with it. Returns how many were taken.
-pub(crate) fn take_leading_saves(i: &mut egui::InputState, popup_open: bool) -> usize {
-    // (Copy and Select all change nothing a save writes: a Save after them is still before any
-    // edit; review 6447610521)
-    let mut taken = 0;
-    let mut at = 0;
-    while at < i.events.len() {
-        match key_action(&i.events[at], popup_open) {
-            Some(KeyAction::Save) => {
-                i.events.remove(at);
-                taken += 1;
+/// The roll's commands of this frame up to its last Ctrl+S that comes before any of its edits
+/// (only Copy and Select all may come before such a Save: they change nothing it writes), taken
+/// out of the input to run in order where the main window reads Ctrl+S, before the frame draws
+/// anything: a Ctrl+S in the frame File › Open… is clicked still saves, then Open opens (ADR
+/// 0013), and a Copy before a Ctrl+S that opens Save As fills the clipboard first (the window's
+/// input fence would drop it if it waited for the roll; reviews 6447610521, 6448002854). A
+/// Ctrl+S after one of the roll's edits stays in order with them. Empty when no such Save is.
+pub(crate) fn take_leading_actions(i: &mut egui::InputState, popup_open: bool) -> Vec<KeyAction> {
+    // the events of the actions before the first edit, and how many of them run up to the last Save
+    let mut leading = Vec::new();
+    let mut through_save = 0;
+    for (at, e) in i.events.iter().enumerate() {
+        match key_action(e, popup_open) {
+            None => {}
+            Some(a @ (KeyAction::Save | KeyAction::Copy | KeyAction::SelectAll)) => {
+                leading.push((at, a));
+                if a == KeyAction::Save {
+                    through_save = leading.len();
+                }
             }
-            None | Some(KeyAction::Copy | KeyAction::SelectAll) => at += 1,
             Some(_) => break,
         }
     }
-    taken
+    leading.truncate(through_save);
+    for (at, _) in leading.iter().rev() {
+        i.events.remove(*at);
+    }
+    leading.into_iter().map(|(_, a)| a).collect()
+}
+
+/// Runs one of `take_leading_actions`'s commands: Copy and Select all on the lane the roll shows.
+pub(crate) fn run_leading_action(app: &mut App, ctx: &egui::Context, action: KeyAction) {
+    match action {
+        KeyAction::Save => {
+            app.save_project_checked();
+        }
+        KeyAction::Copy | KeyAction::SelectAll => {
+            let Some((pid, cid, _, _)) = target(app) else { return };
+            let lane = lane_notes(app, pid, cid);
+            if action == KeyAction::Copy {
+                let selected: Vec<Note> = lane.iter().filter(|n| app.piano_roll.selection.contains(&n.id)).copied().collect();
+                copy_selection(app, ctx, &selected);
+            } else {
+                app.piano_roll.selection = lane.iter().map(|n| n.id).collect();
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Where the roll draws the playhead in a pattern `length` ticks long, and where Ctrl+V pastes
@@ -806,6 +834,13 @@ pub(crate) fn take_leading_saves(i: &mut egui::InputState, popup_open: bool) -> 
 fn roll_playhead(app: &App, length: i64) -> Option<i64> {
     let tick = app.playhead_tick()?;
     Some(if length > 0 && app.transport_mode == rawdawg_audio_engine::TransportMode::Pattern { tick.rem_euclid(length) } else { tick })
+}
+
+/// The snap grid (`None`: off), the bar and the beat in ticks, from the project's meter as it is
+/// now (an Undo may have changed it; review 6448002854).
+fn snap_grid(app: &App) -> (Option<i64>, i64, i64) {
+    let bar = bar_ticks(&app.project);
+    (app.piano_roll.snap.ticks(bar, PPQ), bar, PPQ)
 }
 
 /// The lane's notes as they are now.
@@ -933,10 +968,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         ui.label("Add a channel and a pattern first.");
         return;
     };
-    let meter = app.project.meter_map().ok();
-    let beat_ticks = meter.as_ref().map(|m| m.position(Tick::ZERO)).map(|_| PPQ).unwrap_or(PPQ);
-    let bar_ticks = meter.as_ref().map(|m| m.bar_start_tick(1).0).filter(|t| *t > 0).unwrap_or(PPQ * 4);
-    let grid = app.piano_roll.snap.ticks(bar_ticks, beat_ticks);
+    let (grid, bar_ticks, beat_ticks) = snap_grid(app);
 
     // header
     let mut cmds: Vec<Command> = Vec::new();
@@ -1550,6 +1582,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
             // each command acts on the pattern, lane and selection as the ones before it left
             // them: an Undo may have selected another pattern (review 6447610521)
             let Some((pid, cid, _, _)) = target(app) else { break };
+            let (grid, bar_ticks, _) = snap_grid(app);
             let lane = lane_notes(app, pid, cid);
             let selected: Vec<Note> = lane.iter().filter(|n| app.piano_roll.selection.contains(&n.id)).copied().collect();
             let length = app.project.pattern(pid).map_or(length.0, |p| p.length_ticks.0);
