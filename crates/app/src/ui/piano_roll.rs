@@ -312,9 +312,10 @@ pub(crate) struct PianoRollState {
     grid_rect: Rect,
     /// The whole roll as last drawn (whether the pointer is over it before it is drawn again).
     surface: Rect,
-    /// This frame's Undo and Redo keys were left to the roll (`owns_history_keys`): it runs them
-    /// in order with its own commands, or the frame's end does if the roll did not take them.
-    pub(crate) history_keys: bool,
+    /// The roll takes this frame's editing keys (`takes_keys`, decided by the main window's
+    /// shortcuts before they read any): Undo and Redo are then left to it, run in order with its
+    /// own commands, or at the frame's end if it did not take them.
+    pub(crate) takes_keys: bool,
     pub selection: HashSet<NoteId>,
     gesture: Option<Gesture>,
     /// Pattern/channel the gesture belongs to.
@@ -351,7 +352,7 @@ impl Default for PianoRollState {
             row_h: 14.0,
             grid_rect: Rect::NOTHING,
             surface: Rect::NOTHING,
-            history_keys: false,
+            takes_keys: false,
             selection: HashSet::new(),
             gesture: None,
             gesture_target: None,
@@ -677,11 +678,11 @@ fn history_key(e: &egui::Event) -> Option<KeyAction> {
     }
 }
 
-/// Whether this frame's Undo and Redo keys belong to the roll's ordered commands rather than to
-/// the main window's shortcuts (review 6446538227: a Paste then a Ctrl+Z in one frame undoes the
-/// paste): the roll is the editor shown and takes the keys, as its key block judges it, from
-/// where it was last drawn.
-pub(crate) fn owns_history_keys(app: &App, ctx: &egui::Context) -> bool {
+/// Whether the roll takes this frame's editing keys, Undo and Redo included (so a Paste then a
+/// Ctrl+Z in one frame undoes the paste, reviews 6446538227 and 6446893811): it is the editor the
+/// frame shows (after its F-keys), and the pointer is over it (where it was last drawn) or it is
+/// the key target. One decision, made before either reader takes a key.
+pub(crate) fn takes_keys(app: &App, ctx: &egui::Context) -> bool {
     let over = ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| app.piano_roll.surface.contains(p));
     app.editor_view == super::EditorView::PianoRoll && (over || app.key_target == super::KeyTarget::PianoRoll)
 }
@@ -689,7 +690,7 @@ pub(crate) fn owns_history_keys(app: &App, ctx: &egui::Context) -> bool {
 /// The end of a frame whose Undo and Redo keys were left to the roll: the ones it did not take
 /// (it was not drawn, or did not take keys) run here, so none is lost.
 pub(crate) fn run_left_history_keys(app: &mut App, ctx: &egui::Context) {
-    if !std::mem::take(&mut app.piano_roll.history_keys) || !app.main_window_takes_keys(ctx) || ctx.memory(|m| m.focused().is_some()) {
+    if !std::mem::take(&mut app.piano_roll.takes_keys) || !app.main_window_takes_keys(ctx) || ctx.memory(|m| m.focused().is_some()) {
         return;
     }
     let mut left = Vec::new();
@@ -711,7 +712,9 @@ pub(crate) fn run_left_history_keys(app: &mut App, ctx: &egui::Context) {
 /// the lane and the selection the ones before it left (a Paste then a Cut cuts what was pasted).
 /// A paste's text (or image) is not read: the roll pastes the notes it copied last. Keys match
 /// as `consume_key` matches them (extra Shift and Alt ignored), repeats included.
-fn take_key_actions(i: &mut egui::InputState) -> Vec<KeyAction> {
+/// While a menu or list is open (`popup_open`), its dismissal and navigation keys (Escape, the
+/// arrows) are left to it.
+fn take_key_actions(i: &mut egui::InputState, popup_open: bool) -> Vec<KeyAction> {
     use egui::{Key, Modifiers};
     let mut actions = Vec::new();
     i.events.retain(|e| {
@@ -722,9 +725,11 @@ fn take_key_actions(i: &mut egui::InputState) -> Vec<KeyAction> {
             egui::Event::Key { .. } if history_key(e).is_some() => history_key(e),
             egui::Event::Key { key, pressed: true, modifiers, .. } => {
                 let plain = modifiers.matches_logically(Modifiers::NONE);
+                let navigation = matches!(key, Key::Escape | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown);
                 let ctrl = modifiers.matches_logically(Modifiers::CTRL);
                 let octave = if modifiers.shift { 12 } else { 1 };
                 match key {
+                    _ if navigation && popup_open => None,
                     Key::Delete | Key::Backspace if plain => Some(KeyAction::Delete),
                     Key::D if ctrl => Some(KeyAction::Duplicate),
                     Key::A if ctrl => Some(KeyAction::SelectAll),
@@ -1480,8 +1485,10 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     for c in std::mem::take(&mut cmds) {
         app.apply(c);
     }
-    if (hovered || app.key_target == super::KeyTarget::PianoRoll) && !text_focused && app.main_window_takes_keys(ui.ctx()) {
-        let actions = ui.input_mut(take_key_actions);
+    // (whether it takes them was decided with the frame's shortcuts: `takes_keys`)
+    let popup_open = egui::Popup::is_any_open(ui.ctx());
+    if app.piano_roll.takes_keys && !text_focused && app.main_window_takes_keys(ui.ctx()) {
+        let actions = ui.input_mut(|i| take_key_actions(i, popup_open));
         for action in actions {
             // each command acts on the lane and the selection as the ones before it left them
             let lane = lane_notes(app, pid, cid);

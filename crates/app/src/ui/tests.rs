@@ -1377,6 +1377,38 @@ fn a_pasted_phrase_with_no_note_on_screen_is_scrolled_to_one() {
 }
 
 #[test]
+fn opening_the_roll_with_f7_in_the_frame_of_a_paste_and_ctrl_z_undoes_the_paste() {
+    // a phrase copied, the roll left with F6 (it stays the key target), then F7, a Paste and a
+    // Ctrl+Z in one frame: the roll the F7 shows takes the paste and the undo, in that order
+    let (mut h, notes) = roll_with_a_chord();
+    h.frame(vec![egui::Event::Copy]);
+    h.key(egui::Key::F6, egui::Modifiers::NONE);
+    assert_eq!((h.app.editor_view, h.app.key_target), (EditorView::Rack, super::KeyTarget::PianoRoll));
+    h.app.seek(1920);
+    h.frame(vec![]);
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    let key = |key, pressed, modifiers| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    h.frame(vec![key(egui::Key::F7, true, egui::Modifiers::NONE), egui::Event::Paste("x".into()), key(egui::Key::Z, true, ctrl)]);
+    h.frame(vec![key(egui::Key::F7, false, egui::Modifiers::NONE), key(egui::Key::Z, false, ctrl)]);
+    assert_eq!(h.app.editor_view, EditorView::PianoRoll);
+    assert_eq!(h.lane_notes(), notes, "the paste undone, the chord drawn before it kept");
+    assert!(h.app.history.can_redo(), "and the paste can be redone");
+}
+
+#[test]
+fn escape_closes_the_grid_menu_and_keeps_the_selection() {
+    let (mut h, notes) = roll_with_a_chord();
+    {
+        let at = roll_point(&mut h, 1920 + 100, 72.5);
+        h.click_at(at, egui::PointerButton::Secondary);
+    }
+    assert!(!grid_menu_items(&mut h).is_empty(), "the menu is open");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(grid_menu_items(&mut h).is_empty(), "Escape closed it");
+    assert_eq!(h.app.piano_roll.selection, notes.iter().map(|n| n.id).collect(), "the selection behind it kept");
+}
+
+#[test]
 fn a_focused_text_field_keeps_its_clipboard_events_from_the_piano_roll() {
     let (mut h, notes) = roll_with_a_chord();
     h.frame_copied(vec![egui::Event::Copy]);

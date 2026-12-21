@@ -1705,6 +1705,8 @@ impl App {
     /// frame (a Save As that finished, its answer taken before this): only Escape counts, as
     /// that window's Cancel.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // the piano roll takes no editing key unless this frame's shortcuts say so below
+        self.piano_roll.takes_keys = false;
         // Escape (a fresh press: holding it does not close one dialog after the other) cancels,
         // in this order: an editor gesture (the editor takes it), an open menu or list (egui
         // closes it), the frontmost dialog (also while its text field has the focus); with none
@@ -1737,16 +1739,8 @@ impl App {
         let alt = ctx.input(|i| i.modifiers.alt);
         // read before the input lock below (egui's memory and input share the context lock)
         let popup_open = egui::Popup::is_any_open(ctx);
-        // the piano roll runs Undo and Redo in order with its own edits when it takes the keys
-        let roll_history = piano_roll::owns_history_keys(self, ctx);
-        self.piano_roll.history_keys = roll_history;
-        let (redo, undo, space, f6, f7, f8, f9, esc) = ctx.input_mut(|i| {
-            let alt = alt || roll_history;
+        let (space, f6, f7, f8, f9, esc) = ctx.input_mut(|i| {
             (
-                // redo first: egui matches Ctrl+Z "logically", so it also takes Ctrl+Shift+Z
-                !alt && (i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Z))
-                    || i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Y))),
-                !alt && i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Z)),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Space),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::F6),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::F7),
@@ -1760,18 +1754,10 @@ impl App {
                 },
             )
         });
-        if redo {
-            self.redo();
-        } else if undo {
-            self.undo();
-        }
-        if space {
-            if self.transport_running() {
-                self.send(EngineCommand::Stop);
-            } else {
-                self.play_pressed();
-            }
-        }
+        // the editor this frame's F-keys show is the one that handles its edits: decided before
+        // any history key is taken, so the piano roll, when it takes the keys, runs Undo and Redo
+        // in order with its own edits (review 6446538227, 6446893811: an F7, a Paste and a
+        // Ctrl+Z in one frame undo the paste)
         if f6 {
             self.editor_view = EditorView::Rack;
         }
@@ -1783,6 +1769,29 @@ impl App {
         }
         if f9 {
             self.editor_view = EditorView::Mixer;
+        }
+        let roll = piano_roll::takes_keys(self, ctx);
+        self.piano_roll.takes_keys = roll;
+        let (redo, undo) = ctx.input_mut(|i| {
+            let alt = alt || roll;
+            (
+                // redo first: egui matches Ctrl+Z "logically", so it also takes Ctrl+Shift+Z
+                !alt && (i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Z))
+                    || i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Y))),
+                !alt && i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Z)),
+            )
+        });
+        if redo {
+            self.redo();
+        } else if undo {
+            self.undo();
+        }
+        if space {
+            if self.transport_running() {
+                self.send(EngineCommand::Stop);
+            } else {
+                self.play_pressed();
+            }
         }
         if esc {
             self.send(EngineCommand::Panic { source: None });
