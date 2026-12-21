@@ -1555,6 +1555,58 @@ fn a_nudge_after_an_undo_of_the_meter_snaps_to_the_restored_bar() {
 }
 
 #[test]
+fn a_press_on_a_note_then_copy_copies_that_note_with_or_without_a_save() {
+    // a saved project, note A selected; a press on note B, a Copy (and a Ctrl+S) in one frame:
+    // the press selects B first, as the roll's pointer edits come before its keys
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-press-copy-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    for save in [false, true] {
+        let (mut h, notes) = roll_with_selected(&[(0, 240, 60), (960, 240, 64)]);
+        h.app.save_project_as(root.join(format!("Song{save}")));
+        assert!(!h.app.history.is_dirty());
+        h.app.piano_roll.selection = [notes[0].id].into_iter().collect();
+        let b = roll_point(&mut h, 960 + 60, 64.5);
+        h.move_to(b);
+        let press = |pressed| egui::Event::PointerButton { pos: b, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let mut events = vec![press(true), egui::Event::Copy];
+        if save {
+            events.push(egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL });
+        }
+        h.frame(events);
+        h.frame(vec![press(false)]);
+        assert_eq!(h.app.piano_roll.clipboard.iter().map(|n| n.pitch).collect::<Vec<_>>(), vec![64], "save {save}: B copied");
+        assert_eq!(h.app.piano_roll.selection, [notes[1].id].into_iter().collect(), "save {save}: B selected");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_undo_that_leaves_the_roll_without_a_pattern_still_runs_the_redo_after_it() {
+    // a project whose only pattern was added last (the toolbar's +): Ctrl+Z takes it away, the
+    // roll has no lane left, and the Ctrl+Y in the same frame brings it back
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::PianoRoll;
+    let old = h.app.project.patterns[0].clone();
+    assert!(h.app.try_apply(Command::RemovePattern { id: old.id }));
+    let pattern = old.duplicate("Pattern 2".into());
+    let id = pattern.id;
+    assert!(h.app.try_apply(Command::Batch { commands: vec![Command::AddPattern { pattern }, Command::SelectPattern { id: Some(id) }] }));
+    h.app.key_target = super::KeyTarget::PianoRoll;
+    h.frame(vec![]);
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: ctrl };
+    h.frame(vec![key(egui::Key::Z), key(egui::Key::Y)]);
+    h.frame(vec![]);
+    assert_eq!(h.app.project.patterns.iter().map(|p| p.id).collect::<Vec<_>>(), vec![id], "undone, then redone");
+    assert_eq!(h.app.project.selected_pattern, Some(id));
+    // a lane command with no lane to act on between them is skipped, the Redo still runs
+    h.frame(vec![key(egui::Key::Z), key(egui::Key::A), key(egui::Key::Y)]);
+    h.frame(vec![]);
+    assert_eq!(h.app.project.patterns.iter().map(|p| p.id).collect::<Vec<_>>(), vec![id], "undone, then redone past the Select all");
+}
+
+#[test]
 fn a_focused_text_field_keeps_its_clipboard_events_from_the_piano_roll() {
     let (mut h, notes) = roll_with_a_chord();
     h.frame_copied(vec![egui::Event::Copy]);

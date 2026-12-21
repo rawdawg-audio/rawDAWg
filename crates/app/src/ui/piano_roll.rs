@@ -778,24 +778,31 @@ fn key_action(e: &egui::Event, popup_open: bool) -> Option<KeyAction> {
     }
 }
 
-/// The roll's commands of this frame up to its last Ctrl+S that comes before any of its edits
-/// (only Copy and Select all may come before such a Save: they change nothing it writes), taken
-/// out of the input to run in order where the main window reads Ctrl+S, before the frame draws
-/// anything: a Ctrl+S in the frame File › Open… is clicked still saves, then Open opens (ADR
-/// 0013), and a Copy before a Ctrl+S that opens Save As fills the clipboard first (the window's
-/// input fence would drop it if it waited for the roll; reviews 6447610521, 6448002854). A
-/// Ctrl+S after one of the roll's edits stays in order with them. Empty when no such Save is.
-pub(crate) fn take_leading_actions(i: &mut egui::InputState, popup_open: bool) -> Vec<KeyAction> {
-    // the events of the actions before the first edit, and how many of them run up to the last Save
+/// The Ctrl+S presses of this frame that come before any of the roll's edits (Copy and Select
+/// all may come before them: they change nothing a save writes), taken out of the input to run
+/// where the main window reads Ctrl+S, before the frame draws anything: a Ctrl+S in the frame
+/// File › Open… is clicked still saves, then Open opens (ADR 0013). A Ctrl+S after one of the
+/// roll's edits stays in order with them.
+///
+/// The Copy and Select all before such a Save stay with the roll, after this frame's pointer
+/// edits, as without the Save (review 6448277943: a press on a note, then Copy, copies that
+/// note) — unless the Save opens Save As (`save_opens_window`): that window's input fence then
+/// keeps the frame's later input from the roll, pointer edits included, so they run here, in
+/// order, before it opens (review 6448002854).
+pub(crate) fn take_leading_actions(i: &mut egui::InputState, popup_open: bool, save_opens_window: bool) -> Vec<KeyAction> {
+    // the events taken, and how many of them run up to the last Save
     let mut leading = Vec::new();
     let mut through_save = 0;
     for (at, e) in i.events.iter().enumerate() {
         match key_action(e, popup_open) {
             None => {}
-            Some(a @ (KeyAction::Save | KeyAction::Copy | KeyAction::SelectAll)) => {
-                leading.push((at, a));
-                if a == KeyAction::Save {
-                    through_save = leading.len();
+            Some(KeyAction::Save) => {
+                leading.push((at, KeyAction::Save));
+                through_save = leading.len();
+            }
+            Some(a @ (KeyAction::Copy | KeyAction::SelectAll)) => {
+                if save_opens_window {
+                    leading.push((at, a));
                 }
             }
             Some(_) => break,
@@ -1579,9 +1586,26 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
             if !app.main_window_takes_keys(ui.ctx()) {
                 break;
             }
+            // the project's own commands need no lane: an Undo may leave the roll without one,
+            // and a Redo or Save after it still runs (review 6448277943)
+            match action {
+                KeyAction::Undo => {
+                    app.undo();
+                    continue;
+                }
+                KeyAction::Redo => {
+                    app.redo();
+                    continue;
+                }
+                KeyAction::Save => {
+                    app.save_project_checked();
+                    continue;
+                }
+                _ => {}
+            }
             // each command acts on the pattern, lane and selection as the ones before it left
             // them: an Undo may have selected another pattern (review 6447610521)
-            let Some((pid, cid, _, _)) = target(app) else { break };
+            let Some((pid, cid, _, _)) = target(app) else { continue };
             let (grid, bar_ticks, _) = snap_grid(app);
             let lane = lane_notes(app, pid, cid);
             let selected: Vec<Note> = lane.iter().filter(|n| app.piano_roll.selection.contains(&n.id)).copied().collect();
@@ -1622,11 +1646,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                     }
                 }
                 KeyAction::Duplicate => {}
-                KeyAction::Undo => app.undo(),
-                KeyAction::Redo => app.redo(),
-                KeyAction::Save => {
-                    app.save_project_checked();
-                }
+                KeyAction::Undo | KeyAction::Redo | KeyAction::Save => {}
                 KeyAction::Nudge { steps, semitones } => {
                     // the selection as one block, as a drag moves it; past the end the pattern
                     // grows (up to the longest pattern drawing makes, or its own end if longer)

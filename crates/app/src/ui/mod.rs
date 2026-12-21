@@ -3238,7 +3238,8 @@ impl App {
             // a Ctrl+S before any of the roll's edits, with the Copy and Select all before it, in
             // their order; a later one stays in order with the roll's edits
             let popup_open = egui::Popup::is_any_open(ctx);
-            for action in ctx.input_mut(|i| piano_roll::take_leading_actions(i, popup_open)) {
+            let opens_window = self.save_opens_save_as();
+            for action in ctx.input_mut(|i| piano_roll::take_leading_actions(i, popup_open, opens_window)) {
                 // (a Save that opened Save As holds the main window: nothing after it runs)
                 if !self.main_window_takes_keys(ctx) {
                     break;

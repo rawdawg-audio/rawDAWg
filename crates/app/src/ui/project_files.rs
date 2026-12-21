@@ -703,6 +703,14 @@ impl App {
     }
 
     /// Save to the current folder (revision stamped; autosaves cleared on success).
+    /// Whether Save (`save_project_checked`) would open Save As rather than write or refuse: a
+    /// never-saved project, with no save running and not read-only.
+    pub(crate) fn save_opens_save_as(&mut self) -> bool {
+        // (the same checks as `project_busy`, without its status lines)
+        let busy = self.files.save_job.is_some() || self.recording_session() || super::piano_roll::quantize_previewing(self);
+        !busy && self.files.read_only.is_none() && self.is_never_saved()
+    }
+
     pub(crate) fn save_project_checked(&mut self) -> SaveResult {
         // one save at a time: a Save As running (its trash step included) holds every other save
         if self.project_busy() {

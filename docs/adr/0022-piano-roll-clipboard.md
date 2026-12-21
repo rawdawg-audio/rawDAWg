@@ -39,14 +39,19 @@ The tests passed because the `Harness` built the key events the window never sen
    the pointer is over its visible part with no window in front of it, as egui judges a hover,
    or it is the key target). The roll's key block follows that decision. The main window then
    leaves Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y, and any Ctrl+S that comes after one of the roll's edits,
-   to it, so they run in that same order. A Ctrl+S before the roll's edits runs in the frame's
-   logic with the Copy and Select all before it, in their order (they change nothing a save
-   writes, and a Copy before a Ctrl+S that opens Save As still copies; `take_leading_actions`) (an F7, a Paste and a Ctrl+Z undo the paste;
+   to it, so they run in that same order. A Ctrl+S before the roll's edits (Copy and Select all
+   may come before it: they change nothing a save writes) runs in the frame's logic
+   (`take_leading_actions`). The Copy and Select all before it stay with the roll, after the
+   frame's pointer edits, as without the Save; only when that Save opens Save As, whose input
+   fence keeps the rest of the frame from the roll, do they run with it, in order, before it
+   opens (an F7, a Paste and a Ctrl+Z undo the paste;
    a Paste then a Ctrl+S saves it); a Ctrl+S before them is still read in the frame's logic, so
    a Ctrl+S in the frame File › Open… is clicked saves, then Open opens (ADR 0013). Any left to
    the roll that it did not take run at the frame's end (reviews 6446538227, 6446893811,
    6447185166, 6447610521, 6448002854). Each command acts on the pattern, lane and snap grid as
-   the ones before it left them (an Undo may select another pattern or restore another meter). While a menu or list is open, Escape and
+   the ones before it left them (an Undo may select another pattern or restore another meter);
+   Undo, Redo and Save need no lane, and a lane command with none to act on is skipped, not the
+   end of the frame's commands. While a menu or list is open, Escape and
    the arrows are left to it. The
    key shortcuts for C, X and V are gone, so no path exists that only a test reaches.
 2. **The notes stay in the roll's own clipboard.** The text of a paste event is not read: Ctrl+V
