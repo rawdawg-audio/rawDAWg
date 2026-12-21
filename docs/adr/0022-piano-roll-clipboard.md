@@ -33,8 +33,11 @@ The tests passed because the `Harness` built the key events the window never sen
    frame's events, with its other editing keys (Delete, Ctrl+D, Ctrl+A, arrows, Escape), as a list
    in the order they came (`take_key_actions`), and runs each against the lane and the selection
    the ones before it left: a Paste then a Cut in one frame cuts what was pasted, two Pastes paste
-   twice (review 6446201736). The key shortcuts for C, X and V are gone, so no path exists that
-   only a test reaches.
+   twice (review 6446201736). While the roll takes the keys (it is the editor shown, and the
+   pointer is over it or it is the key target), the main window's Undo and Redo shortcuts leave
+   Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y to it, so they run in that same order (a Paste then a Ctrl+Z
+   undoes the paste); any the roll did not take run at the frame's end (review 6446538227). The
+   key shortcuts for C, X and V are gone, so no path exists that only a test reaches.
 2. **The notes stay in the roll's own clipboard.** The text of a paste event is not read: Ctrl+V
    pastes the notes the roll copied last.
 3. **Copy and cut also put one line of text on the system clipboard** (`3 notes from rawDAWg`,
@@ -44,7 +47,13 @@ The tests passed because the `Harness` built the key events the window never sen
    `delete_selection` in `piano_roll.rs`), for the keys now and the right-click menu of slice 4.
    Cut is one `RemoveNotes`; when the history refuses it nothing changes, the clipboard included.
    A paste that would put more notes in the lane than saving allows (`Limits::max_notes_per_lane`)
-   is refused before anything changes, since `AddNotes` does not count them.
+   is refused before anything changes, since `AddNotes` does not count them. `AddNotes`,
+   `RemoveNotes` and `UpdateNotes` check note ids against one index of the lane, so pasting,
+   cutting or moving many notes in a long lane stays linear, and a refused command changes
+   nothing (review 6446538227).
+5. **Ctrl+V pastes at the playhead where the roll draws it** (one conversion for both: the
+   position in the looping pattern in Pattern mode, the song position in Song mode), and a paste
+   ends with a pasted note on screen, judged by the rectangle the note is drawn and pressed in.
 
 ## Alternatives
 

@@ -1737,7 +1737,11 @@ impl App {
         let alt = ctx.input(|i| i.modifiers.alt);
         // read before the input lock below (egui's memory and input share the context lock)
         let popup_open = egui::Popup::is_any_open(ctx);
+        // the piano roll runs Undo and Redo in order with its own edits when it takes the keys
+        let roll_history = piano_roll::owns_history_keys(self, ctx);
+        self.piano_roll.history_keys = roll_history;
         let (redo, undo, space, f6, f7, f8, f9, esc) = ctx.input_mut(|i| {
+            let alt = alt || roll_history;
             (
                 // redo first: egui matches Ctrl+Z "logically", so it also takes Ctrl+Shift+Z
                 !alt && (i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Z))
@@ -3391,6 +3395,8 @@ impl App {
             ui.ctx().options_mut(|o| o.input_options.surrender_focus_on = prev);
             layer
         });
+        // Undo or Redo left to a piano roll that did not take them this frame
+        piano_roll::run_left_history_keys(self, ui.ctx());
         // after this frame's input: a Save pressed in this frame started its write after `step`
         // answered the close request, so hold the close for it too; then a finished preset save
         // closes the window only if the close still stands

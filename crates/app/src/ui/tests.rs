@@ -1318,6 +1318,65 @@ fn a_paste_past_the_lane_limit_changes_nothing() {
 }
 
 #[test]
+fn a_paste_then_ctrl_z_in_one_frame_undoes_the_paste() {
+    // the chord drawn before is the edit at the top of the history
+    let (mut h, notes) = roll_with_a_chord();
+    h.frame(vec![egui::Event::Copy]);
+    h.app.seek(1920);
+    h.frame(vec![]);
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    let z = |pressed, modifiers| egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed, repeat: false, modifiers };
+    h.frame(vec![egui::Event::Paste("x".into()), z(true, ctrl)]);
+    h.frame(vec![z(false, ctrl)]);
+    assert_eq!(h.lane_notes(), notes, "the paste undone, the chord kept");
+    assert!(h.app.history.can_redo(), "and the paste can be redone");
+    let shift = egui::Modifiers { shift: true, ..ctrl };
+    h.frame(vec![z(true, shift)]);
+    h.frame(vec![z(false, shift)]);
+    assert_eq!(h.lane_notes().len(), 6, "redone");
+    // with the roll not drawn in a frame (its editor hidden), its Ctrl+Z is not lost
+    h.parts &= !16;
+    h.frame(vec![z(true, ctrl)]);
+    h.frame(vec![z(false, ctrl)]);
+    assert_eq!(h.lane_notes(), notes, "undone at the frame's end");
+}
+
+#[test]
+fn in_song_mode_ctrl_v_pastes_at_the_playhead_the_roll_draws() {
+    // a one-bar pattern, the song's playhead in bar 2: the roll draws it there, not wrapped
+    let (mut h, notes) = roll_with_a_chord();
+    h.frame(vec![egui::Event::Copy]);
+    h.app.transport_mode = rawdawg_audio_engine::TransportMode::Song;
+    h.app.seek(4800);
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    let pasted: Vec<_> = h.lane_notes().into_iter().filter(|n| notes.iter().all(|o| o.id != n.id)).map(|n| n.tick.0).collect();
+    assert_eq!(pasted, vec![4800, 4800, 4800], "pasted at the playhead as drawn");
+    assert_eq!(pattern_length(&h).0, 7680, "the pattern grew to hold them");
+}
+
+#[test]
+fn a_pasted_phrase_with_no_note_on_screen_is_scrolled_to_one() {
+    // the phrase's first note (C2) is below the view at the playhead; its second (C4) has its
+    // row in view but lies ten bars to the right: no pasted note can be grabbed
+    let (mut h, notes) = roll_with_selected_in(12, &[(0, 240, 36), (40 * 960, 240, 60)]);
+    h.frame(vec![egui::Event::Copy]);
+    assert!(!h.app.piano_roll.pitch_in_view(36) && h.app.piano_roll.pitch_in_view(60), "C2 out of view, C4's row in it");
+    h.app.seek(0);
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    h.frame(vec![]);
+    let pasted: Vec<_> = h.lane_notes().into_iter().filter(|n| notes.iter().all(|o| o.id != n.id)).collect();
+    assert_eq!(pasted.len(), 2);
+    assert!(pasted.iter().any(|n| h.app.piano_roll.note_in_view(n)), "a pasted note's rectangle is in the grid");
+    // and it is the one a press there takes
+    let shown = *pasted.iter().find(|n| h.app.piano_roll.note_in_view(n)).unwrap();
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let at = super::piano_roll::grid_point(&h.app.piano_roll, surface, shown.tick.0 + 30, f32::from(shown.pitch) + 0.5);
+    let to = at + egui::vec2(0.0, -2.0 * h.app.piano_roll.row_h);
+    h.drag(at, to, egui::PointerButton::Primary);
+    assert!(h.lane_notes().iter().any(|n| n.id == shown.id && n.pitch == shown.pitch + 2), "{:?}", shapes(&h.lane_notes()));
+}
+
+#[test]
 fn a_focused_text_field_keeps_its_clipboard_events_from_the_piano_roll() {
     let (mut h, notes) = roll_with_a_chord();
     h.frame_copied(vec![egui::Event::Copy]);

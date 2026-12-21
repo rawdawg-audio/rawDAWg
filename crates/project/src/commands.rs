@@ -643,8 +643,11 @@ impl Command {
                     }
                 };
                 let ids: Vec<NoteId> = notes.iter().map(|n| n.id).collect();
+                // one index of the lane's ids (a paste of many notes into a long lane stays
+                // linear); an id twice in the batch is refused too
+                let mut taken: std::collections::HashSet<NoteId> = lane.notes.iter().map(|e| e.id).collect();
                 for n in &notes {
-                    if lane.notes.iter().any(|e| e.id == n.id) {
+                    if !taken.insert(n.id) {
                         return Err(CommandError::Invalid(format!("note id {} already exists", n.id)));
                     }
                 }
@@ -655,11 +658,16 @@ impl Command {
             Command::RemoveNotes { pattern_id, channel_id, note_ids } => {
                 let pat = p.pattern_mut(pattern_id).ok_or_else(|| unknown("pattern", pattern_id))?;
                 let lane = pat.lanes.iter_mut().find(|l| l.channel_id == channel_id).ok_or_else(|| unknown("lane", channel_id))?;
+                // every id checked against one index before anything is removed (linear, and a
+                // refused removal changes nothing); the inverse lists them in the order asked
+                let at: std::collections::HashMap<NoteId, usize> = lane.notes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+                let mut gone = std::collections::HashSet::with_capacity(note_ids.len());
                 let mut removed = Vec::with_capacity(note_ids.len());
                 for id in &note_ids {
-                    let i = lane.notes.iter().position(|n| n.id == *id).ok_or_else(|| unknown("note", id))?;
-                    removed.push(lane.notes.remove(i));
+                    let i = at.get(id).copied().filter(|_| gone.insert(*id)).ok_or_else(|| unknown("note", id))?;
+                    removed.push(lane.notes[i]);
                 }
+                lane.notes.retain(|n| !gone.contains(&n.id));
                 Ok(Command::AddNotes { pattern_id, channel_id, notes: removed })
             }
             Command::UpdateNotes { pattern_id, channel_id, notes } => {
@@ -671,10 +679,12 @@ impl Command {
                 }
                 let pat = p.pattern_mut(pattern_id).expect("checked");
                 let lane = pat.lanes.iter_mut().find(|l| l.channel_id == channel_id).ok_or_else(|| unknown("lane", channel_id))?;
+                // one index of the lane's ids, every id checked before any note changes
+                let at: std::collections::HashMap<NoteId, usize> = lane.notes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+                let slots: Vec<usize> = notes.iter().map(|n| at.get(&n.id).copied().ok_or_else(|| unknown("note", n.id))).collect::<Result<_, _>>()?;
                 let mut old = Vec::with_capacity(notes.len());
-                for n in &notes {
-                    let slot = lane.notes.iter_mut().find(|e| e.id == n.id).ok_or_else(|| unknown("note", n.id))?;
-                    old.push(std::mem::replace(slot, *n));
+                for (n, i) in notes.iter().zip(slots) {
+                    old.push(std::mem::replace(&mut lane.notes[i], *n));
                 }
                 lane.notes.sort_by_key(|n| (n.tick, n.order, n.pitch, n.id));
                 Ok(Command::UpdateNotes { pattern_id, channel_id, notes: old })
@@ -1608,6 +1618,37 @@ mod tests {
         h.undo(&mut p).unwrap();
         assert_eq!(p.patterns[0].lanes[0].notes.len(), 3);
         assert!(p.patterns[0].lanes[0].notes.iter().any(|n| n.id == notes[1].id));
+    }
+
+    #[test]
+    fn note_commands_on_long_lanes_stay_linear_and_refuse_whole() {
+        // a paste of 100 000 notes into a lane of 100 000 (review 6446538227): with an id search
+        // per note this is 10^10 comparisons, seconds even optimized; with one index, milliseconds.
+        // The bound is generous so a loaded machine passes, and a quadratic search does not.
+        let mut p = proj();
+        let (pid, cid) = (p.patterns[0].id, p.channels[0].id);
+        let many = |n: usize| (0..n).map(|i| note((i % 16) as i64 * 240, 40 + (i % 40) as u8)).collect::<Vec<_>>();
+        let (first, second) = (many(100_000), many(100_000));
+        let started = std::time::Instant::now();
+        Command::AddNotes { pattern_id: pid, channel_id: cid, notes: first.clone() }.apply(&mut p).unwrap();
+        Command::AddNotes { pattern_id: pid, channel_id: cid, notes: second.clone() }.apply(&mut p).unwrap();
+        let moved: Vec<Note> = second.iter().map(|n| Note { pitch: n.pitch + 1, ..*n }).collect();
+        Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: moved }.apply(&mut p).unwrap();
+        let inverse = Command::RemoveNotes { pattern_id: pid, channel_id: cid, note_ids: second.iter().map(|n| n.id).collect() }.apply(&mut p).unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
+        assert_eq!(p.patterns[0].lanes[0].notes.len(), 100_000);
+        let Command::AddNotes { notes: back, .. } = inverse else { panic!("{inverse:?}") };
+        assert_eq!(back.iter().map(|n| n.id).collect::<Vec<_>>(), second.iter().map(|n| n.id).collect::<Vec<_>>(), "the inverse lists them in the order asked");
+        // refused as a whole: an id twice in one batch, an unknown or repeated id to remove or update
+        let before = p.clone();
+        let twice = note(0, 60);
+        assert!(Command::AddNotes { pattern_id: pid, channel_id: cid, notes: vec![twice, twice] }.apply(&mut p).is_err());
+        let known = first[0].id;
+        assert!(Command::RemoveNotes { pattern_id: pid, channel_id: cid, note_ids: vec![known, NoteId::new()] }.apply(&mut p).is_err());
+        assert!(Command::RemoveNotes { pattern_id: pid, channel_id: cid, note_ids: vec![known, known] }.apply(&mut p).is_err());
+        assert!(Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: vec![Note { pitch: 1, ..first[0] }, note(0, 60)] }.apply(&mut p).is_err());
+        assert_eq!(p, before, "nothing changed by the refused commands");
     }
 
     #[test]

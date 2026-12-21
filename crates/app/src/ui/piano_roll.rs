@@ -256,6 +256,37 @@ pub(crate) struct QuantizeDialog {
 const OWNER: rawdawg_project::GestureOwner = super::gesture_owner::PIANO_ROLL;
 const QUANTIZE: rawdawg_project::GestureOwner = super::gesture_owner::QUANTIZE;
 
+/// Where the grid's notes are on screen: one mapping for drawing them, finding the note under the
+/// pointer and telling whether a pasted note can be reached (review 6446538227).
+#[derive(Clone, Copy, Debug)]
+struct Geometry {
+    grid: Rect,
+    scroll_tick: f32,
+    ppt: f32,
+    view_top: f32,
+    row_h: f32,
+}
+
+impl Geometry {
+    fn x_of(&self, tick: i64) -> f32 {
+        self.grid.min.x + (tick as f32 - self.scroll_tick) * self.ppt
+    }
+    fn y_of(&self, pitch_edge: f32) -> f32 {
+        self.grid.min.y + (self.view_top - pitch_edge) * self.row_h
+    }
+    /// A note's rectangle (at least 3 points wide), as drawn and hit.
+    fn note_rect(&self, n: &Note) -> Rect {
+        Rect::from_min_max(
+            pos2(self.x_of(n.tick.0), self.y_of(f32::from(n.pitch) + 1.0)),
+            pos2(self.x_of(n.end_tick().0).max(self.x_of(n.tick.0) + 3.0), self.y_of(f32::from(n.pitch))),
+        )
+    }
+    /// Whether some of `n` shows in the grid (where it is drawn and can be pressed).
+    fn shows(&self, n: &Note) -> bool {
+        self.note_rect(n).intersects(self.grid)
+    }
+}
+
 /// Screen position of (tick, pitch) inside the grid for the current view (tests).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn grid_point(st: &PianoRollState, full: Rect, tick: i64, pitch: f32) -> Pos2 {
@@ -279,6 +310,11 @@ pub(crate) struct PianoRollState {
     pub(crate) row_h: f32,
     /// The note grid as last drawn (what a paste scrolls its notes into).
     grid_rect: Rect,
+    /// The whole roll as last drawn (whether the pointer is over it before it is drawn again).
+    surface: Rect,
+    /// This frame's Undo and Redo keys were left to the roll (`owns_history_keys`): it runs them
+    /// in order with its own commands, or the frame's end does if the roll did not take them.
+    pub(crate) history_keys: bool,
     pub selection: HashSet<NoteId>,
     gesture: Option<Gesture>,
     /// Pattern/channel the gesture belongs to.
@@ -314,6 +350,8 @@ impl Default for PianoRollState {
             px_per_tick: 80.0 / PPQ as f32,
             row_h: 14.0,
             grid_rect: Rect::NOTHING,
+            surface: Rect::NOTHING,
+            history_keys: false,
             selection: HashSet::new(),
             gesture: None,
             gesture_target: None,
@@ -335,6 +373,17 @@ impl PianoRollState {
         self.gesture.is_some()
     }
 
+    /// The grid's mapping for the view as it is now (in the grid as last drawn).
+    fn geometry(&self) -> Geometry {
+        Geometry { grid: self.grid_rect, scroll_tick: self.scroll_tick, ppt: self.px_per_tick, view_top: self.view_top, row_h: self.row_h }
+    }
+
+    /// Whether some of `n` shows in the grid as last drawn (where it can be pressed).
+    #[cfg(test)]
+    pub(crate) fn note_in_view(&self, n: &Note) -> bool {
+        self.geometry().shows(n)
+    }
+
     /// Whether some of row `pitch` shows in the grid as last drawn.
     #[cfg(test)]
     pub(crate) fn pitch_in_view(&self, pitch: u8) -> bool {
@@ -342,22 +391,26 @@ impl PianoRollState {
         f32::from(pitch) + 1.0 > self.view_top - rows && f32::from(pitch) < self.view_top
     }
 
-    /// Scrolls vertically, unless the row of one of `pitches` already shows, so the one nearest
-    /// to the view's middle shows in the middle (the notes between them may be anywhere).
-    fn reveal_pitches(&mut self, pitches: &[u8]) {
+    /// Scrolls, unless one of `notes` already shows, so the one nearest to the grid's middle
+    /// does: its row in the middle, and in time to the middle too if it is out of view there.
+    fn reveal_notes(&mut self, notes: &[Note]) {
+        let geo = self.geometry();
         let rows = self.grid_rect.height() / self.row_h;
-        if !rows.is_finite() || rows <= 0.0 {
+        let ticks = self.grid_rect.width() / self.px_per_tick;
+        if !(rows.is_finite() && rows > 0.0 && ticks.is_finite() && ticks > 0.0) || notes.iter().any(|n| geo.shows(n)) {
             return;
         }
-        let shown = |p: u8| f32::from(p) + 1.0 > self.view_top - rows && f32::from(p) < self.view_top;
-        if pitches.iter().any(|p| shown(*p)) {
-            return;
-        }
-        let middle = self.view_top - rows / 2.0;
-        let Some(nearest) = pitches.iter().copied().min_by(|a, b| (f32::from(*a) + 0.5 - middle).abs().total_cmp(&(f32::from(*b) + 0.5 - middle).abs())) else {
+        let middle = self.grid_rect.center();
+        let Some(n) = notes.iter().min_by(|a, b| geo.note_rect(a).center().distance(middle).total_cmp(&geo.note_rect(b).center().distance(middle))) else {
             return;
         };
-        self.view_top = (f32::from(nearest) + 0.5 + rows / 2.0).clamp(rows.min(128.0), 128.0);
+        let r = geo.note_rect(n);
+        if r.max.y <= self.grid_rect.min.y || r.min.y >= self.grid_rect.max.y {
+            self.view_top = (f32::from(n.pitch) + 0.5 + rows / 2.0).clamp(rows.min(128.0), 128.0);
+        }
+        if r.max.x <= self.grid_rect.min.x || r.min.x >= self.grid_rect.max.x {
+            self.scroll_tick = ((n.tick.0 + n.duration_ticks.0 / 2) as f32 - ticks / 2.0).max(0.0);
+        }
     }
 
     /// Notes sounding while the pointer draws or moves them.
@@ -605,6 +658,53 @@ enum KeyAction {
         semitones: i32,
     },
     Escape,
+    Undo,
+    Redo,
+}
+
+/// Undo (Ctrl+Z) or Redo (Ctrl+Shift+Z, Ctrl+Y) as the main window's shortcut matches them; a
+/// Ctrl+Alt chord is AltGr typing on Windows, not a shortcut.
+fn history_key(e: &egui::Event) -> Option<KeyAction> {
+    let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { return None };
+    if modifiers.alt || !modifiers.matches_logically(egui::Modifiers::CTRL) {
+        return None;
+    }
+    match key {
+        egui::Key::Z if modifiers.shift => Some(KeyAction::Redo),
+        egui::Key::Z => Some(KeyAction::Undo),
+        egui::Key::Y => Some(KeyAction::Redo),
+        _ => None,
+    }
+}
+
+/// Whether this frame's Undo and Redo keys belong to the roll's ordered commands rather than to
+/// the main window's shortcuts (review 6446538227: a Paste then a Ctrl+Z in one frame undoes the
+/// paste): the roll is the editor shown and takes the keys, as its key block judges it, from
+/// where it was last drawn.
+pub(crate) fn owns_history_keys(app: &App, ctx: &egui::Context) -> bool {
+    let over = ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| app.piano_roll.surface.contains(p));
+    app.editor_view == super::EditorView::PianoRoll && (over || app.key_target == super::KeyTarget::PianoRoll)
+}
+
+/// The end of a frame whose Undo and Redo keys were left to the roll: the ones it did not take
+/// (it was not drawn, or did not take keys) run here, so none is lost.
+pub(crate) fn run_left_history_keys(app: &mut App, ctx: &egui::Context) {
+    if !std::mem::take(&mut app.piano_roll.history_keys) || !app.main_window_takes_keys(ctx) || ctx.memory(|m| m.focused().is_some()) {
+        return;
+    }
+    let mut left = Vec::new();
+    ctx.input_mut(|i| {
+        i.events.retain(|e| match history_key(e) {
+            Some(a) => {
+                left.push(a);
+                false
+            }
+            None => true,
+        })
+    });
+    for a in left {
+        if a == KeyAction::Undo { app.undo() } else { app.redo() }
+    }
 }
 
 /// Takes the roll's commands out of the frame's input, in the order they came: each acts on
@@ -619,6 +719,7 @@ fn take_key_actions(i: &mut egui::InputState) -> Vec<KeyAction> {
             egui::Event::Copy => Some(KeyAction::Copy),
             egui::Event::Cut => Some(KeyAction::Cut),
             egui::Event::Paste(_) | egui::Event::PasteImage(_) => Some(KeyAction::Paste),
+            egui::Event::Key { .. } if history_key(e).is_some() => history_key(e),
             egui::Event::Key { key, pressed: true, modifiers, .. } => {
                 let plain = modifiers.matches_logically(Modifiers::NONE);
                 let ctrl = modifiers.matches_logically(Modifiers::CTRL);
@@ -641,6 +742,14 @@ fn take_key_actions(i: &mut egui::InputState) -> Vec<KeyAction> {
         action.is_none()
     });
     actions
+}
+
+/// Where the roll draws the playhead in a pattern `length` ticks long, and where Ctrl+V pastes
+/// when that is in view: in Pattern mode the position inside the looping pattern, in Song mode
+/// the song position itself (review 6446538227: one conversion for both).
+fn roll_playhead(app: &App, length: i64) -> Option<i64> {
+    let tick = app.playhead_tick()?;
+    Some(if length > 0 && app.transport_mode == rawdawg_audio_engine::TransportMode::Pattern { tick.rem_euclid(length) } else { tick })
 }
 
 /// The lane's notes as they are now.
@@ -741,7 +850,7 @@ fn paste_at(app: &mut App, pid: PatternId, cid: ChannelId, at: i64, length: i64)
     };
     let ids: HashSet<NoteId> = pasted.iter().map(|n| n.id).collect();
     let n = pasted.len();
-    let pitches: Vec<u8> = pasted.iter().map(|n| n.pitch).collect();
+    let shown = pasted.clone();
     let add = Command::AddNotes { pattern_id: pid, channel_id: cid, notes: pasted };
     let cmd = match grow {
         Some(g) => Command::Batch { commands: vec![g, add] },
@@ -751,7 +860,7 @@ fn paste_at(app: &mut App, pid: PatternId, cid: ChannelId, at: i64, length: i64)
         let bar = bar_ticks(&app.project);
         let st = &mut app.piano_roll;
         st.selection = ids;
-        st.reveal_pitches(&pitches);
+        st.reveal_notes(&shown);
         app.key_target = super::KeyTarget::PianoRoll;
         let grew = grew_to.map(|t| format!("; the pattern grew to {} bars", t / bar)).unwrap_or_default();
         app.status_line = format!("Pasted {} at {}{grew}. Drag them where you want", count_notes(n), fmt_pos(at, bar, PPQ));
@@ -853,6 +962,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     let avail = ui.available_size();
     let total_h = avail.y.max(220.0);
     let (full, _) = ui.allocate_exact_size(vec2(avail.x.max(300.0), total_h), Sense::hover());
+    app.piano_roll.surface = full;
     let resp = ui.interact(full, egui::Id::unique("piano-roll-surface"), Sense::click_and_drag());
     let painter = ui.painter_at(full);
     painter.rect_filled(full, 3.0, theme::BACKGROUND);
@@ -897,11 +1007,12 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         let st = &app.piano_roll;
         (st.view_top, st.scroll_tick, st.px_per_tick, st.row_h)
     };
-    let x_of = |tick: i64| grid_rect.min.x + (tick as f32 - scroll_tick) * ppt;
-    let y_of = |pitch_edge: f32| grid_rect.min.y + (view_top - pitch_edge) * row_h;
+    let geo = Geometry { grid: grid_rect, scroll_tick, ppt, view_top, row_h };
+    let x_of = |tick: i64| geo.x_of(tick);
+    let y_of = |pitch_edge: f32| geo.y_of(pitch_edge);
     let tick_at = |x: f32| (scroll_tick + (x - grid_rect.min.x) / ppt).floor() as i64;
     let pitch_at = |y: f32| (view_top - (y - grid_rect.min.y) / row_h).floor() as i32;
-    let note_rect = |n: &Note| Rect::from_min_max(pos2(x_of(n.tick.0), y_of(n.pitch as f32 + 1.0)), pos2(x_of(n.end_tick().0).max(x_of(n.tick.0) + 3.0), y_of(n.pitch as f32)));
+    let note_rect = |n: &Note| geo.note_rect(n);
 
     // rows + scale highlight
     let bottom_pitch = (view_top - grid_rect.height() / row_h).floor().max(0.0) as i32;
@@ -1071,8 +1182,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     // playhead
-    if let Some(tick) = app.playhead_tick() {
-        let local = if length.0 > 0 && app.transport_mode == rawdawg_audio_engine::TransportMode::Pattern { tick.rem_euclid(length.0) } else { tick };
+    if let Some(local) = roll_playhead(app, length.0) {
         let x = x_of(local);
         if x >= grid_rect.min.x && x <= grid_rect.max.x {
             painter.line_segment([pos2(x, ruler_rect.min.y), pos2(x, full.max.y)], Stroke::new(1.5, theme::WARNING));
@@ -1389,7 +1499,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                 KeyAction::Paste => {
                     // at the playhead (snapped) when it is in view, else at the view start
                     let visible = (scroll_tick as i64)..=((scroll_tick + grid_rect.width() / ppt.max(1e-6)) as i64);
-                    let at = app.playhead_tick().map(|t| if length > 0 { t.rem_euclid(length) } else { t }).filter(|t| visible.contains(t)).unwrap_or(scroll_tick as i64);
+                    let at = roll_playhead(app, length).filter(|t| visible.contains(t)).unwrap_or(scroll_tick as i64);
                     paste_at(app, pid, cid, snap_tick(at, grid).max(0), length);
                 }
                 KeyAction::Duplicate if !selected.is_empty() => {
@@ -1413,6 +1523,8 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                     }
                 }
                 KeyAction::Duplicate => {}
+                KeyAction::Undo => app.undo(),
+                KeyAction::Redo => app.redo(),
                 KeyAction::Nudge { steps, semitones } => {
                     // the selection as one block, as a drag moves it; past the end the pattern
                     // grows (up to the longest pattern drawing makes, or its own end if longer)
