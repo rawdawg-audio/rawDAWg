@@ -267,8 +267,8 @@ impl Gesture {
     }
 }
 
-/// What the next note drawn copies: the note last touched in the roll (pressed, or drawn), as the
-/// roll's own drags left it.
+/// What the next note drawn copies: the note last touched in the roll (pressed, or drawn), with
+/// what the roll's own drags changed of it since.
 #[derive(Clone, Copy, Debug)]
 struct NoteTemplate {
     /// That note; its values below stay when it is deleted.
@@ -667,11 +667,13 @@ fn target(app: &App) -> Option<(PatternId, ChannelId, Vec<Note>, Tick)> {
     Some((pid, cid, notes, pat.length_ticks))
 }
 
+/// Sounds `pitch` until `audition_off`, at `velocity` as given: a note's own, as its playback has
+/// it, however quiet (a note's velocity is always above 0, which would be a note-off).
 fn audition_on(app: &mut App, pitch: u8, velocity: f32) {
     let id = app.piano_roll.next_live_id;
     app.piano_roll.next_live_id = app.piano_roll.next_live_id.wrapping_add(1);
     if let Some(ch) = app.piano_roll.channel.or(app.selected_channel) {
-        app.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, EventSource::Mouse, 0, id, pitch, velocity.clamp(0.05, 1.0)) });
+        app.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, EventSource::Mouse, 0, id, pitch, velocity) });
         app.piano_roll.audition.push((id, pitch));
     }
 }
@@ -712,7 +714,7 @@ fn end_unseen_gesture(app: &mut App) {
                 let _ = app.history.cancel_gesture(OWNER, &mut app.project);
             }
         }
-        Some(_) => commit_gesture(app),
+        Some(g) => commit_gesture(app, &g),
         None => {}
     }
     if !app.piano_roll.audition.is_empty() {
@@ -850,19 +852,30 @@ pub(crate) fn grown_length(project: &rawdawg_project::Project, pid: PatternId, e
     Some(Command::SetPatternLength { id: pid, length_ticks: length, steps, step_ticks: pat.step_ticks })
 }
 
-fn commit_gesture(app: &mut App) {
-    if app.history.owns_gesture(OWNER) {
-        let _ = app.history.commit_gesture(OWNER);
-        app.recompile();
+/// Ends the roll's drag `gesture` (already taken from the roll) as one undo step. What it changed
+/// of the note last touched, its length or its velocity, the next note drawn copies; a drag of
+/// other notes, one that changed nothing or one the history refused leaves that as it was, also
+/// where the note itself is no longer so (after an Undo; review 6466122136).
+fn commit_gesture(app: &mut App, gesture: &Gesture) {
+    if !app.history.owns_gesture(OWNER) {
+        return;
     }
-    // the next note drawn copies the last touched one as this drag left it (a cancelled drag
-    // does not come here, and changes nothing of it)
-    let st = &app.piano_roll;
-    if let Some((pid, cid)) = st.gesture_target
+    let committed = app.history.commit_gesture(OWNER).is_ok();
+    app.recompile();
+    let (Gesture::Move { orig, .. } | Gesture::Resize { orig, .. } | Gesture::Velocity { orig, .. }) = gesture else { return };
+    let st = &mut app.piano_roll;
+    if committed
+        && let Some(before) = orig.iter().find(|n| Some(n.id) == st.template.source)
+        && let Some((pid, cid)) = st.gesture_target
         && let Some(lane) = app.project.pattern(pid).and_then(|p| p.lanes.iter().find(|l| l.channel_id == cid))
-        && let Some(n) = lane.notes.iter().find(|n| Some(n.id) == st.template.source)
+        && let Some(after) = lane.notes.iter().find(|n| n.id == before.id)
     {
-        app.piano_roll.template = NoteTemplate::of(n);
+        if after.duration_ticks != before.duration_ticks {
+            st.template.length = after.duration_ticks.0;
+        }
+        if after.velocity != before.velocity {
+            st.template.velocity = after.velocity;
+        }
     }
 }
 
@@ -1808,7 +1821,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                     let _ = app.history.cancel_gesture(OWNER, &mut app.project);
                 }
             }
-            Some(_) => commit_gesture(app),
+            Some(g) => commit_gesture(app, &g),
             None => {}
         }
         audition_off(app);

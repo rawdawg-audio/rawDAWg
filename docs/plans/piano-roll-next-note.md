@@ -58,7 +58,7 @@ Throwaway tests on 2026-12-22 (removed again) showed four faults that would brea
    ```rust
    /// What the next drawn note copies: the note last touched in the roll.
    struct NoteTemplate {
-       /// That note, followed while the roll's own drags change it.
+       /// That note: what the roll's own drags change of it is copied too.
        source: Option<NoteId>,
        length: i64,   // PPQ / 4 at start
        velocity: f32, // 0.8 at start
@@ -71,13 +71,14 @@ Throwaway tests on 2026-12-22 (removed again) showed four faults that would brea
    |---|---|
    | Left press on a note (body or edge, Draw or Select tool, with or without Shift) | the pressed note, also when it is one of several selected |
    | A note or chord is drawn | the new root note becomes `source`; the values stay |
-   | `commit_gesture` (a stretch or velocity drag ends, also with the roll hidden) | the values `source` now has in the project, if it is still there |
+   | `commit_gesture` (a stretch or velocity drag ends, also with the roll hidden) | the length or the velocity of `source`, only where this drag changed it: its value before the drag compared with the committed one (review 6466122136) |
 
    Reading the note at the commit, not during the drag, fixes fault 3. It also makes a group
    stretch give the length of the note you grabbed; today it is the first one in the lane.
 
 4. **Drawing uses it.** Every note of a drawn chord gets the template's length and velocity, and the
-   preview sound uses that velocity. Position, snap, scale snap and pattern growth are unchanged.
+   preview sound uses that velocity exactly, however quiet (no floor; review 6466122136), as does
+   the preview of a note clicked or moved. Position, snap, scale snap and pattern growth are unchanged.
 
 5. **The header keeps its height.** The note count takes the room left on its row (60 to 150
    points, else a new row), whatever it says; a text too long for it is cut short, whole on hover.
@@ -99,6 +100,9 @@ Throwaway tests on 2026-12-22 (removed again) showed four faults that would brea
 2. A press on a note without a drag changes no note and adds no undo step, at any window width.
 3. A cancelled drag leaves the template as the press set it.
 4. Drawing a note, with or without a length drag, stays one undo step.
+5. A drag that did not change the touched note leaves the template as it was, also when that note
+   no longer has the template's values (after an Undo) and when the history refused the drag.
+6. A note's preview has the velocity its playback has.
 
 ## Failure model
 
@@ -129,7 +133,10 @@ Throwaway tests on 2026-12-22 (removed again) showed four faults that would brea
    - `a_drawn_note_copies_the_length_and_velocity_of_the_clicked_note`: body and edge, both tools,
      an off-grid length, snap changed in between
    - `a_drawn_chord_copies_the_clicked_note`
-   - `a_drawn_note_is_heard_at_the_velocity_it_copies`: the preview sound, through the engine
+   - `a_note_is_previewed_at_its_own_velocity_however_quiet`: the preview sound, through the engine,
+     down to MIDI velocity 1
+   - `only_a_drag_that_changes_the_touched_note_changes_the_next_one`: after an Undo, a velocity
+     drag of another note, a drag of the other value, and one the history refuses
    - `a_stretch_or_velocity_drag_sets_the_next_note`: also a group stretch grabbed by a note that is
      not first, and a release with the roll hidden (F6)
    - `a_cancelled_stretch_does_not_set_the_next_note`

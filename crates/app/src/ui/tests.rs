@@ -1585,31 +1585,122 @@ fn a_drawn_chord_copies_the_clicked_note() {
 }
 
 #[test]
-fn a_drawn_note_is_heard_at_the_velocity_it_copies() {
+fn a_note_is_previewed_at_its_own_velocity_however_quiet() {
+    // how loud a clicked note of `velocity`, and the note drawn after it, are previewed, on a synth
+    // whose level is the velocity (sensitivity 100 %)
     let heard = |velocity: f32| {
         let mut h = Harness::with_engine();
         h.app.editor_view = EditorView::PianoRoll;
+        let instance = h.app.project.channels[0].instrument.id;
+        let patch = rawdawg_synthesizer::Patch { velocity_sensitivity: 1.0, ..h.app.synth_mirrors[&instance].patch().clone() };
+        super::synth_panel::commit_patch(&mut h.app, instance, patch);
         h.frame(vec![]);
         let (pid, cid) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
-        let first = roll_point(&mut h, 30, 64.5);
+        let first = roll_point(&mut h, 30, 60.5);
         h.click_at(first, egui::PointerButton::Primary);
         let note = rawdawg_project::Note { velocity, ..h.lane_notes()[0] };
         h.app.apply(Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: vec![note] });
         settle_roll(&mut h);
-        touch_note(&mut h, 0, 64);
-        h.play_blocks(1000); // the clicked note's own preview dies away
-        let quiet = rawdawg_dsp::math::rms(&h.play_blocks(40));
-        let at = roll_point(&mut h, 1920 + 30, 60.5);
-        h.move_to(at);
-        h.frame(vec![primary(at, true)]);
-        let loud = rawdawg_dsp::math::rms(&h.play_blocks(80));
-        h.frame(vec![primary(at, false)]);
-        assert_eq!(notes_at(&h, 1920), vec![(240, 60, velocity)]);
-        assert!(loud > quiet * 4.0 && loud > 1e-4, "the drawn note is heard: {loud} over {quiet}");
-        loud
+        let mut preview = |tick: i64| {
+            h.play_blocks(1500); // the last preview dies away
+            let at = roll_point(&mut h, tick + 60, 60.5);
+            h.move_to(at);
+            h.frame(vec![primary(at, true)]);
+            let level = rawdawg_dsp::math::rms(&h.play_blocks(80));
+            h.frame(vec![primary(at, false)]);
+            settle_roll(&mut h);
+            level
+        };
+        let levels = [preview(0), preview(1920)];
+        assert_eq!(notes_at(&h, 1920), vec![(240, 60, velocity)], "drawn with the clicked note's velocity");
+        levels
     };
-    let (soft, loud) = (heard(0.1), heard(1.0));
-    assert!(loud > soft * 1.5, "drawn after a loud note: {loud}, after a soft one: {soft}");
+    let full = heard(1.0);
+    assert!(full.iter().all(|l| *l > 0.01), "heard: {full:?}");
+    // (1/127: the quietest note of a MIDI file)
+    for velocity in [1.0 / 127.0, 0.03, 0.1, 0.5] {
+        for (what, level, full) in heard(velocity).into_iter().zip(full).zip(["clicked", "drawn"]).map(|((l, f), w)| (w, l, f)) {
+            let ratio = level / full;
+            assert!((ratio / velocity - 1.0).abs() < 0.1, "the {what} note of velocity {velocity} is previewed at {ratio} of full level");
+        }
+    }
+}
+
+/// Sets the velocity of the selected note at `tick` to about `velocity` in the velocity lane.
+fn draw_velocity(h: &mut Harness, tick: i64, velocity: f32) {
+    let x = roll_point(h, tick, 60.5).x;
+    let y = h.app.piano_roll.grid_rects().0.max.y + 72.0 - 60.0 * velocity;
+    h.held_click(egui::pos2(x, y));
+    settle_roll(h);
+}
+
+#[test]
+fn only_a_drag_that_changes_the_touched_note_changes_the_next_one() {
+    let undo = |h: &mut Harness| {
+        h.key(egui::Key::Z, egui::Modifiers::CTRL);
+        settle_roll(h);
+    };
+    let ab = [(0, 480, 64, 0.8), (1920, 480, 60, 0.8)];
+    let mut h = roll_with_velocities(&ab);
+    // A touched, its velocity drawn down, then undone: the next note keeps the drawn velocity
+    touch_note(&mut h, 0, 64);
+    draw_velocity(&mut h, 0, 0.3);
+    let drawn = notes_at(&h, 0)[0].2;
+    assert!((drawn - 0.3).abs() < 0.02, "{drawn}");
+    undo(&mut h);
+    assert_eq!(notes_at(&h, 0), vec![(480, 64, 0.8)], "undone");
+    // B alone box-selected with Ctrl (which touches no note), and its velocity drawn
+    let (from, to) = (roll_point(&mut h, 1800, 61.8), roll_point(&mut h, 2500, 59.2));
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE };
+    h.move_to(from);
+    h.cursor_frame(vec![egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: ctrl }], ctrl);
+    h.cursor_frame(vec![egui::Event::PointerMoved(to)], ctrl);
+    h.cursor_frame(vec![primary(to, false)], ctrl);
+    h.cursor_frame(vec![], egui::Modifiers::NONE);
+    settle_roll(&mut h);
+    let b = h.lane_notes().iter().find(|n| n.pitch == 60).unwrap().id;
+    assert_eq!(h.app.piano_roll.selection, [b].into_iter().collect(), "only B selected");
+    draw_velocity(&mut h, 1920, 0.6);
+    assert!((notes_at(&h, 1920)[0].2 - 0.6).abs() < 0.02, "B's velocity drawn");
+    assert_eq!(notes_at(&h, 0), vec![(480, 64, 0.8)]);
+    draw_note(&mut h, 2880, 30, 67);
+    assert_eq!(notes_at(&h, 2880), vec![(480, 67, drawn)], "B's drag left the next note alone");
+
+    // a drag changes only the value it changed: A stretched and undone, then its velocity drawn
+    let mut h = roll_with_velocities(&ab);
+    let (edge, _) = note_ends(&mut h, 0, 480, 64);
+    let beat = roll_point(&mut h, 960, 64.5).x - roll_point(&mut h, 0, 64.5).x;
+    h.drag(edge, edge + egui::vec2(beat, 0.0), egui::PointerButton::Primary);
+    settle_roll(&mut h);
+    assert_eq!(notes_at(&h, 0), vec![(1440, 64, 0.8)]);
+    undo(&mut h);
+    draw_velocity(&mut h, 0, 0.3);
+    let drawn = notes_at(&h, 0)[0];
+    assert!(drawn.0 == 480 && (drawn.2 - 0.3).abs() < 0.02, "{drawn:?}");
+    draw_note(&mut h, 2880, 30, 67);
+    assert_eq!(notes_at(&h, 2880), vec![(1440, 67, drawn.2)], "the stretched length, the drawn velocity");
+
+    // a drag the history refuses (the quantize preview holds it) changes nothing: A's velocity
+    // drawn and undone, then drawn again under the preview
+    let mut h = roll_with_velocities(&ab);
+    touch_note(&mut h, 0, 64);
+    draw_velocity(&mut h, 0, 0.3);
+    let drawn = notes_at(&h, 0)[0].2;
+    undo(&mut h);
+    let quantize = h.node("Quantize…").expect("the piano roll's Quantize button");
+    h.click_at(quantize.center(), egui::PointerButton::Primary);
+    let preview = h.node("Preview (hear it before applying)").expect("the quantize dialog");
+    h.click_at(preview.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert!(super::piano_roll::quantize_previewing(&h.app) && h.app.history.gesture_active());
+    draw_velocity(&mut h, 0, 0.6);
+    assert_eq!(notes_at(&h, 0), vec![(480, 64, 0.8)], "refused");
+    let cancel = h.node("Cancel").expect("the dialog's Cancel");
+    h.click_at(cancel.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert!(!h.app.history.gesture_active());
+    draw_note(&mut h, 2880, 30, 67);
+    assert_eq!(notes_at(&h, 2880), vec![(480, 67, drawn)], "the refused drag left the next note alone");
 }
 
 #[test]
