@@ -323,15 +323,41 @@ impl NoteGrab {
     }
 }
 
-/// The note pointer: the stretch or move under way, else what a left press at `pointer` would
-/// start, read from the roll as this frame left it (the next press acts on that). `over` is the
-/// press's own condition (the roll's surface holds the pointer: no menu or window in front).
-fn note_grab(app: &App, over: bool, pointer: Option<Pos2>, mods: egui::Modifiers) -> Option<NoteGrab> {
-    match app.piano_roll.gesture {
-        Some(Gesture::Resize { .. }) => return Some(NoteGrab::Resize),
-        Some(Gesture::Move { .. }) => return Some(NoteGrab::Move),
-        Some(_) => return None,
-        None => {}
+/// Whether the history lets the roll's note drags edit: not held (a save), and no other edit's
+/// gesture open (the quantize preview's, a control's), which would refuse every step of the drag.
+fn history_admits_drag(app: &App) -> bool {
+    !app.history.is_held() && app.history.gesture_owner().is_none_or(|o| o == OWNER)
+}
+
+/// A left press at `p` on note `n` of `notes`: the selection it leaves (Shift toggles `n`, a
+/// press on an unselected note selects it alone) and the drag it starts with the notes it drags,
+/// if it starts one. It starts none when the press only took the last selected note out of the
+/// selection, or when the history refuses the edit. One decision for the press and for the
+/// pointer that announces it.
+fn press_on_note(app: &App, notes: &[Note], n: &Note, p: Pos2, geo: &Geometry, shift: bool) -> (HashSet<NoteId>, Option<(NoteGrab, Vec<Note>)>) {
+    let mut selection = app.piano_roll.selection.clone();
+    if shift {
+        if !selection.remove(&n.id) {
+            selection.insert(n.id);
+        }
+    } else if !selection.contains(&n.id) {
+        selection.clear();
+        selection.insert(n.id);
+    }
+    let dragged: Vec<Note> = notes.iter().filter(|x| selection.contains(&x.id)).copied().collect();
+    let grab = if on_resize_edge(geo.note_rect(n), p) { NoteGrab::Resize } else { NoteGrab::Move };
+    let starts = !dragged.is_empty() && history_admits_drag(app);
+    (selection, starts.then_some((grab, dragged)))
+}
+
+/// The pointer over the grid with no button held: what a left press at `pointer` would start,
+/// read from the roll as this frame left it (the next press acts on that). `over` is the press's
+/// own condition (the roll's surface holds the pointer: no menu or window in front). While a
+/// button is held there is no hover: a drag shows its own pointer (`drag_cursor`), and a press
+/// that started none (a Shift press that only deselected) shows the normal arrow until its release.
+fn hover_grab(app: &App, over: bool, pointer: Option<Pos2>, mods: egui::Modifiers, button_down: bool) -> Option<NoteGrab> {
+    if button_down || app.piano_roll.gesture.is_some() {
+        return None;
     }
     // Ctrl+press on a note box-selects
     let p = pointer.filter(|p| over && !mods.command && app.piano_roll.grid_rect.contains(*p))?;
@@ -339,7 +365,18 @@ fn note_grab(app: &App, over: bool, pointer: Option<Pos2>, mods: egui::Modifiers
     let lane = app.project.pattern(pid)?.lanes.iter().find(|l| l.channel_id == cid)?;
     let geo = app.piano_roll.geometry();
     let n = topmost_at(&lane.notes, &app.piano_roll.selection, &geo, p)?;
-    Some(if on_resize_edge(geo.note_rect(n), p) { NoteGrab::Resize } else { NoteGrab::Move })
+    press_on_note(app, &lane.notes, n, p, &geo, mods.shift).1.map(|(grab, _)| grab)
+}
+
+/// The pointer of the roll's stretch or move under way. The frame shows it whether or not the
+/// roll is drawn: a drag goes on until the release also when the roll was hidden mid-drag (F6),
+/// and `finish_abandoned` ends it then.
+pub(crate) fn drag_cursor(app: &App) -> Option<egui::CursorIcon> {
+    match app.piano_roll.gesture {
+        Some(Gesture::Resize { .. }) => Some(NoteGrab::Resize.cursor()),
+        Some(Gesture::Move { .. }) => Some(NoteGrab::Move.cursor()),
+        _ => None,
+    }
 }
 
 /// Screen position of (tick, pitch) inside the grid for the current view (tests).
@@ -1416,22 +1453,17 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         let box_mode = st.tool == Tool::Select || mods.command;
         match hit(p) {
             Some(n) if !mods.command => {
-                if mods.shift {
-                    if !st.selection.remove(&n.id) {
-                        st.selection.insert(n.id);
-                    }
-                } else if !st.selection.contains(&n.id) {
-                    st.selection.clear();
-                    st.selection.insert(n.id);
+                // (no drag when the press only deselects, or the history refuses the edit)
+                let (selection, grab) = press_on_note(app, &notes, &n, p, &geo, mods.shift);
+                let st = &mut app.piano_roll;
+                st.selection = selection;
+                if let Some((grab, orig)) = grab {
+                    st.gesture_target = Some((pid, cid));
+                    st.gesture = Some(match grab {
+                        NoteGrab::Resize => Gesture::Resize { orig, anchor_tick: tick_at(p.x), start: size },
+                        NoteGrab::Move => Gesture::Move { orig, anchor_tick: tick_at(p.x), anchor_pitch: pitch_at(p.y), moved: false, start: size },
+                    });
                 }
-                let sel: Vec<Note> = notes.iter().filter(|x| st.selection.contains(&x.id)).cloned().collect();
-                let on_edge = on_resize_edge(note_rect(&n), p);
-                st.gesture_target = Some((pid, cid));
-                st.gesture = Some(if on_edge {
-                    Gesture::Resize { orig: sel, anchor_tick: tick_at(p.x), start: size }
-                } else {
-                    Gesture::Move { orig: sel, anchor_tick: tick_at(p.x), anchor_pitch: pitch_at(p.y), moved: false, start: size }
-                });
                 let (pitch, vel) = (n.pitch, n.velocity);
                 audition_on(app, pitch, vel);
             }
@@ -1473,7 +1505,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                             });
                         }
                     }
-                    st.selection = new_notes.iter().map(|n| n.id).collect();
+                    let ids: HashSet<NoteId> = new_notes.iter().map(|n| n.id).collect();
                     let pitches: Vec<u8> = new_notes.iter().map(|n| n.pitch).collect();
                     let add = Command::AddNotes { pattern_id: pid, channel_id: cid, notes: new_notes.clone() };
                     let insert = match grow {
@@ -1491,16 +1523,26 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                     if !app.history.owns_gesture(OWNER) {
                         let _ = app.history.begin_gesture(OWNER);
                     }
-                    if let Err(e) = app.history.preview(OWNER, &mut app.project, insert) {
-                        app.status_line = format!("Edit rejected: {e}");
-                    }
-                    // dragging right after insertion resizes the new notes
-                    app.piano_roll.gesture_target = Some((pid, cid));
-                    // (from the size before the insertion: a note drawn past the end and dragged
-                    // back inside gives the growth back)
-                    app.piano_roll.gesture = Some(Gesture::Resize { orig: new_notes, anchor_tick: tick, start: size });
-                    for pitch in pitches {
-                        audition_on(app, pitch, 0.8);
+                    // (refused while another edit's gesture is open or the history is held: then
+                    // nothing is drawn, and no length drag starts on notes that are not there)
+                    match app.history.preview(OWNER, &mut app.project, insert) {
+                        Err(e) => {
+                            app.status_line = format!("Edit rejected: {e}");
+                            if app.history.owns_gesture(OWNER) {
+                                let _ = app.history.cancel_gesture(OWNER, &mut app.project);
+                            }
+                        }
+                        Ok(()) => {
+                            app.piano_roll.selection = ids;
+                            // dragging right after insertion resizes the new notes
+                            app.piano_roll.gesture_target = Some((pid, cid));
+                            // (from the size before the insertion: a note drawn past the end and
+                            // dragged back inside gives the growth back)
+                            app.piano_roll.gesture = Some(Gesture::Resize { orig: new_notes, anchor_tick: tick, start: size });
+                            for pitch in pitches {
+                                audition_on(app, pitch, 0.8);
+                            }
+                        }
                     }
                 }
             }
@@ -1760,9 +1802,10 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     if !app.piano_roll.hover_text.is_empty() {
         resp.clone().on_hover_text_at_pointer(app.piano_roll.hover_text.clone());
     }
-    // ↔ where a press stretches a note, ✥ where it moves one (after the keys: an Escape that
-    // cancelled the drag, or a Delete that removed the note, leaves no stale pointer)
-    if let Some(grab) = note_grab(app, over, pointer, mods) {
+    // ↔ where a press would stretch a note, ✥ where it would move notes (after the keys: an
+    // Escape that cancelled a drag, or a Delete that removed the note, leaves no stale pointer;
+    // a drag's own pointer is the frame's, `drag_cursor`)
+    if let Some(grab) = hover_grab(app, over, pointer, mods, ptr.any_down()) {
         ui.ctx().set_cursor_icon(grab.cursor());
     }
     quantize_dialog(app, ui, pid, cid, grid.unwrap_or(PPQ / 4));

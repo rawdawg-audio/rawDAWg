@@ -3427,6 +3427,11 @@ impl App {
         if !ui.ctx().input(|i| i.pointer.any_down()) {
             self.finish_abandoned_gestures();
         }
+        // a piano-roll stretch or move shows its pointer until its release, also with the roll
+        // hidden mid-drag
+        if let Some(icon) = piano_roll::drag_cursor(self) {
+            ui.ctx().set_cursor_icon(icon);
+        }
         self.end_control_gestures_left_open(ui.ctx());
         // Record which window layer owns keyboard focus at the end of the pass (before Escape
         // clears focus in the next frame's begin_pass).

@@ -41,18 +41,28 @@ pointer leaves the note, until the button is released.
 
    The press keeps its current behaviour exactly (`on_edge = on_resize_edge(note_rect(&n), p)`).
 
-2. **Hover.** In `show`, after the `hit` closure, work out what a primary press at the pointer
-   would start, with the same conditions the press checks: `over` (the roll's response holds the
-   pointer, so not under an open menu or popup), pointer inside `grid_rect`, Ctrl not held, no
-   gesture running, and `hit(p)` is a note. Then `on_resize_edge(note_rect(&n), p)` means a
-   resize, and anywhere else on the note means a move.
+   **One decision that a drag starts (review 6452062388).** Sharing the geometry is not enough:
+   the pointer must also share the decision that the press starts an edit. `press_on_note`
+   returns the selection a press on a note leaves and the drag it starts, if any, and both the
+   press and the hover use it. It starts none when the press only takes the last selected note
+   out of the selection (Shift), or when the history refuses the roll's edits
+   (`history_admits_drag`: held, or another edit's gesture open, such as the quantize preview's).
+   A refused note insertion on empty grid likewise starts no length drag.
 
-3. **During a drag.** While `app.piano_roll.gesture` is `Gesture::Resize` (an edge drag, or the
-   length drag after drawing a note), the pointer is the double arrow wherever it is. While it
-   is `Gesture::Move` (also a press held without moving yet), it is the four-way arrow.
+2. **Hover** (`hover_grab`). In `show`, work out what a primary press at the pointer would
+   start, with the same conditions the press checks: `over` (the roll's response holds the
+   pointer, so not under an open menu or popup), pointer inside `grid_rect`, Ctrl not held, and
+   `press_on_note` starting a drag on the topmost note there. No hover while a button is held or a
+   gesture runs: a press that started no drag shows the normal arrow until its release.
 
-4. **Set it once, at the end of the interaction code** (after the release handling, so the frame
-   of a release already shows the hover state of where the pointer is):
+3. **During a drag** (`drag_cursor`). While `app.piano_roll.gesture` is `Gesture::Resize` (an edge
+   drag, or the length drag after drawing a note), the pointer is the double arrow wherever it
+   is. While it is `Gesture::Move` (also a press held without moving yet), it is the four-way
+   arrow. The frame code sets it, not the roll (review 6452062388): a drag goes on until its
+   release also when the roll was hidden mid-drag (F6), and `finish_abandoned` ends it then.
+
+4. **Set the hover once, at the end of the interaction code** (after the release handling and
+   the keys, so the frame of a release already shows the hover state of where the pointer is):
    `ui.ctx().set_cursor_icon(…)` with `egui::CursorIcon::ResizeHorizontal` for a resize and
    `egui::CursorIcon::Move` for a move; otherwise nothing is set and egui's default arrow stays.
    winit maps `ResizeHorizontal` to `IDC_SIZEWE` on Windows and `ew-resize` on X11/Wayland, and
@@ -61,17 +71,20 @@ pointer leaves the note, until the button is released.
 ## Scope
 
 - Changes: the piano roll grid's pointer over notes (↔ on the right edge, ✥ on the rest); the
-  edge test moves into a shared function.
-- Unchanged: what any press, drag or key does; the zone's size; the tooltip; the velocity lane,
+  edge test and the press's decision move into shared functions; a press that would edit
+  nothing (Shift deselecting the last selected note, or the history refusing the edit) no longer
+  opens a drag that edits nothing.
+- Unchanged: what any other press, drag or key does; the zone's size; the tooltip; the velocity lane,
   keyboard ruler and expression lanes (no cursor change there); the playlist.
 
 ## Invariants
 
-1. The double arrow shows over a point **if and only if** a left press there (with the current
-   modifiers) would start `Gesture::Resize` on an existing note; the four-way arrow **if and only
-   if** it would start `Gesture::Move`.
+1. With no button held, the double arrow shows over a point **if and only if** a left press
+   there (with the current modifiers) would start `Gesture::Resize` on an existing note; the
+   four-way arrow **if and only if** it would start `Gesture::Move`. A move or resize gesture
+   starts only when it has notes to edit and the history admits the edit.
 2. While a `Gesture::Resize` runs, the double arrow shows on every frame until the release; while
-   a `Gesture::Move` runs, the four-way arrow.
+   a `Gesture::Move` runs, the four-way arrow; also while the roll is hidden.
 3. While any other gesture runs (box select, erase, velocity draw), hovering a note shows neither.
 4. The roll sets the cursor only when one of the above holds: it never overrides another
    widget's cursor (no stale arrow after the pointer leaves the roll).
@@ -87,8 +100,14 @@ pointer leaves the note, until the button is released.
 - Ctrl held or released while hovering: the pointer follows the modifiers of the current frame.
 - The roll scrolled or partly clipped by its scroll area: `over` and `grid_rect` are the press's
   own checks, so a pointer appears only where the press would act.
-- A note whose right end is out of view: its edge zone is out of view too; its visible part shows
-  the four-way arrow.
+- A note whose right end is past the grid's right side: the part of its stretch zone still on
+  screen stretches it, and shows the double arrow (the zone is measured on the whole note, as
+  the press measures it); the rest of its visible part shows the four-way arrow. With the end
+  more than 7 points past the side, only the four-way arrow.
+- Shift on the only selected note: the press deselects it and drags nothing; normal arrow.
+- The quantize preview open (it holds the undo history), or the history held: no press on a note
+  starts a drag, and no press on empty grid draws one; normal arrow.
+- The roll hidden mid-drag (F6, F8, F9): the drag's pointer stays until the release.
 
 ## Accepted limitations
 
@@ -113,6 +132,11 @@ pointer leaves the note, until the button is released.
    - `the_move_arrow_stays_while_notes_are_dragged`: ✥ on every frame of a body drag, also over
      another note's edge and outside the roll, and while the button is held without moving.
    - `the_length_drag_after_drawing_a_note_shows_the_resize_arrow`.
+   - `a_shift_press_that_only_deselects_shows_and_starts_no_drag` (review 6452062388).
+   - `a_quantize_preview_keeps_note_drags_and_their_pointers_off` (review 6452062388).
+   - The F6 sequence of `a_drag_whose_editor_is_hidden_before_its_release_ends_and_lets_the_file_windows_open`
+     checks the pointer before and after the release (review 6452062388); the press test covers
+     a partly clipped stretch zone.
    - `ctrl_over_a_note_shows_the_normal_arrow` (Ctrl+press box-selects there), edge and body.
    - `a_box_selection_over_notes_shows_the_normal_arrow` (invariant 3).
    - `a_note_too_narrow_for_an_edge_shows_only_the_move_arrow`.
