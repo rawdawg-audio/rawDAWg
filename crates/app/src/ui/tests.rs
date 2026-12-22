@@ -7855,6 +7855,34 @@ fn a_drag_whose_editor_is_hidden_before_its_release_ends_and_lets_the_file_windo
     h.frame(vec![button(false, to + egui::vec2(80.0, 0.0))]);
     h.frame(vec![]);
     assert_eq!((h.lane_notes(), h.app.history.undo_len()), (drawn, depth + 1), "nothing changed after the drag ended");
+    // hidden, the left button let go then Escape in one frame: the release ends the drag first,
+    // so the note is kept, whether the right button is held or not (review 6452635929)
+    for right_held in [false, true] {
+        h.app.editor_view = EditorView::PianoRoll;
+        h.frame(vec![]);
+        settle_roll(&mut h);
+        let at = roll_point(&mut h, 1920 + 100, if right_held { 66.5 } else { 68.5 });
+        let (count, depth) = (h.lane_notes().len(), h.app.history.undo_len());
+        h.move_to(at);
+        h.frame(vec![button(true, at)]);
+        assert_eq!(h.lane_notes().len(), count + 1, "the press drew a note");
+        let to = at + egui::vec2(40.0, 0.0);
+        h.frame(vec![egui::Event::PointerMoved(to)]);
+        h.frame(vec![key(egui::Key::F6, true)]);
+        h.frame(vec![key(egui::Key::F6, false)]);
+        assert_eq!(h.app.editor_view, EditorView::Rack);
+        if right_held {
+            h.frame(vec![secondary(true, to)]);
+        }
+        assert_eq!(h.cursor_frame(vec![button(false, to), key(egui::Key::Escape, true)], none), ARROW, "right held: {right_held}");
+        assert!(!h.app.piano_roll.gesture_active() && !h.app.history.gesture_active(), "right held: {right_held}");
+        assert_eq!((h.lane_notes().len(), h.app.history.undo_len()), (count + 1, depth + 1), "the drawn note kept, one undo step (right held: {right_held})");
+        h.frame(vec![key(egui::Key::Escape, false)]);
+        if right_held {
+            h.frame(vec![secondary(false, to)]);
+        }
+        h.frame(vec![]);
+    }
     h.app.editor_view = EditorView::Rack;
     h.frame(vec![]);
     both_open(&mut h, "a piano-roll drag");

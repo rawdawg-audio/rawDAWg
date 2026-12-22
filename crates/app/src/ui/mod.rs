@@ -1666,7 +1666,9 @@ impl App {
     /// button still down: F6 to F9, a view tab), as its release would have; called at the end of
     /// a frame in which no pointer button is down. Each editor ends its own (its undo gesture,
     /// auditioned notes and working copy with it). Controls' gestures are ended by
-    /// `end_control_gestures_left_open`, every frame.
+    /// `end_control_gestures_left_open`, every frame. The piano roll's drag is the exception: it
+    /// follows its own button, so `piano_roll::follow_unseen_gesture` ends it, every frame, also
+    /// while another button is held; here the roll only stops its auditioned notes.
     fn finish_abandoned_gestures(&mut self) {
         synth_panel::finish_abandoned(self);
         waveform::finish_abandoned(self);

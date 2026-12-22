@@ -386,12 +386,20 @@ fn hover_grab(app: &App, over: bool, pointer: Option<Pos2>, mods: egui::Modifier
 }
 
 /// A gesture of the roll's that the roll did not see this frame (it is hidden: F6, F8, F9 or a
-/// tab switched the editor view mid-drag) ends as it would in the roll: Escape cancels it
-/// (keeping the selection), and the release of the button that started it ends it as a release
-/// does (`finish_abandoned`), whatever other button is held. Run at the frame's end.
+/// tab switched the editor view mid-drag) ends here alone, as it would in the roll and in the
+/// roll's order: the release of the button that started it ends it as a release does
+/// (`end_unseen_gesture`), whatever other button is held; only a drag that goes on is cancelled
+/// by Escape (keeping the selection). Run at the frame's end.
 pub(crate) fn follow_unseen_gesture(app: &mut App, ctx: &egui::Context) {
     let Some(button) = app.piano_roll.gesture.as_ref().map(Gesture::button) else { return };
     if app.piano_roll.drawn_pass == ctx.cumulative_pass_nr() {
+        return;
+    }
+    // the release first, as the roll handles the pointer before its keys (review 6452635929);
+    // its release event counts also when the button is pressed again in the same frame, and the
+    // new press starts nothing of it (review 6452532137)
+    if ctx.input(|i| i.pointer.button_released(button) || !i.pointer.button_down(button)) {
+        end_unseen_gesture(app);
         return;
     }
     // (read before the input lock: egui's memory and input share the context lock) Escape as the
@@ -399,16 +407,12 @@ pub(crate) fn follow_unseen_gesture(app: &mut App, ctx: &egui::Context) {
     let keys = !egui::Popup::is_any_open(ctx) && ctx.memory(|m| m.focused().is_none()) && app.main_window_takes_keys(ctx);
     if keys && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         cancel_gesture(app);
-    } else if ctx.input(|i| i.pointer.button_released(button) || !i.pointer.button_down(button)) {
-        // (its release, also when the button is pressed again in the same frame: the release
-        // ends it, as in the roll, and the new press starts nothing of it; review 6452532137)
-        finish_abandoned(app);
     }
 }
 
 /// The pointer of the roll's stretch or move under way. The frame shows it whether or not the
 /// roll is drawn: a drag goes on until the release also when the roll was hidden mid-drag (F6),
-/// and `finish_abandoned` ends it then.
+/// and `follow_unseen_gesture` ends it then.
 pub(crate) fn drag_cursor(app: &App) -> Option<egui::CursorIcon> {
     match app.piano_roll.gesture {
         Some(Gesture::Resize { .. }) => Some(NoteGrab::Resize.cursor()),
@@ -642,12 +646,22 @@ pub(crate) fn audition_off(app: &mut App) {
     }
 }
 
-/// A gesture whose release the roll did not see (it was hidden mid-drag: F6, F8, F9 or a tab
-/// switched the editor view with the button still down) ends once no button is down, as its
-/// release would have: a drawn, moved or resized note is one undo step, a click on a note
-/// changes nothing, a box selection is dropped (there is no pointer over the roll to judge it),
-/// and the auditioned notes stop. The quantize preview is not a gesture: its dialog ends it.
+/// The roll's part of the frame's sweep once no button is down: notes still sounding from the
+/// mouse stop. Its gesture is not ended here: a gesture the roll did not see ends in
+/// `follow_unseen_gesture` alone, by its own button, whatever other button is held (review
+/// 6452635929).
 pub(crate) fn finish_abandoned(app: &mut App) {
+    if app.piano_roll.gesture.is_none() && !app.piano_roll.audition.is_empty() {
+        audition_off(app);
+    }
+}
+
+/// A gesture whose release the roll did not see (it was hidden mid-drag: F6, F8, F9 or a tab
+/// switched the editor view with the button still down) ends as its release would have: a
+/// drawn, moved or resized note is one undo step, a click on a note changes nothing, a box
+/// selection is dropped (there is no pointer over the roll to judge it), and the auditioned notes
+/// stop. The quantize preview is not a gesture: its dialog ends it.
+fn end_unseen_gesture(app: &mut App) {
     match app.piano_roll.gesture.take() {
         Some(Gesture::Box { .. }) => {}
         Some(Gesture::Move { moved: false, .. }) => {
