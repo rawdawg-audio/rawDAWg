@@ -70,7 +70,7 @@ Throwaway tests on 2026-12-22 (removed again) showed four faults that would brea
    | When | What it takes |
    |---|---|
    | Left press on a note (body or edge, Draw or Select tool, with or without Shift) | the pressed note, also when it is one of several selected |
-   | A note or chord is drawn | the new root note becomes `source`; the values stay |
+   | `commit_gesture` of a drawing (its note or chord is there to stay) | the new root note becomes `source`, with the length it was dragged to; until then the gesture alone knows it (`drawn`), so a cancelled drawing changes nothing (review 6466416294) |
    | `commit_gesture` (a stretch or velocity drag ends, also with the roll hidden) | the length or the velocity of `source`, only where this drag changed it: its value before the drag compared with the committed one (review 6466122136) |
 
    Reading the note at the commit, not during the drag, fixes fault 3. It also makes a group
@@ -78,7 +78,8 @@ Throwaway tests on 2026-12-22 (removed again) showed four faults that would brea
 
 4. **Drawing uses it.** Every note of a drawn chord gets the template's length and velocity, and the
    preview sound uses that velocity exactly, however quiet (no floor; review 6466122136), as does
-   the preview of a note clicked or moved. Position, snap, scale snap and pattern growth are unchanged.
+   the preview of a note clicked or moved. A preview goes to the channel the roll edits
+   (`target_ids`), and ends on the channel it was sent to (review 6466416294). Position, snap, scale snap and pattern growth are unchanged.
 
 5. **The header keeps its height.** The note count takes the room left on its row (60 to 150
    points, else a new row), whatever it says; a text too long for it is cut short, whole on hover.
@@ -98,16 +99,19 @@ Throwaway tests on 2026-12-22 (removed again) showed four faults that would brea
 1. A note drawn by a click has exactly the length and velocity of the last note touched, however
    long the button is held, wherever in the cell the click lands, and whatever the snap.
 2. A press on a note without a drag changes no note and adds no undo step, at any window width.
-3. A cancelled drag leaves the template as the press set it.
+3. A cancelled drag leaves the template as the press set it; a cancelled drawing leaves it as it
+   was before the press.
 4. Drawing a note, with or without a length drag, stays one undo step.
 5. A drag that did not change the touched note leaves the template as it was, also when that note
    no longer has the template's values (after an Undo) and when the history refused the drag.
-6. A note's preview has the velocity its playback has.
+6. A note's preview has the velocity its playback has, on the channel the note is in, and is let
+   go on that channel.
 
 ## Failure model
 
 - The touched note is deleted, or its undo removes it: the template keeps its last values.
-- Another pattern, channel or project is opened: the template stays, as `last_len` does today.
+- Another pattern, channel or project is opened: the template stays, as `last_len` did. A channel
+  chosen in the roll that the new project does not have is skipped, for the edit and its preview.
 - The copied length passes the pattern's end: the pattern grows; past 128 bars nothing is drawn and
   the status line says so (both as today).
 - The history refuses the edit (a save, the quantize preview): nothing is drawn or stretched. A
@@ -137,6 +141,10 @@ Throwaway tests on 2026-12-22 (removed again) showed four faults that would brea
      down to MIDI velocity 1
    - `only_a_drag_that_changes_the_touched_note_changes_the_next_one`: after an Undo, a velocity
      drag of another note, a drag of the other value, and one the history refuses
+   - `a_note_drawn_and_dragged_sets_the_next_one`
+   - `a_cancelled_drawing_leaves_the_touched_note_the_one_to_copy`
+   - `a_note_drawn_after_a_project_switch_is_previewed_on_the_channel_it_goes_to`, and
+     `a_preview_ends_on_the_channel_it_started_on`
    - `a_stretch_or_velocity_drag_sets_the_next_note`: also a group stretch grabbed by a note that is
      not first, and a release with the roll hidden (F6)
    - `a_cancelled_stretch_does_not_set_the_next_note`

@@ -1626,6 +1626,82 @@ fn a_note_is_previewed_at_its_own_velocity_however_quiet() {
     }
 }
 
+/// The piano roll with a test engine and one note (0, 240, C4) drawn.
+fn heard_roll() -> Harness {
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    let first = roll_point(&mut h, 30, 60.5);
+    h.click_at(first, egui::PointerButton::Primary);
+    settle_roll(&mut h);
+    h
+}
+
+/// How loud the next blocks are.
+fn level(h: &mut Harness) -> f32 {
+    rawdawg_dsp::math::rms(&h.play_blocks(80))
+}
+
+#[test]
+fn a_note_drawn_after_a_project_switch_is_previewed_on_the_channel_it_goes_to() {
+    let mut h = heard_roll();
+    // the roll's channel chosen in its list, then another project: the roll edits that one's
+    let old = h.app.project.channels[0].id;
+    h.app.piano_roll.channel = Some(old);
+    h.app.new_project();
+    assert!(h.app.project.channel(old).is_none(), "the chosen channel is gone");
+    h.frame(vec![]);
+    settle_roll(&mut h);
+    h.play_blocks(1500);
+    assert!(level(&mut h) < 1e-4, "silent before");
+    let at = roll_point(&mut h, 960 + 30, 60.5);
+    h.move_to(at);
+    h.frame(vec![primary(at, true)]);
+    assert_eq!(notes_at(&h, 960), vec![(240, 60, 0.8)], "drawn in the new project's channel");
+    let heard = level(&mut h);
+    assert!(heard > 0.01, "and heard there: {heard}");
+    h.frame(vec![primary(at, false)]);
+    h.play_blocks(1500);
+    assert!(level(&mut h) < 1e-4, "until the release");
+    // a clicked note, a moved one and a key of the ruler too
+    let key = egui::pos2(h.app.piano_roll.grid_rects().0.min.x - 40.0, at.y);
+    let up = roll_point(&mut h, 960 + 30, 62.5);
+    for (from, to) in [(at, at), (at, up), (key, key)] {
+        h.move_to(from);
+        h.frame(vec![primary(from, true)]);
+        if to != from {
+            h.play_blocks(1500); // (the clicked pitch held meanwhile)
+            h.frame(vec![egui::Event::PointerMoved(to)]);
+        }
+        let heard = level(&mut h);
+        assert!(heard > 0.01, "pressed at {from:?}, moved to {to:?}: {heard}");
+        h.frame(vec![primary(to, false)]);
+        h.play_blocks(1500);
+        assert!(level(&mut h) < 1e-4, "silent after the release");
+    }
+}
+
+#[test]
+fn a_preview_ends_on_the_channel_it_started_on() {
+    let mut h = heard_roll();
+    h.app.add_synth_channel();
+    h.app.editor_view = EditorView::PianoRoll;
+    let (first, second) = (h.app.project.channels[0].id, h.app.project.channels[1].id);
+    h.app.piano_roll.channel = Some(first);
+    settle_roll(&mut h);
+    h.play_blocks(1500);
+    let at = roll_point(&mut h, 960 + 30, 60.5);
+    h.move_to(at);
+    h.frame(vec![primary(at, true)]);
+    assert!(level(&mut h) > 0.01, "the drawn note is heard");
+    // the roll shows another channel before the release (a take kept meanwhile does that)
+    h.app.piano_roll.channel = Some(second);
+    h.frame(vec![primary(at, false)]);
+    h.play_blocks(1500);
+    let after = level(&mut h);
+    assert!(after < 1e-4, "its key was let go where it was pressed: {after}");
+}
+
 /// Sets the velocity of the selected note at `tick` to about `velocity` in the velocity lane.
 fn draw_velocity(h: &mut Harness, tick: i64, velocity: f32) {
     let x = roll_point(h, tick, 60.5).x;
@@ -1759,6 +1835,43 @@ fn a_cancelled_stretch_does_not_set_the_next_note() {
     assert_eq!(shapes(&h.lane_notes()), vec![(0, 480, 64)], "Escape restored it");
     draw_note(&mut h, 2880, 30, 60);
     assert_eq!(notes_at(&h, 2880), vec![(480, 60, 0.5)], "the pressed note as it was before the drag");
+}
+
+#[test]
+fn a_cancelled_drawing_leaves_the_touched_note_the_one_to_copy() {
+    for dragged in [false, true] {
+        let mut h = roll_with_velocities(&[(0, 480, 64, 0.8)]);
+        touch_note(&mut h, 0, 64);
+        // drawing a second note, cancelled with Escape before the release
+        let at = roll_point(&mut h, 1920 + 30, 60.5);
+        let to = if dragged { roll_point(&mut h, 2880 + 30, 60.5) } else { at };
+        h.move_to(at);
+        h.frame(vec![primary(at, true)]);
+        h.frame(vec![egui::Event::PointerMoved(to)]);
+        assert_eq!(notes_at(&h, 1920).len(), 1, "drawing");
+        h.key(egui::Key::Escape, egui::Modifiers::NONE);
+        h.frame(vec![primary(to, false)]);
+        settle_roll(&mut h);
+        assert_eq!(shapes(&h.lane_notes()), vec![(0, 480, 64)], "Escape took it back");
+        // the touched note is still the one the next note follows
+        draw_velocity(&mut h, 0, 0.3);
+        let velocity = notes_at(&h, 0)[0].2;
+        assert!((velocity - 0.3).abs() < 0.02, "{velocity}");
+        draw_note(&mut h, 2880, 30, 67);
+        assert_eq!(notes_at(&h, 2880), vec![(480, 67, velocity)], "dragged before Escape: {dragged}");
+    }
+}
+
+#[test]
+fn a_note_drawn_and_dragged_sets_the_next_one() {
+    let mut h = roll_with_velocities(&[]);
+    let step = roll_point(&mut h, 240, 60.5).x - roll_point(&mut h, 0, 60.5).x;
+    let at = roll_point(&mut h, 30, 60.5);
+    h.drag(at, at + egui::vec2(3.0 * step, 0.0), egui::PointerButton::Primary);
+    settle_roll(&mut h);
+    assert_eq!(notes_at(&h, 0), vec![(960, 60, 0.8)]);
+    draw_note(&mut h, 1920, 30, 60);
+    assert_eq!(notes_at(&h, 1920), vec![(960, 60, 0.8)]);
 }
 
 #[test]
