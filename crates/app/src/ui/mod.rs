@@ -1143,6 +1143,7 @@ impl App {
         }
         match self.history.apply(&mut self.project, cmd) {
             Ok(()) => {
+                piano_roll::reconcile_selection(self);
                 self.rebuild_mirrors_if_needed();
                 self.recompile();
                 if !matches!(self.audio, AudioState::Running(_)) {
@@ -1485,6 +1486,7 @@ impl App {
         let controls = self.mirrored_states();
         if let Ok(label) = self.history.undo(&mut self.project) {
             self.drop_superseded(before);
+            piano_roll::reconcile_selection(self);
             self.status_line = format!("Undid: {label}");
             // the document changed under any preview: its level match no longer applies
             self.synth_panel.evolve.preview_trim_db = None;
@@ -1502,6 +1504,7 @@ impl App {
         let controls = self.mirrored_states();
         if let Ok(label) = self.history.redo(&mut self.project) {
             self.drop_superseded(before);
+            piano_roll::reconcile_selection(self);
             self.status_line = format!("Redid: {label}");
             // the document changed under any preview: its level match no longer applies
             self.synth_panel.evolve.preview_trim_db = None;
