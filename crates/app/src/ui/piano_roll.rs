@@ -18,6 +18,15 @@ const VEL_H: f32 = 72.0;
 const EXPR_H: f32 = 56.0;
 const MIN_ROW_H: f32 = 6.0;
 const MAX_ROW_H: f32 = 28.0;
+/// Points at a note's right end that grab its length, and the narrowest note that has them.
+const EDGE_GRAB: f32 = 7.0;
+const MIN_EDGE_NOTE_W: f32 = 10.0;
+
+/// Whether a press at `p` on the note drawn at `note` stretches it (else it moves it): one test
+/// for the press and for the pointer that announces it.
+fn on_resize_edge(note: Rect, p: Pos2) -> bool {
+    p.x > note.max.x - EDGE_GRAB && note.width() > MIN_EDGE_NOTE_W
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Snap {
@@ -291,6 +300,48 @@ impl Geometry {
     }
 }
 
+/// The topmost note under `p`, as drawn: a selected one before any other.
+fn topmost_at<'a>(notes: &'a [Note], selection: &HashSet<NoteId>, geo: &Geometry, p: Pos2) -> Option<&'a Note> {
+    let under = |sel: bool| notes.iter().rev().find(|n| selection.contains(&n.id) == sel && geo.note_rect(n).contains(p));
+    under(true).or_else(|| under(false))
+}
+
+/// What a left press on a note starts, which the pointer shows before the press and keeps
+/// until the release.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NoteGrab {
+    Resize,
+    Move,
+}
+
+impl NoteGrab {
+    fn cursor(self) -> egui::CursorIcon {
+        match self {
+            NoteGrab::Resize => egui::CursorIcon::ResizeHorizontal,
+            NoteGrab::Move => egui::CursorIcon::Move,
+        }
+    }
+}
+
+/// The note pointer: the stretch or move under way, else what a left press at `pointer` would
+/// start, read from the roll as this frame left it (the next press acts on that). `over` is the
+/// press's own condition (the roll's surface holds the pointer: no menu or window in front).
+fn note_grab(app: &App, over: bool, pointer: Option<Pos2>, mods: egui::Modifiers) -> Option<NoteGrab> {
+    match app.piano_roll.gesture {
+        Some(Gesture::Resize { .. }) => return Some(NoteGrab::Resize),
+        Some(Gesture::Move { .. }) => return Some(NoteGrab::Move),
+        Some(_) => return None,
+        None => {}
+    }
+    // Ctrl+press on a note box-selects
+    let p = pointer.filter(|p| over && !mods.command && app.piano_roll.grid_rect.contains(*p))?;
+    let (pid, cid) = target_ids(app)?;
+    let lane = app.project.pattern(pid)?.lanes.iter().find(|l| l.channel_id == cid)?;
+    let geo = app.piano_roll.geometry();
+    let n = topmost_at(&lane.notes, &app.piano_roll.selection, &geo, p)?;
+    Some(if on_resize_edge(geo.note_rect(n), p) { NoteGrab::Resize } else { NoteGrab::Move })
+}
+
 /// Screen position of (tick, pitch) inside the grid for the current view (tests).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn grid_point(st: &PianoRollState, full: Rect, tick: i64, pitch: f32) -> Pos2 {
@@ -475,10 +526,16 @@ fn velocity_color(v: f32) -> Color32 {
     Color32::from_rgb((base.r() as f32 * (0.45 + 0.55 * t)) as u8, (base.g() as f32 * (0.45 + 0.55 * t)) as u8, (base.b() as f32 * (0.45 + 0.55 * t)) as u8)
 }
 
-/// Pattern + channel the roll edits, with the lane's notes (empty when no lane yet).
-fn target(app: &App) -> Option<(PatternId, ChannelId, Vec<Note>, Tick)> {
+/// Pattern + channel the roll edits.
+fn target_ids(app: &App) -> Option<(PatternId, ChannelId)> {
     let pid = app.project.selected_pattern.or_else(|| app.project.patterns.first().map(|p| p.id))?;
     let cid = app.piano_roll.channel.filter(|c| app.project.channel(*c).is_some()).or(app.selected_channel).or_else(|| app.project.channels.first().map(|c| c.id))?;
+    Some((pid, cid))
+}
+
+/// Pattern + channel the roll edits, with the lane's notes (empty when no lane yet).
+fn target(app: &App) -> Option<(PatternId, ChannelId, Vec<Note>, Tick)> {
+    let (pid, cid) = target_ids(app)?;
     let pat = app.project.pattern(pid)?;
     let notes = pat.lanes.iter().find(|l| l.channel_id == cid).map(|l| l.notes.clone()).unwrap_or_default();
     Some((pid, cid, notes, pat.length_ticks))
@@ -1326,10 +1383,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     let pointer = ptr.pos;
     let effective_grid = if mods.alt { None } else { grid };
     // the topmost note under `p`, as drawn: a selected one before any other
-    let hit = |p: Pos2| {
-        let under = |sel: bool| notes.iter().rev().find(|n| selection.contains(&n.id) == sel && note_rect(n).contains(p)).cloned();
-        under(true).or_else(|| under(false))
-    };
+    let hit = |p: Pos2| topmost_at(&notes, &selection, &geo, p).copied();
     app.piano_roll.hover_text.clear();
     if let Some(p) = resp.hover_pos()
         && grid_rect.contains(p)
@@ -1371,7 +1425,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                     st.selection.insert(n.id);
                 }
                 let sel: Vec<Note> = notes.iter().filter(|x| st.selection.contains(&x.id)).cloned().collect();
-                let on_edge = p.x > note_rect(&n).max.x - 7.0 && note_rect(&n).width() > 10.0;
+                let on_edge = on_resize_edge(note_rect(&n), p);
                 st.gesture_target = Some((pid, cid));
                 st.gesture = Some(if on_edge {
                     Gesture::Resize { orig: sel, anchor_tick: tick_at(p.x), start: size }
@@ -1705,6 +1759,11 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     if !app.piano_roll.hover_text.is_empty() {
         resp.clone().on_hover_text_at_pointer(app.piano_roll.hover_text.clone());
+    }
+    // ↔ where a press stretches a note, ✥ where it moves one (after the keys: an Escape that
+    // cancelled the drag, or a Delete that removed the note, leaves no stale pointer)
+    if let Some(grab) = note_grab(app, over, pointer, mods) {
+        ui.ctx().set_cursor_icon(grab.cursor());
     }
     quantize_dialog(app, ui, pid, cid, grid.unwrap_or(PPQ / 4));
 }
