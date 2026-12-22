@@ -1,6 +1,6 @@
 # Implementation plan — Resize and move pointers over piano roll notes
 
-Status: implemented on branch `feat/piano-roll-note-pointers` (2026-12-21), pull request opened · Date: 2026-12-21 · Requirement: CORE-03 (piano roll move/resize), UI_UX
+Status: implemented; PR #93 merged into `main` as `8ab5f9e` on 2026-12-22 (owner reviews 6452062388, 6452294680, 6452532137, 6452635929) · Date: 2026-12-21 · Requirement: CORE-03 (piano roll move/resize), UI_UX
 "drag note body moves; edge handles resize"; no specification text changes · ADR: none (no
 architectural decision; the owner chose the four-way move pointer for a note's body on 2026-12-21)
 
