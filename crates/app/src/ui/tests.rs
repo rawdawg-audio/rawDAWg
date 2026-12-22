@@ -654,6 +654,19 @@ impl Harness {
         self.frame(vec![egui::Event::PointerMoved(pos)]);
     }
 
+    /// One main-window frame of `events` with `modifiers` held; the pointer shape it shows.
+    fn cursor_frame(&mut self, mut events: Vec<egui::Event>, modifiers: egui::Modifiers) -> egui::CursorIcon {
+        events.insert(0, egui::Event::ModifiersChanged(modifiers));
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), events, ..Default::default() };
+        self.run(input).platform_output.cursor_icon
+    }
+
+    /// Moves the pointer to `pos` with `modifiers` held; the pointer shape shown there.
+    fn cursor_at(&mut self, pos: egui::Pos2, modifiers: egui::Modifiers) -> egui::CursorIcon {
+        self.pointer = pos;
+        self.cursor_frame(vec![egui::Event::PointerMoved(pos)], modifiers)
+    }
+
     fn click_at(&mut self, pos: egui::Pos2, button: egui::PointerButton) {
         self.move_to(pos);
         self.frame(vec![egui::Event::PointerButton { pos, button, pressed: true, modifiers: egui::Modifiers::NONE }]);
@@ -1140,6 +1153,296 @@ fn arrow_keys_move_a_group_as_one_block_and_grow_the_pattern() {
 fn roll_point(h: &mut Harness, tick: i64, pitch: f32) -> egui::Pos2 {
     let surface = h.rect(egui::Id::unique("piano-roll-surface"));
     super::piano_roll::grid_point(&h.app.piano_roll, surface, tick, pitch)
+}
+
+const ARROW: egui::CursorIcon = egui::CursorIcon::Default;
+const STRETCH: egui::CursorIcon = egui::CursorIcon::ResizeHorizontal;
+const MOVE: egui::CursorIcon = egui::CursorIcon::Move;
+
+/// Points on the note at (`tick`, `len`, `pitch`) as drawn now: 3 points inside its right end (in
+/// the stretch zone) and 9 points inside it (just left of the zone, on its body).
+fn note_ends(h: &mut Harness, tick: i64, len: i64, pitch: u8) -> (egui::Pos2, egui::Pos2) {
+    let end = roll_point(h, tick + len, f32::from(pitch) + 0.5);
+    (end - egui::vec2(3.0, 0.0), end - egui::vec2(9.0, 0.0))
+}
+
+fn primary(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+}
+
+#[test]
+fn the_pointer_shows_resize_on_a_notes_edge_and_move_on_its_body() {
+    let (mut h, _) = roll_with_selected(&[(960, 480, 64)]);
+    for tool in [super::piano_roll::Tool::Draw, super::piano_roll::Tool::Select] {
+        h.app.piano_roll.tool = tool;
+        let (edge, inside) = note_ends(&mut h, 960, 480, 64);
+        let body = roll_point(&mut h, 960 + 60, 64.5);
+        let empty = roll_point(&mut h, 2880, 64.5);
+        assert_eq!(h.cursor_at(edge, egui::Modifiers::NONE), STRETCH, "{tool:?}: on the right edge");
+        assert_eq!(h.cursor_at(inside, egui::Modifiers::NONE), MOVE, "{tool:?}: just left of the edge");
+        assert_eq!(h.cursor_at(body, egui::Modifiers::NONE), MOVE, "{tool:?}: on the body");
+        assert_eq!(h.cursor_at(empty, egui::Modifiers::NONE), ARROW, "{tool:?}: on empty grid");
+        // Shift on the only selected note: a press only deselects it, and drags nothing
+        assert_eq!(h.cursor_at(edge, egui::Modifiers::SHIFT), ARROW, "{tool:?}: Shift on the edge");
+        assert_eq!(h.cursor_at(body, egui::Modifiers::SHIFT), ARROW, "{tool:?}: Shift on the body");
+    }
+}
+
+#[test]
+fn a_press_where_the_resize_arrow_shows_stretches_the_note() {
+    let (mut h, notes) = roll_with_selected(&[(960, 480, 64)]);
+    let (edge, inside) = note_ends(&mut h, 960, 480, 64);
+    let beat = roll_point(&mut h, 960, 64.5).x - roll_point(&mut h, 0, 64.5).x;
+    assert_eq!(h.cursor_at(edge, egui::Modifiers::NONE), STRETCH);
+    h.drag(edge, edge + egui::vec2(beat, 0.0), egui::PointerButton::Primary);
+    assert_eq!(shapes(&h.lane_notes()), vec![(960, 1440, 64)], "a drag from where the resize arrow showed stretched the note by a beat");
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(h.lane_notes(), notes);
+    assert_eq!(h.cursor_at(inside, egui::Modifiers::NONE), MOVE);
+    h.drag(inside, inside + egui::vec2(beat, 0.0), egui::PointerButton::Primary);
+    assert_eq!(shapes(&h.lane_notes()), vec![(1920, 480, 64)], "a drag from where the move arrow showed moved the note by a beat");
+
+    // a note whose right end is 3 points past the grid's right side: the 4 points of its stretch
+    // zone on screen still stretch it, and the pointer says so
+    let (mut h, _) = roll_with_selected_in(4, &[(0, 240, 60)]);
+    let visible = h.app.piano_roll.grid_rects().1;
+    let (x0, beat) = (roll_point(&mut h, 0, 64.5).x, roll_point(&mut h, 960, 64.5).x - roll_point(&mut h, 0, 64.5).x);
+    let end_tick = ((visible.max.x + 3.0 - x0) / beat * 960.0).round() as i64;
+    let (pid, cid) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    let mut clipped = h.lane_notes()[0];
+    clipped.id = rawdawg_types::NoteId::new();
+    clipped.tick = Tick(end_tick - 1440);
+    clipped.duration_ticks = Tick(1440);
+    clipped.pitch = 64;
+    h.app.apply(Command::AddNotes { pattern_id: pid, channel_id: cid, notes: vec![clipped] });
+    h.frame(vec![]);
+    let end_x = roll_point(&mut h, end_tick, 64.5).x;
+    assert!(end_x > visible.max.x && end_x - 7.0 < visible.max.x - 2.0, "the note's end ({end_x}) is just past the grid's right side ({})", visible.max.x);
+    let in_zone = egui::pos2(visible.max.x - 2.0, roll_point(&mut h, 0, 64.5).y);
+    assert_eq!(h.cursor_at(in_zone, egui::Modifiers::NONE), STRETCH, "the visible part of the zone");
+    assert_eq!(h.cursor_at(egui::pos2(end_x - 9.0, in_zone.y), egui::Modifiers::NONE), MOVE, "left of the zone");
+    h.drag(in_zone, in_zone - egui::vec2(beat, 0.0), egui::PointerButton::Primary);
+    let after = h.lane_notes().into_iter().find(|n| n.id == clipped.id).unwrap();
+    assert_eq!(after.tick, clipped.tick, "stretched, not moved");
+    assert!(after.duration_ticks.0 < 1440 && after.duration_ticks.0 >= 1440 - 960 - 240, "shortened by about a beat: {:?}", after.duration_ticks);
+}
+
+#[test]
+fn a_shift_press_that_only_deselects_shows_and_starts_no_drag() {
+    let (mut h, notes) = roll_with_selected(&[(960, 480, 64)]);
+    let shift = egui::Modifiers::SHIFT;
+    let beat = roll_point(&mut h, 960, 64.5).x - roll_point(&mut h, 0, 64.5).x;
+    let depth = h.app.history.undo_len();
+    for on_edge in [true, false] {
+        h.key(egui::Key::A, egui::Modifiers::CTRL);
+        settle_roll(&mut h);
+        let from = if on_edge { note_ends(&mut h, 960, 480, 64).0 } else { roll_point(&mut h, 960 + 60, 64.5) };
+        assert_eq!(h.cursor_at(from, shift), ARROW, "Shift over the only selected note");
+        assert_eq!(h.cursor_frame(vec![primary(from, true)], shift), ARROW, "pressed: it is deselected, nothing dragged");
+        assert!(h.app.piano_roll.selection.is_empty() && !h.app.piano_roll.gesture_active());
+        assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(from + egui::vec2(beat, 0.0))], shift), ARROW, "dragged");
+        assert_eq!(h.cursor_frame(vec![primary(from + egui::vec2(beat, 0.0), false)], shift), ARROW, "released");
+        assert_eq!((h.lane_notes(), h.app.history.undo_len()), (notes.clone(), depth), "nothing changed, no undo step");
+        assert!(!h.app.history.gesture_active());
+    }
+    // Shift over a note not selected: the press adds it, and drags it
+    settle_roll(&mut h);
+    let body = roll_point(&mut h, 960 + 60, 64.5);
+    assert_eq!(h.cursor_at(body, shift), MOVE, "Shift over an unselected note");
+    assert_eq!(h.cursor_frame(vec![primary(body, true)], shift), MOVE);
+    h.cursor_frame(vec![egui::Event::PointerMoved(body + egui::vec2(beat, 0.0))], shift);
+    h.cursor_frame(vec![primary(body + egui::vec2(beat, 0.0), false)], shift);
+    // (in time only: the selection's count in the header moves the view a row mid-drag here)
+    assert_eq!(h.lane_notes().iter().map(|n| (n.tick.0, n.duration_ticks.0)).collect::<Vec<_>>(), vec![(1920, 480)], "moved by a beat");
+}
+
+#[test]
+fn a_quantize_preview_keeps_note_drags_and_their_pointers_off() {
+    let (mut h, _) = roll_with_selected(&[(2880, 480, 64)]);
+    let (edge, inside) = note_ends(&mut h, 2880, 480, 64);
+    let empty = roll_point(&mut h, 960 + 30, 60.5);
+    let beat = roll_point(&mut h, 960, 64.5).x - roll_point(&mut h, 0, 64.5).x;
+    let quantize = h.node("Quantize…").expect("the piano roll's Quantize button");
+    h.click_at(quantize.center(), egui::PointerButton::Primary);
+    let preview = h.node("Preview (hear it before applying)").expect("the quantize dialog");
+    h.click_at(preview.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert!(h.app.history.gesture_active() && super::piano_roll::quantize_previewing(&h.app), "the preview holds the undo gesture");
+    let (notes, depth) = (h.lane_notes(), h.app.history.undo_len());
+    for (from, what) in [(edge, "a note's edge"), (inside, "a note's body"), (empty, "empty grid")] {
+        assert_eq!(h.cursor_at(from, egui::Modifiers::NONE), ARROW, "over {what}");
+        assert_eq!(h.cursor_frame(vec![primary(from, true)], egui::Modifiers::NONE), ARROW, "pressed on {what}");
+        assert!(!h.app.piano_roll.gesture_active(), "no drag starts on {what}");
+        assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(from + egui::vec2(beat, 0.0))], egui::Modifiers::NONE), ARROW, "dragged from {what}");
+        h.cursor_frame(vec![primary(from + egui::vec2(beat, 0.0), false)], egui::Modifiers::NONE);
+        assert_eq!(h.lane_notes(), notes, "nothing moved, stretched or drawn from {what}");
+        assert!(super::piano_roll::quantize_previewing(&h.app) && h.app.history.gesture_active(), "the preview still holds the gesture");
+        assert_eq!(h.app.history.undo_len(), depth);
+    }
+}
+
+/// Frames until the roll's grid stops moving: when the selection changes, the header's count
+/// changes and the roll's view settles a few frames later.
+fn settle_roll(h: &mut Harness) {
+    let mut last = roll_point(h, 0, 64.0);
+    for _ in 0..10 {
+        h.frame(vec![]);
+        let now = roll_point(h, 0, 64.0);
+        if now == last {
+            return;
+        }
+        last = now;
+    }
+}
+
+/// The roll with notes (960, 480, E4) and (2880, 480, C4), neither selected.
+fn roll_with_two_notes_unselected() -> Harness {
+    let (mut h, _) = roll_with_selected(&[(960, 480, 64), (2880, 480, 60)]);
+    // a click on empty grid with the Select tool clears the selection
+    h.app.piano_roll.tool = super::piano_roll::Tool::Select;
+    let empty = roll_point(&mut h, 1920 + 60, 70.5);
+    h.click_at(empty, egui::PointerButton::Primary);
+    settle_roll(&mut h);
+    h.app.piano_roll.tool = super::piano_roll::Tool::Draw;
+    assert!(h.app.piano_roll.selection.is_empty());
+    h
+}
+
+#[test]
+fn the_resize_arrow_stays_for_the_whole_stretch() {
+    let mut h = roll_with_two_notes_unselected();
+    let (edge, _) = note_ends(&mut h, 960, 480, 64);
+    let other_body = roll_point(&mut h, 2880 + 60, 60.5);
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let outside = egui::pos2(other_body.x, surface.min.y - 40.0);
+    let empty = roll_point(&mut h, 1920 + 60, 70.5);
+    h.move_to(edge);
+    assert_eq!(h.cursor_frame(vec![primary(edge, true)], egui::Modifiers::NONE), STRETCH, "pressed");
+    assert_eq!(h.cursor_frame(vec![], egui::Modifiers::NONE), STRETCH, "held without moving");
+    for (p, what) in [(other_body, "over another note's body"), (outside, "outside the roll"), (empty, "over empty grid")] {
+        assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(p)], egui::Modifiers::NONE), STRETCH, "while stretching, {what}");
+    }
+    assert_eq!(h.cursor_frame(vec![primary(empty, false)], egui::Modifiers::NONE), ARROW, "released on empty grid");
+    assert_eq!(shapes(&h.lane_notes()), vec![(960, 960, 64), (2880, 480, 60)], "only the pressed note was stretched, to where it was let go");
+}
+
+#[test]
+fn a_second_button_neither_ends_nor_replaces_a_note_drag() {
+    let mut h = roll_with_two_notes_unselected();
+    let (edge, _) = note_ends(&mut h, 960, 480, 64);
+    let other_body = roll_point(&mut h, 2880 + 60, 60.5);
+    let empty = roll_point(&mut h, 3300, 70.5);
+    let secondary = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
+    let (notes, depth) = (h.lane_notes(), h.app.history.undo_len());
+    h.move_to(edge);
+    h.cursor_frame(vec![primary(edge, true)], egui::Modifiers::NONE);
+    // a right-click on another note (which would delete it) while stretching
+    assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(other_body)], egui::Modifiers::NONE), STRETCH);
+    assert_eq!(h.cursor_frame(vec![secondary(other_body, true)], egui::Modifiers::NONE), STRETCH, "right button pressed on a note");
+    assert_eq!(h.cursor_frame(vec![secondary(other_body, false)], egui::Modifiers::NONE), STRETCH, "and let go: the stretch goes on");
+    assert!(h.lane_notes().iter().any(|n| n.id == notes[1].id), "the other note was not erased");
+    // a right-click on empty grid (which would open the grid menu) while stretching
+    assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(empty)], egui::Modifiers::NONE), STRETCH);
+    assert_eq!(h.cursor_frame(vec![secondary(empty, true)], egui::Modifiers::NONE), STRETCH);
+    assert_eq!(h.cursor_frame(vec![secondary(empty, false)], egui::Modifiers::NONE), STRETCH, "the stretch goes on");
+    assert!(h.app.piano_roll.gesture_active());
+    assert!(grid_menu_items(&mut h).is_empty(), "no grid menu opened");
+    assert_eq!(h.cursor_frame(vec![primary(empty, false)], egui::Modifiers::NONE), ARROW, "the left button let go: the stretch ended");
+    let lane = h.lane_notes();
+    assert_eq!(lane.len(), 2);
+    let stretched = lane.iter().find(|n| n.id == notes[0].id).unwrap();
+    assert!(stretched.tick == Tick(960) && stretched.duration_ticks.0 > 480, "stretched: {:?}", shapes(&lane));
+    assert_eq!(h.app.history.undo_len(), depth + 1, "one undo step");
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(h.lane_notes(), notes, "one undo takes it back");
+
+    // a right-click before egui sees a drag (the left button held, moved 4 points from just
+    // inside the note's end onto empty grid): the roll took no right press, so no menu
+    // (review 6452532137)
+    let (edge, _) = note_ends(&mut h, 960, 480, 64);
+    let start = edge + egui::vec2(1.0, 0.0);
+    let off = start + egui::vec2(4.0, 0.0);
+    h.move_to(start);
+    h.cursor_frame(vec![primary(start, true)], egui::Modifiers::NONE);
+    assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(off)], egui::Modifiers::NONE), STRETCH);
+    assert!(h.app.piano_roll.gesture_active(), "stretching");
+    h.cursor_frame(vec![secondary(off, true)], egui::Modifiers::NONE);
+    assert_eq!(h.cursor_frame(vec![secondary(off, false)], egui::Modifiers::NONE), STRETCH, "the stretch goes on");
+    assert!(grid_menu_items(&mut h).is_empty(), "no grid menu from a right press the roll did not take");
+    h.cursor_frame(vec![primary(off, false)], egui::Modifiers::NONE);
+    assert_eq!(h.lane_notes(), notes, "within the same grid step: nothing changed");
+}
+
+#[test]
+fn the_move_arrow_stays_while_notes_are_dragged() {
+    let mut h = roll_with_two_notes_unselected();
+    let body = roll_point(&mut h, 960 + 60, 64.5);
+    let (other_edge, _) = note_ends(&mut h, 2880, 480, 60);
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let outside = egui::pos2(other_edge.x, surface.min.y - 40.0);
+    let empty = roll_point(&mut h, 1920 + 60, 70.5);
+    h.move_to(body);
+    assert_eq!(h.cursor_frame(vec![primary(body, true)], egui::Modifiers::NONE), MOVE, "pressed");
+    assert_eq!(h.cursor_frame(vec![], egui::Modifiers::NONE), MOVE, "held without moving");
+    for (p, what) in [(other_edge, "over another note's edge"), (outside, "outside the roll"), (empty, "over empty grid")] {
+        assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(p)], egui::Modifiers::NONE), MOVE, "while moving, {what}");
+    }
+    let moved = roll_point(&mut h, 960 + 60 + 1920, 64.5);
+    h.cursor_frame(vec![egui::Event::PointerMoved(moved)], egui::Modifiers::NONE);
+    assert_eq!(h.cursor_frame(vec![primary(moved, false)], egui::Modifiers::NONE), MOVE, "released on the moved note's body");
+    let mut lane = shapes(&h.lane_notes());
+    lane.sort_unstable();
+    assert_eq!(lane, vec![(2880, 480, 60), (2880, 480, 64)], "only the pressed note moved");
+    assert_eq!(h.cursor_at(empty, egui::Modifiers::NONE), ARROW, "then over empty grid");
+}
+
+#[test]
+fn the_length_drag_after_drawing_a_note_shows_the_resize_arrow() {
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    let at = roll_point(&mut h, 960 + 30, 60.5);
+    let further = roll_point(&mut h, 1920 + 30, 60.5);
+    assert_eq!(h.cursor_at(at, egui::Modifiers::NONE), ARROW, "empty grid");
+    assert_eq!(h.cursor_frame(vec![primary(at, true)], egui::Modifiers::NONE), STRETCH, "the press drew a note and drags its length");
+    assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(further)], egui::Modifiers::NONE), STRETCH, "dragging its length");
+    h.cursor_frame(vec![primary(further, false)], egui::Modifiers::NONE);
+    assert_eq!(shapes(&h.lane_notes()), vec![(960, 1200, 60)], "the drawn note took the dragged length");
+}
+
+#[test]
+fn ctrl_over_a_note_shows_the_normal_arrow() {
+    let (mut h, _) = roll_with_selected(&[(960, 480, 64)]);
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    let (edge, _) = note_ends(&mut h, 960, 480, 64);
+    let body = roll_point(&mut h, 960 + 60, 64.5);
+    assert_eq!(h.cursor_at(edge, ctrl), ARROW, "Ctrl on the edge (a press box-selects)");
+    assert_eq!(h.cursor_at(body, ctrl), ARROW, "Ctrl on the body");
+    assert_eq!(h.cursor_frame(vec![], egui::Modifiers::NONE), MOVE, "Ctrl let go");
+}
+
+#[test]
+fn a_box_selection_over_notes_shows_the_normal_arrow() {
+    let (mut h, _) = roll_with_selected(&[(960, 480, 64)]);
+    h.app.piano_roll.tool = super::piano_roll::Tool::Select;
+    let start = roll_point(&mut h, 2880, 70.5);
+    let (edge, _) = note_ends(&mut h, 960, 480, 64);
+    let body = roll_point(&mut h, 960 + 60, 64.5);
+    h.move_to(start);
+    assert_eq!(h.cursor_frame(vec![primary(start, true)], egui::Modifiers::NONE), ARROW, "a box starts on empty grid");
+    assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(edge)], egui::Modifiers::NONE), ARROW, "boxing over a note's edge");
+    assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(body)], egui::Modifiers::NONE), ARROW, "boxing over a note's body");
+    assert_eq!(h.cursor_frame(vec![primary(body, false)], egui::Modifiers::NONE), MOVE, "released on the boxed note's body");
+}
+
+#[test]
+fn a_note_too_narrow_for_an_edge_shows_only_the_move_arrow() {
+    // a 1/64 note is 5 points wide at the default zoom: no stretch zone, a press moves it
+    let (mut h, _) = roll_with_selected(&[(960, 60, 64)]);
+    let (edge, _) = note_ends(&mut h, 960, 60, 64);
+    let right_end = roll_point(&mut h, 960 + 60, 64.5) - egui::vec2(1.0, 0.0);
+    assert_eq!(h.cursor_at(edge, egui::Modifiers::NONE), MOVE);
+    assert_eq!(h.cursor_at(right_end, egui::Modifiers::NONE), MOVE);
 }
 
 /// The grid menu's items drawn now, with whether each is enabled.
@@ -7475,17 +7778,113 @@ fn a_drag_whose_editor_is_hidden_before_its_release_ends_and_lets_the_file_windo
     let at = super::piano_roll::grid_point(&h.app.piano_roll, surface, 960 + 100, 64.5);
     h.move_to(at);
     h.frame(vec![button(true, at)]);
-    h.frame(vec![egui::Event::PointerMoved(at + egui::vec2(40.0, 0.0))]);
+    let none = egui::Modifiers::NONE;
+    assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(at + egui::vec2(40.0, 0.0))], none), STRETCH, "dragging the drawn note's length");
     assert!(h.app.piano_roll.gesture_active() && h.app.piano_roll.auditioning(), "drawing a note, heard");
-    h.frame(vec![key(egui::Key::F6, true)]);
-    h.frame(vec![key(egui::Key::F6, false)]);
+    assert_eq!(h.cursor_frame(vec![key(egui::Key::F6, true)], none), STRETCH, "the roll hidden, its drag goes on");
+    assert_eq!(h.cursor_frame(vec![key(egui::Key::F6, false)], none), STRETCH, "and shows its pointer");
     assert_eq!(h.app.editor_view, EditorView::Rack);
     assert!(h.app.piano_roll.gesture_active(), "the hidden roll saw no release yet");
-    h.frame(vec![button(false, at + egui::vec2(40.0, 0.0))]);
+    assert_eq!(h.cursor_frame(vec![button(false, at + egui::vec2(40.0, 0.0))], none), ARROW, "released: the normal arrow");
     h.frame(vec![]);
     assert!(!h.app.piano_roll.gesture_active() && !h.app.history.gesture_active(), "the release ended the roll's gesture");
     assert!(!h.app.piano_roll.auditioning(), "and its note stopped sounding");
     assert_eq!((h.lane_notes().len(), h.app.history.undo_len()), (notes + 1, depth + 1), "the drawn note kept, one undo step");
+    // the same drag, hidden: Escape cancels it as in the roll (review 6452294680)
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let (before, depth) = (h.lane_notes(), h.app.history.undo_len());
+    let at = super::piano_roll::grid_point(&h.app.piano_roll, surface, 1920 + 100, 62.5);
+    h.move_to(at);
+    h.frame(vec![button(true, at)]);
+    assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(at + egui::vec2(40.0, 0.0))], none), STRETCH);
+    h.frame(vec![key(egui::Key::F6, true)]);
+    h.frame(vec![key(egui::Key::F6, false)]);
+    assert_eq!(h.app.editor_view, EditorView::Rack);
+    assert_eq!(h.cursor_frame(vec![key(egui::Key::Escape, true)], none), ARROW, "Escape ended the hidden drag");
+    assert!(!h.app.piano_roll.gesture_active() && !h.app.history.gesture_active() && !h.app.piano_roll.auditioning());
+    assert_eq!((h.lane_notes(), h.app.history.undo_len()), (before.clone(), depth), "the drawn note taken back, no undo step");
+    h.frame(vec![key(egui::Key::Escape, false)]);
+    h.frame(vec![button(false, at + egui::vec2(40.0, 0.0))]);
+    h.frame(vec![]);
+    assert_eq!((h.lane_notes(), h.app.history.undo_len()), (before.clone(), depth), "and the release commits nothing");
+    // hidden, with the right button pressed too: letting go of the left one ends the drag
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let at = super::piano_roll::grid_point(&h.app.piano_roll, surface, 2880 + 100, 60.5);
+    let secondary = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
+    h.move_to(at);
+    h.frame(vec![button(true, at)]);
+    let to = at + egui::vec2(40.0, 0.0);
+    h.frame(vec![egui::Event::PointerMoved(to)]);
+    h.frame(vec![key(egui::Key::F6, true)]);
+    h.frame(vec![key(egui::Key::F6, false)]);
+    assert_eq!(h.app.editor_view, EditorView::Rack);
+    assert_eq!(h.cursor_frame(vec![secondary(true, to)], none), STRETCH, "the right button pressed too: the drag goes on");
+    assert_eq!(h.cursor_frame(vec![button(false, to)], none), ARROW, "the left one let go, the right one held: the drag ended");
+    assert!(!h.app.piano_roll.gesture_active() && !h.app.history.gesture_active());
+    assert_eq!((h.lane_notes().len(), h.app.history.undo_len()), (before.len() + 1, depth + 1), "the drawn note kept, one undo step");
+    h.frame(vec![secondary(false, to)]);
+    h.frame(vec![]);
+    // hidden, the left button let go and pressed again within one frame: the release ends the
+    // drag (one undo step), and the new hold does not continue it (review 6452532137)
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    settle_roll(&mut h);
+    let at = roll_point(&mut h, 960 + 100, 62.5);
+    let (count, depth) = (h.lane_notes().len(), h.app.history.undo_len());
+    h.move_to(at);
+    h.frame(vec![button(true, at)]);
+    assert_eq!(h.lane_notes().len(), count + 1, "the press drew a note");
+    let to = at + egui::vec2(40.0, 0.0);
+    h.frame(vec![egui::Event::PointerMoved(to)]);
+    h.frame(vec![key(egui::Key::F6, true)]);
+    h.frame(vec![key(egui::Key::F6, false)]);
+    assert_eq!(h.app.editor_view, EditorView::Rack);
+    assert_eq!(h.cursor_frame(vec![button(false, to), button(true, to)], none), ARROW, "released and pressed again: the drag ended");
+    assert!(!h.app.piano_roll.gesture_active() && !h.app.history.gesture_active());
+    let drawn = h.lane_notes();
+    assert_eq!((drawn.len(), h.app.history.undo_len()), (count + 1, depth + 1), "the drawn note kept, one undo step");
+    // the roll shown again with the new press still held: moving edits nothing
+    h.frame(vec![key(egui::Key::F7, true)]);
+    h.frame(vec![key(egui::Key::F7, false)]);
+    assert_eq!(h.app.editor_view, EditorView::PianoRoll);
+    assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(to + egui::vec2(80.0, 0.0))], none), ARROW, "the new hold drags nothing");
+    h.frame(vec![button(false, to + egui::vec2(80.0, 0.0))]);
+    h.frame(vec![]);
+    assert_eq!((h.lane_notes(), h.app.history.undo_len()), (drawn, depth + 1), "nothing changed after the drag ended");
+    // hidden, the left button let go then Escape in one frame: the release ends the drag first,
+    // so the note is kept, whether the right button is held or not (review 6452635929)
+    for right_held in [false, true] {
+        h.app.editor_view = EditorView::PianoRoll;
+        h.frame(vec![]);
+        settle_roll(&mut h);
+        let at = roll_point(&mut h, 1920 + 100, if right_held { 66.5 } else { 68.5 });
+        let (count, depth) = (h.lane_notes().len(), h.app.history.undo_len());
+        h.move_to(at);
+        h.frame(vec![button(true, at)]);
+        assert_eq!(h.lane_notes().len(), count + 1, "the press drew a note");
+        let to = at + egui::vec2(40.0, 0.0);
+        h.frame(vec![egui::Event::PointerMoved(to)]);
+        h.frame(vec![key(egui::Key::F6, true)]);
+        h.frame(vec![key(egui::Key::F6, false)]);
+        assert_eq!(h.app.editor_view, EditorView::Rack);
+        if right_held {
+            h.frame(vec![secondary(true, to)]);
+        }
+        assert_eq!(h.cursor_frame(vec![button(false, to), key(egui::Key::Escape, true)], none), ARROW, "right held: {right_held}");
+        assert!(!h.app.piano_roll.gesture_active() && !h.app.history.gesture_active(), "right held: {right_held}");
+        assert_eq!((h.lane_notes().len(), h.app.history.undo_len()), (count + 1, depth + 1), "the drawn note kept, one undo step (right held: {right_held})");
+        h.frame(vec![key(egui::Key::Escape, false)]);
+        if right_held {
+            h.frame(vec![secondary(false, to)]);
+        }
+        h.frame(vec![]);
+    }
+    h.app.editor_view = EditorView::Rack;
+    h.frame(vec![]);
     both_open(&mut h, "a piano-roll drag");
 
     // the automation editor: a point dragged, F6 before the release

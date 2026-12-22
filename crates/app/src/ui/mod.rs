@@ -184,6 +184,28 @@ impl PointerState {
     pub fn any_released(&self) -> bool {
         self.primary_released || self.secondary_released
     }
+    /// `button` held (primary or secondary; others count as never held).
+    pub fn down(&self, button: egui::PointerButton) -> bool {
+        match button {
+            egui::PointerButton::Primary => self.primary_down,
+            egui::PointerButton::Secondary => self.secondary_down,
+            _ => false,
+        }
+    }
+    pub fn pressed(&self, button: egui::PointerButton) -> bool {
+        match button {
+            egui::PointerButton::Primary => self.primary_pressed,
+            egui::PointerButton::Secondary => self.secondary_pressed,
+            _ => false,
+        }
+    }
+    pub fn released(&self, button: egui::PointerButton) -> bool {
+        match button {
+            egui::PointerButton::Primary => self.primary_released,
+            egui::PointerButton::Secondary => self.secondary_released,
+            _ => false,
+        }
+    }
 }
 
 /// Which custom editor receives editing keys when the pointer is not over one.
@@ -1644,7 +1666,9 @@ impl App {
     /// button still down: F6 to F9, a view tab), as its release would have; called at the end of
     /// a frame in which no pointer button is down. Each editor ends its own (its undo gesture,
     /// auditioned notes and working copy with it). Controls' gestures are ended by
-    /// `end_control_gestures_left_open`, every frame.
+    /// `end_control_gestures_left_open`, every frame. The piano roll's drag is the exception: it
+    /// follows its own button, so `piano_roll::follow_unseen_gesture` ends it, every frame, also
+    /// while another button is held; here the roll only stops its auditioned notes.
     fn finish_abandoned_gestures(&mut self) {
         synth_panel::finish_abandoned(self);
         waveform::finish_abandoned(self);
@@ -3426,6 +3450,13 @@ impl App {
         // a drag whose release no control saw (its panel was hidden mid-drag) is committed now
         if !ui.ctx().input(|i| i.pointer.any_down()) {
             self.finish_abandoned_gestures();
+        }
+        // a piano-roll drag hidden mid-drag still ends on its own button's release or Escape
+        piano_roll::follow_unseen_gesture(self, ui.ctx());
+        // a piano-roll stretch or move shows its pointer until its release, also with the roll
+        // hidden mid-drag
+        if let Some(icon) = piano_roll::drag_cursor(self) {
+            ui.ctx().set_cursor_icon(icon);
         }
         self.end_control_gestures_left_open(ui.ctx());
         // Record which window layer owns keyboard focus at the end of the pass (before Escape

@@ -18,6 +18,15 @@ const VEL_H: f32 = 72.0;
 const EXPR_H: f32 = 56.0;
 const MIN_ROW_H: f32 = 6.0;
 const MAX_ROW_H: f32 = 28.0;
+/// Points at a note's right end that grab its length, and the narrowest note that has them.
+const EDGE_GRAB: f32 = 7.0;
+const MIN_EDGE_NOTE_W: f32 = 10.0;
+
+/// Whether a press at `p` on the note drawn at `note` stretches it (else it moves it): one test
+/// for the press and for the pointer that announces it.
+fn on_resize_edge(note: Rect, p: Pos2) -> bool {
+    p.x > note.max.x - EDGE_GRAB && note.width() > MIN_EDGE_NOTE_W
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Snap {
@@ -241,6 +250,17 @@ enum Gesture {
     },
 }
 
+impl Gesture {
+    /// The button that started the gesture: it alone drags and ends it (a second button pressed
+    /// or let go meanwhile does neither).
+    fn button(&self) -> egui::PointerButton {
+        match self {
+            Gesture::Erase { .. } => egui::PointerButton::Secondary,
+            _ => egui::PointerButton::Primary,
+        }
+    }
+}
+
 pub(crate) struct QuantizeDialog {
     pub strength: f32,
     pub preview: bool,
@@ -291,6 +311,116 @@ impl Geometry {
     }
 }
 
+/// The topmost note under `p`, as drawn: a selected one before any other.
+fn topmost_at<'a>(notes: &'a [Note], selection: &HashSet<NoteId>, geo: &Geometry, p: Pos2) -> Option<&'a Note> {
+    let under = |sel: bool| notes.iter().rev().find(|n| selection.contains(&n.id) == sel && geo.note_rect(n).contains(p));
+    under(true).or_else(|| under(false))
+}
+
+/// What a left press on a note starts, which the pointer shows before the press and keeps
+/// until the release.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NoteGrab {
+    Resize,
+    Move,
+}
+
+impl NoteGrab {
+    fn cursor(self) -> egui::CursorIcon {
+        match self {
+            NoteGrab::Resize => egui::CursorIcon::ResizeHorizontal,
+            NoteGrab::Move => egui::CursorIcon::Move,
+        }
+    }
+}
+
+/// Whether the history lets the roll's note drags edit: not held (a save), and no other edit's
+/// gesture open (the quantize preview's, a control's), which would refuse every step of the drag.
+fn history_admits_drag(app: &App) -> bool {
+    !app.history.is_held() && app.history.gesture_owner().is_none_or(|o| o == OWNER)
+}
+
+/// The selection a left press on note `n` leaves: Shift toggles `n`, a press on an unselected
+/// note selects it alone, a press on a selected one keeps the selection.
+fn select_on_press(selection: &mut HashSet<NoteId>, n: &Note, shift: bool) {
+    if shift {
+        if !selection.remove(&n.id) {
+            selection.insert(n.id);
+        }
+    } else if !selection.contains(&n.id) {
+        selection.clear();
+        selection.insert(n.id);
+    }
+}
+
+/// Whether a left press at `p` on note `n` of `notes` starts a drag, and which: none when the
+/// history refuses the roll's edits, or when the press leaves no note selected to drag (by
+/// `select_on_press`, only Shift on the last selected note does). One decision for the press and
+/// for the pointer that announces it; it copies nothing, as the hover asks it every frame (the
+/// lane is walked only for Shift on a selected note).
+fn press_drags(app: &App, notes: &[Note], n: &Note, p: Pos2, geo: &Geometry, shift: bool) -> Option<NoteGrab> {
+    if !history_admits_drag(app) {
+        return None;
+    }
+    let selection = &app.piano_roll.selection;
+    let leaves_notes = !(shift && selection.contains(&n.id)) || notes.iter().any(|x| x.id != n.id && selection.contains(&x.id));
+    leaves_notes.then(|| if on_resize_edge(geo.note_rect(n), p) { NoteGrab::Resize } else { NoteGrab::Move })
+}
+
+/// The pointer over the grid with no button held: what a left press at `pointer` would start,
+/// read from the roll as this frame left it (the next press acts on that). `over` is the press's
+/// own condition (the roll's surface holds the pointer: no menu or window in front). While a
+/// button is held there is no hover: a drag shows its own pointer (`drag_cursor`), and a press
+/// that started none (a Shift press that only deselected) shows the normal arrow until its release.
+fn hover_grab(app: &App, over: bool, pointer: Option<Pos2>, mods: egui::Modifiers, button_down: bool) -> Option<NoteGrab> {
+    if button_down || app.piano_roll.gesture.is_some() {
+        return None;
+    }
+    // Ctrl+press on a note box-selects
+    let p = pointer.filter(|p| over && !mods.command && app.piano_roll.grid_rect.contains(*p))?;
+    let (pid, cid) = target_ids(app)?;
+    let lane = app.project.pattern(pid)?.lanes.iter().find(|l| l.channel_id == cid)?;
+    let geo = app.piano_roll.geometry();
+    let n = topmost_at(&lane.notes, &app.piano_roll.selection, &geo, p)?;
+    press_drags(app, &lane.notes, n, p, &geo, mods.shift)
+}
+
+/// A gesture of the roll's that the roll did not see this frame (it is hidden: F6, F8, F9 or a
+/// tab switched the editor view mid-drag) ends here alone, as it would in the roll and in the
+/// roll's order: the release of the button that started it ends it as a release does
+/// (`end_unseen_gesture`), whatever other button is held; only a drag that goes on is cancelled
+/// by Escape (keeping the selection). Run at the frame's end.
+pub(crate) fn follow_unseen_gesture(app: &mut App, ctx: &egui::Context) {
+    let Some(button) = app.piano_roll.gesture.as_ref().map(Gesture::button) else { return };
+    if app.piano_roll.drawn_pass == ctx.cumulative_pass_nr() {
+        return;
+    }
+    // the release first, as the roll handles the pointer before its keys (review 6452635929);
+    // its release event counts also when the button is pressed again in the same frame, and the
+    // new press starts nothing of it (review 6452532137)
+    if ctx.input(|i| i.pointer.button_released(button) || !i.pointer.button_down(button)) {
+        end_unseen_gesture(app);
+        return;
+    }
+    // (read before the input lock: egui's memory and input share the context lock) Escape as the
+    // roll takes it: not from an open menu or a focused text field
+    let keys = !egui::Popup::is_any_open(ctx) && ctx.memory(|m| m.focused().is_none()) && app.main_window_takes_keys(ctx);
+    if keys && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        cancel_gesture(app);
+    }
+}
+
+/// The pointer of the roll's stretch or move under way. The frame shows it whether or not the
+/// roll is drawn: a drag goes on until the release also when the roll was hidden mid-drag (F6),
+/// and `follow_unseen_gesture` ends it then.
+pub(crate) fn drag_cursor(app: &App) -> Option<egui::CursorIcon> {
+    match app.piano_roll.gesture {
+        Some(Gesture::Resize { .. }) => Some(NoteGrab::Resize.cursor()),
+        Some(Gesture::Move { .. }) => Some(NoteGrab::Move.cursor()),
+        _ => None,
+    }
+}
+
 /// Screen position of (tick, pitch) inside the grid for the current view (tests).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn grid_point(st: &PianoRollState, full: Rect, tick: i64, pitch: f32) -> Pos2 {
@@ -324,6 +454,9 @@ pub(crate) struct PianoRollState {
     /// shortcuts before they read any): Undo and Redo are then left to it, run in order with its
     /// own commands, or at the frame's end if it did not take them.
     pub(crate) takes_keys: bool,
+    /// The egui pass the roll's interaction last ran in: a gesture the roll did not see in this
+    /// pass is followed by the frame (`follow_unseen_gesture`).
+    drawn_pass: u64,
     pub selection: HashSet<NoteId>,
     gesture: Option<Gesture>,
     /// Pattern/channel the gesture belongs to.
@@ -360,6 +493,7 @@ impl Default for PianoRollState {
             row_h: 14.0,
             grid_rect: Rect::NOTHING,
             grid_visible: Rect::NOTHING,
+            drawn_pass: u64::MAX,
             surface: Rect::NOTHING,
             surface_layer: None,
             takes_keys: false,
@@ -475,10 +609,16 @@ fn velocity_color(v: f32) -> Color32 {
     Color32::from_rgb((base.r() as f32 * (0.45 + 0.55 * t)) as u8, (base.g() as f32 * (0.45 + 0.55 * t)) as u8, (base.b() as f32 * (0.45 + 0.55 * t)) as u8)
 }
 
-/// Pattern + channel the roll edits, with the lane's notes (empty when no lane yet).
-fn target(app: &App) -> Option<(PatternId, ChannelId, Vec<Note>, Tick)> {
+/// Pattern + channel the roll edits.
+fn target_ids(app: &App) -> Option<(PatternId, ChannelId)> {
     let pid = app.project.selected_pattern.or_else(|| app.project.patterns.first().map(|p| p.id))?;
     let cid = app.piano_roll.channel.filter(|c| app.project.channel(*c).is_some()).or(app.selected_channel).or_else(|| app.project.channels.first().map(|c| c.id))?;
+    Some((pid, cid))
+}
+
+/// Pattern + channel the roll edits, with the lane's notes (empty when no lane yet).
+fn target(app: &App) -> Option<(PatternId, ChannelId, Vec<Note>, Tick)> {
+    let (pid, cid) = target_ids(app)?;
     let pat = app.project.pattern(pid)?;
     let notes = pat.lanes.iter().find(|l| l.channel_id == cid).map(|l| l.notes.clone()).unwrap_or_default();
     Some((pid, cid, notes, pat.length_ticks))
@@ -506,12 +646,22 @@ pub(crate) fn audition_off(app: &mut App) {
     }
 }
 
-/// A gesture whose release the roll did not see (it was hidden mid-drag: F6, F8, F9 or a tab
-/// switched the editor view with the button still down) ends once no button is down, as its
-/// release would have: a drawn, moved or resized note is one undo step, a click on a note
-/// changes nothing, a box selection is dropped (there is no pointer over the roll to judge it),
-/// and the auditioned notes stop. The quantize preview is not a gesture: its dialog ends it.
+/// The roll's part of the frame's sweep once no button is down: notes still sounding from the
+/// mouse stop. Its gesture is not ended here: a gesture the roll did not see ends in
+/// `follow_unseen_gesture` alone, by its own button, whatever other button is held (review
+/// 6452635929).
 pub(crate) fn finish_abandoned(app: &mut App) {
+    if app.piano_roll.gesture.is_none() && !app.piano_roll.audition.is_empty() {
+        audition_off(app);
+    }
+}
+
+/// A gesture whose release the roll did not see (it was hidden mid-drag: F6, F8, F9 or a tab
+/// switched the editor view with the button still down) ends as its release would have: a
+/// drawn, moved or resized note is one undo step, a click on a note changes nothing, a box
+/// selection is dropped (there is no pointer over the roll to judge it), and the auditioned notes
+/// stop. The quantize preview is not a gesture: its dialog ends it.
+fn end_unseen_gesture(app: &mut App) {
     match app.piano_roll.gesture.take() {
         Some(Gesture::Box { .. }) => {}
         Some(Gesture::Move { moved: false, .. }) => {
@@ -1318,6 +1468,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     // --- interaction ---
+    app.piano_roll.drawn_pass = ui.ctx().cumulative_pass_nr();
     let mods = ui.input(|i| i.modifiers);
     // (a press while a menu or list is open only closes it: egui reports no widget under the
     // pointer outside the open popup, so `over` is false and no gesture starts)
@@ -1326,10 +1477,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     let pointer = ptr.pos;
     let effective_grid = if mods.alt { None } else { grid };
     // the topmost note under `p`, as drawn: a selected one before any other
-    let hit = |p: Pos2| {
-        let under = |sel: bool| notes.iter().rev().find(|n| selection.contains(&n.id) == sel && note_rect(n).contains(p)).cloned();
-        under(true).or_else(|| under(false))
-    };
+    let hit = |p: Pos2| topmost_at(&notes, &selection, &geo, p).copied();
     app.piano_roll.hover_text.clear();
     if let Some(p) = resp.hover_pos()
         && grid_rect.contains(p)
@@ -1349,8 +1497,10 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         audition_on(app, pitch, 0.8);
     }
 
-    // primary press in the grid
+    // primary press in the grid (a press starts nothing while a gesture runs: a second button
+    // neither replaces nor ends it)
     if ptr.primary_pressed
+        && app.piano_roll.gesture.is_none()
         && over
         && let Some(p) = pointer
         && grid_rect.contains(p)
@@ -1362,22 +1512,18 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         let box_mode = st.tool == Tool::Select || mods.command;
         match hit(p) {
             Some(n) if !mods.command => {
-                if mods.shift {
-                    if !st.selection.remove(&n.id) {
-                        st.selection.insert(n.id);
-                    }
-                } else if !st.selection.contains(&n.id) {
-                    st.selection.clear();
-                    st.selection.insert(n.id);
+                // (no drag when the press only deselects, or the history refuses the edit)
+                let grab = press_drags(app, &notes, &n, p, &geo, mods.shift);
+                let st = &mut app.piano_roll;
+                select_on_press(&mut st.selection, &n, mods.shift);
+                if let Some(grab) = grab {
+                    let orig: Vec<Note> = notes.iter().filter(|x| st.selection.contains(&x.id)).copied().collect();
+                    st.gesture_target = Some((pid, cid));
+                    st.gesture = Some(match grab {
+                        NoteGrab::Resize => Gesture::Resize { orig, anchor_tick: tick_at(p.x), start: size },
+                        NoteGrab::Move => Gesture::Move { orig, anchor_tick: tick_at(p.x), anchor_pitch: pitch_at(p.y), moved: false, start: size },
+                    });
                 }
-                let sel: Vec<Note> = notes.iter().filter(|x| st.selection.contains(&x.id)).cloned().collect();
-                let on_edge = p.x > note_rect(&n).max.x - 7.0 && note_rect(&n).width() > 10.0;
-                st.gesture_target = Some((pid, cid));
-                st.gesture = Some(if on_edge {
-                    Gesture::Resize { orig: sel, anchor_tick: tick_at(p.x), start: size }
-                } else {
-                    Gesture::Move { orig: sel, anchor_tick: tick_at(p.x), anchor_pitch: pitch_at(p.y), moved: false, start: size }
-                });
                 let (pitch, vel) = (n.pitch, n.velocity);
                 audition_on(app, pitch, vel);
             }
@@ -1419,7 +1565,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                             });
                         }
                     }
-                    st.selection = new_notes.iter().map(|n| n.id).collect();
+                    let ids: HashSet<NoteId> = new_notes.iter().map(|n| n.id).collect();
                     let pitches: Vec<u8> = new_notes.iter().map(|n| n.pitch).collect();
                     let add = Command::AddNotes { pattern_id: pid, channel_id: cid, notes: new_notes.clone() };
                     let insert = match grow {
@@ -1437,16 +1583,26 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                     if !app.history.owns_gesture(OWNER) {
                         let _ = app.history.begin_gesture(OWNER);
                     }
-                    if let Err(e) = app.history.preview(OWNER, &mut app.project, insert) {
-                        app.status_line = format!("Edit rejected: {e}");
-                    }
-                    // dragging right after insertion resizes the new notes
-                    app.piano_roll.gesture_target = Some((pid, cid));
-                    // (from the size before the insertion: a note drawn past the end and dragged
-                    // back inside gives the growth back)
-                    app.piano_roll.gesture = Some(Gesture::Resize { orig: new_notes, anchor_tick: tick, start: size });
-                    for pitch in pitches {
-                        audition_on(app, pitch, 0.8);
+                    // (refused while another edit's gesture is open or the history is held: then
+                    // nothing is drawn, and no length drag starts on notes that are not there)
+                    match app.history.preview(OWNER, &mut app.project, insert) {
+                        Err(e) => {
+                            app.status_line = format!("Edit rejected: {e}");
+                            if app.history.owns_gesture(OWNER) {
+                                let _ = app.history.cancel_gesture(OWNER, &mut app.project);
+                            }
+                        }
+                        Ok(()) => {
+                            app.piano_roll.selection = ids;
+                            // dragging right after insertion resizes the new notes
+                            app.piano_roll.gesture_target = Some((pid, cid));
+                            // (from the size before the insertion: a note drawn past the end and
+                            // dragged back inside gives the growth back)
+                            app.piano_roll.gesture = Some(Gesture::Resize { orig: new_notes, anchor_tick: tick, start: size });
+                            for pitch in pitches {
+                                audition_on(app, pitch, 0.8);
+                            }
+                        }
                     }
                 }
             }
@@ -1454,6 +1610,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     // secondary press: delete / erase
     if ptr.secondary_pressed
+        && app.piano_roll.gesture.is_none()
         && over
         && let Some(p) = pointer
         && grid_rect.contains(p)
@@ -1469,6 +1626,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     // velocity lane press
     if ptr.primary_pressed
+        && app.piano_roll.gesture.is_none()
         && over
         && let Some(p) = pointer
         && vel_rect.contains(p)
@@ -1480,11 +1638,10 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         app.piano_roll.gesture_target = Some((pid, cid));
     }
 
-    // drag updates (while a button is held)
-    if ptr.any_down()
-        && !ptr.primary_pressed
-        && !ptr.secondary_pressed
-        && app.piano_roll.gesture.is_some()
+    // drag updates (while the gesture's own button is held)
+    if let Some(button) = app.piano_roll.gesture.as_ref().map(Gesture::button)
+        && ptr.down(button)
+        && !ptr.pressed(button)
         && let Some(p) = pointer
     {
         let st = &mut app.piano_roll;
@@ -1567,11 +1724,14 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
             None => {}
         }
     }
-    // release
-    let mut erased = false;
-    if app.piano_roll.gesture.is_some() && (ptr.any_released() || !ptr.any_down()) {
+    // release (of the gesture's own button: another one let go ends nothing)
+    // a right press the roll took (its erase gesture) ended this frame: whether it deleted a note
+    let mut right_press_ended: Option<bool> = None;
+    if let Some(button) = app.piano_roll.gesture.as_ref().map(Gesture::button)
+        && (ptr.released(button) || !ptr.down(button))
+    {
         match app.piano_roll.gesture.take() {
-            Some(Gesture::Erase { removed }) => erased = removed,
+            Some(Gesture::Erase { removed }) => right_press_ended = Some(removed),
             Some(Gesture::Box { start, additive }) => {
                 if let Some(p) = pointer {
                     let r = Rect::from_two_pos(start, p);
@@ -1697,14 +1857,22 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     // the right-click menu: a right-click on empty grid that deleted nothing opens it (on a note
     // a right-click deletes it, and opens nothing; owner decision 2026-12-21)
-    if resp.secondary_clicked() {
-        app.piano_roll.menu_at = resp.interact_pointer_pos().filter(|p| !erased && grid_rect.contains(*p) && hit(*p).is_none()).map(|p| snap_tick(tick_at(p.x), grid).max(0));
+    // (only from a right press the roll took: egui may report a right-click during a left drag it
+    // has not recognised yet, a press the roll refused while its drag runs; review 6452532137)
+    if resp.secondary_clicked() && right_press_ended == Some(false) {
+        app.piano_roll.menu_at = resp.interact_pointer_pos().filter(|p| grid_rect.contains(*p) && hit(*p).is_none()).map(|p| snap_tick(tick_at(p.x), grid).max(0));
     }
     if let Some(at) = app.piano_roll.menu_at {
         grid_menu(app, &resp, pid, cid, at);
     }
     if !app.piano_roll.hover_text.is_empty() {
         resp.clone().on_hover_text_at_pointer(app.piano_roll.hover_text.clone());
+    }
+    // ↔ where a press would stretch a note, ✥ where it would move notes (after the keys: an
+    // Escape that cancelled a drag, or a Delete that removed the note, leaves no stale pointer;
+    // a drag's own pointer is the frame's, `drag_cursor`)
+    if let Some(grab) = hover_grab(app, over, pointer, mods, ptr.any_down()) {
+        ui.ctx().set_cursor_icon(grab.cursor());
     }
     quantize_dialog(app, ui, pid, cid, grid.unwrap_or(PPQ / 4));
 }
