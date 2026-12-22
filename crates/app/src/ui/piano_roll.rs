@@ -383,6 +383,16 @@ fn select_on_press(selection: &mut HashSet<NoteId>, n: &Note, shift: bool) {
     }
 }
 
+/// Keeps selected only what is in the lane shown, `notes`: an Undo, a cancelled drawing, a rack
+/// step or another pattern may have taken selected notes away, and the roll's edits act on the
+/// selected notes, or on all with none selected. One lookup a note, as drawing them takes, and
+/// nothing more while the selection is in the lane.
+fn drop_missing_from_selection(selection: &mut HashSet<NoteId>, notes: &[Note]) {
+    if !selection.is_empty() && notes.iter().filter(|n| selection.contains(&n.id)).count() != selection.len() {
+        *selection = notes.iter().map(|n| n.id).filter(|id| selection.contains(id)).collect();
+    }
+}
+
 /// Whether a left press at `p` on note `n` of `notes` starts a drag, and which: none when the
 /// history refuses the roll's edits, or when the press leaves no note selected to drag (by
 /// `select_on_press`, only Shift on the last selected note does). One decision for the press and
@@ -1226,6 +1236,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         return;
     };
     let (grid, bar_ticks, beat_ticks) = snap_grid(app);
+    drop_missing_from_selection(&mut app.piano_roll.selection, &notes);
 
     // header
     let mut cmds: Vec<Command> = Vec::new();
@@ -1843,6 +1854,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     let popup_open = egui::Popup::is_any_open(ui.ctx());
     if app.piano_roll.takes_keys && !text_focused && app.main_window_takes_keys(ui.ctx()) {
         let actions = ui.input_mut(|i| take_key_actions(i, popup_open));
+        let any = !actions.is_empty();
         for action in actions {
             // a Save that opened Save As holds the main window: the commands after it are not
             // taken, as the window's input fence would not have let them through
@@ -1924,6 +1936,10 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                     }
                 }
             }
+        }
+        // (an Undo or a Redo among them: the menu and the quantize dialog below read the selection)
+        if any && let Some((_, _, notes, _)) = target(app) {
+            drop_missing_from_selection(&mut app.piano_roll.selection, &notes);
         }
     }
     // the right-click menu: a right-click on empty grid that deleted nothing opens it (on a note
