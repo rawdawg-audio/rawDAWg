@@ -306,29 +306,43 @@ pub(crate) struct QuantizeDialog {
     shown: Option<QuantizeTarget>,
 }
 
-/// What a quantize acts on, always taken together: the lane the roll shows and, of it, the
-/// selected notes (`None`: nothing is selected, so all of them).
-#[derive(Clone, PartialEq)]
+/// What a quantize acts on, always taken together: the lane the roll shows and the very notes of
+/// it (the selected ones, or all with none selected), whichever way they were chosen: a note an
+/// Undo brings into the lane is not one of "all" the dialog showed before (review 6470233535).
 struct QuantizeTarget {
     pattern: PatternId,
     channel: ChannelId,
-    selected: Option<HashSet<NoteId>>,
+    notes: HashSet<NoteId>,
 }
 
 impl QuantizeTarget {
-    fn now(app: &App) -> Option<Self> {
+    /// The lane shown and its notes a quantize acts on now, in the lane's order.
+    fn scope(app: &App) -> Option<(PatternId, ChannelId, impl Iterator<Item = &Note>)> {
         let (pattern, channel) = target_ids(app)?;
         let selection = &app.piano_roll.selection;
-        Some(Self { pattern, channel, selected: (!selection.is_empty()).then(|| selection.clone()) })
+        Some((pattern, channel, shown_lane(app).iter().filter(|n| selection.is_empty() || selection.contains(&n.id))))
     }
 
-    fn notes(&self, app: &App) -> Vec<Note> {
-        let mut notes = lane_notes(app, self.pattern, self.channel);
-        if let Some(selected) = &self.selected {
-            notes.retain(|n| selected.contains(&n.id));
-        }
-        notes
+    fn now(app: &App) -> Option<Self> {
+        #[cfg(test)]
+        TARGETS_TAKEN.set(TARGETS_TAKEN.get() + 1);
+        let (pattern, channel, notes) = Self::scope(app)?;
+        Some(Self { pattern, channel, notes: notes.map(|n| n.id).collect() })
     }
+
+    /// Whether a quantize would act on these notes now. In any order (a preview may reorder the
+    /// lane), and with nothing copied: the open dialog asks in every frame.
+    fn is_now(&self, app: &App) -> bool {
+        let Some((pattern, channel, notes)) = Self::scope(app) else { return false };
+        let mut found = 0;
+        (pattern, channel) == (self.pattern, self.channel) && notes.inspect(|_| found += 1).all(|n| self.notes.contains(&n.id)) && found == self.notes.len()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often a quantize target was taken (its notes' ids copied) in this test.
+    pub(crate) static TARGETS_TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The piano roll's note drags and its quantize preview each own the history's gesture under a
@@ -424,11 +438,10 @@ pub(crate) fn reconcile_selection(app: &mut App) {
     if app.piano_roll.selection.is_empty() {
         return;
     }
-    let lane = target_ids(app).and_then(|(pid, cid)| app.project.pattern(pid)?.lanes.iter().find(|l| l.channel_id == cid));
-    let notes = lane.map_or(&[][..], |l| &l.notes);
-    let selection = &mut app.piano_roll.selection;
+    let (notes, selection) = (shown_lane(app), &app.piano_roll.selection);
     if notes.iter().filter(|n| selection.contains(&n.id)).count() != selection.len() {
-        *selection = notes.iter().map(|n| n.id).filter(|id| selection.contains(id)).collect();
+        let kept = notes.iter().map(|n| n.id).filter(|id| selection.contains(id)).collect();
+        app.piano_roll.selection = kept;
     }
 }
 
@@ -709,6 +722,12 @@ fn target_ids(app: &App) -> Option<(PatternId, ChannelId)> {
     let pid = app.project.selected_pattern.or_else(|| app.project.patterns.first().map(|p| p.id))?;
     let cid = app.piano_roll.channel.filter(|c| app.project.channel(*c).is_some()).or(app.selected_channel).or_else(|| app.project.channels.first().map(|c| c.id))?;
     Some((pid, cid))
+}
+
+/// The notes of the lane the roll shows (none when there is no such lane).
+fn shown_lane(app: &App) -> &[Note] {
+    let lane = target_ids(app).and_then(|(pid, cid)| app.project.pattern(pid)?.lanes.iter().find(|l| l.channel_id == cid));
+    lane.map_or(&[], |l| &l.notes)
 }
 
 /// Pattern + channel the roll edits, with the lane's notes (empty when no lane yet).
@@ -2063,19 +2082,27 @@ fn fmt_len(ticks: i64) -> String {
     if ticks % (PPQ / 4) == 0 { format!("{}/16", ticks / (PPQ / 4)) } else { format!("{ticks}t") }
 }
 
+/// The notes a quantize acts on now, as they are.
+fn quantize_base(app: &App) -> Vec<Note> {
+    QuantizeTarget::scope(app).map(|(_, _, notes)| notes.copied().collect()).unwrap_or_default()
+}
+
 /// The quantize dialog. It acts on what the roll shows and has selected once the frame's keys and
 /// edits are done (`QuantizeTarget`), the preview and Apply alike, and says so; an Apply clicked in
 /// the frame that changed this from what the dialog said (an Undo's) is not carried out.
 fn quantize_dialog(app: &mut App, ui: &mut egui::Ui) {
-    // (without a lane the dialog waits, open)
-    let Some(target) = QuantizeTarget::now(app) else { return };
+    // (closed, as nearly always, it costs nothing; without a lane to act on it waits, open)
+    if app.piano_roll.quantize.is_none() {
+        return;
+    }
+    let Some((pid, cid)) = target_ids(app) else { return };
     let Some(mut q) = app.piano_roll.quantize.take() else { return };
     let grid = snap_grid(app).0.unwrap_or(PPQ / 4);
     let mut open = true;
     let mut apply = false;
     let mut cancel = false;
     egui::Window::new("Quantize").collapsible(false).resizable(false).open(&mut open).show(ui.ctx(), |ui| {
-        ui.label(format!("Grid: {} · {}", app.piano_roll.snap.label(), if target.selected.is_none() { "all notes in the lane" } else { "selected notes" }));
+        ui.label(format!("Grid: {} · {}", app.piano_roll.snap.label(), if app.piano_roll.selection.is_empty() { "all notes in the lane" } else { "selected notes" }));
         let changed = ui.add(rawdawg_ui::params::slider(ui, &mut q.strength, 0.0..=1.0).text("Strength").custom_formatter(|v, _| format!("{:.0} %", v * 100.0))).changed();
         let toggled = ui.checkbox(&mut q.preview, "Preview (hear it before applying)").changed();
         ui.horizontal(|ui| {
@@ -2097,20 +2124,20 @@ fn quantize_dialog(app: &mut App, ui: &mut egui::Ui) {
         // preview through the history gesture so the raw notes come back on cancel
         // (of the notes Apply would change: when others are selected, those of the last one go
         // back first)
-        if app.history.owns_gesture(QUANTIZE) && q.preview_target.as_ref() != Some(&target) {
+        if app.history.owns_gesture(QUANTIZE) && !q.preview_target.as_ref().is_some_and(|t| t.is_now(app)) {
             let _ = app.history.cancel_gesture(QUANTIZE, &mut app.project);
         }
         // its own gesture: refused while another edit's is open (it then previews nothing, and
         // takes the next frame's chance)
         if !app.history.owns_gesture(QUANTIZE) && app.history.begin_gesture(QUANTIZE).is_ok() {
-            app.piano_roll.clipboard_preview = target.notes(app);
-            q.preview_target = Some(target.clone());
+            app.piano_roll.clipboard_preview = quantize_base(app);
+            q.preview_target = QuantizeTarget::now(app);
             q.previewed = None;
         }
         if app.history.owns_gesture(QUANTIZE) && q.previewed != Some((q.strength, grid)) {
             let base = app.piano_roll.clipboard_preview.clone();
             let quantized = quantize_notes(&base, grid, q.strength);
-            let _ = app.history.preview(QUANTIZE, &mut app.project, Command::UpdateNotes { pattern_id: target.pattern, channel_id: target.channel, notes: quantized });
+            let _ = app.history.preview(QUANTIZE, &mut app.project, Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: quantized });
             app.recompile();
             q.previewed = Some((q.strength, grid));
         }
@@ -2118,7 +2145,7 @@ fn quantize_dialog(app: &mut App, ui: &mut egui::Ui) {
         let _ = app.history.cancel_gesture(QUANTIZE, &mut app.project);
         app.recompile();
     }
-    if apply && q.shown.as_ref() != Some(&target) {
+    if apply && !q.shown.as_ref().is_some_and(|t| t.is_now(app)) {
         app.status_line = "Not quantized: the notes it would change are others now. Check the Quantize dialog, then click Apply again".into();
         apply = false;
     }
@@ -2126,9 +2153,9 @@ fn quantize_dialog(app: &mut App, ui: &mut egui::Ui) {
         if app.history.owns_gesture(QUANTIZE) {
             let _ = app.history.cancel_gesture(QUANTIZE, &mut app.project);
         }
-        let base = target.notes(app);
+        let base = quantize_base(app);
         let quantized = quantize_notes(&base, grid, q.strength);
-        app.apply(Command::UpdateNotes { pattern_id: target.pattern, channel_id: target.channel, notes: quantized });
+        app.apply(Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: quantized });
         app.status_line = format!("Quantized {} note(s) at {:.0} %", base.len(), q.strength * 100.0);
     } else if cancel || !open {
         if app.history.owns_gesture(QUANTIZE) {
@@ -2136,7 +2163,9 @@ fn quantize_dialog(app: &mut App, ui: &mut egui::Ui) {
             app.recompile();
         }
     } else {
-        q.shown = Some(target);
+        if !q.shown.as_ref().is_some_and(|t| t.is_now(app)) {
+            q.shown = QuantizeTarget::now(app);
+        }
         app.piano_roll.quantize = Some(q);
     }
 }

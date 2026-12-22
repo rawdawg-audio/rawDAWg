@@ -2065,6 +2065,57 @@ fn a_note_undone_and_redone_with_the_roll_hidden_comes_back_unselected() {
 }
 
 #[test]
+fn a_midi_import_undone_with_the_roll_hidden_leaves_nothing_selected() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-import-selection-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let mid = root.join("song.mid");
+    // imported with the project's first pattern shown, and with its second
+    for second in [false, true] {
+        let (mut h, a, b) = roll_on_the_second_of_two_patterns();
+        let shown = if second { b } else { a };
+        if !second {
+            h.key(egui::Key::Z, egui::Modifiers::CTRL);
+        }
+        settle_roll(&mut h);
+        assert_eq!(h.app.project.selected_pattern, Some(shown));
+        if !mid.exists() {
+            let mut song = h.app.project.clone();
+            let track = rawdawg_project::Track { id: rawdawg_types::TrackId::new(), name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
+            song.clips = vec![rawdawg_project::Clip {
+                split_from: None,
+                id: rawdawg_types::ClipId::new(),
+                track_id: track.id,
+                start_tick: Tick(0),
+                length_ticks: Tick(3840),
+                muted: false,
+                content: rawdawg_project::ClipContent::Pattern { pattern_id: a, source_offset_ticks: Tick(0), looped: false },
+            }];
+            song.tracks = vec![track];
+            std::fs::write(&mid, rawdawg_project::smf::export_song(&song).unwrap()).unwrap();
+        }
+        touch_note(&mut h, 130, 64);
+        assert_eq!(h.app.piano_roll.selection.len(), 1);
+        h.key(egui::Key::F6, egui::Modifiers::NONE);
+        let (patterns, depth) = (h.app.project.patterns.len(), h.app.history.undo_len());
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)),
+            dropped_files: vec![std::sync::Arc::new(TestDrop(mid.clone()))],
+            ..Default::default()
+        };
+        h.run(input);
+        assert!(h.app.status_line.starts_with("Imported 1 MIDI track"), "{}", h.app.status_line);
+        let imported = h.app.project.patterns.last().unwrap().id;
+        assert_eq!((h.app.project.patterns.len(), h.app.project.selected_pattern), (patterns + 1, Some(imported)), "the imported pattern is the one shown");
+        assert_eq!(h.app.history.undo_len(), depth + 1, "in one undo step");
+        h.key(egui::Key::Z, egui::Modifiers::CTRL);
+        assert_eq!((h.app.project.patterns.len(), h.app.project.selected_pattern), (patterns, Some(shown)), "undone: the pattern shown before the import");
+        h.key(egui::Key::F7, egui::Modifiers::NONE);
+        assert_nothing_selected(&mut h, 2, 130, "an undone MIDI import");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn a_step_switched_off_and_undone_with_the_roll_hidden_comes_back_unselected() {
     let mut h = roll_with_velocities(&[(0, 480, 64, 0.8), (960, 240, 60, 0.8)]);
     touch_note(&mut h, 960, 60);
@@ -2150,6 +2201,20 @@ fn a_quantize_applied_in_the_frame_its_target_changes_edits_nothing() {
     assert_eq!((starts_in(&h, a), starts_in(&h, b)), (vec![130, 1090], vec![130, 1090]), "no note of either moved");
     assert!(h.app.piano_roll.quantize.is_some());
 
+    // also between patterns with no notes: an Apply of nothing would still take the Redo away
+    let mut h = roll_with_velocities(&[]);
+    let mut other = h.app.project.patterns[0].clone();
+    other.id = rawdawg_types::PatternId::new();
+    let id = other.id;
+    h.app.apply(Command::AddPattern { pattern: other });
+    h.app.apply(Command::SelectPattern { id: Some(id) });
+    settle_roll(&mut h);
+    open_quantize(&mut h);
+    let apply = h.node("Apply").expect("the quantize dialog's Apply").center();
+    click_with_keys(&mut h, apply, undo());
+    assert_ne!(h.app.project.selected_pattern, Some(id), "undone");
+    assert!(h.app.history.can_redo() && h.app.piano_roll.quantize.is_some(), "the Redo is still there");
+
     // the same lane: the only selected note undone is not a choice of all the others
     let mut h = roll_with_velocities(&[(130, 240, 64, 0.8)]);
     draw_note(&mut h, 1920, 30, 60);
@@ -2159,6 +2224,31 @@ fn a_quantize_applied_in_the_frame_its_target_changes_edits_nothing() {
     assert_eq!(h.lane_notes().iter().map(|n| n.tick.0).collect::<Vec<_>>(), vec![130], "the drawn note undone, the other not moved");
     assert!(h.app.piano_roll.quantize.is_some());
 
+    // "all notes in the lane" were the ones there: a deleted note the Undo brings back (or one
+    // the Redo deletes again) makes them others
+    for (key, roll_takes_keys) in [(egui::Key::Z, true), (egui::Key::Z, false), (egui::Key::Y, true), (egui::Key::Y, false)] {
+        let mut h = roll_with_velocities(&[(130, 240, 64, 0.8), (1090, 240, 67, 0.8)]);
+        touch_note(&mut h, 1090, 67);
+        h.key(egui::Key::Delete, egui::Modifiers::NONE);
+        if key == egui::Key::Y {
+            h.key(egui::Key::Z, egui::Modifiers::CTRL);
+        }
+        assert!(h.app.piano_roll.selection.is_empty());
+        let starts = |h: &Harness| h.lane_notes().iter().map(|n| n.tick.0).collect::<Vec<_>>();
+        open_quantize(&mut h);
+        if !roll_takes_keys {
+            h.app.key_target = super::KeyTarget::None;
+        }
+        let apply = h.node("Apply").expect("the quantize dialog's Apply").center();
+        click_with_keys(&mut h, apply, vec![key_down(key, egui::Modifiers::CTRL)]);
+        let (left, quantized) = if key == egui::Key::Z { (vec![130, 1090], vec![240, 1200]) } else { (vec![130], vec![240]) };
+        assert_eq!(starts(&h), left, "{key:?}: no note quantized");
+        assert_eq!((h.app.history.can_redo(), h.app.piano_roll.quantize.is_some()), (key == egui::Key::Z, true), "{key:?}: no edit made, the dialog still open");
+        assert!(h.app.status_line.starts_with("Not quantized"), "{}", h.app.status_line);
+        h.click_at(apply, egui::PointerButton::Primary);
+        assert_eq!(starts(&h), quantized, "{key:?}: confirmed again");
+    }
+
     // an Undo that leaves the target as it was does not hold the Apply up
     let mut h = roll_with_velocities(&[(130, 240, 64, 0.8), (1090, 240, 67, 0.8)]);
     touch_note(&mut h, 130, 64);
@@ -2167,6 +2257,39 @@ fn a_quantize_applied_in_the_frame_its_target_changes_edits_nothing() {
     let apply = h.node("Apply").expect("the quantize dialog's Apply").center();
     click_with_keys(&mut h, apply, undo());
     assert_eq!((notes_at(&h, 240), notes_at(&h, 1090)), (vec![(240, 64, 0.8)], vec![(240, 67, 0.8)]), "undone, then the selected note quantized");
+}
+
+#[test]
+fn the_quantize_dialog_copies_the_selection_only_when_it_changes() {
+    let taken = || super::piano_roll::TARGETS_TAKEN.get();
+    let idle = |h: &mut Harness| {
+        for _ in 0..10 {
+            h.frame(vec![]);
+        }
+    };
+    let mut h = roll_with_velocities(&[(130, 240, 64, 0.8), (1090, 240, 67, 0.8)]);
+    h.key(egui::Key::A, egui::Modifiers::CTRL);
+    assert_eq!(h.app.piano_roll.selection.len(), 2);
+    let before = taken();
+    idle(&mut h);
+    assert_eq!(taken(), before, "never while the dialog is closed");
+    open_quantize(&mut h);
+    let opened = taken();
+    assert!(opened > before, "taken for the dialog's first frame");
+    idle(&mut h);
+    assert_eq!(taken(), opened, "nor in an idle frame of the open dialog");
+    let preview = h.node("Preview (hear it before applying)").expect("the quantize dialog");
+    h.click_at(preview.center(), egui::PointerButton::Primary);
+    let previewing = taken();
+    idle(&mut h);
+    assert_eq!(taken(), previewing, "nor while it previews");
+    // (none selected is all of them: the same two notes)
+    h.app.piano_roll.selection.clear();
+    idle(&mut h);
+    assert_eq!(taken(), previewing, "nor for the same notes chosen another way");
+    touch_note(&mut h, 240, 64);
+    assert_eq!(h.app.piano_roll.selection.len(), 1);
+    assert!(taken() > previewing, "again when the notes are others");
 }
 
 #[test]

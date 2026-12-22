@@ -1300,8 +1300,12 @@ impl App {
             commands.push(Command::SetMeterMap { meter: imp.meter.clone() });
             took_maps = true;
         }
-        self.apply(Command::Batch { commands });
-        self.project.selected_pattern = Some(pid);
+        // (shown as part of the import: its Undo shows the pattern before it again, and the roll's
+        // selection follows both switches; review 6470233535)
+        commands.push(Command::SelectPattern { id: Some(pid) });
+        if !self.try_apply(Command::Batch { commands }) {
+            return;
+        }
         let mut msg = format!("Imported {} MIDI track(s) from {} as pattern “{name}” on a new playlist track", imp.tracks.len(), path.display());
         if took_maps {
             msg.push_str("; tempo and meter maps taken from the file");
