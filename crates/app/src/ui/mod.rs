@@ -337,6 +337,9 @@ pub(crate) struct App {
     pub midi_learn: Option<rawdawg_project::AutomationTarget>,
     pub midi_dirty: HashMap<rawdawg_types::InstanceId, std::time::Instant>,
     persist_prefs: bool,
+    /// How many times the preferences were to be saved (tests never write the user's file).
+    #[cfg(test)]
+    pub(crate) prefs_saves: std::cell::Cell<usize>,
     pub devices: DeviceSnapshot,
     pub audio: AudioState,
     pub limits: EngineLimits,
@@ -533,6 +536,9 @@ impl App {
         };
         let live_route = crate::live_route::LiveRoute::new();
         let mut midi = MidiInputManager::with_tap(live_route.tap_factory());
+        for (key, velocity) in &prefs.midi_velocity {
+            midi.set_velocity(key, velocity.adjust());
+        }
         for id in prefs.midi_enabled.clone() {
             if let Err(e) = midi.enable(&id) {
                 log::info!("MIDI device {id} not enabled: {e}");
@@ -636,6 +642,8 @@ impl App {
             midi_learn: None,
             midi_dirty: HashMap::new(),
             persist_prefs,
+            #[cfg(test)]
+            prefs_saves: Default::default(),
         };
         app.synth_panel.presets.dir = opts.presets_dir.clone().or_else(presets::user_preset_dir);
         app.rebuild_mirrors();
@@ -978,6 +986,8 @@ impl App {
 
     /// Persist preferences unless this is a headless test instance.
     pub(crate) fn save_prefs(&self) {
+        #[cfg(test)]
+        self.prefs_saves.set(self.prefs_saves.get() + 1);
         if self.persist_prefs
             && let Err(e) = self.prefs.save()
         {
@@ -2301,7 +2311,8 @@ impl App {
             if ui.button("+").on_hover_text("Octave up").clicked() {
                 self.prefs.typing_octave = (self.prefs.typing_octave + 1).min(4);
             }
-            ui.add(rawdawg_ui::params::slider(ui, &mut self.prefs.typing_velocity, 0.05..=1.0).text("Vel").fixed_decimals(2));
+            ui.add(rawdawg_ui::params::slider(ui, &mut self.prefs.typing_velocity, 0.05..=1.0).text("Vel").fixed_decimals(2))
+                .on_hover_text("Velocity of the typing keys and the on-screen piano. A MIDI keyboard has its own in Settings › MIDI input");
             // the keys being played, by name (C4 is middle C), and the chord they form; a fixed
             // width so the toolbar does not move while playing
             let text = held::describe(&self.held_notes.pitches());

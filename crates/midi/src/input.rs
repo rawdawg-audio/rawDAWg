@@ -5,11 +5,13 @@
 //! Notes therefore do not wait for the coordinator (the UI frame) to reach the engine.
 
 use crate::parser::MidiParser;
+use crate::velocity::{VelocityAdjust, VelocityCell, device_key};
 use midir::{Ignore, MidiInput as MidirInput, MidiInputConnection, MidiInputPort};
 use rawdawg_rt::queue::{ControlQueue, QueueConsumer, QueueProducer};
 use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// One parsed MIDI event as queued by a device thread for the coordinator.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,14 +37,21 @@ struct DeviceThread {
     producer: QueueProducer<MidiEvent>,
     parser: MidiParser,
     source: EventSource,
+    /// The device's velocity setting, shared with the manager.
+    velocity: Arc<VelocityCell>,
     tap: Option<LiveTap>,
 }
 
 impl DeviceThread {
-    /// One message from the device: parse, offer each event to the tap, queue it.
+    /// One message from the device: parse, adjust a note-on's velocity (here and nowhere else,
+    /// so the engine, a take and the display all get the same note, adjusted once), offer each
+    /// event to the tap, queue it.
     fn receive(&mut self, timestamp_us: u64, bytes: &[u8]) {
         let time = MidiTime { device_us: timestamp_us, arrival_us: rawdawg_rt::clock::now_us() };
-        for (channel, kind) in self.parser.feed(bytes) {
+        for (channel, mut kind) in self.parser.feed(bytes) {
+            if let EventKind::NoteOn { velocity, .. } = &mut kind {
+                *velocity = self.velocity.adjust(*velocity);
+            }
             let event = TimedEvent::new(0, self.source, channel, kind);
             let routed = self.tap.as_mut().is_some_and(|tap| tap(&event, time));
             let _ = self.producer.push(MidiEvent { event, time, routed });
@@ -99,6 +108,9 @@ pub struct MidiDeviceInfo {
     /// Opaque stable id from midir.
     pub id: String,
     pub name: String,
+    /// Identifies the device for its velocity setting ([`MidiInputManager::set_velocity`]): its
+    /// name without what changes when it is plugged in again. Devices of one name share it.
+    pub key: String,
     pub connected: bool,
     pub enabled: bool,
     /// Small index used as `EventSource::MidiDevice(index)`.
@@ -147,6 +159,12 @@ pub struct MidiInputManager {
     last_error: Option<String>,
     queue_capacity: usize,
     tap_factory: Option<TapFactory>,
+    /// The velocity setting of each device, by [`MidiDeviceInfo::key`]: kept while the device is
+    /// disabled or unplugged, and there before it is first seen.
+    velocities: HashMap<String, Arc<VelocityCell>>,
+    /// Devices of the tests ([`Self::add_test_device`]), present at every scan.
+    #[cfg(any(test, feature = "test-util"))]
+    test_devices: Vec<(String, String)>,
 }
 
 impl Default for MidiInputManager {
@@ -168,6 +186,9 @@ impl MidiInputManager {
             last_error: None,
             queue_capacity: 1024,
             tap_factory: None,
+            velocities: HashMap::new(),
+            #[cfg(any(test, feature = "test-util"))]
+            test_devices: Vec::new(),
         };
         m.rescan();
         m
@@ -211,6 +232,8 @@ impl MidiInputManager {
                 self.present.clear();
             }
         }
+        #[cfg(any(test, feature = "test-util"))]
+        self.present.extend(self.test_devices.iter().cloned());
         let present_ids: Vec<String> = self.present.iter().map(|(id, _)| id.clone()).collect();
         for id in self.apply_presence(&present_ids) {
             if let Ok((conn, consumer, name)) = self.open_port(&id)
@@ -218,6 +241,7 @@ impl MidiInputManager {
             {
                 c.conn = Some(conn);
                 c.consumer = consumer;
+                c.info.key = device_key(&name).to_owned();
                 c.info.name = name;
                 c.info.connected = true;
             }
@@ -265,6 +289,7 @@ impl MidiInputManager {
                 out.push(MidiDeviceInfo {
                     id: id.clone(),
                     name: name.clone(),
+                    key: device_key(name).to_owned(),
                     connected: true,
                     enabled: false,
                     source_index: *self.source_by_id.get(id).unwrap_or(&u16::MAX),
@@ -282,19 +307,45 @@ impl MidiInputManager {
         out
     }
 
-    /// Open a port with a fresh device thread (and tap) and its queue.
-    fn open_port(&mut self, id: &str) -> Result<(MidiInputConnection<DeviceThread>, QueueConsumer<MidiEvent>, String), String> {
-        let input = Self::client()?;
-        let port: MidiInputPort = input.ports().into_iter().find(|p| p.id() == id).ok_or_else(|| format!("MIDI device {id} is not connected"))?;
-        let name = input.port_name(&port).unwrap_or_else(|_| id.to_owned());
+    fn velocity_cell(&mut self, key: &str) -> &Arc<VelocityCell> {
+        self.velocities.entry(key.to_owned()).or_default()
+    }
+
+    /// How the note-on velocities of the devices with this [`MidiDeviceInfo::key`] are adjusted,
+    /// from their next note on. The device need not be enabled, or connected.
+    pub fn set_velocity(&mut self, key: &str, adjust: VelocityAdjust) {
+        self.velocity_cell(key).set(adjust);
+    }
+
+    pub fn velocity(&self, key: &str) -> VelocityAdjust {
+        self.velocities.get(key).map(|c| c.get()).unwrap_or_default()
+    }
+
+    /// The velocity of the device's last note-on, as received and as adjusted (1–127).
+    pub fn last_velocity(&self, key: &str) -> Option<(u8, u8)> {
+        self.velocities.get(key)?.last()
+    }
+
+    /// What a device's callback thread owns, and the queue it fills.
+    fn device_thread(&mut self, id: &str, name: &str) -> (DeviceThread, QueueConsumer<MidiEvent>) {
         let (producer, consumer) = ControlQueue::create::<MidiEvent>(self.queue_capacity);
         let source_index = self.source_for(id);
         let thread = DeviceThread {
             producer,
             parser: MidiParser::new(),
             source: EventSource::MidiDevice(source_index),
-            tap: self.tap_factory.as_ref().map(|make| make(source_index, &name)),
+            velocity: self.velocity_cell(device_key(name)).clone(),
+            tap: self.tap_factory.as_ref().map(|make| make(source_index, name)),
         };
+        (thread, consumer)
+    }
+
+    /// Open a port with a fresh device thread (and tap) and its queue.
+    fn open_port(&mut self, id: &str) -> Result<(MidiInputConnection<DeviceThread>, QueueConsumer<MidiEvent>, String), String> {
+        let input = Self::client()?;
+        let port: MidiInputPort = input.ports().into_iter().find(|p| p.id() == id).ok_or_else(|| format!("MIDI device {id} is not connected"))?;
+        let name = input.port_name(&port).unwrap_or_else(|_| id.to_owned());
+        let (thread, consumer) = self.device_thread(id, &name);
         // Device thread: long messages (SysEx) are skipped by the parser.
         let conn =
             input.connect(&port, "rawDAWg input", move |timestamp_us, bytes, thread: &mut DeviceThread| thread.receive(timestamp_us, bytes), thread).map_err(|e| e.to_string())?;
@@ -307,18 +358,26 @@ impl MidiInputManager {
             return Ok(());
         }
         let (conn, consumer, name) = self.open_port(id)?;
-        let source_index = self.source_for(id);
-        self.connections.insert(
-            id.to_owned(),
-            Connection {
-                conn: Some(conn),
-                consumer,
-                held: HeldNotes::default(),
-                info: MidiDeviceInfo { id: id.to_owned(), name, connected: true, enabled: true, source_index, messages: 0, dropped: 0 },
-                ended: false,
-            },
-        );
+        self.connected(id, name, Some(conn), consumer);
         Ok(())
+    }
+
+    fn connected(&mut self, id: &str, name: String, conn: Option<MidiInputConnection<DeviceThread>>, consumer: QueueConsumer<MidiEvent>) {
+        let source_index = self.source_for(id);
+        let key = device_key(&name).to_owned();
+        let info = MidiDeviceInfo { id: id.to_owned(), name, key, connected: true, enabled: true, source_index, messages: 0, dropped: 0 };
+        self.connections.insert(id.to_owned(), Connection { conn, consumer, held: HeldNotes::default(), info, ended: false });
+    }
+
+    /// Tests only: a device without a MIDI backend, connected and enabled. Everything after
+    /// midir's callback is the real path (parser, velocity, tap, queue).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn add_test_device(&mut self, id: &str, name: &str) -> TestDevice {
+        let (thread, consumer) = self.device_thread(id, name);
+        self.test_devices.push((id.to_owned(), name.to_owned()));
+        self.present.push((id.to_owned(), name.to_owned()));
+        self.connected(id, name.to_owned(), None, consumer);
+        TestDevice(thread)
     }
 
     /// Disable a device. Its thread is stopped first (midir's `close` returns only once no
@@ -370,6 +429,18 @@ impl MidiInputManager {
     }
 }
 
+/// Tests only: plays the part of midir's callback for [`MidiInputManager::add_test_device`].
+#[cfg(any(test, feature = "test-util"))]
+pub struct TestDevice(DeviceThread);
+
+#[cfg(any(test, feature = "test-util"))]
+impl TestDevice {
+    /// The device sends `bytes`, stamped `timestamp_us` on its own clock.
+    pub fn send(&mut self, timestamp_us: u64, bytes: &[u8]) {
+        self.0.receive(timestamp_us, bytes);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,7 +466,7 @@ mod tests {
 
     #[test]
     fn the_device_thread_offers_every_event_to_the_tap_and_marks_what_it_took() {
-        use std::sync::{Arc, Mutex};
+        use std::sync::Mutex;
         let seen: Arc<Mutex<Vec<TimedEvent>>> = Arc::default();
         let log = seen.clone();
         // a tap that takes notes and leaves controllers to the coordinator
@@ -405,7 +476,7 @@ mod tests {
             !matches!(event.kind, EventKind::Control { .. })
         });
         let (producer, mut consumer) = ControlQueue::create::<MidiEvent>(16);
-        let mut thread = DeviceThread { producer, parser: MidiParser::new(), source: EventSource::MidiDevice(3), tap: Some(tap) };
+        let mut thread = DeviceThread { producer, parser: MidiParser::new(), source: EventSource::MidiDevice(3), velocity: Arc::default(), tap: Some(tap) };
         thread.receive(1_000, &[0x90, 60, 100]); // note on
         thread.receive(2_000, &[0xB0, 64, 127]); // sustain pedal
         thread.receive(3_000, &[0x80, 60, 0]); // note off
@@ -421,9 +492,110 @@ mod tests {
         assert!(queued.iter().all(|m| m.event.source == EventSource::MidiDevice(3) && m.time.device_us > 0));
         // without a tap nothing is routed: the coordinator plays everything, as before
         let (producer, mut consumer) = ControlQueue::create::<MidiEvent>(16);
-        let mut plain = DeviceThread { producer, parser: MidiParser::new(), source: EventSource::MidiDevice(0), tap: None };
+        let mut plain = DeviceThread { producer, parser: MidiParser::new(), source: EventSource::MidiDevice(0), velocity: Arc::default(), tap: None };
         plain.receive(1_000, &[0x90, 60, 100]);
         assert!(!consumer.pop().unwrap().routed);
+    }
+
+    /// The events a device's messages become in the coordinator's queue.
+    fn events(m: &mut MidiInputManager) -> Vec<TimedEvent> {
+        m.poll().into_iter().map(|e| e.event).collect()
+    }
+
+    fn velocities(events: &[TimedEvent]) -> Vec<f32> {
+        events.iter().filter_map(|e| if let EventKind::NoteOn { velocity, .. } = e.kind { Some(velocity) } else { None }).collect()
+    }
+
+    #[test]
+    fn at_the_default_every_event_is_bit_identical() {
+        let mut m = MidiInputManager::new();
+        let mut device = m.add_test_device("a", "Keys");
+        let bytes: Vec<u8> = (1..=127).flat_map(|v| [0x90, 60, v, 0x80, 60, 0]).collect();
+        device.send(1_000, &bytes);
+        let got: Vec<EventKind> = events(&mut m).iter().map(|e| e.kind).collect();
+        let parsed: Vec<EventKind> = MidiParser::new().feed(&bytes).into_iter().map(|(_, kind)| kind).collect();
+        assert_eq!(got.len(), 254);
+        assert_eq!(got, parsed);
+    }
+
+    #[test]
+    fn a_note_on_is_adjusted_once_before_the_tap_and_the_queue() {
+        use std::sync::Mutex;
+        let seen: Arc<Mutex<Vec<TimedEvent>>> = Arc::default();
+        let log = seen.clone();
+        let mut m = MidiInputManager::with_tap(Arc::new(move |_, _| {
+            let log = log.clone();
+            Box::new(move |event, _| {
+                log.lock().unwrap().push(*event);
+                true
+            })
+        }));
+        let mut device = m.add_test_device("a", "Keys");
+        m.set_velocity("Keys", VelocityAdjust::new(2.0, None));
+        device.send(1_000, &[0x90, 60, 40]);
+        let queued = events(&mut m);
+        assert_eq!(velocities(&queued), [80.0 / 127.0]);
+        assert_eq!(*seen.lock().unwrap(), queued, "the engine's route and the display get one note");
+        assert_eq!(m.last_velocity("Keys"), Some((40, 80)));
+    }
+
+    #[test]
+    fn releases_and_other_messages_pass_a_velocity_setting_unchanged() {
+        // a release by velocity 0, one by note-off, and every other channel message
+        let messages: &[u8] = &[0x90, 60, 40, 0xA0, 60, 30, 0x90, 60, 0, 0x90, 62, 40, 0x80, 62, 64, 0xB0, 64, 40, 0xB0, 1, 1, 0xE0, 0, 0x50, 0xD0, 20, 0x90, 60, 0];
+        let play = |adjust: VelocityAdjust| {
+            let mut m = MidiInputManager::new();
+            let mut device = m.add_test_device("a", "Keys");
+            m.set_velocity("Keys", adjust);
+            device.send(1_000, messages);
+            events(&mut m)
+        };
+        let plain = play(VelocityAdjust::default());
+        assert_eq!(plain.iter().filter(|e| e.kind.is_note_off()).count(), 2);
+        for (adjust, want) in [(VelocityAdjust::new(4.0, None), 1.0), (VelocityAdjust::new(1.0, Some(100)), 100.0 / 127.0)] {
+            let got = play(adjust);
+            assert_eq!(velocities(&got), [want, want]);
+            // apart from the note-on velocities, the same events in the same order
+            let mut expected = plain.clone();
+            for e in &mut expected {
+                if let EventKind::NoteOn { velocity, .. } = &mut e.kind {
+                    *velocity = want;
+                }
+            }
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn a_setting_changed_while_the_device_runs_applies_to_its_next_note() {
+        let mut m = MidiInputManager::new();
+        let mut device = m.add_test_device("a", "Keys");
+        device.send(1_000, &[0x90, 60, 40]);
+        m.set_velocity("Keys", VelocityAdjust::new(2.0, None));
+        device.send(2_000, &[0x80, 60, 0, 0x90, 60, 40]);
+        m.set_velocity("Keys", VelocityAdjust::new(2.0, Some(7)));
+        device.send(3_000, &[0x80, 60, 0, 0x90, 60, 40]);
+        assert_eq!(velocities(&events(&mut m)), [40.0, 80.0, 7.0].map(|v| v / 127.0));
+    }
+
+    #[test]
+    fn each_device_keeps_its_own_setting_and_a_returning_device_finds_it() {
+        let mut m = MidiInputManager::new();
+        // set before the device was ever seen, as at startup
+        m.set_velocity("Soft", VelocityAdjust::new(2.0, None));
+        let mut soft = m.add_test_device("20:0", "Soft");
+        let mut hard = m.add_test_device("24:0", "Hard");
+        hard.send(1_000, &[0x90, 60, 40]);
+        assert_eq!(velocities(&events(&mut m)), [40.0 / 127.0], "the other device's setting is its own");
+        soft.send(1_000, &[0x90, 60, 40]);
+        assert_eq!(velocities(&events(&mut m)), [80.0 / 127.0]);
+        // unplugged and back, its port opened again (at another address): the same setting
+        m.disable("20:0");
+        let mut back = m.add_test_device("28:0", "Soft");
+        back.send(2_000, &[0x90, 60, 30]);
+        assert_eq!(velocities(&events(&mut m)), [60.0 / 127.0]);
+        assert_eq!(m.velocity("Soft"), VelocityAdjust::new(2.0, None));
+        assert!(m.velocity("Hard").is_default());
     }
 
     #[test]
@@ -432,7 +604,7 @@ mod tests {
         // an enabled device, as `enable` leaves it, without a MIDI backend: no open port
         let (mut producer, consumer) = ControlQueue::create::<MidiEvent>(16);
         let src = EventSource::MidiDevice(4);
-        let info = MidiDeviceInfo { id: "keys".into(), name: "keys".into(), connected: true, enabled: true, source_index: 4, messages: 0, dropped: 0 };
+        let info = MidiDeviceInfo { id: "keys".into(), name: "keys".into(), key: "keys".into(), connected: true, enabled: true, source_index: 4, messages: 0, dropped: 0 };
         m.connections.insert("keys".into(), Connection { conn: None, consumer, held: HeldNotes::default(), info, ended: false });
         // a note played and its key released while the pedal holds it: no key is down
         let t = MidiTime { device_us: 1, arrival_us: 1 };

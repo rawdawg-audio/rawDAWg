@@ -5,6 +5,7 @@ use super::{App, AudioState};
 use crate::theme;
 use rawdawg_audio_io::stream::{ActualConfig, StreamConfigRequest};
 use rawdawg_audio_io::{AudioBackend, BufferRange, DeviceInfo, DeviceSnapshot, StreamStatus};
+use rawdawg_midi::VelocityAdjust;
 use rawdawg_types::SampleRate;
 
 #[derive(Default)]
@@ -148,6 +149,68 @@ pub(crate) fn running_summary(c: &ActualConfig, st: &StreamStatus) -> String {
     let buffer = if frames > 0 { frames_ms(frames, c.sample_rate_hz) } else { "starting".to_owned() };
     let latency = st.output_latency_ms().map_or_else(|| "latency not reported".to_owned(), |ms| format!("output latency {ms:.1} ms"));
     format!("Running: {} · {} · {} Hz · {buffer} · {latency}", c.backend.label(), c.device_name, c.sample_rate_hz)
+}
+
+/// An enabled MIDI device's velocity setting and its last note (ADR 0023). A change applies from
+/// the device's next note; the preferences are saved when the change is finished (a drag: when
+/// the button is released), not on every frame of it.
+fn velocity_row(app: &mut App, ui: &mut egui::Ui, d: &rawdawg_midi::MidiDeviceInfo) {
+    /// The fixed velocity **Fixed** starts at.
+    const FIXED_START: u8 = 100;
+    let before = app.midi.velocity(&d.key);
+    let mut after = before;
+    let mut finished = false;
+    let done = |r: &egui::Response| r.drag_stopped() || (r.changed() && !r.dragged());
+    ui.push_id(("midi-velocity", &d.id), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(ui.spacing().indent);
+            ui.label("Velocity");
+            let mut multiplier = before.multiplier();
+            let slider = rawdawg_ui::params::slider(ui, &mut multiplier, VelocityAdjust::MIN_MULTIPLIER..=VelocityAdjust::MAX_MULTIPLIER);
+            let r = ui
+                .add_enabled(before.fixed().is_none(), slider.logarithmic(true).fixed_decimals(2).suffix("×"))
+                .on_hover_text("Multiplies the velocity of every note this device plays (1.00× leaves it as it is): turn it up for a keyboard that plays too quietly")
+                .on_disabled_hover_text("The fixed velocity replaces it");
+            r.widget_info(|| egui::WidgetInfo::slider(before.fixed().is_none(), f64::from(before.multiplier()), format!("Velocity multiplier, {}", d.name)));
+            finished |= done(&r);
+            if r.changed() {
+                after = VelocityAdjust::new(multiplier, before.fixed());
+            }
+            let mut on = before.fixed().is_some();
+            let r = ui.checkbox(&mut on, "Fixed").on_hover_text("Every note this device plays gets this velocity, however hard the key is pressed");
+            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, format!("Fixed velocity, {}", d.name)));
+            finished |= done(&r);
+            if r.changed() {
+                after = VelocityAdjust::new(before.multiplier(), on.then_some(FIXED_START));
+            }
+            let mut fixed = before.fixed().unwrap_or(FIXED_START);
+            let r = ui.add_enabled(before.fixed().is_some(), egui::DragValue::new(&mut fixed).range(1..=127));
+            r.widget_info(|| egui::WidgetInfo {
+                label: Some(format!("Fixed velocity value, {}", d.name)),
+                ..egui::WidgetInfo::drag_value(before.fixed().is_some(), f64::from(fixed))
+            });
+            finished |= done(&r);
+            if r.changed() {
+                after = VelocityAdjust::new(before.multiplier(), Some(fixed));
+            }
+            let last = app.midi.last_velocity(&d.key).map_or_else(|| "—".to_owned(), |(raw, adjusted)| format!("{raw} → {adjusted}"));
+            ui.label(egui::RichText::new(format!("Last note {last}")).color(theme::TEXT_SECONDARY))
+                .on_hover_text("The velocity (1–127) the device sent and the one played and recorded");
+            let r = ui.add_enabled(!before.is_default(), egui::Button::new("Reset")).on_hover_text("Back to 1.00×, no fixed velocity");
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !before.is_default(), format!("Reset velocity, {}", d.name)));
+            if r.clicked() {
+                after = VelocityAdjust::default();
+                finished = true;
+            }
+        });
+    });
+    if after != before {
+        app.midi.set_velocity(&d.key, after);
+        app.prefs.set_midi_velocity(&d.key, after);
+    }
+    if finished {
+        app.save_prefs();
+    }
 }
 
 pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
@@ -305,6 +368,9 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                     );
                 }
             });
+            if d.enabled {
+                velocity_row(app, ui, d);
+            }
         }
         if ui.button("Rescan MIDI").clicked() {
             app.midi.rescan();

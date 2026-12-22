@@ -47,6 +47,7 @@ jack = ["rawdawg-audio-io/jack"]
 pipewire = ["rawdawg-audio-io/pipewire"]
 
 [dev-dependencies]
+rawdawg-midi = { path = "../midi", features = ["test-util"] }
 rawdawg-fixtures = { path = "../fixtures" }
 hound = { workspace = true }
 
