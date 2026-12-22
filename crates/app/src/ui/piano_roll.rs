@@ -15,6 +15,10 @@ use std::collections::HashSet;
 const KEYS_W: f32 = 52.0;
 const RULER_H: f32 = 20.0;
 const VEL_H: f32 = 72.0;
+/// Width kept in the header for the count of notes and of selected ones, and the least of it that
+/// is worth staying on a row for (the text is cut short there, whole on hover).
+const COUNT_W: f32 = 150.0;
+const COUNT_MIN_W: f32 = 60.0;
 const EXPR_H: f32 = 56.0;
 const MIN_ROW_H: f32 = 6.0;
 const MAX_ROW_H: f32 = 28.0;
@@ -227,10 +231,14 @@ enum Gesture {
         /// shrinks back to this when they come back).
         start: Option<PatternSize>,
     },
-    /// Resize selected notes from their right edge.
+    /// Resize selected notes from their right edge; `stretched` once the pointer moved far enough
+    /// to change a length (a click, however long it is held, changes none). `drawn`: the note (a
+    /// chord's root) the press drew, there only once the gesture is committed.
     Resize {
         orig: Vec<Note>,
+        drawn: Option<NoteId>,
         anchor_tick: i64,
+        stretched: bool,
         start: Option<PatternSize>,
     },
     Box {
@@ -258,6 +266,28 @@ impl Gesture {
             Gesture::Erase { .. } => egui::PointerButton::Secondary,
             _ => egui::PointerButton::Primary,
         }
+    }
+}
+
+/// What the next note drawn copies: the note last touched in the roll (pressed, or drawn), with
+/// what the roll's own drags changed of it since.
+#[derive(Clone, Copy, Debug)]
+struct NoteTemplate {
+    /// That note; its values below stay when it is deleted.
+    source: Option<NoteId>,
+    length: i64,
+    velocity: f32,
+}
+
+impl Default for NoteTemplate {
+    fn default() -> Self {
+        Self { source: None, length: PPQ / 4, velocity: 0.8 }
+    }
+}
+
+impl NoteTemplate {
+    fn of(n: &Note) -> Self {
+        Self { source: Some(n.id), length: n.duration_ticks.0.max(1), velocity: n.velocity }
     }
 }
 
@@ -461,9 +491,10 @@ pub(crate) struct PianoRollState {
     gesture: Option<Gesture>,
     /// Pattern/channel the gesture belongs to.
     gesture_target: Option<(PatternId, ChannelId)>,
-    last_len: i64,
-    /// Note sounding from the mouse (live note id, pitch).
-    audition: Vec<(u32, u8)>,
+    /// What the next note drawn copies.
+    template: NoteTemplate,
+    /// Notes sounding from the mouse: the channel each was sent to, its live note id, its pitch.
+    audition: Vec<(ChannelId, u32, u8)>,
     next_live_id: u32,
     pub clipboard: Vec<Note>,
     /// Notes captured when a quantize preview starts (restored through the gesture).
@@ -500,7 +531,7 @@ impl Default for PianoRollState {
             selection: HashSet::new(),
             gesture: None,
             gesture_target: None,
-            last_len: PPQ / 4,
+            template: NoteTemplate::default(),
             audition: Vec::new(),
             next_live_id: 0x4D00_0000,
             clipboard: Vec::new(),
@@ -603,6 +634,20 @@ fn snap_round(tick: i64, grid: Option<i64>) -> i64 {
     }
 }
 
+/// `n` with its end moved by `dt` ticks, onto `grid` and at most to `limit`. It keeps its length,
+/// on the grid or not, until the pointer has moved half a grid step; its shortest length is one
+/// step, or its own when that is shorter.
+fn stretched_note(n: &Note, dt: i64, grid: Option<i64>, limit: i64) -> Note {
+    if snap_round(dt, grid) == 0 {
+        return *n;
+    }
+    let shortest = grid.unwrap_or(PPQ / 32).max(1).min(n.duration_ticks.0);
+    let end = snap_round(n.end_tick().0 + dt, grid).max(n.tick.0 + shortest);
+    // stretching past the end grows the pattern (see preview_update)
+    let end = end.min(limit).max(n.tick.0 + 1);
+    Note { duration_ticks: Tick(end - n.tick.0), ..*n }
+}
+
 fn velocity_color(v: f32) -> Color32 {
     let t = v.clamp(0.0, 1.0);
     let base = theme::ACCENT;
@@ -624,25 +669,23 @@ fn target(app: &App) -> Option<(PatternId, ChannelId, Vec<Note>, Tick)> {
     Some((pid, cid, notes, pat.length_ticks))
 }
 
-fn audition_on(app: &mut App, pitch: u8, velocity: f32) {
+/// Sounds `pitch` on `channel`, the one the roll edits (`target_ids`: the channel chosen in the
+/// roll may be gone with its project), until `audition_off`, at `velocity` as given: a note's own,
+/// as its playback has it, however quiet (a note's velocity is always above 0, which would be a
+/// note-off).
+fn audition_on(app: &mut App, channel: ChannelId, pitch: u8, velocity: f32) {
     let id = app.piano_roll.next_live_id;
     app.piano_roll.next_live_id = app.piano_roll.next_live_id.wrapping_add(1);
-    if let Some(ch) = app.piano_roll.channel.or(app.selected_channel) {
-        app.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, EventSource::Mouse, 0, id, pitch, velocity.clamp(0.05, 1.0)) });
-        app.piano_roll.audition.push((id, pitch));
-    }
+    app.send(EngineCommand::Live { channel, event: TimedEvent::note_on(0, EventSource::Mouse, 0, id, pitch, velocity) });
+    app.piano_roll.audition.push((channel, id, pitch));
 }
 
+/// Lets go of the notes `audition_on` sounds, each on the channel it was sent to, whichever the
+/// roll shows by now.
 pub(crate) fn audition_off(app: &mut App) {
-    let notes = std::mem::take(&mut app.piano_roll.audition);
-    let channel = app.piano_roll.channel.or(app.selected_channel);
-    for (id, pitch) in notes {
-        let off = TimedEvent::note_off(0, EventSource::Mouse, 0, id, pitch);
-        // the key is let go even when its channel went away meanwhile
-        app.held_notes.track(&off);
-        if let Some(ch) = channel {
-            app.send(EngineCommand::Live { channel: ch, event: off });
-        }
+    for (channel, id, pitch) in std::mem::take(&mut app.piano_roll.audition) {
+        // (`send` also lets the key go in `held_notes`, even when its channel went away meanwhile)
+        app.send(EngineCommand::Live { channel, event: TimedEvent::note_off(0, EventSource::Mouse, 0, id, pitch) });
     }
 }
 
@@ -669,7 +712,7 @@ fn end_unseen_gesture(app: &mut App) {
                 let _ = app.history.cancel_gesture(OWNER, &mut app.project);
             }
         }
-        Some(_) => commit_gesture(app),
+        Some(g) => commit_gesture(app, &g),
         None => {}
     }
     if !app.piano_roll.audition.is_empty() {
@@ -807,10 +850,35 @@ pub(crate) fn grown_length(project: &rawdawg_project::Project, pid: PatternId, e
     Some(Command::SetPatternLength { id: pid, length_ticks: length, steps, step_ticks: pat.step_ticks })
 }
 
-fn commit_gesture(app: &mut App) {
-    if app.history.owns_gesture(OWNER) {
-        let _ = app.history.commit_gesture(OWNER);
-        app.recompile();
+/// Ends the roll's drag `gesture` (already taken from the roll) as one undo step. What it changed
+/// of the note last touched, its length or its velocity, the next note drawn copies; a drag of
+/// other notes, one that changed nothing or one the history refused leaves that as it was, also
+/// where the note itself is no longer so (after an Undo; review 6466122136). A note it drew is the
+/// one last touched from here on, not before: a cancelled drawing touches none (review 6466416294).
+fn commit_gesture(app: &mut App, gesture: &Gesture) {
+    if !app.history.owns_gesture(OWNER) {
+        return;
+    }
+    let committed = app.history.commit_gesture(OWNER).is_ok();
+    app.recompile();
+    let (Gesture::Move { orig, .. } | Gesture::Resize { orig, .. } | Gesture::Velocity { orig, .. }) = gesture else { return };
+    let st = &mut app.piano_roll;
+    if committed && let Gesture::Resize { drawn: Some(root), .. } = gesture {
+        // (drawn with the template's length and velocity: only a drag of its length is left to copy)
+        st.template.source = Some(*root);
+    }
+    if committed
+        && let Some(before) = orig.iter().find(|n| Some(n.id) == st.template.source)
+        && let Some((pid, cid)) = st.gesture_target
+        && let Some(lane) = app.project.pattern(pid).and_then(|p| p.lanes.iter().find(|l| l.channel_id == cid))
+        && let Some(after) = lane.notes.iter().find(|n| n.id == before.id)
+    {
+        if after.duration_ticks != before.duration_ticks {
+            st.template.length = after.duration_ticks.0;
+        }
+        if after.velocity != before.velocity {
+            st.template.velocity = after.velocity;
+        }
     }
 }
 
@@ -1213,7 +1281,15 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
             app.piano_roll.quantize = Some(QuantizeDialog { strength: 1.0, preview: false, previewing: false, previewed: None });
         }
         let sel = app.piano_roll.selection.len();
-        ui.label(egui::RichText::new(if sel == 0 { format!("{} notes", notes.len()) } else { format!("{sel} of {} selected", notes.len()) }).color(theme::TEXT_SECONDARY));
+        // (as wide as its row has room for, whatever it says: a header that wrapped for a longer
+        // text would move the grid under a press that selects or draws a note, and drag the note)
+        let count = if sel == 0 { format!("{} notes", notes.len()) } else { format!("{sel} of {} selected", notes.len()) };
+        let room = ui.available_size_before_wrap().x;
+        let width = if room < COUNT_MIN_W { COUNT_W } else { room.min(COUNT_W) };
+        ui.allocate_ui_with_layout(vec2(width, ui.spacing().interact_size.y), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_width(width);
+            ui.add(egui::Label::new(egui::RichText::new(count).color(theme::TEXT_SECONDARY)).truncate());
+        });
         let ctrl_count = app.project.pattern(pid).and_then(|p| p.lanes.iter().find(|l| l.channel_id == cid)).map(|l| l.controllers.len()).unwrap_or(0);
         if ctrl_count > 0
             && ui.small_button(format!("Clear {ctrl_count} controller events")).on_hover_text("Remove recorded pitch bend / CC / pressure from this lane (undoable)").clicked()
@@ -1494,7 +1570,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         && keys_rect.contains(p)
     {
         let pitch = pitch_at(p.y).clamp(0, 127) as u8;
-        audition_on(app, pitch, 0.8);
+        audition_on(app, cid, pitch, 0.8);
     }
 
     // primary press in the grid (a press starts nothing while a gesture runs: a second button
@@ -1516,16 +1592,17 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                 let grab = press_drags(app, &notes, &n, p, &geo, mods.shift);
                 let st = &mut app.piano_roll;
                 select_on_press(&mut st.selection, &n, mods.shift);
+                st.template = NoteTemplate::of(&n);
                 if let Some(grab) = grab {
                     let orig: Vec<Note> = notes.iter().filter(|x| st.selection.contains(&x.id)).copied().collect();
                     st.gesture_target = Some((pid, cid));
                     st.gesture = Some(match grab {
-                        NoteGrab::Resize => Gesture::Resize { orig, anchor_tick: tick_at(p.x), start: size },
+                        NoteGrab::Resize => Gesture::Resize { orig, drawn: None, anchor_tick: tick_at(p.x), stretched: false, start: size },
                         NoteGrab::Move => Gesture::Move { orig, anchor_tick: tick_at(p.x), anchor_pitch: pitch_at(p.y), moved: false, start: size },
                     });
                 }
                 let (pitch, vel) = (n.pitch, n.velocity);
-                audition_on(app, pitch, vel);
+                audition_on(app, cid, pitch, vel);
             }
             Some(_) | None if box_mode => {
                 app.piano_roll.gesture = Some(Gesture::Box { start: p, additive: mods.shift });
@@ -1539,7 +1616,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                     root = snap_to_scale(root, st.scale_root, st.scale_mode);
                 }
                 // past the end (or across it): the pattern grows to the bar the note ends in
-                let len = st.last_len.max(1);
+                let NoteTemplate { length: len, velocity, .. } = st.template;
                 let grow = grown_length(&app.project, pid, tick + len);
                 let fits = tick + len <= length.0 || grow.is_some();
                 if !fits {
@@ -1560,7 +1637,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                                 tick: Tick(tick),
                                 duration_ticks: Tick(len),
                                 pitch: pitch as u8,
-                                velocity: 0.8,
+                                velocity,
                                 channel: 0,
                             });
                         }
@@ -1594,13 +1671,15 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                         }
                         Ok(()) => {
                             app.piano_roll.selection = ids;
-                            // dragging right after insertion resizes the new notes
+                            // dragging right after insertion resizes the new notes, by how far
+                            // the pointer moves from the press
                             app.piano_roll.gesture_target = Some((pid, cid));
                             // (from the size before the insertion: a note drawn past the end and
                             // dragged back inside gives the growth back)
-                            app.piano_roll.gesture = Some(Gesture::Resize { orig: new_notes, anchor_tick: tick, start: size });
+                            app.piano_roll.gesture =
+                                Some(Gesture::Resize { drawn: new_notes.first().map(|n| n.id), orig: new_notes, anchor_tick: tick_at(p.x), stretched: false, start: size });
                             for pitch in pitches {
-                                audition_on(app, pitch, 0.8);
+                                audition_on(app, cid, pitch, velocity);
                             }
                         }
                     }
@@ -1660,32 +1739,24 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                     let limit = move_limit(start.map_or(length.0, |s| s.length.0), bar_ticks);
                     let updated = move_group(orig, dt, dp, limit, scale);
                     let start = *start;
-                    let changed_pitch = updated.first().map(|n| n.pitch) != st.audition.first().map(|a| a.1);
+                    let changed_pitch = updated.first().map(|n| n.pitch) != st.audition.first().map(|a| a.2);
                     if changed_pitch && let Some(n) = updated.first() {
                         let (pitch, vel) = (n.pitch, n.velocity);
                         audition_off(app);
-                        audition_on(app, pitch, vel);
+                        audition_on(app, cid, pitch, vel);
                     }
                     preview_update(app, pid, cid, updated, start);
                 }
             }
-            Some(Gesture::Resize { orig, anchor_tick, start }) => {
-                let start = *start;
-                let limit = move_limit(start.map_or(length.0, |s| s.length.0), bar_ticks);
+            Some(Gesture::Resize { orig, anchor_tick, stretched, start, .. }) => {
                 let dt = tick_at(p.x) - *anchor_tick;
-                let updated: Vec<Note> = orig
-                    .iter()
-                    .map(|n| {
-                        let end = snap_round(n.end_tick().0 + dt, effective_grid).max(n.tick.0 + effective_grid.unwrap_or(PPQ / 32).max(1));
-                        // stretching past the end grows the pattern (see preview_update)
-                        let end = end.min(limit).max(n.tick.0 + 1);
-                        Note { duration_ticks: Tick(end - n.tick.0), ..*n }
-                    })
-                    .collect();
-                if let Some(n) = updated.first() {
-                    app.piano_roll.last_len = n.duration_ticks.0;
+                *stretched |= snap_round(dt, effective_grid) != 0;
+                if *stretched {
+                    let start = *start;
+                    let limit = move_limit(start.map_or(length.0, |s| s.length.0), bar_ticks);
+                    let updated: Vec<Note> = orig.iter().map(|n| stretched_note(n, dt, effective_grid, limit)).collect();
+                    preview_update(app, pid, cid, updated, start);
                 }
-                preview_update(app, pid, cid, updated, start);
             }
             Some(Gesture::Box { start, .. }) => {
                 let r = Rect::from_two_pos(*start, p);
@@ -1752,7 +1823,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                     let _ = app.history.cancel_gesture(OWNER, &mut app.project);
                 }
             }
-            Some(_) => commit_gesture(app),
+            Some(g) => commit_gesture(app, &g),
             None => {}
         }
         audition_off(app);

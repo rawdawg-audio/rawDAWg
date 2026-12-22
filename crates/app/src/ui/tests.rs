@@ -674,6 +674,17 @@ impl Harness {
         self.frame(vec![]);
     }
 
+    /// A left click as a hand makes it: the button stays down for a few frames, the pointer still.
+    fn held_click(&mut self, pos: egui::Pos2) {
+        self.move_to(pos);
+        self.frame(vec![primary(pos, true)]);
+        for _ in 0..4 {
+            self.frame(vec![]);
+        }
+        self.frame(vec![primary(pos, false)]);
+        self.frame(vec![]);
+    }
+
     fn drag(&mut self, from: egui::Pos2, to: egui::Pos2, button: egui::PointerButton) {
         self.move_to(from);
         self.frame(vec![egui::Event::PointerButton { pos: from, button, pressed: true, modifiers: egui::Modifiers::NONE }]);
@@ -1252,8 +1263,7 @@ fn a_shift_press_that_only_deselects_shows_and_starts_no_drag() {
     assert_eq!(h.cursor_frame(vec![primary(body, true)], shift), MOVE);
     h.cursor_frame(vec![egui::Event::PointerMoved(body + egui::vec2(beat, 0.0))], shift);
     h.cursor_frame(vec![primary(body + egui::vec2(beat, 0.0), false)], shift);
-    // (in time only: the selection's count in the header moves the view a row mid-drag here)
-    assert_eq!(h.lane_notes().iter().map(|n| (n.tick.0, n.duration_ticks.0)).collect::<Vec<_>>(), vec![(1920, 480)], "moved by a beat");
+    assert_eq!(shapes(&h.lane_notes()), vec![(1920, 480, 64)], "moved by a beat, on its key");
 }
 
 #[test]
@@ -1408,6 +1418,489 @@ fn the_length_drag_after_drawing_a_note_shows_the_resize_arrow() {
     assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(further)], egui::Modifiers::NONE), STRETCH, "dragging its length");
     h.cursor_frame(vec![primary(further, false)], egui::Modifiers::NONE);
     assert_eq!(shapes(&h.lane_notes()), vec![(960, 1200, 60)], "the drawn note took the dragged length");
+}
+
+/// The piano roll of a two-bar pattern with `notes` (tick, length, pitch, velocity), none of them
+/// touched yet.
+fn roll_with_velocities(notes: &[(i64, i64, u8, f32)]) -> Harness {
+    let (mut h, _) = roll_with_selected_in(2, &notes.iter().map(|n| (n.0, n.1, n.2)).collect::<Vec<_>>());
+    let (pid, cid) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    let set = h.lane_notes().into_iter().map(|n| rawdawg_project::Note { velocity: notes.iter().find(|x| (x.0, x.2) == (n.tick.0, n.pitch)).unwrap().3, ..n }).collect();
+    h.app.apply(Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: set });
+    h.app.piano_roll.selection.clear();
+    settle_roll(&mut h);
+    h
+}
+
+/// The lane's notes that start at `tick`, as (length, pitch, velocity), lowest first.
+fn notes_at(h: &Harness, tick: i64) -> Vec<(i64, u8, f32)> {
+    let mut v: Vec<_> = h.lane_notes().iter().filter(|n| n.tick.0 == tick).map(|n| (n.duration_ticks.0, n.pitch, n.velocity)).collect();
+    v.sort_by_key(|n| n.1);
+    v
+}
+
+/// Clicks a note's body in the piano roll, 60 ticks after its start.
+fn touch_note(h: &mut Harness, tick: i64, pitch: u8) {
+    let at = roll_point(h, tick + 60, f32::from(pitch) + 0.5);
+    h.held_click(at);
+    settle_roll(h);
+}
+
+/// Draws at (`tick`, `pitch`) with a click `into` ticks after `tick`.
+fn draw_note(h: &mut Harness, tick: i64, into: i64, pitch: u8) {
+    let at = roll_point(h, tick + into, f32::from(pitch) + 0.5);
+    h.held_click(at);
+    settle_roll(h);
+}
+
+#[test]
+fn a_held_click_draws_a_note_of_the_same_length_anywhere_in_the_cell() {
+    let mut h = roll_with_velocities(&[]);
+    let depth = h.app.history.undo_len();
+    for (i, into) in [30, 125, 200, 230].into_iter().enumerate() {
+        draw_note(&mut h, i as i64 * 960, into, 60);
+        assert_eq!(notes_at(&h, i as i64 * 960), vec![(240, 60, 0.8)], "clicked {into} ticks into the cell");
+    }
+    assert_eq!(h.app.history.undo_len(), depth + 4, "one undo step each");
+}
+
+#[test]
+fn a_click_on_a_notes_edge_keeps_its_off_grid_length() {
+    for len in [150, 487, 730] {
+        let mut h = roll_with_velocities(&[(960, len, 64, 0.8)]);
+        let depth = h.app.history.undo_len();
+        let (edge, _) = note_ends(&mut h, 960, len, 64);
+        assert_eq!(h.cursor_at(edge, egui::Modifiers::NONE), STRETCH);
+        h.held_click(edge);
+        assert_eq!((notes_at(&h, 960), h.app.history.undo_len()), (vec![(len, 64, 0.8)], depth), "a click changes no length");
+        // three points are a slip of the hand, not a stretch
+        settle_roll(&mut h);
+        let (edge, _) = note_ends(&mut h, 960, len, 64);
+        h.drag(edge, edge + egui::vec2(3.0, 0.0), egui::PointerButton::Primary);
+        assert_eq!((notes_at(&h, 960), h.app.history.undo_len()), (vec![(len, 64, 0.8)], depth), "nor does a slip");
+        // a stretch lands on the grid
+        settle_roll(&mut h);
+        let (edge, _) = note_ends(&mut h, 960, len, 64);
+        let beat = roll_point(&mut h, 960, 64.5).x - roll_point(&mut h, 0, 64.5).x;
+        h.drag(edge, edge + egui::vec2(beat, 0.0), egui::PointerButton::Primary);
+        let stretched = notes_at(&h, 960)[0].0;
+        assert!(stretched % 240 == 0 && (stretched - len - 960).abs() <= 120, "stretched by a beat onto the grid: {len} -> {stretched}");
+        assert_eq!(h.app.history.undo_len(), depth + 1);
+    }
+}
+
+#[test]
+fn dragging_after_drawing_lengthens_and_shortens_the_note() {
+    let mut h = roll_with_velocities(&[(0, 960, 64, 0.8)]);
+    let depth = h.app.history.undo_len();
+    let step = (roll_point(&mut h, 960, 60.5).x - roll_point(&mut h, 0, 60.5).x) / 4.0;
+    for (pitch, steps, len) in [(60, 2.0, 1440), (62, -2.0, 480), (66, -6.0, 240)] {
+        touch_note(&mut h, 0, 64);
+        let from = roll_point(&mut h, 2880 + 200, f32::from(pitch) + 0.5);
+        h.drag(from, from + egui::vec2(steps * step, 0.0), egui::PointerButton::Primary);
+        settle_roll(&mut h);
+        let drawn: Vec<_> = notes_at(&h, 2880).into_iter().filter(|n| n.1 == pitch).collect();
+        assert_eq!(drawn, vec![(len, pitch, 0.8)], "a 1/4 note drawn and dragged {steps} steps");
+    }
+    assert_eq!(h.app.history.undo_len(), depth + 3, "one undo step each");
+    // a note shorter than the grid: dragging left does not lengthen it
+    let mut h = roll_with_velocities(&[(0, 100, 64, 0.8)]);
+    touch_note(&mut h, 0, 64);
+    let from = roll_point(&mut h, 1920 + 200, 60.5);
+    h.drag(from, from - egui::vec2(3.0 * step, 0.0), egui::PointerButton::Primary);
+    assert_eq!(notes_at(&h, 1920), vec![(100, 60, 0.8)]);
+}
+
+#[test]
+fn a_click_on_a_note_moves_nothing_at_any_window_width() {
+    // the header's note count changes with the selection: at no width may that wrap the header
+    // and slide the grid under the pressed pointer
+    for width in (1000..=1960).step_by(40) {
+        let mut h = Harness::new(None);
+        h.size.x = width as f32;
+        h.app.editor_view = EditorView::PianoRoll;
+        h.frame(vec![]);
+        settle_roll(&mut h);
+        let grid = h.app.piano_roll.grid_rects().0;
+        draw_note(&mut h, 480, 30, 64);
+        assert_eq!((shapes(&h.lane_notes()), h.app.piano_roll.grid_rects().0), (vec![(480, 240, 64)], grid), "drawn, {width} wide");
+        h.app.piano_roll.selection.clear();
+        settle_roll(&mut h);
+        let depth = h.app.history.undo_len();
+        touch_note(&mut h, 480, 64);
+        assert_eq!(h.app.piano_roll.selection.len(), 1, "the click selected it");
+        assert_eq!((shapes(&h.lane_notes()), h.app.history.undo_len()), (vec![(480, 240, 64)], depth), "clicked, {width} wide");
+        assert_eq!(h.app.piano_roll.grid_rects().0, grid, "{width} wide");
+    }
+}
+
+#[test]
+fn a_drawn_note_copies_the_length_and_velocity_of_the_clicked_note() {
+    use super::piano_roll::{Snap, Tool};
+    let mut h = roll_with_velocities(&[(0, 960, 64, 0.35), (1200, 487, 67, 1.0)]);
+    let before = h.lane_notes();
+    let depth = h.app.history.undo_len();
+    // the last note clicked counts, whatever the snap is when the next one is drawn
+    touch_note(&mut h, 1200, 67);
+    touch_note(&mut h, 0, 64);
+    h.app.piano_roll.snap = Snap::Eighth;
+    draw_note(&mut h, 2880, 400, 60);
+    assert_eq!(notes_at(&h, 2880), vec![(960, 60, 0.35)], "the clicked quarter note");
+    draw_note(&mut h, 3840, 30, 62);
+    assert_eq!(notes_at(&h, 3840), vec![(960, 62, 0.35)], "and the one after it");
+    h.app.piano_roll.snap = Snap::Sixteenth;
+    // clicked on its edge, with the Select tool: its exact length, on the grid or not
+    h.app.piano_roll.tool = Tool::Select;
+    let (edge, _) = note_ends(&mut h, 1200, 487, 67);
+    h.held_click(edge);
+    settle_roll(&mut h);
+    h.app.piano_roll.tool = Tool::Draw;
+    draw_note(&mut h, 4800, 200, 60);
+    assert_eq!(notes_at(&h, 4800), vec![(487, 60, 1.0)], "the off-grid note clicked on its edge");
+    assert_eq!(h.app.history.undo_len(), depth + 3, "the clicks on notes are no undo steps");
+    assert!(before.iter().all(|n| h.lane_notes().contains(n)), "and change no note");
+    // one of several selected notes: the pressed one counts; so does a Shift press
+    h.key(egui::Key::A, egui::Modifiers::CTRL);
+    settle_roll(&mut h);
+    touch_note(&mut h, 0, 64);
+    draw_note(&mut h, 5760, 30, 60);
+    assert_eq!(notes_at(&h, 5760), vec![(960, 60, 0.35)], "the pressed note of a selection");
+    let at = roll_point(&mut h, 1200 + 60, 67.5);
+    h.move_to(at);
+    h.cursor_frame(vec![primary(at, true)], egui::Modifiers::SHIFT);
+    h.cursor_frame(vec![primary(at, false)], egui::Modifiers::SHIFT);
+    h.cursor_frame(vec![], egui::Modifiers::NONE);
+    settle_roll(&mut h);
+    draw_note(&mut h, 5760, 30, 70);
+    assert_eq!(notes_at(&h, 5760), vec![(960, 60, 0.35), (487, 70, 1.0)], "the Shift-pressed note");
+}
+
+#[test]
+fn a_drawn_chord_copies_the_clicked_note() {
+    let mut h = roll_with_velocities(&[(0, 960, 64, 0.35)]);
+    touch_note(&mut h, 0, 64);
+    h.app.piano_roll.chord = super::piano_roll::Chord::Major;
+    draw_note(&mut h, 1920, 200, 60);
+    assert_eq!(notes_at(&h, 1920), vec![(960, 60, 0.35), (960, 64, 0.35), (960, 67, 0.35)]);
+}
+
+#[test]
+fn a_note_is_previewed_at_its_own_velocity_however_quiet() {
+    // how loud a clicked note of `velocity`, and the note drawn after it, are previewed, on a synth
+    // whose level is the velocity (sensitivity 100 %)
+    let heard = |velocity: f32| {
+        let mut h = Harness::with_engine();
+        h.app.editor_view = EditorView::PianoRoll;
+        let instance = h.app.project.channels[0].instrument.id;
+        let patch = rawdawg_synthesizer::Patch { velocity_sensitivity: 1.0, ..h.app.synth_mirrors[&instance].patch().clone() };
+        super::synth_panel::commit_patch(&mut h.app, instance, patch);
+        h.frame(vec![]);
+        let (pid, cid) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+        let first = roll_point(&mut h, 30, 60.5);
+        h.click_at(first, egui::PointerButton::Primary);
+        let note = rawdawg_project::Note { velocity, ..h.lane_notes()[0] };
+        h.app.apply(Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: vec![note] });
+        settle_roll(&mut h);
+        let mut preview = |tick: i64| {
+            h.play_blocks(1500); // the last preview dies away
+            let at = roll_point(&mut h, tick + 60, 60.5);
+            h.move_to(at);
+            h.frame(vec![primary(at, true)]);
+            let level = rawdawg_dsp::math::rms(&h.play_blocks(80));
+            h.frame(vec![primary(at, false)]);
+            settle_roll(&mut h);
+            level
+        };
+        let levels = [preview(0), preview(1920)];
+        assert_eq!(notes_at(&h, 1920), vec![(240, 60, velocity)], "drawn with the clicked note's velocity");
+        levels
+    };
+    let full = heard(1.0);
+    assert!(full.iter().all(|l| *l > 0.01), "heard: {full:?}");
+    // (1/127: the quietest note of a MIDI file)
+    for velocity in [1.0 / 127.0, 0.03, 0.1, 0.5] {
+        for (what, level, full) in heard(velocity).into_iter().zip(full).zip(["clicked", "drawn"]).map(|((l, f), w)| (w, l, f)) {
+            let ratio = level / full;
+            assert!((ratio / velocity - 1.0).abs() < 0.1, "the {what} note of velocity {velocity} is previewed at {ratio} of full level");
+        }
+    }
+}
+
+/// The piano roll with a test engine and one note (0, 240, C4) drawn.
+fn heard_roll() -> Harness {
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    let first = roll_point(&mut h, 30, 60.5);
+    h.click_at(first, egui::PointerButton::Primary);
+    settle_roll(&mut h);
+    h
+}
+
+/// How loud the next blocks are.
+fn level(h: &mut Harness) -> f32 {
+    rawdawg_dsp::math::rms(&h.play_blocks(80))
+}
+
+#[test]
+fn a_note_drawn_after_a_project_switch_is_previewed_on_the_channel_it_goes_to() {
+    let mut h = heard_roll();
+    // the roll's channel chosen in its list, then another project: the roll edits that one's
+    let old = h.app.project.channels[0].id;
+    h.app.piano_roll.channel = Some(old);
+    h.app.new_project();
+    assert!(h.app.project.channel(old).is_none(), "the chosen channel is gone");
+    h.frame(vec![]);
+    settle_roll(&mut h);
+    h.play_blocks(1500);
+    assert!(level(&mut h) < 1e-4, "silent before");
+    let at = roll_point(&mut h, 960 + 30, 60.5);
+    h.move_to(at);
+    h.frame(vec![primary(at, true)]);
+    assert_eq!(notes_at(&h, 960), vec![(240, 60, 0.8)], "drawn in the new project's channel");
+    let heard = level(&mut h);
+    assert!(heard > 0.01, "and heard there: {heard}");
+    h.frame(vec![primary(at, false)]);
+    h.play_blocks(1500);
+    assert!(level(&mut h) < 1e-4, "until the release");
+    // a clicked note, a moved one and a key of the ruler too
+    let key = egui::pos2(h.app.piano_roll.grid_rects().0.min.x - 40.0, at.y);
+    let up = roll_point(&mut h, 960 + 30, 62.5);
+    for (from, to) in [(at, at), (at, up), (key, key)] {
+        h.move_to(from);
+        h.frame(vec![primary(from, true)]);
+        if to != from {
+            h.play_blocks(1500); // (the clicked pitch held meanwhile)
+            h.frame(vec![egui::Event::PointerMoved(to)]);
+        }
+        let heard = level(&mut h);
+        assert!(heard > 0.01, "pressed at {from:?}, moved to {to:?}: {heard}");
+        h.frame(vec![primary(to, false)]);
+        h.play_blocks(1500);
+        assert!(level(&mut h) < 1e-4, "silent after the release");
+    }
+}
+
+#[test]
+fn a_preview_ends_on_the_channel_it_started_on() {
+    let mut h = heard_roll();
+    h.app.add_synth_channel();
+    h.app.editor_view = EditorView::PianoRoll;
+    let (first, second) = (h.app.project.channels[0].id, h.app.project.channels[1].id);
+    h.app.piano_roll.channel = Some(first);
+    settle_roll(&mut h);
+    h.play_blocks(1500);
+    let at = roll_point(&mut h, 960 + 30, 60.5);
+    h.move_to(at);
+    h.frame(vec![primary(at, true)]);
+    assert!(level(&mut h) > 0.01, "the drawn note is heard");
+    // the roll shows another channel before the release (a take kept meanwhile does that)
+    h.app.piano_roll.channel = Some(second);
+    h.frame(vec![primary(at, false)]);
+    h.play_blocks(1500);
+    let after = level(&mut h);
+    assert!(after < 1e-4, "its key was let go where it was pressed: {after}");
+}
+
+/// Sets the velocity of the selected note at `tick` to about `velocity` in the velocity lane.
+fn draw_velocity(h: &mut Harness, tick: i64, velocity: f32) {
+    let x = roll_point(h, tick, 60.5).x;
+    let y = h.app.piano_roll.grid_rects().0.max.y + 72.0 - 60.0 * velocity;
+    h.held_click(egui::pos2(x, y));
+    settle_roll(h);
+}
+
+#[test]
+fn only_a_drag_that_changes_the_touched_note_changes_the_next_one() {
+    let undo = |h: &mut Harness| {
+        h.key(egui::Key::Z, egui::Modifiers::CTRL);
+        settle_roll(h);
+    };
+    let ab = [(0, 480, 64, 0.8), (1920, 480, 60, 0.8)];
+    let mut h = roll_with_velocities(&ab);
+    // A touched, its velocity drawn down, then undone: the next note keeps the drawn velocity
+    touch_note(&mut h, 0, 64);
+    draw_velocity(&mut h, 0, 0.3);
+    let drawn = notes_at(&h, 0)[0].2;
+    assert!((drawn - 0.3).abs() < 0.02, "{drawn}");
+    undo(&mut h);
+    assert_eq!(notes_at(&h, 0), vec![(480, 64, 0.8)], "undone");
+    // B alone box-selected with Ctrl (which touches no note), and its velocity drawn
+    let (from, to) = (roll_point(&mut h, 1800, 61.8), roll_point(&mut h, 2500, 59.2));
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE };
+    h.move_to(from);
+    h.cursor_frame(vec![egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: ctrl }], ctrl);
+    h.cursor_frame(vec![egui::Event::PointerMoved(to)], ctrl);
+    h.cursor_frame(vec![primary(to, false)], ctrl);
+    h.cursor_frame(vec![], egui::Modifiers::NONE);
+    settle_roll(&mut h);
+    let b = h.lane_notes().iter().find(|n| n.pitch == 60).unwrap().id;
+    assert_eq!(h.app.piano_roll.selection, [b].into_iter().collect(), "only B selected");
+    draw_velocity(&mut h, 1920, 0.6);
+    assert!((notes_at(&h, 1920)[0].2 - 0.6).abs() < 0.02, "B's velocity drawn");
+    assert_eq!(notes_at(&h, 0), vec![(480, 64, 0.8)]);
+    draw_note(&mut h, 2880, 30, 67);
+    assert_eq!(notes_at(&h, 2880), vec![(480, 67, drawn)], "B's drag left the next note alone");
+
+    // a drag changes only the value it changed: A stretched and undone, then its velocity drawn
+    let mut h = roll_with_velocities(&ab);
+    let (edge, _) = note_ends(&mut h, 0, 480, 64);
+    let beat = roll_point(&mut h, 960, 64.5).x - roll_point(&mut h, 0, 64.5).x;
+    h.drag(edge, edge + egui::vec2(beat, 0.0), egui::PointerButton::Primary);
+    settle_roll(&mut h);
+    assert_eq!(notes_at(&h, 0), vec![(1440, 64, 0.8)]);
+    undo(&mut h);
+    draw_velocity(&mut h, 0, 0.3);
+    let drawn = notes_at(&h, 0)[0];
+    assert!(drawn.0 == 480 && (drawn.2 - 0.3).abs() < 0.02, "{drawn:?}");
+    draw_note(&mut h, 2880, 30, 67);
+    assert_eq!(notes_at(&h, 2880), vec![(1440, 67, drawn.2)], "the stretched length, the drawn velocity");
+
+    // a drag the history refuses (the quantize preview holds it) changes nothing: A's velocity
+    // drawn and undone, then drawn again under the preview
+    let mut h = roll_with_velocities(&ab);
+    touch_note(&mut h, 0, 64);
+    draw_velocity(&mut h, 0, 0.3);
+    let drawn = notes_at(&h, 0)[0].2;
+    undo(&mut h);
+    let quantize = h.node("Quantize…").expect("the piano roll's Quantize button");
+    h.click_at(quantize.center(), egui::PointerButton::Primary);
+    let preview = h.node("Preview (hear it before applying)").expect("the quantize dialog");
+    h.click_at(preview.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert!(super::piano_roll::quantize_previewing(&h.app) && h.app.history.gesture_active());
+    draw_velocity(&mut h, 0, 0.6);
+    assert_eq!(notes_at(&h, 0), vec![(480, 64, 0.8)], "refused");
+    let cancel = h.node("Cancel").expect("the dialog's Cancel");
+    h.click_at(cancel.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert!(!h.app.history.gesture_active());
+    draw_note(&mut h, 2880, 30, 67);
+    assert_eq!(notes_at(&h, 2880), vec![(480, 67, drawn)], "the refused drag left the next note alone");
+}
+
+#[test]
+fn a_stretch_or_velocity_drag_sets_the_next_note() {
+    let two = [(0, 240, 60, 0.5), (960, 480, 64, 0.8)];
+    let mut h = roll_with_velocities(&two);
+    let beat = roll_point(&mut h, 960, 64.5).x - roll_point(&mut h, 0, 64.5).x;
+    // both selected, stretched by the second one: the next note is as long as that one
+    h.key(egui::Key::A, egui::Modifiers::CTRL);
+    settle_roll(&mut h);
+    let (edge, _) = note_ends(&mut h, 960, 480, 64);
+    h.drag(edge, edge + egui::vec2(beat / 2.0, 0.0), egui::PointerButton::Primary);
+    settle_roll(&mut h);
+    assert_eq!(shapes(&h.lane_notes()), vec![(0, 720, 60), (960, 960, 64)], "both stretched by half a beat");
+    draw_note(&mut h, 2880, 200, 62);
+    assert_eq!(notes_at(&h, 2880), vec![(960, 62, 0.8)], "the note that was grabbed, not the first");
+    // its velocity drawn in the lane below (it is the selected note)
+    let grid = h.app.piano_roll.grid_rects().0;
+    let at = egui::pos2(roll_point(&mut h, 2880, 62.5).x, grid.max.y + 72.0 - 18.0);
+    h.held_click(at);
+    settle_roll(&mut h);
+    let velocity = notes_at(&h, 2880)[0].2;
+    assert!((velocity - 0.3).abs() < 0.02, "the velocity lane set it: {velocity}");
+    draw_note(&mut h, 4800, 30, 62);
+    assert_eq!(notes_at(&h, 4800), vec![(960, 62, velocity)], "the next note has it too");
+
+    // a stretch released with the roll hidden (F6)
+    let mut h = roll_with_velocities(&two);
+    let (edge, _) = note_ends(&mut h, 960, 480, 64);
+    h.move_to(edge);
+    h.frame(vec![primary(edge, true)]);
+    let to = edge + egui::vec2(beat, 0.0);
+    h.frame(vec![egui::Event::PointerMoved(to)]);
+    h.key(egui::Key::F6, egui::Modifiers::NONE);
+    assert_eq!(h.app.editor_view, EditorView::Rack);
+    h.frame(vec![primary(to, false)]);
+    h.key(egui::Key::F7, egui::Modifiers::NONE);
+    settle_roll(&mut h);
+    assert_eq!(notes_at(&h, 960), vec![(1440, 64, 0.8)]);
+    draw_note(&mut h, 2880, 30, 62);
+    assert_eq!(notes_at(&h, 2880), vec![(1440, 62, 0.8)]);
+}
+
+#[test]
+fn a_cancelled_stretch_does_not_set_the_next_note() {
+    let mut h = roll_with_velocities(&[(0, 480, 64, 0.5)]);
+    let (edge, _) = note_ends(&mut h, 0, 480, 64);
+    let far = roll_point(&mut h, 1920, 64.5);
+    h.move_to(edge);
+    h.frame(vec![primary(edge, true)]);
+    h.frame(vec![egui::Event::PointerMoved(far)]);
+    assert!(h.lane_notes()[0].duration_ticks.0 > 1440, "stretching");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    h.frame(vec![primary(far, false)]);
+    settle_roll(&mut h);
+    assert_eq!(shapes(&h.lane_notes()), vec![(0, 480, 64)], "Escape restored it");
+    draw_note(&mut h, 2880, 30, 60);
+    assert_eq!(notes_at(&h, 2880), vec![(480, 60, 0.5)], "the pressed note as it was before the drag");
+}
+
+#[test]
+fn a_cancelled_drawing_leaves_the_touched_note_the_one_to_copy() {
+    for dragged in [false, true] {
+        let mut h = roll_with_velocities(&[(0, 480, 64, 0.8)]);
+        touch_note(&mut h, 0, 64);
+        // drawing a second note, cancelled with Escape before the release
+        let at = roll_point(&mut h, 1920 + 30, 60.5);
+        let to = if dragged { roll_point(&mut h, 2880 + 30, 60.5) } else { at };
+        h.move_to(at);
+        h.frame(vec![primary(at, true)]);
+        h.frame(vec![egui::Event::PointerMoved(to)]);
+        assert_eq!(notes_at(&h, 1920).len(), 1, "drawing");
+        h.key(egui::Key::Escape, egui::Modifiers::NONE);
+        h.frame(vec![primary(to, false)]);
+        settle_roll(&mut h);
+        assert_eq!(shapes(&h.lane_notes()), vec![(0, 480, 64)], "Escape took it back");
+        // the touched note is still the one the next note follows
+        draw_velocity(&mut h, 0, 0.3);
+        let velocity = notes_at(&h, 0)[0].2;
+        assert!((velocity - 0.3).abs() < 0.02, "{velocity}");
+        draw_note(&mut h, 2880, 30, 67);
+        assert_eq!(notes_at(&h, 2880), vec![(480, 67, velocity)], "dragged before Escape: {dragged}");
+    }
+}
+
+#[test]
+fn a_note_drawn_and_dragged_sets_the_next_one() {
+    let mut h = roll_with_velocities(&[]);
+    let step = roll_point(&mut h, 240, 60.5).x - roll_point(&mut h, 0, 60.5).x;
+    let at = roll_point(&mut h, 30, 60.5);
+    h.drag(at, at + egui::vec2(3.0 * step, 0.0), egui::PointerButton::Primary);
+    settle_roll(&mut h);
+    assert_eq!(notes_at(&h, 0), vec![(960, 60, 0.8)]);
+    draw_note(&mut h, 1920, 30, 60);
+    assert_eq!(notes_at(&h, 1920), vec![(960, 60, 0.8)]);
+}
+
+#[test]
+fn the_next_note_keeps_its_values_after_the_touched_note_is_deleted() {
+    let mut h = roll_with_velocities(&[(0, 720, 64, 0.5), (960, 240, 67, 1.0)]);
+    touch_note(&mut h, 0, 64);
+    // deleted by a right-click; the other note is right-clicked away too, which touches nothing
+    for (tick, pitch) in [(0, 64.5), (960, 67.5)] {
+        let at = roll_point(&mut h, tick + 60, pitch);
+        h.click_at(at, egui::PointerButton::Secondary);
+        settle_roll(&mut h);
+    }
+    assert!(h.lane_notes().is_empty());
+    draw_note(&mut h, 1920, 200, 60);
+    assert_eq!(notes_at(&h, 1920), vec![(720, 60, 0.5)]);
+}
+
+#[test]
+fn a_copied_length_past_the_end_grows_the_pattern_in_one_undo_step() {
+    let mut h = roll_with_velocities(&[(0, 1920, 64, 0.5)]);
+    let pid = h.app.project.selected_pattern.unwrap();
+    let length = |h: &Harness| h.app.project.pattern(pid).unwrap().length_ticks.0;
+    touch_note(&mut h, 0, 64);
+    let depth = h.app.history.undo_len();
+    draw_note(&mut h, 7680 - 960, 30, 60);
+    assert_eq!(notes_at(&h, 7680 - 960), vec![(1920, 60, 0.5)], "drawn whole");
+    assert_eq!((length(&h), h.app.history.undo_len()), (3 * 3840, depth + 1), "the pattern grew by a bar");
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!((length(&h), h.lane_notes().len()), (2 * 3840, 1), "one Ctrl+Z takes both back");
 }
 
 #[test]
