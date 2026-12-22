@@ -69,7 +69,11 @@ pointer leaves the note, until the button is released.
    ends it; a press of the other button starts nothing while a gesture runs (it neither replaces
    nor ends it), and its release ends nothing. With the roll hidden, `follow_unseen_gesture` (the
    frame's end, before the pointer is set) does what the roll would: Escape cancels the drag, and
-   the release of its own button ends it (`finish_abandoned`), whatever other button is held.
+   the release of its own button ends it (`finish_abandoned`), whatever other button is held, by
+   the roll's own rule (its release event, or the button up), so a release and a new press in one
+   frame end it too (review 6452532137). The grid menu opens only from a right press the roll
+   took (its erase gesture, ended without deleting a note), not from any right-click egui
+   reports (review 6452532137).
 
 4. **Set the hover once, at the end of the interaction code** (after the release handling and
    the keys, so the frame of a release already shows the hover state of where the pointer is):
@@ -120,7 +124,10 @@ pointer leaves the note, until the button is released.
 - The roll hidden mid-drag (F6, F8, F9): the drag's pointer stays until the release of its
   button; Escape cancels the drag there too.
 - A second button pressed or let go during a drag: the drag goes on (no erase, no grid menu, no
-  end), until its own button is let go.
+  end), until its own button is let go; also before egui recognises the left drag (moved less
+  than its 6-point threshold), when egui may report the right-click.
+- The drag's button let go and pressed again within one frame while the roll is hidden: the
+  release ends the drag; the new hold continues nothing, also after the roll is shown again.
 - A selection of many notes (a 200 000-note lane after Ctrl+A): the hover copies nothing; the
   press copies the dragged notes once.
 

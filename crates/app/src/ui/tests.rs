@@ -1355,6 +1355,22 @@ fn a_second_button_neither_ends_nor_replaces_a_note_drag() {
     assert_eq!(h.app.history.undo_len(), depth + 1, "one undo step");
     h.key(egui::Key::Z, egui::Modifiers::CTRL);
     assert_eq!(h.lane_notes(), notes, "one undo takes it back");
+
+    // a right-click before egui sees a drag (the left button held, moved 4 points from just
+    // inside the note's end onto empty grid): the roll took no right press, so no menu
+    // (review 6452532137)
+    let (edge, _) = note_ends(&mut h, 960, 480, 64);
+    let start = edge + egui::vec2(1.0, 0.0);
+    let off = start + egui::vec2(4.0, 0.0);
+    h.move_to(start);
+    h.cursor_frame(vec![primary(start, true)], egui::Modifiers::NONE);
+    assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(off)], egui::Modifiers::NONE), STRETCH);
+    assert!(h.app.piano_roll.gesture_active(), "stretching");
+    h.cursor_frame(vec![secondary(off, true)], egui::Modifiers::NONE);
+    assert_eq!(h.cursor_frame(vec![secondary(off, false)], egui::Modifiers::NONE), STRETCH, "the stretch goes on");
+    assert!(grid_menu_items(&mut h).is_empty(), "no grid menu from a right press the roll did not take");
+    h.cursor_frame(vec![primary(off, false)], egui::Modifiers::NONE);
+    assert_eq!(h.lane_notes(), notes, "within the same grid step: nothing changed");
 }
 
 #[test]
@@ -7811,6 +7827,35 @@ fn a_drag_whose_editor_is_hidden_before_its_release_ends_and_lets_the_file_windo
     assert!(!h.app.piano_roll.gesture_active() && !h.app.history.gesture_active());
     assert_eq!((h.lane_notes().len(), h.app.history.undo_len()), (before.len() + 1, depth + 1), "the drawn note kept, one undo step");
     h.frame(vec![secondary(false, to)]);
+    h.frame(vec![]);
+    // hidden, the left button let go and pressed again within one frame: the release ends the
+    // drag (one undo step), and the new hold does not continue it (review 6452532137)
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    settle_roll(&mut h);
+    let at = roll_point(&mut h, 960 + 100, 62.5);
+    let (count, depth) = (h.lane_notes().len(), h.app.history.undo_len());
+    h.move_to(at);
+    h.frame(vec![button(true, at)]);
+    assert_eq!(h.lane_notes().len(), count + 1, "the press drew a note");
+    let to = at + egui::vec2(40.0, 0.0);
+    h.frame(vec![egui::Event::PointerMoved(to)]);
+    h.frame(vec![key(egui::Key::F6, true)]);
+    h.frame(vec![key(egui::Key::F6, false)]);
+    assert_eq!(h.app.editor_view, EditorView::Rack);
+    assert_eq!(h.cursor_frame(vec![button(false, to), button(true, to)], none), ARROW, "released and pressed again: the drag ended");
+    assert!(!h.app.piano_roll.gesture_active() && !h.app.history.gesture_active());
+    let drawn = h.lane_notes();
+    assert_eq!((drawn.len(), h.app.history.undo_len()), (count + 1, depth + 1), "the drawn note kept, one undo step");
+    // the roll shown again with the new press still held: moving edits nothing
+    h.frame(vec![key(egui::Key::F7, true)]);
+    h.frame(vec![key(egui::Key::F7, false)]);
+    assert_eq!(h.app.editor_view, EditorView::PianoRoll);
+    assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(to + egui::vec2(80.0, 0.0))], none), ARROW, "the new hold drags nothing");
+    h.frame(vec![button(false, to + egui::vec2(80.0, 0.0))]);
+    h.frame(vec![]);
+    assert_eq!((h.lane_notes(), h.app.history.undo_len()), (drawn, depth + 1), "nothing changed after the drag ended");
+    h.app.editor_view = EditorView::Rack;
     h.frame(vec![]);
     both_open(&mut h, "a piano-roll drag");
 

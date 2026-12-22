@@ -399,7 +399,9 @@ pub(crate) fn follow_unseen_gesture(app: &mut App, ctx: &egui::Context) {
     let keys = !egui::Popup::is_any_open(ctx) && ctx.memory(|m| m.focused().is_none()) && app.main_window_takes_keys(ctx);
     if keys && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         cancel_gesture(app);
-    } else if !ctx.input(|i| i.pointer.button_down(button)) {
+    } else if ctx.input(|i| i.pointer.button_released(button) || !i.pointer.button_down(button)) {
+        // (its release, also when the button is pressed again in the same frame: the release
+        // ends it, as in the roll, and the new press starts nothing of it; review 6452532137)
         finish_abandoned(app);
     }
 }
@@ -1709,12 +1711,13 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     // release (of the gesture's own button: another one let go ends nothing)
-    let mut erased = false;
+    // a right press the roll took (its erase gesture) ended this frame: whether it deleted a note
+    let mut right_press_ended: Option<bool> = None;
     if let Some(button) = app.piano_roll.gesture.as_ref().map(Gesture::button)
         && (ptr.released(button) || !ptr.down(button))
     {
         match app.piano_roll.gesture.take() {
-            Some(Gesture::Erase { removed }) => erased = removed,
+            Some(Gesture::Erase { removed }) => right_press_ended = Some(removed),
             Some(Gesture::Box { start, additive }) => {
                 if let Some(p) = pointer {
                     let r = Rect::from_two_pos(start, p);
@@ -1840,10 +1843,10 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     // the right-click menu: a right-click on empty grid that deleted nothing opens it (on a note
     // a right-click deletes it, and opens nothing; owner decision 2026-12-21)
-    // (none from a right-click made during a drag: egui reports no click on the surface it is
-    // dragging, traced in `a_second_button_neither_ends_nor_replaces_a_note_drag`)
-    if resp.secondary_clicked() {
-        app.piano_roll.menu_at = resp.interact_pointer_pos().filter(|p| !erased && grid_rect.contains(*p) && hit(*p).is_none()).map(|p| snap_tick(tick_at(p.x), grid).max(0));
+    // (only from a right press the roll took: egui may report a right-click during a left drag it
+    // has not recognised yet, a press the roll refused while its drag runs; review 6452532137)
+    if resp.secondary_clicked() && right_press_ended == Some(false) {
+        app.piano_roll.menu_at = resp.interact_pointer_pos().filter(|p| grid_rect.contains(*p) && hit(*p).is_none()).map(|p| snap_tick(tick_at(p.x), grid).max(0));
     }
     if let Some(at) = app.piano_roll.menu_at {
         grid_menu(app, &resp, pid, cid, at);
