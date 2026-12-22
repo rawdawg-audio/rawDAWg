@@ -1143,6 +1143,7 @@ impl App {
         }
         match self.history.apply(&mut self.project, cmd) {
             Ok(()) => {
+                piano_roll::reconcile_selection(self);
                 self.rebuild_mirrors_if_needed();
                 self.recompile();
                 if !matches!(self.audio, AudioState::Running(_)) {
@@ -1299,8 +1300,12 @@ impl App {
             commands.push(Command::SetMeterMap { meter: imp.meter.clone() });
             took_maps = true;
         }
-        self.apply(Command::Batch { commands });
-        self.project.selected_pattern = Some(pid);
+        // (shown as part of the import: its Undo shows the pattern before it again, and the roll's
+        // selection follows both switches; review 6470233535)
+        commands.push(Command::SelectPattern { id: Some(pid) });
+        if !self.try_apply(Command::Batch { commands }) {
+            return;
+        }
         let mut msg = format!("Imported {} MIDI track(s) from {} as pattern “{name}” on a new playlist track", imp.tracks.len(), path.display());
         if took_maps {
             msg.push_str("; tempo and meter maps taken from the file");
@@ -1485,6 +1490,7 @@ impl App {
         let controls = self.mirrored_states();
         if let Ok(label) = self.history.undo(&mut self.project) {
             self.drop_superseded(before);
+            piano_roll::reconcile_selection(self);
             self.status_line = format!("Undid: {label}");
             // the document changed under any preview: its level match no longer applies
             self.synth_panel.evolve.preview_trim_db = None;
@@ -1502,6 +1508,7 @@ impl App {
         let controls = self.mirrored_states();
         if let Ok(label) = self.history.redo(&mut self.project) {
             self.drop_superseded(before);
+            piano_roll::reconcile_selection(self);
             self.status_line = format!("Redid: {label}");
             // the document changed under any preview: its level match no longer applies
             self.synth_panel.evolve.preview_trim_db = None;

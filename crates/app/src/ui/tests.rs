@@ -1874,6 +1874,479 @@ fn a_note_drawn_and_dragged_sets_the_next_one() {
     assert_eq!(notes_at(&h, 1920), vec![(960, 60, 0.8)]);
 }
 
+/// Asserts that nothing is selected in the roll, that its header counts `count` notes, and that
+/// the velocity lane sets the note at `tick`, as it does with no selection.
+fn assert_nothing_selected(h: &mut Harness, count: usize, tick: i64, after: &str) {
+    settle_roll(h);
+    assert!(h.app.piano_roll.selection.is_empty(), "after {after}: {:?}", h.app.piano_roll.selection);
+    let label = format!("{count} notes");
+    assert!(h.drawn_texts().contains(&label), "after {after}: the header says {label:?}");
+    draw_velocity(h, tick, 0.3);
+    let velocity = notes_at(h, tick)[0].2;
+    assert!((velocity - 0.3).abs() < 0.02, "after {after}: the velocity lane works ({velocity})");
+}
+
+#[test]
+fn a_drawn_note_undone_is_no_longer_selected() {
+    // a drawn note undone with Ctrl+Z, and with the toolbar's button
+    for button in [false, true] {
+        let mut h = roll_with_velocities(&[(0, 480, 64, 0.8)]);
+        draw_note(&mut h, 1920, 30, 60);
+        assert_eq!(h.app.piano_roll.selection.len(), 1, "the drawn note is selected");
+        if button {
+            let undo = h.node("Undo").expect("the toolbar's Undo");
+            h.click_at(undo.center(), egui::PointerButton::Primary);
+        } else {
+            h.key(egui::Key::Z, egui::Modifiers::CTRL);
+        }
+        assert_eq!(h.lane_notes().len(), 1, "undone");
+        assert_nothing_selected(&mut h, 1, 0, "an undone drawing");
+    }
+}
+
+#[test]
+fn a_drawing_cancelled_with_the_roll_hidden_leaves_nothing_selected() {
+    let mut h = roll_with_velocities(&[(0, 480, 64, 0.8)]);
+    let at = roll_point(&mut h, 1920 + 30, 60.5);
+    h.move_to(at);
+    h.frame(vec![primary(at, true)]);
+    h.key(egui::Key::F6, egui::Modifiers::NONE);
+    assert_eq!(h.app.editor_view, EditorView::Rack);
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    h.frame(vec![primary(at, false)]);
+    h.key(egui::Key::F7, egui::Modifiers::NONE);
+    assert_eq!((h.app.editor_view, h.lane_notes().len()), (EditorView::PianoRoll, 1));
+    assert_nothing_selected(&mut h, 1, 0, "a drawing cancelled with the roll hidden");
+}
+
+#[test]
+fn a_paste_undone_leaves_nothing_selected() {
+    let mut h = roll_with_velocities(&[(0, 480, 64, 0.8)]);
+    touch_note(&mut h, 0, 64);
+    h.frame(vec![egui::Event::Copy]);
+    h.app.seek(1920);
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    assert_eq!(h.lane_notes().len(), 2, "pasted");
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(h.lane_notes().len(), 1);
+    assert_nothing_selected(&mut h, 1, 0, "an undone paste");
+}
+
+#[test]
+fn a_selected_note_its_rack_step_removes_is_no_longer_selected() {
+    let mut h = roll_with_velocities(&[(0, 480, 64, 0.8), (960, 240, 60, 0.8)]);
+    touch_note(&mut h, 960, 60);
+    h.key(egui::Key::F6, egui::Modifiers::NONE);
+    let cid = h.app.selected_channel.unwrap();
+    let step = h.rect(egui::Id::unique(("step", cid, 4usize)));
+    h.click_at(step.center(), egui::PointerButton::Primary);
+    assert_eq!(h.lane_notes().len(), 1, "the step switched off");
+    h.key(egui::Key::F7, egui::Modifiers::NONE);
+    assert_nothing_selected(&mut h, 1, 0, "a step switched off");
+}
+
+#[test]
+fn a_selection_does_not_follow_into_another_pattern() {
+    let mut h = roll_with_velocities(&[(0, 480, 64, 0.8)]);
+    touch_note(&mut h, 0, 64);
+    let mut other = h.app.project.patterns[0].clone();
+    other.id = rawdawg_types::PatternId::new();
+    for n in &mut other.lanes[0].notes {
+        n.id = rawdawg_types::NoteId::new();
+    }
+    let id = other.id;
+    h.app.apply(Command::Batch { commands: vec![Command::AddPattern { pattern: other }, Command::SelectPattern { id: Some(id) }] });
+    assert_nothing_selected(&mut h, 1, 0, "a change of pattern");
+}
+
+#[test]
+fn a_note_undone_with_its_lane_comes_back_unselected() {
+    // a pattern with no lane for the channel (a project file may lack it): the first note drawn
+    // makes the lane, and its Undo takes the lane away again
+    let mut h = roll_with_velocities(&[]);
+    let (pid, cid) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    h.app.apply(Command::RemoveLane { pattern_id: pid, channel_id: cid });
+    settle_roll(&mut h);
+    let lanes = |h: &Harness| h.app.project.pattern(pid).unwrap().lanes.len();
+    assert_eq!(lanes(&h), 0);
+    draw_note(&mut h, 1920, 30, 60);
+    assert_eq!((lanes(&h), h.app.piano_roll.selection.len()), (1, 1), "the drawn note is selected");
+    h.key(egui::Key::F6, egui::Modifiers::NONE);
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(lanes(&h), 0, "undone, lane and all");
+    assert!(h.app.piano_roll.selection.is_empty(), "no lane, nothing selected");
+    h.key(egui::Key::Y, egui::Modifiers::CTRL);
+    h.key(egui::Key::F7, egui::Modifiers::NONE);
+    assert_nothing_selected(&mut h, 1, 1920, "Undo and Redo of a lane's first note");
+}
+
+#[test]
+fn undo_keeps_the_notes_still_there_selected_and_redo_brings_the_rest_back() {
+    let ctrl = egui::Modifiers::CTRL;
+    let mut h = roll_with_velocities(&[(0, 480, 64, 0.8)]);
+    draw_note(&mut h, 1920, 30, 60);
+    h.key(egui::Key::A, ctrl);
+    settle_roll(&mut h);
+    let notes = h.lane_notes();
+    assert_eq!(h.app.piano_roll.selection.len(), 2);
+    h.key(egui::Key::Z, ctrl);
+    settle_roll(&mut h);
+    let kept = h.lane_notes()[0].id;
+    assert_eq!(h.app.piano_roll.selection, [kept].into_iter().collect(), "the note still there stays selected");
+    assert!(h.drawn_texts().contains(&"1 of 1 selected".to_owned()));
+    let redo = egui::Modifiers { ctrl: true, command: true, shift: true, ..egui::Modifiers::NONE };
+    h.key(egui::Key::Z, redo);
+    settle_roll(&mut h);
+    assert_eq!(h.lane_notes(), notes, "redone");
+    assert_eq!(h.app.piano_roll.selection, [kept].into_iter().collect(), "the redone note comes back unselected");
+    // already in the frame of the Undo, for what reads the selection after the keys (the grid's
+    // menu, the quantize dialog)
+    let mut h = roll_with_velocities(&[(0, 480, 64, 0.8)]);
+    draw_note(&mut h, 1920, 30, 60);
+    h.frame(vec![key_down(egui::Key::Z, ctrl)]);
+    assert_eq!(h.lane_notes().len(), 1);
+    assert!(h.app.piano_roll.selection.is_empty(), "in the very frame of the Undo");
+}
+
+#[test]
+fn undo_redo_and_delete_in_one_frame_keep_the_restored_note() {
+    let ctrl = egui::Modifiers::CTRL;
+    let mut h = roll_with_velocities(&[(0, 480, 64, 0.8)]);
+    draw_note(&mut h, 1920, 30, 60);
+    let notes = h.lane_notes();
+    assert_eq!(h.app.piano_roll.selection.len(), 1, "the drawn note is selected");
+    h.frame(vec![key_down(egui::Key::Z, ctrl), key_down(egui::Key::Y, ctrl), key_down(egui::Key::Delete, egui::Modifiers::NONE)]);
+    assert_eq!(h.lane_notes(), notes, "the redone note came back unselected: Delete has nothing to delete");
+    assert_eq!(h.app.status_line, "Redid: Add notes");
+    assert_nothing_selected(&mut h, 2, 0, "Undo, Redo and Delete in one frame");
+}
+
+#[test]
+fn a_note_a_redo_deletes_comes_back_unselected() {
+    let ctrl = egui::Modifiers::CTRL;
+    let mut h = roll_with_velocities(&[(0, 480, 64, 0.8), (960, 240, 60, 0.8)]);
+    touch_note(&mut h, 960, 60);
+    h.key(egui::Key::Delete, egui::Modifiers::NONE);
+    h.key(egui::Key::Z, ctrl);
+    let notes = h.lane_notes();
+    touch_note(&mut h, 960, 60);
+    assert_eq!((notes.len(), h.app.piano_roll.selection.len()), (2, 1));
+    h.frame(vec![key_down(egui::Key::Y, ctrl), key_down(egui::Key::Z, ctrl), key_down(egui::Key::Delete, egui::Modifiers::NONE)]);
+    assert_eq!(h.lane_notes(), notes, "deleted by the Redo, brought back by the Undo, unselected");
+    assert_nothing_selected(&mut h, 2, 0, "Redo of a deletion and Undo in one frame");
+}
+
+#[test]
+fn a_note_undone_and_redone_with_the_roll_hidden_comes_back_unselected() {
+    // drawn beside another note, and as the first of its lane (which the Undo leaves empty)
+    for others in [&[(0, 480, 64, 0.8)][..], &[]] {
+        for buttons in [false, true] {
+            let mut h = roll_with_velocities(others);
+            draw_note(&mut h, 1920, 30, 60);
+            let notes = h.lane_notes();
+            assert_eq!(h.app.piano_roll.selection.len(), 1, "the drawn note is selected");
+            h.key(egui::Key::F6, egui::Modifiers::NONE);
+            assert_eq!(h.app.editor_view, EditorView::Rack);
+            for (name, key, left) in [("Undo", egui::Key::Z, others.len()), ("Redo", egui::Key::Y, notes.len())] {
+                if buttons {
+                    let button = h.node(name).expect("the toolbar's button");
+                    h.click_at(button.center(), egui::PointerButton::Primary);
+                } else {
+                    h.key(key, egui::Modifiers::CTRL);
+                }
+                assert_eq!(h.lane_notes().len(), left, "{name}");
+                assert!(h.app.piano_roll.selection.is_empty(), "after {name}, with the roll hidden");
+            }
+            assert_eq!(h.lane_notes(), notes);
+            h.key(egui::Key::F7, egui::Modifiers::NONE);
+            assert_nothing_selected(&mut h, notes.len(), 1920, "Undo and Redo with the roll hidden");
+        }
+    }
+}
+
+#[test]
+fn a_midi_import_undone_with_the_roll_hidden_leaves_nothing_selected() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-import-selection-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let mid = root.join("song.mid");
+    // imported with the project's first pattern shown, and with its second
+    for second in [false, true] {
+        let (mut h, a, b) = roll_on_the_second_of_two_patterns();
+        let shown = if second { b } else { a };
+        if !second {
+            h.key(egui::Key::Z, egui::Modifiers::CTRL);
+        }
+        settle_roll(&mut h);
+        assert_eq!(h.app.project.selected_pattern, Some(shown));
+        if !mid.exists() {
+            let mut song = h.app.project.clone();
+            let track = rawdawg_project::Track { id: rawdawg_types::TrackId::new(), name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
+            song.clips = vec![rawdawg_project::Clip {
+                split_from: None,
+                id: rawdawg_types::ClipId::new(),
+                track_id: track.id,
+                start_tick: Tick(0),
+                length_ticks: Tick(3840),
+                muted: false,
+                content: rawdawg_project::ClipContent::Pattern { pattern_id: a, source_offset_ticks: Tick(0), looped: false },
+            }];
+            song.tracks = vec![track];
+            std::fs::write(&mid, rawdawg_project::smf::export_song(&song).unwrap()).unwrap();
+        }
+        touch_note(&mut h, 130, 64);
+        assert_eq!(h.app.piano_roll.selection.len(), 1);
+        h.key(egui::Key::F6, egui::Modifiers::NONE);
+        let (patterns, depth) = (h.app.project.patterns.len(), h.app.history.undo_len());
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)),
+            dropped_files: vec![std::sync::Arc::new(TestDrop(mid.clone()))],
+            ..Default::default()
+        };
+        h.run(input);
+        assert!(h.app.status_line.starts_with("Imported 1 MIDI track"), "{}", h.app.status_line);
+        let imported = h.app.project.patterns.last().unwrap().id;
+        assert_eq!((h.app.project.patterns.len(), h.app.project.selected_pattern), (patterns + 1, Some(imported)), "the imported pattern is the one shown");
+        assert_eq!(h.app.history.undo_len(), depth + 1, "in one undo step");
+        h.key(egui::Key::Z, egui::Modifiers::CTRL);
+        assert_eq!((h.app.project.patterns.len(), h.app.project.selected_pattern), (patterns, Some(shown)), "undone: the pattern shown before the import");
+        h.key(egui::Key::F7, egui::Modifiers::NONE);
+        assert_nothing_selected(&mut h, 2, 130, "an undone MIDI import");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_step_switched_off_and_undone_with_the_roll_hidden_comes_back_unselected() {
+    let mut h = roll_with_velocities(&[(0, 480, 64, 0.8), (960, 240, 60, 0.8)]);
+    touch_note(&mut h, 960, 60);
+    h.key(egui::Key::F6, egui::Modifiers::NONE);
+    let cid = h.app.selected_channel.unwrap();
+    let step = h.rect(egui::Id::unique(("step", cid, 4usize)));
+    h.click_at(step.center(), egui::PointerButton::Primary);
+    assert_eq!(h.lane_notes().len(), 1, "the step switched off");
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(h.lane_notes().len(), 2, "and back");
+    h.key(egui::Key::F7, egui::Modifiers::NONE);
+    assert_nothing_selected(&mut h, 2, 0, "a step switched off and undone");
+}
+
+/// The roll on pattern B, selected last (an undoable step) after pattern A, each with two notes
+/// off the grid. Returns the ids of A and B.
+fn roll_on_the_second_of_two_patterns() -> (Harness, rawdawg_types::PatternId, rawdawg_types::PatternId) {
+    let mut h = roll_with_velocities(&[(130, 240, 64, 0.8), (1090, 240, 67, 0.8)]);
+    let mut other = h.app.project.patterns[0].clone();
+    let (a, b) = (other.id, rawdawg_types::PatternId::new());
+    other.id = b;
+    for n in &mut other.lanes[0].notes {
+        n.id = rawdawg_types::NoteId::new();
+    }
+    h.app.apply(Command::AddPattern { pattern: other });
+    h.app.apply(Command::SelectPattern { id: Some(b) });
+    settle_roll(&mut h);
+    assert_eq!(h.app.project.selected_pattern, Some(b));
+    (h, a, b)
+}
+
+/// The starts of the notes in `pattern`, in time order.
+fn starts_in(h: &Harness, pattern: rawdawg_types::PatternId) -> Vec<i64> {
+    let mut v: Vec<i64> = h.app.project.pattern(pattern).unwrap().lanes.iter().flat_map(|l| l.notes.iter().map(|n| n.tick.0)).collect();
+    v.sort_unstable();
+    v
+}
+
+/// Presses on `at`, then lets go of it in one frame with `keys` before the release.
+fn click_with_keys(h: &mut Harness, at: egui::Pos2, keys: Vec<egui::Event>) {
+    h.move_to(at);
+    h.frame(vec![primary(at, true)]);
+    h.frame(keys.into_iter().chain([primary(at, false)]).collect());
+}
+
+fn open_quantize(h: &mut Harness) {
+    let quantize = h.node("Quantize…").expect("the piano roll's Quantize button");
+    h.click_at(quantize.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+}
+
+#[test]
+fn a_quantize_applied_in_the_frame_its_target_changes_edits_nothing() {
+    let undo = || vec![key_down(egui::Key::Z, egui::Modifiers::CTRL)];
+    // the Undo taken by the roll (the key target), and by the main window (before the roll draws)
+    for roll_takes_keys in [true, false] {
+        let (mut h, a, b) = roll_on_the_second_of_two_patterns();
+        touch_note(&mut h, 130, 64);
+        assert_eq!(h.app.piano_roll.selection.len(), 1);
+        open_quantize(&mut h);
+        if !roll_takes_keys {
+            h.app.key_target = super::KeyTarget::None;
+        }
+        let apply = h.node("Apply").expect("the quantize dialog's Apply").center();
+        click_with_keys(&mut h, apply, undo());
+        assert_eq!(h.app.project.selected_pattern, Some(a), "undone: the roll shows A");
+        assert_eq!((starts_in(&h, a), starts_in(&h, b)), (vec![130, 1090], vec![130, 1090]), "no note of either moved");
+        assert!(h.app.status_line.starts_with("Not quantized"), "it says why: {}", h.app.status_line);
+        assert!(h.app.piano_roll.quantize.is_some(), "the dialog stays, now for A");
+        assert!(h.app.history.can_redo(), "nothing was edited after the Undo");
+        // confirmed again, it quantizes what it shows by then: every note of A
+        h.frame(vec![]);
+        h.click_at(apply, egui::PointerButton::Primary);
+        assert_eq!((starts_in(&h, a), starts_in(&h, b)), (vec![240, 1200], vec![130, 1090]));
+        assert!(h.app.piano_roll.quantize.is_none(), "applied and closed");
+    }
+
+    // with nothing selected, "all notes in the lane" were those of B
+    let (mut h, a, b) = roll_on_the_second_of_two_patterns();
+    open_quantize(&mut h);
+    let apply = h.node("Apply").expect("the quantize dialog's Apply").center();
+    click_with_keys(&mut h, apply, undo());
+    assert_eq!((starts_in(&h, a), starts_in(&h, b)), (vec![130, 1090], vec![130, 1090]), "no note of either moved");
+    assert!(h.app.piano_roll.quantize.is_some());
+
+    // also between patterns with no notes: an Apply of nothing would still take the Redo away
+    let mut h = roll_with_velocities(&[]);
+    let mut other = h.app.project.patterns[0].clone();
+    other.id = rawdawg_types::PatternId::new();
+    let id = other.id;
+    h.app.apply(Command::AddPattern { pattern: other });
+    h.app.apply(Command::SelectPattern { id: Some(id) });
+    settle_roll(&mut h);
+    open_quantize(&mut h);
+    let apply = h.node("Apply").expect("the quantize dialog's Apply").center();
+    click_with_keys(&mut h, apply, undo());
+    assert_ne!(h.app.project.selected_pattern, Some(id), "undone");
+    assert!(h.app.history.can_redo() && h.app.piano_roll.quantize.is_some(), "the Redo is still there");
+
+    // the same lane: the only selected note undone is not a choice of all the others
+    let mut h = roll_with_velocities(&[(130, 240, 64, 0.8)]);
+    draw_note(&mut h, 1920, 30, 60);
+    open_quantize(&mut h);
+    let apply = h.node("Apply").expect("the quantize dialog's Apply").center();
+    click_with_keys(&mut h, apply, undo());
+    assert_eq!(h.lane_notes().iter().map(|n| n.tick.0).collect::<Vec<_>>(), vec![130], "the drawn note undone, the other not moved");
+    assert!(h.app.piano_roll.quantize.is_some());
+
+    // "all notes in the lane" were the ones there: a deleted note the Undo brings back (or one
+    // the Redo deletes again) makes them others
+    for (key, roll_takes_keys) in [(egui::Key::Z, true), (egui::Key::Z, false), (egui::Key::Y, true), (egui::Key::Y, false)] {
+        let mut h = roll_with_velocities(&[(130, 240, 64, 0.8), (1090, 240, 67, 0.8)]);
+        touch_note(&mut h, 1090, 67);
+        h.key(egui::Key::Delete, egui::Modifiers::NONE);
+        if key == egui::Key::Y {
+            h.key(egui::Key::Z, egui::Modifiers::CTRL);
+        }
+        assert!(h.app.piano_roll.selection.is_empty());
+        let starts = |h: &Harness| h.lane_notes().iter().map(|n| n.tick.0).collect::<Vec<_>>();
+        open_quantize(&mut h);
+        if !roll_takes_keys {
+            h.app.key_target = super::KeyTarget::None;
+        }
+        let apply = h.node("Apply").expect("the quantize dialog's Apply").center();
+        click_with_keys(&mut h, apply, vec![key_down(key, egui::Modifiers::CTRL)]);
+        let (left, quantized) = if key == egui::Key::Z { (vec![130, 1090], vec![240, 1200]) } else { (vec![130], vec![240]) };
+        assert_eq!(starts(&h), left, "{key:?}: no note quantized");
+        assert_eq!((h.app.history.can_redo(), h.app.piano_roll.quantize.is_some()), (key == egui::Key::Z, true), "{key:?}: no edit made, the dialog still open");
+        assert!(h.app.status_line.starts_with("Not quantized"), "{}", h.app.status_line);
+        h.click_at(apply, egui::PointerButton::Primary);
+        assert_eq!(starts(&h), quantized, "{key:?}: confirmed again");
+    }
+
+    // an Undo that leaves the target as it was does not hold the Apply up
+    let mut h = roll_with_velocities(&[(130, 240, 64, 0.8), (1090, 240, 67, 0.8)]);
+    touch_note(&mut h, 130, 64);
+    draw_velocity(&mut h, 130, 0.3);
+    open_quantize(&mut h);
+    let apply = h.node("Apply").expect("the quantize dialog's Apply").center();
+    click_with_keys(&mut h, apply, undo());
+    assert_eq!((notes_at(&h, 240), notes_at(&h, 1090)), (vec![(240, 64, 0.8)], vec![(240, 67, 0.8)]), "undone, then the selected note quantized");
+}
+
+#[test]
+fn the_quantize_dialog_copies_the_selection_only_when_it_changes() {
+    let taken = || super::piano_roll::TARGETS_TAKEN.get();
+    let idle = |h: &mut Harness| {
+        for _ in 0..10 {
+            h.frame(vec![]);
+        }
+    };
+    let mut h = roll_with_velocities(&[(130, 240, 64, 0.8), (1090, 240, 67, 0.8)]);
+    h.key(egui::Key::A, egui::Modifiers::CTRL);
+    assert_eq!(h.app.piano_roll.selection.len(), 2);
+    let before = taken();
+    idle(&mut h);
+    assert_eq!(taken(), before, "never while the dialog is closed");
+    open_quantize(&mut h);
+    let opened = taken();
+    assert!(opened > before, "taken for the dialog's first frame");
+    idle(&mut h);
+    assert_eq!(taken(), opened, "nor in an idle frame of the open dialog");
+    let preview = h.node("Preview (hear it before applying)").expect("the quantize dialog");
+    h.click_at(preview.center(), egui::PointerButton::Primary);
+    let previewing = taken();
+    idle(&mut h);
+    assert_eq!(taken(), previewing, "nor while it previews");
+    // (none selected is all of them: the same two notes)
+    h.app.piano_roll.selection.clear();
+    idle(&mut h);
+    assert_eq!(taken(), previewing, "nor for the same notes chosen another way");
+    touch_note(&mut h, 240, 64);
+    assert_eq!(h.app.piano_roll.selection.len(), 1);
+    assert!(taken() > previewing, "again when the notes are others");
+}
+
+#[test]
+fn a_quantize_to_bars_uses_the_bars_an_undo_left() {
+    let mut h = roll_with_velocities(&[(2900, 240, 64, 0.8)]);
+    h.app.piano_roll.snap = super::piano_roll::Snap::Bar;
+    let mut meter = h.app.project.meter.clone();
+    meter[0].numerator = 3;
+    h.app.apply(Command::SetMeterMap { meter });
+    settle_roll(&mut h);
+    open_quantize(&mut h);
+    let apply = h.node("Apply").expect("the quantize dialog's Apply").center();
+    click_with_keys(&mut h, apply, vec![key_down(egui::Key::Z, egui::Modifiers::CTRL)]);
+    assert_eq!(h.lane_notes()[0].tick.0, 3840, "to a bar of 4/4, not of the undone 3/4 (2880)");
+}
+
+#[test]
+fn a_quantize_preview_follows_the_notes_apply_would_change() {
+    let mut h = roll_with_velocities(&[(130, 240, 64, 0.8), (1090, 240, 67, 0.8)]);
+    touch_note(&mut h, 130, 64);
+    let starts = |h: &Harness| h.lane_notes().iter().map(|n| (n.pitch, n.tick.0)).collect::<std::collections::BTreeMap<_, _>>();
+    let depth = h.app.history.undo_len();
+    open_quantize(&mut h);
+    let preview = h.node("Preview (hear it before applying)").expect("the quantize dialog");
+    h.click_at(preview.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert_eq!(starts(&h), [(64, 240), (67, 1090)].into(), "the selected note previewed");
+    // another note selected while it previews: that one is heard moved, the first as it was
+    touch_note(&mut h, 1090, 67);
+    assert_eq!(starts(&h), [(64, 130), (67, 1200)].into(), "the preview follows the selection");
+    assert_eq!(h.app.history.undo_len(), depth);
+    let apply = h.node("Apply").expect("the quantize dialog's Apply");
+    h.click_at(apply.center(), egui::PointerButton::Primary);
+    assert_eq!(starts(&h), [(64, 130), (67, 1200)].into(), "applied as previewed");
+    assert_eq!(h.app.history.undo_len(), depth + 1, "one undo step");
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(starts(&h), [(64, 130), (67, 1090)].into());
+}
+
+#[test]
+fn the_grid_menu_closes_when_its_pattern_is_left() {
+    for item in ["Select all Ctrl+A", "Paste here Ctrl+V", "Delete Del"] {
+        let (mut h, a, b) = roll_on_the_second_of_two_patterns();
+        touch_note(&mut h, 130, 64);
+        h.frame(vec![egui::Event::Copy]);
+        let empty = roll_point(&mut h, 1920 + 100, 60.5);
+        h.click_at(empty, egui::PointerButton::Secondary);
+        let at = h.node(item).expect("the grid menu").center();
+        click_with_keys(&mut h, at, vec![key_down(egui::Key::Z, egui::Modifiers::CTRL)]);
+        assert_eq!(h.app.project.selected_pattern, Some(a), "undone: the roll shows A");
+        assert_eq!((starts_in(&h, a), starts_in(&h, b)), (vec![130, 1090], vec![130, 1090]), "{item} edits neither");
+        assert!(h.app.piano_roll.selection.is_empty(), "{item} selects nothing of the pattern left");
+        h.frame(vec![]);
+        assert!(grid_menu_items(&mut h).is_empty(), "the menu closed");
+    }
+}
+
 #[test]
 fn the_next_note_keeps_its_values_after_the_touched_note_is_deleted() {
     let mut h = roll_with_velocities(&[(0, 720, 64, 0.5), (960, 240, 67, 1.0)]);
