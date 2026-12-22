@@ -184,6 +184,28 @@ impl PointerState {
     pub fn any_released(&self) -> bool {
         self.primary_released || self.secondary_released
     }
+    /// `button` held (primary or secondary; others count as never held).
+    pub fn down(&self, button: egui::PointerButton) -> bool {
+        match button {
+            egui::PointerButton::Primary => self.primary_down,
+            egui::PointerButton::Secondary => self.secondary_down,
+            _ => false,
+        }
+    }
+    pub fn pressed(&self, button: egui::PointerButton) -> bool {
+        match button {
+            egui::PointerButton::Primary => self.primary_pressed,
+            egui::PointerButton::Secondary => self.secondary_pressed,
+            _ => false,
+        }
+    }
+    pub fn released(&self, button: egui::PointerButton) -> bool {
+        match button {
+            egui::PointerButton::Primary => self.primary_released,
+            egui::PointerButton::Secondary => self.secondary_released,
+            _ => false,
+        }
+    }
 }
 
 /// Which custom editor receives editing keys when the pointer is not over one.
@@ -3427,6 +3449,8 @@ impl App {
         if !ui.ctx().input(|i| i.pointer.any_down()) {
             self.finish_abandoned_gestures();
         }
+        // a piano-roll drag hidden mid-drag still ends on its own button's release or Escape
+        piano_roll::follow_unseen_gesture(self, ui.ctx());
         // a piano-roll stretch or move shows its pointer until its release, also with the roll
         // hidden mid-drag
         if let Some(icon) = piano_roll::drag_cursor(self) {

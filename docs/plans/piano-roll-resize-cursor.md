@@ -42,24 +42,34 @@ pointer leaves the note, until the button is released.
    The press keeps its current behaviour exactly (`on_edge = on_resize_edge(note_rect(&n), p)`).
 
    **One decision that a drag starts (review 6452062388).** Sharing the geometry is not enough:
-   the pointer must also share the decision that the press starts an edit. `press_on_note`
-   returns the selection a press on a note leaves and the drag it starts, if any, and both the
-   press and the hover use it. It starts none when the press only takes the last selected note
-   out of the selection (Shift), or when the history refuses the roll's edits
-   (`history_admits_drag`: held, or another edit's gesture open, such as the quantize preview's).
-   A refused note insertion on empty grid likewise starts no length drag.
+   the pointer must also share the decision that the press starts an edit. `press_drags` decides
+   whether a press on a note starts a drag, and which, for both the press and the hover. It starts
+   none when the history refuses the roll's edits (`history_admits_drag`: held, or another
+   edit's gesture open, such as the quantize preview's), or when the press leaves no note
+   selected to drag (by `select_on_press`, only Shift on the last selected note). It copies
+   nothing, as the hover asks it every frame (review 6452294680): the history is checked first,
+   and the lane is walked only for Shift on a selected note; the press alone changes the
+   selection and copies the dragged notes. A refused note insertion on empty grid likewise starts
+   no length drag.
 
 2. **Hover** (`hover_grab`). In `show`, work out what a primary press at the pointer would
    start, with the same conditions the press checks: `over` (the roll's response holds the
    pointer, so not under an open menu or popup), pointer inside `grid_rect`, Ctrl not held, and
-   `press_on_note` starting a drag on the topmost note there. No hover while a button is held or a
+   `press_drags` starting a drag on the topmost note there. No hover while a button is held or a
    gesture runs: a press that started no drag shows the normal arrow until its release.
 
 3. **During a drag** (`drag_cursor`). While `app.piano_roll.gesture` is `Gesture::Resize` (an edge
    drag, or the length drag after drawing a note), the pointer is the double arrow wherever it
    is. While it is `Gesture::Move` (also a press held without moving yet), it is the four-way
    arrow. The frame code sets it, not the roll (review 6452062388): a drag goes on until its
-   release also when the roll was hidden mid-drag (F6), and `finish_abandoned` ends it then.
+   release also when the roll was hidden mid-drag (F6).
+
+   **A drag follows the button that started it (review 6452294680).** `Gesture::button`: the
+   right button for an erase, the left one for every other gesture. Only that button drags and
+   ends it; a press of the other button starts nothing while a gesture runs (it neither replaces
+   nor ends it), and its release ends nothing. With the roll hidden, `follow_unseen_gesture` (the
+   frame's end, before the pointer is set) does what the roll would: Escape cancels the drag, and
+   the release of its own button ends it (`finish_abandoned`), whatever other button is held.
 
 4. **Set the hover once, at the end of the interaction code** (after the release handling and
    the keys, so the frame of a release already shows the hover state of where the pointer is):
@@ -107,7 +117,12 @@ pointer leaves the note, until the button is released.
 - Shift on the only selected note: the press deselects it and drags nothing; normal arrow.
 - The quantize preview open (it holds the undo history), or the history held: no press on a note
   starts a drag, and no press on empty grid draws one; normal arrow.
-- The roll hidden mid-drag (F6, F8, F9): the drag's pointer stays until the release.
+- The roll hidden mid-drag (F6, F8, F9): the drag's pointer stays until the release of its
+  button; Escape cancels the drag there too.
+- A second button pressed or let go during a drag: the drag goes on (no erase, no grid menu, no
+  end), until its own button is let go.
+- A selection of many notes (a 200 000-note lane after Ctrl+A): the hover copies nothing; the
+  press copies the dragged notes once.
 
 ## Accepted limitations
 
@@ -135,8 +150,10 @@ pointer leaves the note, until the button is released.
    - `a_shift_press_that_only_deselects_shows_and_starts_no_drag` (review 6452062388).
    - `a_quantize_preview_keeps_note_drags_and_their_pointers_off` (review 6452062388).
    - The F6 sequence of `a_drag_whose_editor_is_hidden_before_its_release_ends_and_lets_the_file_windows_open`
-     checks the pointer before and after the release (review 6452062388); the press test covers
-     a partly clipped stretch zone.
+     checks the pointer before and after the release (review 6452062388), then Escape with the
+     roll hidden, and the left button let go with the right one held (review 6452294680); the
+     press test covers a partly clipped stretch zone.
+   - `a_second_button_neither_ends_nor_replaces_a_note_drag` (review 6452294680).
    - `ctrl_over_a_note_shows_the_normal_arrow` (Ctrl+press box-selects there), edge and body.
    - `a_box_selection_over_notes_shows_the_normal_arrow` (invariant 3).
    - `a_note_too_narrow_for_an_edge_shows_only_the_move_arrow`.
