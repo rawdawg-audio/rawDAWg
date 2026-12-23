@@ -72,9 +72,18 @@ The window opens with a playable **rawDAWg Synth** channel. Hold keys on the **t
 Z X C V B N M , . /     ← white keys: C D E F G A B C D E
 ```
 
-`Octave −/+` shifts the base octave (default C4), `Velocity` sets note velocity. Keys are ignored while a text field has focus or when Ctrl/Alt is held; releasing focus releases the notes. **Panic** (Escape) stops every note at once, on every channel and in hosted plugins too. In a CLAP plugin it also stops what the plugin plays by itself (a latched arpeggio, a running sequence); a VST3 plugin is asked to reset, which some ignore: if one plays on by itself, switch its latch or sequencer off in its own window. While typing keys are on, S plays C# everywhere (it does not split playlist clips; use **Split at playhead** or the clip's menu).
+`Octave −/+` shifts the base octave (default C4), `Velocity` sets the velocity of the typing keys and the on-screen piano (a MIDI keyboard has its own, below). Keys are ignored while a text field has focus or when Ctrl/Alt is held; releasing focus releases the notes. **Panic** (Escape) stops every note at once, on every channel and in hosted plugins too. In a CLAP plugin it also stops what the plugin plays by itself (a latched arpeggio, a running sequence); a VST3 plugin is asked to reset, which some ignore: if one plays on by itself, switch its latch or sequencer off in its own window. While typing keys are on, S plays C# everywhere (it does not split playlist clips; use **Split at playhead** or the clip's menu).
 
 The toolbar shows the keys you are holding, by name (middle C is C4), and the chord they form, for example `C4 Eb4 G4 · Cm` or `C4 G4 · C power` (typing keys, a MIDI keyboard or the on-screen piano). The playhead's bar and beat show there too, also with audio off; when audio starts it starts from that position. The same keys light up on the piano roll's keyboard (with their rows) and on the on-screen piano.
+
+**A MIDI keyboard that plays too quietly (or too loudly).** Keyboards differ in the velocity they send for the same touch. In **Settings › MIDI input**, each device you ticked has a **Velocity** row:
+
+- The slider multiplies the velocity of every note the device plays, from 0.25× to 4.00×. 1.00× leaves it as the device sent it; at 2.00× a velocity of 40 plays as 80. Nothing goes above 127, so a high multiplier makes hard presses all alike.
+- **Fixed** gives every note the same velocity (1–127), however hard you press; the multiplier then does nothing.
+- **Last note** shows what the device sent and what rawDAWg plays, for example `40 → 80`. Press keys as you normally do and raise the slider until your normal touch lands where you want it.
+- **Reset** goes back to 1.00× and no fixed velocity.
+
+A change is heard from the next note, also while playing or recording. It counts everywhere: in rawDAWg's instruments, in CLAP and VST3 plugins, and in what you record (a take keeps the adjusted velocities; changing the setting later does not change it). Pedals, wheels and aftertouch are not affected. rawDAWg remembers the setting for each device by its name, also when you unplug it; two keyboards with the same name share one setting.
 
 ### Shaping the sound
 
@@ -190,6 +199,7 @@ The menu bar (**File**, **Edit**, **View**, **Help**): click a title to open its
 - **Crackles or rising xrun count**: raise the buffer (**Settings › Audio**, or `--buffer 512`), lower the synth's voice count, or bypass heavy effects (Reverb, Spectral and Pitch cost the most; Convolution with a long impulse response too). Under WSL or a virtual machine, occasional slow blocks come from the environment as well.
 - **MIDI timing**: notes from a MIDI device go from the device straight to the audio engine (they do not wait for the screen) and are placed by the device's own timestamps at a steady latency of about one audio buffer plus 2 ms, so a fast phrase keeps its rhythm instead of being bunched to the audio blocks. A smaller buffer means less latency. A controller you mapped to a parameter with MIDI learn is handled with the screen and may lag a frame behind. If the audio device stalls long enough for thousands of MIDI messages to pile up, rawDAWg drops the excess (counted) and releases that keyboard's notes rather than risk a stuck one; disabling or unplugging a keyboard releases its notes the same way. The status bar shows "late MIDI" with a count when something held rawDAWg up so long that notes could not be placed in time.
 - **No sound from a MIDI keyboard**: enable the device in **Settings › MIDI input** (on Ubuntu the user must be allowed to open ALSA sequencer devices; under WSL there is usually no MIDI at all). The status bar's MIDI counter shows how many messages arrive.
+- **My MIDI keyboard sounds quieter or duller than the typing keys**: it sends low velocities. Raise its **Velocity** multiplier in **Settings › MIDI input** (see "Playing").
 - **Notes ring on after Stop**: long synth releases keep sounding until they fade; **Panic** silences everything at once.
 - **rawDAWg closed unexpectedly**: reopen the project; if autosaved changes are newer than the saved file, rawDAWg offers to recover them. An unfinished audio take is rebuilt onto a “Recovered” track. If third-party plugins were loaded at the time, **Settings › Plugins** says which; start with `--safe-mode` if the crash repeats.
 - **"Project is open elsewhere" / read-only**: the project is locked by another rawDAWg window (or by one that crashed). Close the other window, or take over the lock when asked.
