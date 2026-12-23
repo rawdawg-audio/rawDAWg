@@ -13,6 +13,7 @@ use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// One parsed MIDI event as queued by a device thread for the coordinator.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,6 +42,10 @@ struct DeviceThread {
     /// The device's velocity setting, shared with the manager.
     velocity: Arc<VelocityCell>,
     tap: Option<LiveTap>,
+    /// Set by the manager once it knows which device it has subscribed to
+    /// ([`MidiInputManager::open_port`]). What comes before is dropped, as if the port had been
+    /// opened a moment later.
+    let_in: Arc<AtomicBool>,
 }
 
 impl DeviceThread {
@@ -48,6 +53,9 @@ impl DeviceThread {
     /// so the engine, a take and the display all get the same note, adjusted once), offer each
     /// event to the tap, queue it.
     fn receive(&mut self, timestamp_us: u64, bytes: &[u8]) {
+        if !self.let_in.load(Ordering::Acquire) {
+            return;
+        }
         let time = MidiTime { device_us: timestamp_us, arrival_us: rawdawg_rt::clock::now_us() };
         for (channel, mut kind) in self.parser.feed(bytes) {
             if let EventKind::NoteOn { velocity, .. } = &mut kind {
@@ -149,6 +157,22 @@ struct Connection {
 /// A port just opened: its connection (none for a test device), its queue and its name.
 type OpenPort = (Option<MidiInputConnection<DeviceThread>>, QueueConsumer<MidiEvent>, String);
 
+/// A port found by its id, not opened: what can still tell the name of the device there.
+enum FoundPort {
+    Midir(MidirInput, MidiInputPort),
+    #[cfg(any(test, feature = "test-util"))]
+    Test(String),
+}
+
+/// Whether the device `name` is the one that is there `now` (`None`: nothing is).
+fn same_device(name: &str, now: Option<&str>) -> Result<(), String> {
+    match now {
+        Some(now) if now == name => Ok(()),
+        Some(now) => Err(format!("{name} is not connected any more; {now} is in its place")),
+        None => Err(format!("{name} is not connected any more")),
+    }
+}
+
 /// Owns midir connections. All methods run on the coordinator/UI thread.
 pub struct MidiInputManager {
     connections: HashMap<String, Connection>,
@@ -169,6 +193,10 @@ pub struct MidiInputManager {
     /// The device threads of the test devices opened since [`Self::opened_test_device`].
     #[cfg(any(test, feature = "test-util"))]
     opened_test_devices: HashMap<String, TestDevice>,
+    /// What happens while the next test device is subscribed to
+    /// ([`Self::swap_test_device_at_subscription`]).
+    #[cfg(any(test, feature = "test-util"))]
+    at_subscription: Option<(String, String, Vec<u8>)>,
 }
 
 impl Default for MidiInputManager {
@@ -195,6 +223,8 @@ impl MidiInputManager {
             test_devices: Vec::new(),
             #[cfg(any(test, feature = "test-util"))]
             opened_test_devices: HashMap::new(),
+            #[cfg(any(test, feature = "test-util"))]
+            at_subscription: None,
         };
         m.rescan();
         m
@@ -396,35 +426,79 @@ impl MidiInputManager {
             source: EventSource::MidiDevice(source_index),
             velocity: self.velocities.cell(id).clone(),
             tap: self.tap_factory.as_ref().map(|make| make(source_index, name)),
+            let_in: Arc::default(),
         };
         (thread, consumer)
     }
 
     /// Open a port with a fresh device thread (and tap) and its queue.
+    ///
     /// With `expected`, only if the device there now has that name: the id is all that
     /// addresses a port, and since the last scan another device may have got it. Nothing of the
     /// other one is touched then.
+    ///
+    /// midir's ALSA backend looks the address up again to subscribe to it, so yet another device
+    /// can be the one subscribed to. The name is therefore read once more afterwards, and until
+    /// then nothing is let in. That is enough: ALSA ends a subscription with its port, so a
+    /// device that takes the address later is not subscribed to.
     fn open_port(&mut self, id: &str, expected: Option<&str>) -> Result<OpenPort, String> {
-        let as_expected = |name: &str| match expected {
-            Some(e) if e != name => Err(format!("{e} is not connected any more; {name} is in its place")),
-            _ => Ok(()),
-        };
+        let port = self.find_port(id)?;
+        let name = self.name_at(&port).ok_or_else(|| format!("MIDI device {id} is not connected"))?;
+        same_device(expected.unwrap_or(&name), Some(&name))?;
+        let (thread, consumer) = self.device_thread(id, &name);
+        let let_in = thread.let_in.clone();
+        let conn = self.subscribe(&port, thread)?;
+        if let Err(e) = same_device(&name, self.name_at(&port).as_deref()) {
+            if let Some(conn) = conn {
+                let _ = conn.close();
+            }
+            #[cfg(any(test, feature = "test-util"))]
+            self.opened_test_devices.remove(id);
+            return Err(e);
+        }
+        let_in.store(true, Ordering::Release);
+        Ok((conn, consumer, name))
+    }
+
+    fn find_port(&self, id: &str) -> Result<FoundPort, String> {
         #[cfg(any(test, feature = "test-util"))]
-        if let Some((_, name)) = self.test_devices.iter().find(|(d, _)| d == id).cloned() {
-            as_expected(&name)?;
-            let (thread, consumer) = self.device_thread(id, &name);
-            self.opened_test_devices.insert(id.to_owned(), TestDevice(thread));
-            return Ok((None, consumer, name));
+        if self.test_devices.iter().any(|(d, _)| d == id) {
+            return Ok(FoundPort::Test(id.to_owned()));
         }
         let input = Self::client()?;
-        let port: MidiInputPort = input.ports().into_iter().find(|p| p.id() == id).ok_or_else(|| format!("MIDI device {id} is not connected"))?;
-        let name = input.port_name(&port).unwrap_or_else(|_| id.to_owned());
-        as_expected(&name)?;
-        let (thread, consumer) = self.device_thread(id, &name);
-        // Device thread: long messages (SysEx) are skipped by the parser.
-        let conn =
-            input.connect(&port, "rawDAWg input", move |timestamp_us, bytes, thread: &mut DeviceThread| thread.receive(timestamp_us, bytes), thread).map_err(|e| e.to_string())?;
-        Ok((Some(conn), consumer, name))
+        let port = input.ports().into_iter().find(|p| p.id() == id).ok_or_else(|| format!("MIDI device {id} is not connected"))?;
+        Ok(FoundPort::Midir(input, port))
+    }
+
+    /// The name of the device that is at the port at this moment.
+    fn name_at(&self, port: &FoundPort) -> Option<String> {
+        match port {
+            FoundPort::Midir(input, port) => input.port_name(port).ok(),
+            #[cfg(any(test, feature = "test-util"))]
+            FoundPort::Test(id) => self.test_devices.iter().find(|(d, _)| d == id).map(|(_, name)| name.clone()),
+        }
+    }
+
+    /// Start `thread` on the port, whichever device is there by now.
+    fn subscribe(&mut self, port: &FoundPort, thread: DeviceThread) -> Result<Option<MidiInputConnection<DeviceThread>>, String> {
+        match port {
+            // Device thread: long messages (SysEx) are skipped by the parser.
+            FoundPort::Midir(_, port) => Self::client()?
+                .connect(port, "rawDAWg input", move |timestamp_us, bytes, thread: &mut DeviceThread| thread.receive(timestamp_us, bytes), thread)
+                .map(Some)
+                .map_err(|e| e.to_string()),
+            #[cfg(any(test, feature = "test-util"))]
+            FoundPort::Test(id) => {
+                let mut device = TestDevice(thread);
+                if let Some((at, name, bytes)) = self.at_subscription.take_if(|s| s.0 == *id) {
+                    self.test_devices.retain(|(d, _)| *d != at);
+                    self.test_devices.push((at, name));
+                    device.send(1, &bytes);
+                }
+                self.opened_test_devices.insert(id.clone(), device);
+                Ok(None)
+            }
+        }
     }
 
     /// Enable (connect) whichever device is at the port `id`, as kept in the preferences.
@@ -433,14 +507,15 @@ impl MidiInputManager {
     }
 
     /// Enable (connect) the device `name` at the port `id`, as listed by [`Self::devices`]: an
-    /// error, and nothing opened, when another one has taken its place since the last scan.
+    /// error, and nothing enabled, when another one has taken its place since the last scan, or
+    /// is the one enabled there. (One that is enabled already stays so: scans follow it.)
     pub fn enable_named(&mut self, id: &str, name: &str) -> Result<(), String> {
         self.enable_if(id, Some(name))
     }
 
     fn enable_if(&mut self, id: &str, expected: Option<&str>) -> Result<(), String> {
-        if self.connections.contains_key(id) {
-            return Ok(());
+        if let Some(c) = self.connections.get(id) {
+            return same_device(expected.unwrap_or(&c.info.name), Some(&c.info.name));
         }
         let (conn, consumer, name) = self.open_port(id, expected)?;
         let source_index = self.source_for(id);
@@ -480,6 +555,13 @@ impl MidiInputManager {
     #[cfg(any(test, feature = "test-util"))]
     pub fn unplug_test_device(&mut self, id: &str) {
         self.test_devices.retain(|(d, _)| d != id);
+    }
+
+    /// Tests only: when the port `id` is opened next, `name` takes it after it was looked up and
+    /// before it is subscribed to, and sends `bytes` at once.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn swap_test_device_at_subscription(&mut self, id: &str, name: &str, bytes: &[u8]) {
+        self.at_subscription = Some((id.to_owned(), name.to_owned(), bytes.to_vec()));
     }
 
     /// Tests only: whether port ids name the unit (as on Windows) or are addresses in plug order
@@ -585,7 +667,8 @@ mod tests {
             !matches!(event.kind, EventKind::Control { .. })
         });
         let (producer, mut consumer) = ControlQueue::create::<MidiEvent>(16);
-        let mut thread = DeviceThread { producer, parser: MidiParser::new(), source: EventSource::MidiDevice(3), velocity: Arc::default(), tap: Some(tap) };
+        let mut thread =
+            DeviceThread { producer, parser: MidiParser::new(), source: EventSource::MidiDevice(3), velocity: Arc::default(), tap: Some(tap), let_in: Arc::new(true.into()) };
         thread.receive(1_000, &[0x90, 60, 100]); // note on
         thread.receive(2_000, &[0xB0, 64, 127]); // sustain pedal
         thread.receive(3_000, &[0x80, 60, 0]); // note off
@@ -601,7 +684,8 @@ mod tests {
         assert!(queued.iter().all(|m| m.event.source == EventSource::MidiDevice(3) && m.time.device_us > 0));
         // without a tap nothing is routed: the coordinator plays everything, as before
         let (producer, mut consumer) = ControlQueue::create::<MidiEvent>(16);
-        let mut plain = DeviceThread { producer, parser: MidiParser::new(), source: EventSource::MidiDevice(0), velocity: Arc::default(), tap: None };
+        let mut plain =
+            DeviceThread { producer, parser: MidiParser::new(), source: EventSource::MidiDevice(0), velocity: Arc::default(), tap: None, let_in: Arc::new(true.into()) };
         plain.receive(1_000, &[0x90, 60, 100]);
         assert!(!consumer.pop().unwrap().routed);
     }
@@ -786,6 +870,91 @@ mod tests {
         m.disable("24:0");
         m.enable("24:0").unwrap();
         assert!(m.opened_test_device("24:0").is_some());
+    }
+
+    #[test]
+    fn a_device_enabled_already_is_not_taken_for_another_one() {
+        // review 6476643712 of PR #99: success for whichever device was connected at the address
+        let mut m = MidiInputManager::new();
+        m.set_stable_port_ids(false);
+        m.add_test_device("24:0", "Keys 24:0");
+        m.enable_named("24:0", "Keys 24:0").expect("enabled already");
+        m.unplug_test_device("24:0");
+        m.plug_test_devices(&[("24:0", "Other 24:0")]);
+        m.rescan();
+        m.poll();
+        m.rescan();
+        assert!(m.opened_test_device("24:0").is_some(), "the other one is connected");
+        assert!(m.enable_named("24:0", "Keys 24:0").is_err_and(|e| e.contains("Other 24:0")));
+        m.enable_named("24:0", "Other 24:0").unwrap();
+        let d = &m.devices()[0];
+        assert_eq!((d.name.as_str(), d.connected), ("Other 24:0", true), "and stays so");
+    }
+
+    #[test]
+    fn a_device_that_takes_the_address_while_it_is_subscribed_to_is_not_let_in() {
+        // review 6476643712 of PR #99: midir's ALSA backend looks the address up once more when
+        // it subscribes, after our name check
+        use std::sync::Mutex;
+        type Enable = fn(&mut MidiInputManager) -> Result<(), String>;
+        let ways: [Enable; 3] = [
+            |m| m.enable_named("24:0", "Keys 24:0"),
+            |m| m.enable("24:0"),
+            // a scan that finds the enabled device back
+            |m| {
+                m.rescan();
+                m.devices()[0].connected.then_some(()).ok_or_else(|| "Other 24:0".into())
+            },
+        ];
+        for (way, enable) in ways.into_iter().enumerate() {
+            let heard: Arc<Mutex<Vec<TimedEvent>>> = Arc::default();
+            let log = heard.clone();
+            let mut m = MidiInputManager::with_tap(Arc::new(move |_, _| {
+                let log = log.clone();
+                Box::new(move |event, _| {
+                    log.lock().unwrap().push(*event);
+                    true
+                })
+            }));
+            m.set_stable_port_ids(false);
+            m.add_test_device("24:0", "Keys 24:0");
+            m.set_velocity("24:0", VelocityAdjust::new(2.0, None));
+            if way == 2 {
+                m.unplug_test_device("24:0");
+                m.rescan();
+                m.poll();
+                m.plug_test_devices(&[("24:0", "Keys 24:0")]);
+            } else {
+                m.disable("24:0");
+            }
+            m.swap_test_device_at_subscription("24:0", "Other 24:0", &[0x90, 60, 40]);
+            assert!(enable(&mut m).is_err_and(|e| e.contains("Other 24:0")), "way {way}");
+            assert!(heard.lock().unwrap().is_empty(), "way {way}: nothing of it reaches the engine");
+            assert!(m.poll().is_empty() && m.last_velocity("24:0").is_none(), "way {way}: nor the display");
+            assert!(m.opened_test_device("24:0").is_none(), "way {way}: closed again");
+            // the next scan lists it, and connects it only where the port was enabled
+            m.rescan();
+            assert_eq!((m.devices()[0].name.as_str(), m.devices()[0].enabled), ("Other 24:0", way == 2));
+            assert!(m.velocity("24:0").is_default());
+            if way != 2 {
+                m.enable_named("24:0", "Other 24:0").unwrap();
+            }
+            m.opened_test_device("24:0").expect("as itself").send(2, &[0x90, 60, 40]);
+            assert_eq!(velocities(&heard.lock().unwrap()), [40.0 / 127.0], "way {way}");
+        }
+    }
+
+    #[test]
+    fn a_device_is_heard_from_when_it_is_known_to_be_the_one() {
+        let mut m = MidiInputManager::new();
+        m.plug_test_devices(&[("24:0", "Keys 24:0")]);
+        m.rescan();
+        // (it stays the same one, and plays while it is being opened)
+        m.swap_test_device_at_subscription("24:0", "Keys 24:0", &[0x90, 60, 40]);
+        m.enable_named("24:0", "Keys 24:0").unwrap();
+        assert!(m.poll().is_empty() && m.last_velocity("24:0").is_none(), "as if opened a moment later");
+        m.opened_test_device("24:0").unwrap().send(2, &[0x80, 60, 0, 0x90, 62, 50]);
+        assert_eq!(velocities(&events(&mut m)), [50.0 / 127.0]);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 # ADR 0023 — A MIDI device's velocity is adjusted once, on its own thread, and kept for each unit
 
 Status: accepted · Date: 2026-12-22, points 4 to 7 revised 2026-12-23 (reviews 6471695056, 6475065674,
-6475447260 and 6476304316) · Issue #94 · Plan: `docs/plans/midi-input-velocity.md` ·
+6475447260, 6476304316 and 6476643712) · Issue #94 · Plan: `docs/plans/midi-input-velocity.md` ·
 Requirements: IO-01, IO-03; `docs/UI_UX.md` "Settings > MIDI" gains one clause
 
 ## Context
@@ -74,6 +74,13 @@ kept across restarts and reconnections.
    has the name that was ticked (`MidiInputManager::enable_named`). A port is addressed by its id
    alone, and the list may be a second old. Opening by address alone is for the devices ticked
    before (point 7 and the start of the app).
+9. **Nothing is heard from a port before it is known whose it is.** midir's ALSA backend looks the
+   address up once more when it subscribes, so the device subscribed to can be another than the one
+   whose name was read. Every open (a tick, the start of the app, a scan) therefore subscribes with
+   the device thread dropping what it gets, reads the name again, and only then lets it in; if the
+   name differs, the connection is closed and the open fails. A swap after that is harmless: ALSA
+   ends a subscription with its port, and does not pass it on to the next one at the address. What a
+   device sends in that moment is lost, as if the port had been opened a moment later.
 
 ## Alternatives
 
@@ -118,7 +125,10 @@ kept across restarts and reconnections.
   it is the same device.
 - A device unplugged and another of the same name plugged in at its address between two scans (a
   second apart) is not noticed: the connection stays dead until it is unplugged for longer, or
-  unticked and ticked (as before this ADR).
+  unticked and ticked (as before this ADR). The same goes for one that comes while the port is being
+  opened: the names are all there is to compare.
+- An enabled device that is replaced during the start of the app, while its port is opened, is not
+  connected in that session until it is ticked, as one that is not plugged in then.
 - On Windows a keyboard moved to another socket is asked about once for each socket, and its
   setting is kept for each: a change at one is not made at the others.
 - A device the system renames starts at the default.

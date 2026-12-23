@@ -1,7 +1,7 @@
 # Implementation plan — Velocity adjustment for each MIDI input device
 
 Status: slices 1–4 implemented on branch `feat/midi-input-velocity` (ADR 0023), owner decisions
-at their defaults, then 1 and 4 changed by review 6471695056, and the matching by reviews 6475065674, 6475447260 and 6476304316 (2026-12-23) · Date: 2026-12-22 · Issue:
+at their defaults, then 1 and 4 changed by review 6471695056, and the matching by reviews 6475065674, 6475447260, 6476304316 and 6476643712 (2026-12-23) · Date: 2026-12-22 · Issue:
 [rawdawg-audio/rawDAWg#94](https://github.com/rawdawg-audio/rawDAWg/issues/94) · Requirements:
 IO-01 (physical MIDI controllers: velocity), IO-03 (live note recording); one clause added to
 `docs/UI_UX.md` §"Settings > MIDI" (owner decision 3) · ADR:
@@ -187,7 +187,7 @@ and on-screen piano, MIDI learn and controller mappings, pressure, bend and cont
    is. MIDI-learn mappings still match the full port name. Neither is changed here.
 7. Not verified with hardware on the development machine (no MIDI under WSL): gate MIDI-01.
 
-## Amended by reviews 6471695056, 6475065674, 6475447260 and 6476304316 (2026-12-23)
+## Amended by reviews 6471695056, 6475065674, 6475447260, 6476304316 and 6476643712 (2026-12-23)
 
 Where this section differs from the rest of the plan, this section holds.
 
@@ -280,6 +280,27 @@ Review 6476304316, two more findings, each reproduced by a failing test first:
 | `a_device_is_enabled_only_as_the_one_it_was_listed_as` (the manager) | the name not compared; compared only after the other device's state was touched |
 
 6 mutations, all caught.
+
+Review 6476643712, two more findings, each reproduced by a failing test first:
+
+- **The name check and the subscription** were two looks at a reusable address: midir's ALSA backend
+  looks it up again in `connect`. Starting the app and a scan that finds a device back had the same
+  gap. A port is now subscribed to with its device thread dropping everything, its name is read
+  again, and only then is it let in (ADR 0023, point 9). The test device goes through the same
+  `open_port`, and can be swapped between the lookup and the subscription.
+- **`enable_named` for an enabled port** succeeded whichever device was connected there: the name is
+  compared first.
+
+| Test | Mutations that fail it |
+|---|---|
+| `a_device_that_takes_the_address_while_it_is_subscribed_to_is_not_let_in` (ticked, by address, by a scan) | no gate; the gate opened before the second look; no second look; a second look only for a ticked device |
+| `a_device_is_heard_from_when_it_is_known_to_be_the_one` | no gate; opened too early; never opened |
+| `a_device_enabled_already_is_not_taken_for_another_one` | success for any connection |
+| `ticking_a_midi_device_that_is_replaced_while_its_port_is_opened_enables_and_plays_no_other` (the app) | no second look |
+
+6 mutations, all caught; the check before the subscription was removed once more too, and is still
+caught by the two tests of the review before. That midir's ALSA backend behaves so is read from its
+source (0.11.2), not seen on a machine: there is no ALSA sequencer here (MIDI-01).
 
 ## Slices
 

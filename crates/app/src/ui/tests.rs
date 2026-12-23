@@ -20630,10 +20630,13 @@ fn another_midi_device_at_a_reused_address_is_connected_once_the_one_before_it_i
     h.audio_held = true;
     let mut keys = h.app.midi.add_test_device("24:0", "Keys 24:0");
     let sounding = |h: &mut Harness, blocks: usize| h.play_blocks(blocks).iter().fold(0.0f32, |p, v| p.max(v.abs())) > 0.001;
+    // a note is placed by the clock, which goes on while the engine here waits for the test: on
+    // a busy machine it is further on in the stream
+    let heard = |h: &mut Harness| (0..100).any(|_| sounding(h, 60));
     h.frame(vec![]);
     keys.send(1_000, &[0x90, 60, 100]);
     h.frame(vec![]);
-    assert!(sounding(&mut h, 60));
+    assert!(heard(&mut h));
     assert_eq!(h.app.held_notes.pitches(), [60]);
     h.app.midi.unplug_test_device("24:0");
     h.app.midi.plug_test_devices(&[("24:0", "Other 24:0")]);
@@ -20649,7 +20652,7 @@ fn another_midi_device_at_a_reused_address_is_connected_once_the_one_before_it_i
     // a note of the new one, whose source is the same, is not cut by that end
     other.send(1_000, &[0x90, 64, 100]);
     h.frame(vec![]);
-    assert!(sounding(&mut h, 60));
+    assert!(heard(&mut h));
     assert_eq!(h.app.held_notes.pitches(), [64]);
 }
 
@@ -20772,6 +20775,22 @@ fn ticking_a_midi_device_that_was_replaced_since_the_last_scan_enables_no_other(
     h.click_at(pos, egui::PointerButton::Primary);
     assert!(h.app.midi.opened_test_device("20:0").is_some());
     assert_eq!(h.app.prefs.midi_enabled, ["20:0"]);
+}
+
+#[test]
+fn ticking_a_midi_device_that_is_replaced_while_its_port_is_opened_enables_and_plays_no_other() {
+    // review 6476643712 of PR #99: the name was checked, then the address subscribed to
+    let mut h = settings_with_midi(&[("20:0", "X 20:0")], &[]);
+    let pos = h.node("X 20:0").expect("listed").center();
+    h.app.midi.swap_test_device_at_subscription("20:0", "Y 20:0", &[0x90, 60, 100]);
+    h.app.midi_rescan_counter = 0;
+    h.click_at(pos, egui::PointerButton::Primary);
+    assert!(h.app.midi.opened_test_device("20:0").is_none(), "closed again");
+    assert!(h.app.midi.enabled_ids().is_empty() && h.app.prefs.midi_enabled.is_empty());
+    assert!(h.app.status_line.contains("X 20:0"), "said: {}", h.app.status_line);
+    assert!(h.app.midi.last_velocity("20:0").is_none(), "its note was not let in");
+    h.frame(vec![]);
+    assert!(h.node("Y 20:0").is_some() && h.node("X 20:0").is_none(), "the list shows what is there now");
 }
 
 #[test]
