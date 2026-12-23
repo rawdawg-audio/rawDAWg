@@ -20623,6 +20623,37 @@ fn two_midi_devices_of_one_name_have_their_own_velocity_and_are_told_apart_by_th
 }
 
 #[test]
+fn another_midi_device_at_a_reused_address_is_connected_once_the_one_before_it_is_ended() {
+    // review 6475065674 of PR #99: the scan compared addresses only, so the old device's dead
+    // connection stayed and its held notes were never ended
+    let mut h = Harness::with_engine();
+    h.audio_held = true;
+    let mut keys = h.app.midi.add_test_device("24:0", "Keys 24:0");
+    let sounding = |h: &mut Harness, blocks: usize| h.play_blocks(blocks).iter().fold(0.0f32, |p, v| p.max(v.abs())) > 0.001;
+    h.frame(vec![]);
+    keys.send(1_000, &[0x90, 60, 100]);
+    h.frame(vec![]);
+    assert!(sounding(&mut h, 60));
+    assert_eq!(h.app.held_notes.pitches(), [60]);
+    h.app.midi.unplug_test_device("24:0");
+    h.app.midi.plug_test_devices(&[("24:0", "Other 24:0")]);
+    h.app.midi.rescan();
+    assert!(h.app.midi.opened_test_device("24:0").is_none(), "not before the end of the one before it");
+    h.frame(vec![]);
+    assert!(h.app.held_notes.pitches().is_empty());
+    let mut other = h.app.midi.opened_test_device("24:0").expect("connected in the frame that ended the old one");
+    let d = &h.app.midi.devices()[0];
+    assert_eq!((d.name.as_str(), d.connected), ("Other 24:0", true));
+    sounding(&mut h, 800);
+    assert!(!sounding(&mut h, 60), "the note held on the old device ended");
+    // a note of the new one, whose source is the same, is not cut by that end
+    other.send(1_000, &[0x90, 64, 100]);
+    h.frame(vec![]);
+    assert!(sounding(&mut h, 60));
+    assert_eq!(h.app.held_notes.pitches(), [64]);
+}
+
+#[test]
 fn a_take_holds_the_adjusted_velocity_and_replays_it_unscaled() {
     // issue #94, the whole way: the device's bytes, the route, the engine, the take, its replay
     // with the setting still on. At the lowest velocity too, which a take used to raise to 0.01

@@ -146,6 +146,9 @@ struct Connection {
     ended: bool,
 }
 
+/// A port just opened: its connection (none for a test device), its queue and its name.
+type OpenPort = (Option<MidiInputConnection<DeviceThread>>, QueueConsumer<MidiEvent>, String);
+
 /// Owns midir connections. All methods run on the coordinator/UI thread.
 pub struct MidiInputManager {
     connections: HashMap<String, Connection>,
@@ -163,6 +166,9 @@ pub struct MidiInputManager {
     /// Devices of the tests ([`Self::add_test_device`]), present at every scan.
     #[cfg(any(test, feature = "test-util"))]
     test_devices: Vec<(String, String)>,
+    /// The device threads of the test devices opened since [`Self::opened_test_device`].
+    #[cfg(any(test, feature = "test-util"))]
+    opened_test_devices: HashMap<String, TestDevice>,
 }
 
 impl Default for MidiInputManager {
@@ -187,6 +193,8 @@ impl MidiInputManager {
             velocities: VelocityBook::default(),
             #[cfg(any(test, feature = "test-util"))]
             test_devices: Vec::new(),
+            #[cfg(any(test, feature = "test-util"))]
+            opened_test_devices: HashMap::new(),
         };
         m.rescan();
         m
@@ -216,7 +224,9 @@ impl MidiInputManager {
 
     /// Enumerate ports. An enabled device that is gone is stopped (its connection closed, so
     /// nothing of it can follow) and its end is reported by the next [`Self::poll`]; one that
-    /// is back is connected again.
+    /// is back is connected again. Another device at the same port id is both: the one before
+    /// ends now, and the new one is connected by the first scan after that end was reported, so
+    /// the cancellation of the source they share comes before the new one's notes.
     pub fn rescan(&mut self) {
         match Self::client() {
             Ok(input) => {
@@ -232,16 +242,19 @@ impl MidiInputManager {
         }
         #[cfg(any(test, feature = "test-util"))]
         self.present.extend(self.test_devices.iter().cloned());
-        let present_ids: Vec<String> = self.present.iter().map(|(id, _)| id.clone()).collect();
-        let back = self.apply_presence(&present_ids);
+        let present = self.present.clone();
+        let back = self.apply_presence(&present);
         // what went is stopped and what is back not open yet: no note meets another's setting
         self.velocities.set_present(&self.present);
         for id in back {
             if let Ok((conn, consumer, name)) = self.open_port(&id)
                 && let Some(c) = self.connections.get_mut(&id)
             {
-                c.conn = Some(conn);
+                c.conn = conn;
                 c.consumer = consumer;
+                if c.info.name != name {
+                    (c.info.messages, c.info.dropped) = (0, 0); // the counts of another device
+                }
                 c.info.name = name;
                 c.info.connected = true;
             }
@@ -250,19 +263,21 @@ impl MidiInputManager {
 
     /// The connection-lifetime transitions for the ports present now: an enabled device that
     /// went away is stopped and marked ended (the same end as disabling it, whether or not
-    /// keys are down: a note held by the sustain pedal has no key down). Returns the enabled
-    /// devices that are back and can be connected again.
-    fn apply_presence(&mut self, present_ids: &[String]) -> Vec<String> {
+    /// keys are down: a note held by the sustain pedal has no key down). One whose port id now
+    /// has another name went away too: ALSA gives a freed address to the next device, and the
+    /// connection to the old port is dead. Returns the ids of the enabled devices that are back
+    /// (or another in their place) and can be connected again.
+    fn apply_presence(&mut self, present: &[(String, String)]) -> Vec<String> {
         let mut back = Vec::new();
         for (id, c) in self.connections.iter_mut() {
-            let present = present_ids.contains(id);
-            if c.info.connected && !present {
+            let now = present.iter().find(|(p, _)| p == id).map(|(_, name)| name);
+            if c.info.connected && now != Some(&c.info.name) {
                 if let Some(conn) = c.conn.take() {
                     let _ = conn.close();
                 }
                 c.info.connected = false;
                 c.ended = true;
-            } else if !c.info.connected && present && !c.ended {
+            } else if !c.info.connected && now.is_some() && !c.ended {
                 back.push(id.clone());
             }
         }
@@ -368,7 +383,13 @@ impl MidiInputManager {
     }
 
     /// Open a port with a fresh device thread (and tap) and its queue.
-    fn open_port(&mut self, id: &str) -> Result<(MidiInputConnection<DeviceThread>, QueueConsumer<MidiEvent>, String), String> {
+    fn open_port(&mut self, id: &str) -> Result<OpenPort, String> {
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some((_, name)) = self.test_devices.iter().find(|(d, _)| d == id).cloned() {
+            let (thread, consumer) = self.device_thread(id, &name);
+            self.opened_test_devices.insert(id.to_owned(), TestDevice(thread));
+            return Ok((None, consumer, name));
+        }
         let input = Self::client()?;
         let port: MidiInputPort = input.ports().into_iter().find(|p| p.id() == id).ok_or_else(|| format!("MIDI device {id} is not connected"))?;
         let name = input.port_name(&port).unwrap_or_else(|_| id.to_owned());
@@ -376,7 +397,7 @@ impl MidiInputManager {
         // Device thread: long messages (SysEx) are skipped by the parser.
         let conn =
             input.connect(&port, "rawDAWg input", move |timestamp_us, bytes, thread: &mut DeviceThread| thread.receive(timestamp_us, bytes), thread).map_err(|e| e.to_string())?;
-        Ok((conn, consumer, name))
+        Ok((Some(conn), consumer, name))
     }
 
     /// Enable (connect) a device by id.
@@ -385,14 +406,10 @@ impl MidiInputManager {
             return Ok(());
         }
         let (conn, consumer, name) = self.open_port(id)?;
-        self.connected(id, name, Some(conn), consumer);
-        Ok(())
-    }
-
-    fn connected(&mut self, id: &str, name: String, conn: Option<MidiInputConnection<DeviceThread>>, consumer: QueueConsumer<MidiEvent>) {
         let source_index = self.source_for(id);
         let info = MidiDeviceInfo { id: id.to_owned(), name, connected: true, enabled: true, source_index, messages: 0, dropped: 0 };
         self.connections.insert(id.to_owned(), Connection { conn, consumer, held: HeldNotes::default(), info, ended: false });
+        Ok(())
     }
 
     /// Tests only: a device without a MIDI backend, connected and enabled. Everything after
@@ -404,9 +421,16 @@ impl MidiInputManager {
             self.test_devices.push(port.clone());
             self.present.push(port);
         }
-        let (thread, consumer) = self.device_thread(id, name);
-        self.connected(id, name.to_owned(), None, consumer);
-        TestDevice(thread)
+        self.connections.remove(id);
+        self.enable(id).expect("a test device opens");
+        self.opened_test_device(id).expect("just opened")
+    }
+
+    /// Tests only: the test device whose port was opened last at `id` (by [`Self::enable`], or by
+    /// a scan that found it back), if it was opened since the last call.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn opened_test_device(&mut self, id: &str) -> Option<TestDevice> {
+        self.opened_test_devices.remove(id)
     }
 
     /// Tests only: test devices to be found at the next scan, not enabled.
@@ -666,6 +690,46 @@ mod tests {
     }
 
     #[test]
+    fn another_device_at_a_reused_address_replaces_the_connection_its_source_and_its_setting() {
+        // review 6475065674 of PR #99: only the velocity setting noticed; the old connection,
+        // dead since its port went, stayed "connected" under the old name
+        let mut m = MidiInputManager::new();
+        m.set_stable_port_ids(false);
+        let mut keys = m.add_test_device("24:0", "Keys 24:0");
+        m.set_velocity("24:0", VelocityAdjust::new(2.0, None));
+        keys.send(1_000, &[0x90, 60, 40]);
+        assert_eq!(m.poll().len(), 1);
+        keys.send(2_000, &[0x90, 64, 40]);
+        m.unplug_test_device("24:0");
+        m.plug_test_devices(&[("24:0", "Other 24:0")]);
+        m.rescan();
+        // the old one ended, and nothing of the new one is there before that is reported
+        assert!(m.opened_test_device("24:0").is_none());
+        assert!(!m.devices()[0].connected);
+        m.rescan();
+        assert!(m.opened_test_device("24:0").is_none(), "however many scans come first");
+        let end = events(&mut m);
+        let src = EventSource::MidiDevice(0);
+        assert!(matches!(end[0].kind, EventKind::NoteOn { pitch: 64, .. }), "its last note: {end:?}");
+        assert_eq!(end.iter().filter(|e| e.kind.is_note_off()).count(), 2, "both held keys: {end:?}");
+        assert_eq!(end.last().unwrap().kind, EventKind::AllNotesOff { source: Some(src) });
+        assert!(events(&mut m).is_empty(), "once");
+        // then the new one, as itself
+        m.rescan();
+        let mut other = m.opened_test_device("24:0").expect("connected");
+        let d = &m.devices()[0];
+        assert_eq!((d.name.as_str(), d.connected, d.messages), ("Other 24:0", true, 0));
+        assert_eq!((m.velocity("24:0"), m.last_velocity("24:0")), (VelocityAdjust::default(), None));
+        other.send(1_000, &[0x90, 60, 30]);
+        assert_eq!(velocities(&events(&mut m)), [30.0 / 127.0]);
+        assert_eq!(m.last_velocity("24:0"), Some((30, 30)));
+        // and a scan that finds nothing new leaves it alone
+        m.rescan();
+        assert!(m.opened_test_device("24:0").is_none() && events(&mut m).is_empty());
+        assert_eq!(m.unused_velocities().len(), 1, "the first one's setting waits for it");
+    }
+
+    #[test]
     fn a_choice_reaches_the_running_device() {
         let mut m = MidiInputManager::new();
         m.set_stable_port_ids(false);
@@ -706,7 +770,7 @@ mod tests {
         assert!(end[0].time.is_untimed() && !end[0].routed);
         assert!(m.poll().is_empty(), "once");
         // back: reported for reconnection (the port is opened by `rescan`)
-        assert_eq!(m.apply_presence(&["keys".to_owned()]), vec!["keys".to_owned()]);
+        assert_eq!(m.apply_presence(&[("keys".to_owned(), "keys".to_owned())]), vec!["keys".to_owned()]);
     }
 
     #[test]

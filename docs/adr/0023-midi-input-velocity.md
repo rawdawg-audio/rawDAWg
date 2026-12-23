@@ -1,6 +1,6 @@
 # ADR 0023 — A MIDI device's velocity is adjusted once, on its own thread, and kept for each unit
 
-Status: accepted · Date: 2026-12-22, points 4 to 6 revised 2026-12-23 (review 6471695056) · Issue #94 · Plan: `docs/plans/midi-input-velocity.md` ·
+Status: accepted · Date: 2026-12-22, points 4 to 7 revised 2026-12-23 (reviews 6471695056 and 6475065674) · Issue #94 · Plan: `docs/plans/midi-input-velocity.md` ·
 Requirements: IO-01, IO-03; `docs/UI_UX.md` "Settings > MIDI" gains one clause
 
 ## Context
@@ -30,22 +30,32 @@ kept across restarts and reconnections.
    one physical device (`VelocityBook`, `crates/midi/src/velocity_book.rs`). When a port appears it
    is matched with the kept units of its name that are not here:
    - Windows: midir's id is the device interface path and names the unit. The same id has its
-     setting. Another id is a new unit, or a known one in another socket.
+     setting. Another id may be a new unit or a known one in another socket, so it is asked about.
+     The answer makes an entry for the new port and leaves every other entry with its own port.
    - Linux: midir's id is the ALSA address, given in plug order, and midir ends the port's name
-     with it (`"Keys:Keys MIDI 1 24:0"`). It is left out of the name and never kept. One port and
-     one kept unit of a name are the same device.
-   - Wherever more than one setting could be meant, nothing is guessed: the port plays unadjusted
-     (1.00×), the status line says so, and its row in Settings asks which setting is its own.
-     Units with equal settings need no question.
+     with it (`"Keys:Keys MIDI 1 24:0"`). It is left out of the name and never kept. The name
+     alone tells the unit only when one setting is kept for it and no second port has had that
+     name in this session. When a second one appears later, the first keeps playing as it does,
+     and the second is asked about: it may be the unit the setting was kept for.
+   - Units at the default whose name has no other setting are alike and need no question.
+   - Everywhere else nothing is guessed, least of all from how many units are missing: the port
+     plays unadjusted (1.00×), the status line says so, and its row in Settings asks which setting
+     is its own. An answer is about that port only.
    The match is made after a port that went is closed and before one that came is opened.
 5. **Keeping.** `Preferences::midi_velocity`, a list of name, port (Windows only), multiplier and
-   fixed velocity. A device at the default has an entry only when another unit shares its name:
-   without it, it would be taken for the other one next time. Settings lists the kept settings
-   not in use, each with **Forget**, for a device that is gone. Numbers out of range are made valid
-   (`any_velocity`, `VelocityAdjust::new`), and an entry that cannot be read costs only itself
-   (each is taken from the file as raw text first: `serde_json`'s `raw_value`).
+   fixed velocity. A device at the default has an entry only when its name has another setting
+   too: without it, it would be taken for that one next time. Settings lists the kept settings
+   not in use, each with **Forget**, for a device that is gone (and, on Windows, the port it was
+   last at). Numbers out of range are made valid (`any_velocity`, `VelocityAdjust::new`), and an
+   entry that cannot be read costs only itself (each is taken from the file as raw text first:
+   `serde_json`'s `raw_value`).
 6. **The take.** A take keeps every velocity above 0 as it was played (it used to raise those
    under 0.01, so MIDI velocity 1, 1/127, was not kept).
+7. **A reused address.** ALSA gives the address of a device that went to the next one, and the
+   connection to the old port is dead. A scan therefore compares a port's id and name: when the
+   name differs, the old device ends as if unplugged (its connection closed, its held notes and
+   its source cancelled) and only then is the new one connected, in the same frame, with its own
+   setting and monitor. Both have the same event source, so the cancellation has to come first.
 
 ## Alternatives
 
@@ -57,7 +67,11 @@ kept across restarts and reconnections.
   arriving at that address would take it over.
 - **Kept by name alone** (the first version of this ADR). Two units of a model shared one live
   setting and one monitor; issue #94 asks for each device its own.
-- **Guessing by order** when several units fit. A 4× multiplier on the wrong keyboard, unsaid.
+- **Guessing by order, or by which units are left over,** when several fit. A 4× multiplier on
+  the wrong keyboard, unsaid: the unit left over may be away and the port a new one.
+- **Moving the entry of a unit to its new port on Windows.** Two entries with equal settings
+  cannot be told apart in the question, and the wrong one would lose its port. A new entry costs
+  one line in Settings, with **Forget**.
 - **Finding the unit's USB path or serial number on Linux** (sysfs), past midir. Few keyboards
   have a serial number, and a path names the socket. It could later answer the question for the
   user without changing what is kept.
@@ -76,17 +90,22 @@ kept across restarts and reconnections.
 
 ## Accepted limitations
 
-- On Linux two units of one name with different settings are asked about in every session: ALSA
-  tells nothing apart about them.
+- On Linux several units of one name are asked about in every session, unless all are at the
+  default, and so is one that is plugged in again beside its twin: ALSA tells nothing apart about
+  them.
 - On Linux a single unit gets the only setting kept for its name, though it may be another unit of
-  that model, never seen before. Two units exchanged at the same addresses between two scans (a
-  second apart) are not noticed.
-- On Windows a keyboard moved to another socket is asked about once.
+  that model, never seen before.
+- A device unplugged and another of the same name plugged in at its address between two scans (a
+  second apart) is not noticed: the connection stays dead until it is unplugged for longer, or
+  unticked and ticked (as before this ADR).
+- On Windows a keyboard moved to another socket is asked about once for each socket, and its
+  setting is kept for each: a change at one is not made at the others.
 - A device the system renames starts at the default.
 - The multiplier is linear and saturates; velocity curves are out of scope. Release velocity
   (which rawDAWg does not keep) and pressure are not adjusted.
 - Which devices are enabled is still kept by midir's id: on Linux a device back at another
-  address has to be ticked again, and then has its velocity setting.
+  address has to be ticked again, and then has its velocity setting; another device at the address
+  of a ticked one is connected in its place (with its own velocity setting).
 
 ## Compatibility
 

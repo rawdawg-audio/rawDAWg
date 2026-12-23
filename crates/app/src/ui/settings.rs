@@ -195,7 +195,10 @@ fn unused_velocities(app: &mut App, ui: &mut egui::Ui) {
         ui.push_id(("midi-velocity-unused", i), |ui| {
             ui.horizontal_wrapped(|ui| {
                 let text = velocity_text(saved.adjust);
-                ui.label(egui::RichText::new(format!("Velocity kept for {}, not in use: {text}", saved.name)).color(theme::TEXT_SECONDARY));
+                let label = ui.label(egui::RichText::new(format!("Velocity kept for {}, not in use: {text}", saved.name)).color(theme::TEXT_SECONDARY));
+                if let Some(port) = &saved.port {
+                    label.on_hover_text(format!("Last connected at {port}"));
+                }
                 let r = ui.button("Forget").on_hover_text("For a device you no longer have");
                 r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Forget velocity {text}, {}", saved.name)));
                 if r.clicked() {

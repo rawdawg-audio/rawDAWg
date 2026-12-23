@@ -1894,8 +1894,15 @@ impl App {
         if !events.is_empty() {
             self.midi_activity = self.midi_activity.wrapping_add(events.len() as u64);
         }
+        let ended = events.iter().any(|e| e.time.is_untimed());
         for input in events {
             self.midi_event(input);
+        }
+        // a device ended, and its source is cancelled now: another one that took its address is
+        // connected at once, not at the next scan
+        if ended {
+            self.midi.rescan();
+            self.midi_devices_changed();
         }
     }
 

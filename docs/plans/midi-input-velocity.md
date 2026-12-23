@@ -1,7 +1,7 @@
 # Implementation plan — Velocity adjustment for each MIDI input device
 
 Status: slices 1–4 implemented on branch `feat/midi-input-velocity` (ADR 0023), owner decisions
-at their defaults, then 1 and 4 changed by review 6471695056 (2026-12-23) · Date: 2026-12-22 · Issue:
+at their defaults, then 1 and 4 changed by review 6471695056, and the matching by review 6475065674 (2026-12-23) · Date: 2026-12-22 · Issue:
 [rawdawg-audio/rawDAWg#94](https://github.com/rawdawg-audio/rawDAWg/issues/94) · Requirements:
 IO-01 (physical MIDI controllers: velocity), IO-03 (live note recording); one clause added to
 `docs/UI_UX.md` §"Settings > MIDI" (owner decision 3) · ADR:
@@ -187,7 +187,7 @@ and on-screen piano, MIDI learn and controller mappings, pressure, bend and cont
    is. MIDI-learn mappings still match the full port name. Neither is changed here.
 7. Not verified with hardware on the development machine (no MIDI under WSL): gate MIDI-01.
 
-## Amended by review 6471695056 (2026-12-23)
+## Amended by reviews 6471695056 and 6475065674 (2026-12-23)
 
 Where this section differs from the rest of the plan, this section holds.
 
@@ -206,17 +206,38 @@ Where this section differs from the rest of the plan, this section holds.
 | `two_connected_devices_of_one_name_play_and_show_their_own_velocity`, `two_ports_of_one_name_have_their_own_settings` | one live setting for each name |
 | `a_single_device_finds_its_setting_at_any_alsa_address` | the ALSA address kept |
 | `an_alsa_port_that_could_be_either_of_two_units_waits_for_the_users_choice` | guessing; the twin at the default not kept; an answer that makes up a new unit |
-| `one_kept_setting_is_not_given_to_what_may_be_another_unit` | a possible new unit not considered, on either kind of system |
+| `one_kept_setting_is_not_given_to_a_stable_port_that_is_another` | a possible new unit not considered |
 | `a_stable_port_id_names_the_unit_and_another_one_is_asked_about` | the stable id ignored, or not kept |
 | `another_device_at_the_address_of_one_unplugged_between_two_scans_does_not_get_its_setting` | the name not compared |
 | `forgetting_a_device_that_is_gone_ends_the_question` | no new match after it |
 | `each_device_keeps_its_own_setting_and_a_returning_device_finds_it`, `a_choice_reaches_the_running_device` | no match at a scan; none when a port is opened |
-| `a_unit_unplugged_while_its_twin_stays_is_known_again`, `units_with_equal_settings_need_no_choice` | guessing (the first); n/a (the second) |
 | `two_midi_devices_of_one_name_have_their_own_velocity_and_are_told_apart_by_the_user` (Settings) | no question; its answer not applied; controls for an unplugged device; the status line silent, or repeated at every scan; Forget not saved |
 | `a_take_keeps_every_midi_velocity_as_it_was_played` (`record.rs`), `a_take_holds_the_adjusted_velocity_and_replays_it_unscaled` (now also **Fixed** 1) | the 0.01 floor (both); no floor at all (the first) |
 | `velocity_settings_out_of_range_are_made_valid_and_cost_no_other_preference`, `a_velocity_setting_that_cannot_be_read_costs_only_itself` (whole files) | the `i64`; entries read directly |
 
 24 mutations run on 2026-12-23, all caught (three only after tests were added for them).
+
+Review 6475065674, three more findings, each reproduced by a failing test first:
+
+- **A reused ALSA address** kept the dead connection of the device before: a scan compared ids
+  only, while the velocity book compared names (ADR 0023 point 7).
+- **An answer on Windows** moved the first entry with that setting to the new port, perhaps
+  another unit's: it makes an entry of its own.
+- **An answer on Linux** let the count of what was left decide the next port: it is about one port.
+  Found with it: a unit matched by its name alone closed the question for a second one plugged in
+  later, and units with equal settings were matched without asking.
+
+| Test | Mutations that fail it |
+|---|---|
+| `another_device_at_a_reused_address_replaces_the_connection_its_source_and_its_setting` (`MidiInputManager::rescan`) | ids compared alone; the new one opened before the end is reported; the old name, counts or monitor kept |
+| `another_midi_device_at_a_reused_address_is_connected_once_the_one_before_it_is_ended` (the app, with the engine) | ids compared alone; the new one left to the next scan |
+| `a_choice_for_one_stable_port_leaves_what_is_kept_for_the_others` | the entry moved; Forget taking its equal |
+| `a_choice_for_one_alsa_port_does_not_decide_which_unit_another_is` | a name several ports had still trusted; an answer that makes up a new unit |
+| `a_unit_known_by_its_name_alone_leaves_the_question_open_for_a_second_one` | that match taken for certain |
+| `once_two_ports_had_a_name_it_tells_neither_of_them` | a name several ports had still trusted |
+| `devices_at_the_default_need_no_choice_and_nothing_kept` | defaults kept |
+
+22 mutations, all caught (three only after tests were extended for them).
 
 ## Slices
 

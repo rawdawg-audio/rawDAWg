@@ -2,8 +2,9 @@
 //!
 //! Every port has its own live setting and monitor. What is kept across restarts and
 //! reconnections belongs to a **unit**, one physical device: a port that appears gets the
-//! setting of a known unit only when no other unit could be meant. Otherwise it plays
-//! unadjusted until the user says which unit it is ([`VelocityBook::choose`]).
+//! setting of a known unit only when no other setting could be meant. Otherwise it plays
+//! unadjusted until the user says which setting is its own ([`VelocityBook::choose`]). How many
+//! units are missing never tells which unit is present.
 
 use crate::velocity::{VelocityAdjust, VelocityCell, without_alsa_address};
 use std::collections::{BTreeSet, HashMap};
@@ -27,6 +28,9 @@ struct Unit {
     adjust: VelocityAdjust,
     /// It is the device at `port` now.
     here: bool,
+    /// It was matched by its name alone, being the only port of it: when a second one appears,
+    /// either may be this unit.
+    assumed: bool,
 }
 
 pub(crate) struct VelocityBook {
@@ -38,11 +42,13 @@ pub(crate) struct VelocityBook {
     cells: HashMap<String, Arc<VelocityCell>>,
     /// The ports present now: (id, device name).
     present: Vec<(String, String)>,
+    /// The names several ports had at once in this session: a name alone says nothing about them.
+    several: BTreeSet<String>,
 }
 
 impl Default for VelocityBook {
     fn default() -> Self {
-        Self { stable_ids: !cfg!(target_os = "linux"), units: Vec::new(), cells: HashMap::new(), present: Vec::new() }
+        Self { stable_ids: !cfg!(target_os = "linux"), units: Vec::new(), cells: HashMap::new(), present: Vec::new(), several: BTreeSet::new() }
     }
 }
 
@@ -72,63 +78,89 @@ impl VelocityBook {
 
     /// The settings kept from the last session, in place of everything known so far.
     pub fn load(&mut self, saved: Vec<SavedVelocity>) {
-        self.units = saved.into_iter().map(|s| Unit { name: s.name, port: s.port, adjust: s.adjust, here: false }).collect();
+        self.units = saved.into_iter().map(|s| Unit { name: s.name, port: s.port, adjust: s.adjust, here: false, assumed: false }).collect();
         self.resolve();
     }
 
     /// The ports present now, as (id, port name). Called before a port that came back is opened,
     /// so its first note already has the setting it should.
     pub fn set_present(&mut self, ports: &[(String, String)]) {
-        self.present = ports.iter().map(|(id, name)| (id.clone(), self.device_name(name))).collect();
+        self.update(ports.iter().map(|(id, name)| (id.clone(), self.device_name(name))).collect());
+    }
+
+    /// A port that is about to be opened, which the last scan may not have seen, or have seen as
+    /// another device.
+    pub fn arrived(&mut self, id: &str, port_name: &str) {
+        let port = (id.to_owned(), self.device_name(port_name));
+        if !self.present.contains(&port) {
+            let mut now = self.present.clone();
+            now.retain(|(p, _)| p != id);
+            now.push(port);
+            self.update(now);
+        }
+    }
+
+    fn update(&mut self, now: Vec<(String, String)>) {
+        // another device at the same address gets a setting and a monitor of its own
+        let before = std::mem::replace(&mut self.present, now);
         let present = &self.present;
-        self.cells.retain(|id, _| present.iter().any(|(p, _)| p == id));
+        self.cells.retain(|id, _| present.iter().any(|p| p.0 == *id && before.contains(p)));
         for u in &mut self.units {
             u.here &= present.iter().any(|(id, name)| u.port.as_ref() == Some(id) && u.name == *name);
         }
+        for (i, (_, name)) in self.present.iter().enumerate() {
+            if self.present[..i].iter().any(|(_, n)| n == name) {
+                self.several.insert(name.clone());
+            }
+        }
+        // (of a unit that went, only what would be kept for the next session matters)
+        let kept: Vec<bool> = self.units.iter().map(|u| u.here || self.kept(u)).collect();
+        let mut kept = kept.into_iter();
+        self.units.retain(|_| kept.next().unwrap_or(true));
         self.resolve();
     }
 
-    /// A port that is about to be opened, which the last scan may not have seen.
-    pub fn arrived(&mut self, id: &str, port_name: &str) {
-        if !self.present.iter().any(|(p, _)| p == id) {
-            self.present.push((id.to_owned(), self.device_name(port_name)));
-            self.resolve();
+    /// The settings a port of this name with no unit could have: those of the units that are not
+    /// here, and of one here by its name alone.
+    fn candidates(&self, name: &str) -> Vec<VelocityAdjust> {
+        self.units.iter().filter(|u| u.name == name && (!u.here || u.assumed)).map(|u| u.adjust).collect()
+    }
+
+    /// The port is a unit with this setting. Where a port id names the unit, always a unit of its
+    /// own: one kept for another port may be another device, with the same setting or not, and
+    /// stays that port's. Elsewhere the kept units of one name and setting are alike, and one of
+    /// them is taken.
+    fn claim(&mut self, port: &str, name: &str, adjust: VelocityAdjust, assumed: bool) {
+        let port = Some(port.to_owned());
+        match self.units.iter_mut().find(|u| !self.stable_ids && !u.here && u.name == name && u.adjust == adjust) {
+            Some(u) => (u.port, u.here, u.assumed) = (port, true, assumed),
+            None => self.units.push(Unit { name: name.to_owned(), port, adjust, here: true, assumed }),
         }
     }
 
     /// Match the ports that have no unit with the units that are not here.
     fn resolve(&mut self) {
-        if self.stable_ids {
-            for (id, name) in &self.present {
-                if !self.units.iter().any(|u| u.here && u.port.as_ref() == Some(id))
-                    && let Some(u) = self.units.iter_mut().find(|u| !u.here && u.port.as_ref() == Some(id) && u.name == *name)
-                {
-                    u.here = true;
-                }
-            }
-        }
-        let open: Vec<(String, String)> = self.present.iter().filter(|(id, _)| self.unit(id).is_none()).cloned().collect();
-        for name in open.iter().map(|(_, name)| name).collect::<BTreeSet<_>>() {
-            let ports: Vec<&String> = open.iter().filter(|(_, n)| n == name).map(|(id, _)| id).collect();
-            let free: Vec<usize> = (0..self.units.len()).filter(|&i| !self.units[i].here && self.units[i].name == *name).collect();
-            // a unit not known yet: certainly possible with more ports than units, and where a
-            // port id names the unit, one that no unit has
-            let may_be_new = self.stable_ids || ports.len() > free.len();
-            let mut settings = free.iter().map(|&i| self.units[i].adjust).chain(may_be_new.then(VelocityAdjust::default));
-            let first = settings.next();
-            // several settings could be meant: the user says which (`choose`)
-            if settings.any(|s| Some(s) != first) {
+        for (id, name) in self.present.clone() {
+            if self.unit(&id).is_some() {
                 continue;
             }
-            for (k, port) in ports.into_iter().enumerate() {
-                match free.get(k) {
-                    Some(&i) => (self.units[i].port, self.units[i].here) = (Some(port.clone()), true),
-                    None => self.units.push(Unit { name: name.clone(), port: Some(port.clone()), adjust: VelocityAdjust::default(), here: true }),
-                }
+            if self.stable_ids
+                && let Some(u) = self.units.iter_mut().find(|u| u.port.as_ref() == Some(&id) && u.name == name)
+            {
+                u.here = true;
+                continue;
             }
+            let candidates = self.candidates(&name);
+            if candidates.iter().all(|a| a.is_default()) {
+                // whichever it is, known or new
+                self.claim(&id, &name, VelocityAdjust::default(), false);
+            } else if !self.stable_ids && !self.several.contains(&name) && candidates.iter().all(|a| *a == candidates[0]) {
+                // the only port of its name, and one setting kept for it
+                self.claim(&id, &name, candidates[0], true);
+            }
+            // else the user says which (`choose`)
         }
-        for i in 0..self.present.len() {
-            let id = self.present[i].0.clone();
+        for (id, _) in self.present.clone() {
             let adjust = self.unit(&id).map(|u| u.adjust).unwrap_or_default();
             self.cell(&id).set(adjust);
         }
@@ -138,7 +170,7 @@ impl VelocityBook {
         if let Some(u) = self.unit_mut(port) {
             u.adjust = adjust;
         } else if let Some((_, name)) = self.present.iter().find(|(id, _)| id == port) {
-            self.units.push(Unit { name: name.clone(), port: Some(port.to_owned()), adjust, here: true });
+            self.units.push(Unit { name: name.clone(), port: Some(port.to_owned()), adjust, here: true, assumed: false });
             self.resolve();
         }
         if let Some(cell) = self.cells.get(port) {
@@ -154,41 +186,38 @@ impl VelocityBook {
         self.cells.get(port)?.last()
     }
 
-    /// The settings that could be this port's, when that cannot be told: those of the units of
-    /// its name that are not here, and the default (another unit). Empty once it is known.
+    /// The settings that could be this port's, when that cannot be told: those kept for units it
+    /// may be, and the default (another unit). Empty once it is known.
     pub fn choices(&self, port: &str) -> Vec<VelocityAdjust> {
         let Some((_, name)) = self.present.iter().find(|(id, _)| id == port) else { return Vec::new() };
         if self.unit(port).is_some() {
             return Vec::new();
         }
         let mut out: Vec<VelocityAdjust> = Vec::new();
-        for u in self.units.iter().filter(|u| !u.here && u.name == *name && !u.adjust.is_default()) {
-            if !out.contains(&u.adjust) {
-                out.push(u.adjust);
+        for a in self.candidates(name) {
+            if !a.is_default() && !out.contains(&a) {
+                out.push(a);
             }
         }
         out.push(VelocityAdjust::default());
         out
     }
 
-    /// The user's answer to [`Self::choices`]: this port is the unit with that setting (a unit
-    /// not known yet, when none has it). The other ports are matched again with what is left.
+    /// The user's answer to [`Self::choices`], for this port only: it says nothing about which
+    /// units the other ports are.
     pub fn choose(&mut self, port: &str, adjust: VelocityAdjust) {
         if self.unit(port).is_some() {
             return;
         }
         let Some((_, name)) = self.present.iter().find(|(id, _)| id == port).cloned() else { return };
-        match self.units.iter_mut().find(|u| !u.here && u.name == name && u.adjust == adjust) {
-            Some(u) => (u.port, u.here) = (Some(port.to_owned()), true),
-            None => self.units.push(Unit { name, port: Some(port.to_owned()), adjust, here: true }),
-        }
+        self.claim(port, &name, adjust, false);
         self.resolve();
     }
 
-    /// Worth keeping: a setting that is not the default, and every unit that shares its name with
-    /// another one (at the default too, or it would be taken for the other next time).
+    /// Worth keeping: a setting that is not the default, and a unit at the default whose name has
+    /// another setting too (without it, it would be taken for the other one next time).
     fn kept(&self, unit: &Unit) -> bool {
-        !unit.adjust.is_default() || self.units.iter().filter(|u| u.name == unit.name).count() > 1
+        self.units.iter().any(|u| u.name == unit.name && !u.adjust.is_default())
     }
 
     fn saved_where(&self, which: impl Fn(&Unit) -> bool) -> Vec<SavedVelocity> {
@@ -211,6 +240,10 @@ impl VelocityBook {
         let stable = self.stable_ids;
         if let Some(i) = self.units.iter().position(|u| !u.here && u.name == saved.name && u.adjust == saved.adjust && (!stable || u.port == saved.port)) {
             self.units.remove(i);
+            // (said to be gone: what is left of its name may be told by the name again)
+            if self.present.iter().filter(|(_, n)| *n == saved.name).count() < 2 {
+                self.several.remove(&saved.name);
+            }
             self.resolve();
         }
     }
@@ -243,6 +276,12 @@ mod tests {
 
     const A: (&str, &str) = ("24:0", "Keys:Keys MIDI 1 24:0");
     const B: (&str, &str) = ("28:0", "Keys:Keys MIDI 1 28:0");
+    const C: (&str, &str) = ("32:0", "Keys:Keys MIDI 1 32:0");
+
+    /// What is kept for a device: at a stable port, or (ALSA) one named as [`A`] is.
+    fn kept(port: Option<&str>, multiplier: f32) -> SavedVelocity {
+        SavedVelocity { name: if port.is_some() { "Keys" } else { "Keys:Keys MIDI 1" }.into(), port: port.map(Into::into), adjust: times(multiplier) }
+    }
 
     #[test]
     fn two_ports_of_one_name_have_their_own_settings() {
@@ -288,10 +327,11 @@ mod tests {
         assert_eq!(next.choices(A.0), [times(X2), times(1.0)]);
         assert_eq!(next.choices(B.0), [times(X2), times(1.0)]);
         assert_eq!(next.saved(), b.saved(), "nothing is lost while it waits");
-        // the one answer settles both
+        // with that one taken, the other port has the default, whichever unit it is
         next.choose(B.0, times(X2));
         assert_eq!((next.get(A.0), next.get(B.0)), (times(1.0), times(X2)));
         assert!(next.choices(A.0).is_empty() && next.choices(B.0).is_empty() && next.unused().is_empty());
+        assert_eq!(next.saved().len(), 2, "no third unit was made up");
         // a second choice for a port that is known changes nothing
         next.choose(B.0, times(1.0));
         assert_eq!(next.get(B.0), times(X2));
@@ -305,33 +345,84 @@ mod tests {
     }
 
     #[test]
-    fn a_unit_unplugged_while_its_twin_stays_is_known_again() {
+    fn a_choice_for_one_alsa_port_does_not_decide_which_unit_another_is() {
+        // review 6475065674 of PR #99: A at 2× is away, B at 1× and a new C are here
+        let mut b = book(false);
+        b.load([X2, 1.0].map(|m| kept(None, m)).into());
+        present(&mut b, &[B, C]);
+        b.choose(B.0, times(1.0));
+        assert_eq!((b.get(C.0), b.choices(C.0)), (times(1.0), vec![times(X2), times(1.0)]), "C may be A or a new one");
+        assert_eq!(b.unused(), [kept(None, X2)], "A's setting is not used up");
+        b.choose(C.0, times(1.0));
+        present(&mut b, &[B, C, A]);
+        assert_eq!(b.choices(A.0), [times(X2), times(1.0)]);
+        b.choose(A.0, times(X2));
+        assert_eq!([A.0, B.0, C.0].map(|p| b.get(p)), [times(X2), times(1.0), times(1.0)]);
+        // equal settings of the known units say nothing about a new one either
+        let mut b = book(false);
+        b.load([X2, X2].map(|m| kept(None, m)).into());
+        present(&mut b, &[A, B]);
+        b.choose(A.0, times(X2));
+        assert_eq!((b.get(B.0), b.choices(B.0)), (times(1.0), vec![times(X2), times(1.0)]));
+    }
+
+    #[test]
+    fn a_unit_known_by_its_name_alone_leaves_the_question_open_for_a_second_one() {
+        // alone it gets the only setting kept for its name; the second one may be the real owner
+        let mut b = book(false);
+        b.load(vec![kept(None, X2)]);
+        present(&mut b, &[A]);
+        assert_eq!(b.get(A.0), times(X2));
+        present(&mut b, &[A, B]);
+        assert_eq!(b.get(A.0), times(X2), "what plays is not changed under the player");
+        assert_eq!((b.get(B.0), b.choices(B.0)), (times(1.0), vec![times(X2), times(1.0)]));
+        b.choose(B.0, times(X2));
+        assert_eq!((b.get(A.0), b.get(B.0)), (times(X2), times(X2)));
+        b.set(A.0, times(1.0));
+        assert_eq!((b.get(A.0), b.get(B.0)), (times(1.0), times(X2)), "each its own");
+        // a device that was adjusted here is not the second one: that needs no question
+        let mut b = book(false);
+        present(&mut b, &[A]);
+        b.set(A.0, times(X2));
+        present(&mut b, &[A, B]);
+        assert!(b.choices(B.0).is_empty() && b.get(B.0).is_default());
+    }
+
+    #[test]
+    fn once_two_ports_had_a_name_it_tells_neither_of_them() {
         let mut b = book(false);
         present(&mut b, &[A, B]);
         b.set(A.0, times(X2));
         b.set(B.0, times(0.5));
         present(&mut b, &[B]);
-        assert_eq!(b.get(B.0), times(0.5));
-        present(&mut b, &[B, ("32:0", "Keys:Keys MIDI 1 32:0")]);
-        assert_eq!((b.get(B.0), b.get("32:0")), (times(0.5), times(X2)));
-        // both unplugged: either may be the one that comes back
-        present(&mut b, &[]);
-        present(&mut b, &[A]);
-        assert_eq!((b.get(A.0), b.choices(A.0).len()), (times(1.0), 3));
+        assert_eq!(b.get(B.0), times(0.5), "the one that stays is known");
+        present(&mut b, &[B, C]);
+        assert_eq!((b.get(B.0), b.get(C.0), b.choices(C.0)), (times(0.5), times(1.0), vec![times(X2), times(1.0)]), "the first one back, or a third");
+        // one kept setting, two ports without a unit, and one of them goes
+        let mut b = book(false);
+        b.load(vec![kept(None, X2)]);
+        present(&mut b, &[A, B]);
+        assert_eq!([A.0, B.0].map(|p| (b.get(p), b.choices(p).len())), [(times(1.0), 2); 2]);
+        present(&mut b, &[B]);
+        assert_eq!((b.get(B.0), b.choices(B.0).len()), (times(1.0), 2), "the one that went may have been its owner");
     }
 
     #[test]
-    fn units_with_equal_settings_need_no_choice() {
-        let mut b = book(false);
-        present(&mut b, &[A, B]);
-        b.set(A.0, times(X2));
-        b.set(B.0, times(X2));
-        let mut next = restarted(&b);
-        present(&mut next, &[A, B]);
-        assert_eq!((next.get(A.0), next.get(B.0)), (times(X2), times(X2)));
-        // and each is its own from there
-        next.set(A.0, times(3.0));
-        assert_eq!(next.get(B.0), times(X2));
+    fn devices_at_the_default_need_no_choice_and_nothing_kept() {
+        for stable in [false, true] {
+            let mut b = book(stable);
+            present(&mut b, &[A, B]);
+            present(&mut b, &[B]);
+            present(&mut b, &[C, B, A]);
+            assert!([A.0, B.0, C.0].iter().all(|p| b.choices(p).is_empty()), "stable ids: {stable}");
+            assert!(b.saved().is_empty() && b.unused().is_empty(), "stable ids: {stable}");
+        }
+        // nor is a socket it was once in, when it is adjusted at another
+        let mut b = book(true);
+        present(&mut b, &[("usb#x", "Keys")]);
+        present(&mut b, &[("usb#y", "Keys")]);
+        b.set("usb#y", times(X2));
+        assert_eq!(b.saved(), [kept(Some("usb#y"), X2)]);
     }
 
     #[test]
@@ -357,7 +448,7 @@ mod tests {
         let mut again = restarted(&next);
         present(&mut again, &[z]);
         assert!(again.choices(z.0).is_empty(), "asked once");
-        // or the same unit, moved: its setting is found at the new socket from then on
+        // or one of them moved: its setting is found at the new socket from then on
         let mut moved = restarted(&b);
         present(&mut moved, &[z]);
         moved.choose(z.0, times(X2));
@@ -367,20 +458,40 @@ mod tests {
     }
 
     #[test]
-    fn one_kept_setting_is_not_given_to_what_may_be_another_unit() {
-        let one = |stable, port: &str| {
-            let mut b = book(stable);
-            b.load(vec![SavedVelocity { name: if stable { "Keys" } else { "Keys:Keys MIDI 1" }.into(), port: stable.then(|| port.into()), adjust: times(X2) }]);
-            b
-        };
-        // two ALSA ports, one of them new: which one cannot be told
-        let mut b = one(false, "");
-        present(&mut b, &[A, B]);
-        assert_eq!([A.0, B.0].map(|p| (b.get(p), b.choices(p).len())), [(times(1.0), 2); 2]);
-        b.choose(A.0, times(1.0));
-        assert_eq!((b.get(A.0), b.get(B.0)), (times(1.0), times(X2)), "it is the other one's");
-        // a port id that names another unit, or this one in another socket
-        let mut b = one(true, "usb#x");
+    fn a_choice_for_one_stable_port_leaves_what_is_kept_for_the_others() {
+        // review 6475065674 of PR #99: a and b both at 2×, b moved to c while a is away
+        let mut b = book(true);
+        b.load(["usb#a", "usb#b"].map(|p| kept(Some(p), X2)).into());
+        present(&mut b, &[("usb#c", "Keys")]);
+        assert_eq!(b.choices("usb#c"), [times(X2), times(1.0)]);
+        b.choose("usb#c", times(X2));
+        assert_eq!(b.saved(), ["usb#a", "usb#b", "usb#c"].map(|p| kept(Some(p), X2)));
+        for mut b in [restarted(&b), b] {
+            present(&mut b, &[("usb#c", "Keys"), ("usb#a", "Keys")]);
+            assert_eq!([b.get("usb#a"), b.get("usb#c")], [times(X2); 2]);
+            assert!(b.choices("usb#a").is_empty(), "a is where it was: nothing to ask");
+            // the old socket's is dropped by the user, and only that one
+            b.forget(&kept(Some("usb#b"), X2));
+            assert_eq!(b.saved().iter().filter_map(|s| s.port.as_deref()).collect::<Vec<_>>(), ["usb#a", "usb#c"]);
+        }
+        // so also while both are away: the one the user names, not its equal
+        let mut b = book(true);
+        b.load(["usb#a", "usb#b"].map(|p| kept(Some(p), X2)).into());
+        b.forget(&kept(Some("usb#b"), X2));
+        assert_eq!(b.saved(), [kept(Some("usb#a"), X2)]);
+        // the default too is kept for the port that has it
+        let mut b = book(true);
+        b.load(vec![kept(Some("usb#a"), X2), kept(Some("usb#b"), 1.0)]);
+        present(&mut b, &[("usb#c", "Keys")]);
+        b.choose("usb#c", times(1.0));
+        present(&mut b, &[("usb#c", "Keys"), ("usb#b", "Keys")]);
+        assert!(b.choices("usb#b").is_empty());
+    }
+
+    #[test]
+    fn one_kept_setting_is_not_given_to_a_stable_port_that_is_another() {
+        let mut b = book(true);
+        b.load(vec![kept(Some("usb#x"), X2)]);
         present(&mut b, &[("usb#y", "Keys")]);
         assert_eq!((b.get("usb#y"), b.choices("usb#y")), (times(1.0), vec![times(X2), times(1.0)]));
     }
@@ -390,8 +501,9 @@ mod tests {
         let mut b = book(false);
         present(&mut b, &[A]);
         b.set(A.0, times(X2));
+        b.cell(A.0).adjust(40.0 / 127.0);
         present(&mut b, &[(A.0, "Other 24:0")]);
-        assert!(b.get(A.0).is_default());
+        assert_eq!((b.get(A.0), b.last(A.0)), (times(1.0), None), "nor its monitor");
         present(&mut b, &[(A.0, "Other 24:0"), B]);
         assert_eq!((b.get(A.0), b.get(B.0)), (times(1.0), times(X2)));
     }
@@ -410,6 +522,12 @@ mod tests {
         assert_eq!(next.get(A.0), times(X2), "only one is left it can be");
         assert!(next.unused().is_empty());
         assert_eq!(next.saved().len(), 1);
+        // the same in the session that had both
+        present(&mut b, &[]);
+        present(&mut b, &[C]);
+        assert_eq!(b.choices(C.0).len(), 3);
+        b.forget(&kept(None, 0.5));
+        assert_eq!((b.get(C.0), b.choices(C.0).len()), (times(X2), 0));
     }
 
     #[test]
@@ -418,5 +536,8 @@ mod tests {
         b.load(vec![SavedVelocity { name: "Keys:Keys MIDI 1".into(), port: None, adjust: times(X2) }]);
         b.arrived(A.0, A.1);
         assert_eq!(b.cell(A.0).get(), times(X2));
+        // replaced since that scan
+        b.arrived(A.0, "Other 24:0");
+        assert!(b.cell(A.0).get().is_default());
     }
 }
