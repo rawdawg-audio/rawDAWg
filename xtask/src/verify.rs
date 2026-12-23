@@ -1054,6 +1054,42 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
             Ok((format!("save-as/reopen/move renders identical ({} frames), recovery candidate found and parsed, stand-in plugin with opaque state preserved, missing asset silent then relinked", ref_l.len()), Some(base.display().to_string())))
         },
     ));
+    #[cfg(target_os = "linux")]
+    {
+        const MIDI02: &str = "MIDI-02 MIDI input on the ALSA sequencer: a port enabled, heard, replaced at its address, and never taken for another";
+        // a folder made by `xtask/alsa-vm.sh prepare`: the tests then run in a VM, and a VM that
+        // does not work is a failure, not a missing environment
+        let vm = std::env::var_os("RAWDAWG_ALSA_VM").filter(|v| !v.is_empty());
+        if vm.is_some() || std::fs::OpenOptions::new().read(true).write(true).open("/dev/snd/seq").is_ok() {
+            checks.push(check(MIDI02, &["IO-01"], || {
+                let mut cargo = Command::new("cargo");
+                cargo.arg("test");
+                if vm.is_some() {
+                    let runner = root.join("xtask/alsa-vm.sh");
+                    cargo.arg("--config").arg(format!("target.x86_64-unknown-linux-gnu.runner=[{:?}]", runner.display().to_string()));
+                }
+                let o = cargo.args(["-q", "-p", "rawdawg-midi", "--lib", "alsa_sequencer_", "--", "--ignored", "--test-threads=1"]).output()?;
+                let text = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+                if !o.status.success() || !text.contains("2 passed") {
+                    let tail: Vec<&str> =
+                        text.lines().filter(|l| ["panicked", "FAILED", "error", "assertion", "left:", "right:", "alsa-vm:"].iter().any(|w| l.contains(w))).take(8).collect();
+                    bail!("the ALSA sequencer tests failed: {}", tail.join(" | "));
+                }
+                let place = match text.lines().find_map(|l| l.strip_prefix("alsa-vm: Linux ")) {
+                    Some(kernel) => format!("in a VM, Linux {kernel}"),
+                    None if vm.is_some() => bail!("the ALSA sequencer tests did not run in the VM"),
+                    None => "on this machine".into(),
+                };
+                Ok((format!("2 tests with virtual ports of another client (no hardware), {place}"), None))
+            }));
+        } else {
+            checks.push(blocked(
+                MIDI02,
+                &["IO-01"],
+                "no ALSA sequencer here (/dev/snd/seq cannot be opened): needs the kernel module snd-seq, or a VM that has it (docs/TESTING.md)",
+            ));
+        }
+    }
     checks.push(check("HL-07 audio device enumeration (no device required)", &["PLAT-02"], || {
         let snap = rawdawg_audio_io::enumerate();
         let path = out.join("devices.json");

@@ -19,6 +19,7 @@ Status: accepted · Date: 2026-11-24
 | symphonia | 0.6.1 | **MPL-2.0** | decode WAV/FLAC/MP3 | file-level weak copyleft; see licensing note |
 | flacenc | 0.5.1 | Apache-2.0 | FLAC encoder (M5) | pure Rust, verified encoder (decoder support ≠ encoder) |
 | midir / midly | 0.11.1 / 0.5.3 | MIT / Unlicense | MIDI I/O, SMF | M1/M3 |
+| alsa | 0.11.0 | Apache-2.0 OR MIT | the subscribers of an ALSA sequencer port (ADR 0023) | Linux only; the version midir and cpal use already |
 | clack-plugin / clack-host / clack-extensions / clap-sys | 0.2.0 / 0.5.0 | MIT OR Apache-2.0 | CLAP ABI | clack 0.2.0 is on crates.io (no git dep needed) |
 | vst3 (coupler-rs) | 0.3.0 | MIT OR Apache-2.0 | VST3 COM bindings | bindings generated from the VST3 SDK headers; Steinberg SDK 3.8 terms are MIT; **trademark/bundle obligations reviewed at M7** |
 | serde / serde_json / uuid / sha2 | current | MIT OR Apache-2.0 | persistence | |

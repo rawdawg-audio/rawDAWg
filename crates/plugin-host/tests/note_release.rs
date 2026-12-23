@@ -1623,3 +1623,52 @@ fn clap_a_late_choke_after_a_release_the_plugin_never_got_stops_its_arpeggio() {
         }
     }
 }
+
+/// A device's note at each velocity a MIDI input's velocity setting (ADR 0023) can make of a key
+/// press sounds in the hosted synth as in the native one.
+fn plays_every_velocity_as_the_native_one(format: &str, hosted: &mut dyn Processor) {
+    let device = EventSource::MidiDevice(0);
+    let note = |velocity: u8| -> Timeline {
+        let on = EventKind::NoteOn { note_id: 1, pitch: 60, velocity: f32::from(velocity) / 127.0 };
+        vec![(0, TimedEvent::new(0, device, 0, on)), (60, TimedEvent::new(0, device, 0, EventKind::NoteOff { note_id: 1, pitch: 60 }))]
+    };
+    let mut quieter = 0.0;
+    for velocity in [1, 40, 80, 127] {
+        hosted.reset();
+        let got = render_scenario(hosted, note(velocity));
+        let reference = render_scenario(native().as_mut(), note(velocity));
+        let d = max_diff(&got, &reference);
+        assert!(d < 1e-5, "{format}: velocity {velocity} as in the native synth (max diff {d})");
+        let peak = got.iter().fold(0.0f32, |p, v| p.max(v.abs()));
+        assert!(peak > quieter * 1.05, "{format}: velocity {velocity} is louder than the one before: {peak} after {quieter}");
+        quieter = peak;
+    }
+}
+
+#[test]
+fn clap_a_hosted_instrument_plays_every_velocity_as_the_native_one() {
+    let module = built_module("rawdawg-plugin-clap", "rawdawg_clap");
+    // SAFETY: our own freshly built module.
+    let library = unsafe { rawdawg_plugin_host::describe::describe_clap_library(&module) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.plugin_id == "rawdawg.synth").expect("synth").clone();
+    let mut cache = ModuleCache::default();
+    // SAFETY: the module passed the description above.
+    let loaded = unsafe { cache.load(&library.path) }.expect("load");
+    let mut synth = ClapInstance::new(loaded, &desc).expect("instantiate");
+    let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+    plays_every_velocity_as_the_native_one("CLAP", &mut rt);
+}
+
+#[test]
+fn vst3_a_hosted_instrument_plays_every_velocity_as_the_native_one() {
+    let bundle = vst3_bundle();
+    // SAFETY: our own freshly built module.
+    let library = unsafe { describe_vst3_module(&bundle) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.name == "rawDAWg Synth").expect("synth").clone();
+    let mut cache = Vst3ModuleCache::default();
+    // SAFETY: the module was described above.
+    let loaded = unsafe { cache.load(&library.path) }.expect("load");
+    let mut synth = Vst3Instance::new(loaded, &desc).expect("instantiate");
+    let mut rt = synth.activate_for_rt(&spec()).expect("activate");
+    plays_every_velocity_as_the_native_one("VST3", &mut rt);
+}

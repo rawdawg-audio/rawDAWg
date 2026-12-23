@@ -14,3 +14,12 @@ midir = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+alsa = { workspace = true }
+
+[features]
+default = []
+# Devices without a MIDI backend, for the app's headless tests (`add_test_device`). Never in a
+# build of the application: only `[dev-dependencies]` enable it.
+test-util = []

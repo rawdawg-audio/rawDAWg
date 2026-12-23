@@ -274,7 +274,7 @@ impl Take {
             tick: Tick(on_tick),
             duration_ticks: Tick(dur),
             pitch: n.pitch,
-            velocity: n.velocity.clamp(0.01, 1.0),
+            velocity: kept_velocity(n.velocity),
             channel: n.channel.min(15),
         };
         self.notes.push(note);
@@ -374,6 +374,12 @@ impl Take {
     }
 }
 
+/// The velocity a take keeps: the one played, whatever it is above 0 (a MIDI velocity of 1 is
+/// 1/127). A note needs one above 0; one played without it gets the lowest MIDI has.
+fn kept_velocity(played: f32) -> f32 {
+    if played > 0.0 { played.min(1.0) } else { 1.0 / 127.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,6 +406,19 @@ mod tests {
         assert_eq!(t.notes[0].tick.0, 970, "off-grid timing preserved (not snapped)");
         assert_eq!(t.notes[0].duration_ticks.0, 480);
         assert_eq!(t.notes[0].pitch, 60);
+    }
+
+    #[test]
+    fn a_take_keeps_every_midi_velocity_as_it_was_played() {
+        for v in 1..=127u8 {
+            let played = f32::from(v) / 127.0;
+            let mut t = take(false, 0.0);
+            t.push(RecordedEvent { frame: 0, clock: 0, event: TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 1, 60, played) });
+            t.push(off(2_500, 1, 60));
+            assert_eq!(t.notes[0].velocity, played, "velocity {v}");
+        }
+        // what no note may hold (a project refuses it) becomes the nearest one it may
+        assert_eq!([0.0, -1.0, f32::NAN, 1.5].map(kept_velocity), [1.0 / 127.0, 1.0 / 127.0, 1.0 / 127.0, 1.0]);
     }
 
     #[test]

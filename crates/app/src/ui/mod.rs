@@ -336,7 +336,14 @@ pub(crate) struct App {
     pub slots: HashMap<rawdawg_types::InstanceId, usize>,
     pub midi_learn: Option<rawdawg_project::AutomationTarget>,
     pub midi_dirty: HashMap<rawdawg_types::InstanceId, std::time::Instant>,
+    /// Enabled MIDI devices whose velocity setting waits for the user's choice, by id.
+    midi_unsettled: Vec<String>,
+    /// A velocity setting was changed and the preferences are not saved yet (the pointer is down).
+    velocity_unsaved: bool,
     persist_prefs: bool,
+    /// How many times the preferences were to be saved (tests never write the user's file).
+    #[cfg(test)]
+    pub(crate) prefs_saves: std::cell::Cell<usize>,
     pub devices: DeviceSnapshot,
     pub audio: AudioState,
     pub limits: EngineLimits,
@@ -533,6 +540,7 @@ impl App {
         };
         let live_route = crate::live_route::LiveRoute::new();
         let mut midi = MidiInputManager::with_tap(live_route.tap_factory());
+        midi.load_velocities(prefs.midi_velocity.iter().map(Into::into).collect());
         for id in prefs.midi_enabled.clone() {
             if let Err(e) = midi.enable(&id) {
                 log::info!("MIDI device {id} not enabled: {e}");
@@ -635,11 +643,16 @@ impl App {
             slots: HashMap::new(),
             midi_learn: None,
             midi_dirty: HashMap::new(),
+            midi_unsettled: Vec::new(),
+            velocity_unsaved: false,
             persist_prefs,
+            #[cfg(test)]
+            prefs_saves: Default::default(),
         };
         app.synth_panel.presets.dir = opts.presets_dir.clone().or_else(presets::user_preset_dir);
         app.rebuild_mirrors();
         app.recompile();
+        app.midi_devices_changed();
         if let Some(path) = &preset_to_import {
             app.import_preset_file(path);
         }
@@ -978,6 +991,8 @@ impl App {
 
     /// Persist preferences unless this is a headless test instance.
     pub(crate) fn save_prefs(&self) {
+        #[cfg(test)]
+        self.prefs_saves.set(self.prefs_saves.get() + 1);
         if self.persist_prefs
             && let Err(e) = self.prefs.save()
         {
@@ -1842,10 +1857,34 @@ impl App {
         }
     }
 
+    /// The velocity settings to keep, from the devices as they are now. Whether that is news.
+    pub(crate) fn keep_midi_velocities(&mut self) -> bool {
+        let now: Vec<_> = self.midi.saved_velocities().into_iter().map(Into::into).collect();
+        let changed = self.prefs.midi_velocity != now;
+        self.prefs.midi_velocity = now;
+        changed
+    }
+
+    /// After MIDI devices may have come, gone or been enabled: keep what is new about their
+    /// velocity settings (a second device of one name), and say when one plays without its
+    /// setting because rawDAWg cannot tell which of several it is.
+    pub(crate) fn midi_devices_changed(&mut self) {
+        if self.keep_midi_velocities() {
+            self.save_prefs();
+        }
+        let unsettled = |d: &rawdawg_midi::MidiDeviceInfo| d.enabled && d.connected && !self.midi.velocity_choices(&d.id).is_empty();
+        let now: Vec<String> = self.midi.devices().into_iter().filter(unsettled).map(|d| d.id).collect();
+        if now.iter().any(|id| !self.midi_unsettled.contains(id)) {
+            self.status_line = "Several velocity settings fit a MIDI device: choose its own in Settings › MIDI input".into();
+        }
+        self.midi_unsettled = now;
+    }
+
     fn poll_midi(&mut self) {
         self.midi_rescan_counter += 1;
         if self.midi_rescan_counter.is_multiple_of(60) {
             self.midi.rescan();
+            self.midi_devices_changed();
         }
         self.sync_live_route();
         // cancellations still owed (a stopped device's, a full queue's) go out as soon as
@@ -1858,8 +1897,15 @@ impl App {
         if !events.is_empty() {
             self.midi_activity = self.midi_activity.wrapping_add(events.len() as u64);
         }
+        let ended = events.iter().any(|e| e.time.is_untimed());
         for input in events {
             self.midi_event(input);
+        }
+        // a device ended, and its source is cancelled now: another one that took its address is
+        // connected at once, not at the next scan
+        if ended {
+            self.midi.rescan();
+            self.midi_devices_changed();
         }
     }
 
@@ -2308,7 +2354,8 @@ impl App {
             if ui.button("+").on_hover_text("Octave up").clicked() {
                 self.prefs.typing_octave = (self.prefs.typing_octave + 1).min(4);
             }
-            ui.add(rawdawg_ui::params::slider(ui, &mut self.prefs.typing_velocity, 0.05..=1.0).text("Vel").fixed_decimals(2));
+            ui.add(rawdawg_ui::params::slider(ui, &mut self.prefs.typing_velocity, 0.05..=1.0).text("Vel").fixed_decimals(2))
+                .on_hover_text("Velocity of the typing keys and the on-screen piano. A MIDI keyboard has its own in Settings › MIDI input");
             // the keys being played, by name (C4 is middle C), and the chord they form; a fixed
             // width so the toolbar does not move while playing
             let text = held::describe(&self.held_notes.pitches());
@@ -3216,6 +3263,9 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        if self.velocity_unsaved {
+            self.save_prefs();
+        }
         // clean shutdown: the next start must not offer safe mode because of us
         self.plugin_host.clear_marker();
         // nor recovery of work that closed without unsaved changes (a never-saved project's
@@ -3417,6 +3467,11 @@ impl App {
         }
         if self.show_settings {
             settings::show(self, ui.ctx());
+        }
+        // (here and not in the row that changed it, which may be gone before the pointer is up)
+        if self.velocity_unsaved && !ui.ctx().input(|i| i.pointer.any_down()) {
+            self.velocity_unsaved = false;
+            self.save_prefs();
         }
         export::poll(self);
         if self.export.open {
