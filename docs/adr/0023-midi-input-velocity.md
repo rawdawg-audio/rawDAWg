@@ -1,6 +1,7 @@
 # ADR 0023 — A MIDI device's velocity is adjusted once, on its own thread, and kept for each unit
 
-Status: accepted · Date: 2026-12-22, points 4 to 7 revised 2026-12-23 (reviews 6471695056, 6475065674 and 6475447260) · Issue #94 · Plan: `docs/plans/midi-input-velocity.md` ·
+Status: accepted · Date: 2026-12-22, points 4 to 7 revised 2026-12-23 (reviews 6471695056, 6475065674,
+6475447260 and 6476304316) · Issue #94 · Plan: `docs/plans/midi-input-velocity.md` ·
 Requirements: IO-01, IO-03; `docs/UI_UX.md` "Settings > MIDI" gains one clause
 
 ## Context
@@ -65,8 +66,14 @@ kept across restarts and reconnections.
    pointer, and egui gives a click to the widget that has the pressed one's id, which comes from
    its place unless told otherwise. Every control of a device is under an id of that device's
    arrival at its port, and **Forget** under the id of its entry (`KeptId`, never used twice),
-   wherever the list moves them: when what was pressed is gone, the click goes nowhere. A changed
-   setting is saved once the pointer is up, even if its row went meanwhile.
+   wherever the list moves them: when what was pressed is gone, the click goes nowhere. An answer
+   is under the whole setting it gives, and shows it: `Fixed 100 (2.00×)`, since the multiplier
+   counts again once **Fixed** is off. A changed setting is saved once the pointer is up, even if
+   its row went meanwhile.
+   The same holds up to the port: ticking a device opens the port only if the device there still
+   has the name that was ticked (`MidiInputManager::enable_named`). A port is addressed by its id
+   alone, and the list may be a second old. Opening by address alone is for the devices ticked
+   before (point 7 and the start of the app).
 
 ## Alternatives
 

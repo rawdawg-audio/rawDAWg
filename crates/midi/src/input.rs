@@ -247,7 +247,7 @@ impl MidiInputManager {
         // what went is stopped and what is back not open yet: no note meets another's setting
         self.velocities.set_present(&self.present);
         for id in back {
-            if let Ok((conn, consumer, name)) = self.open_port(&id)
+            if let Ok((conn, consumer, name)) = self.open_port(&id, None)
                 && let Some(c) = self.connections.get_mut(&id)
             {
                 c.conn = conn;
@@ -401,9 +401,17 @@ impl MidiInputManager {
     }
 
     /// Open a port with a fresh device thread (and tap) and its queue.
-    fn open_port(&mut self, id: &str) -> Result<OpenPort, String> {
+    /// With `expected`, only if the device there now has that name: the id is all that
+    /// addresses a port, and since the last scan another device may have got it. Nothing of the
+    /// other one is touched then.
+    fn open_port(&mut self, id: &str, expected: Option<&str>) -> Result<OpenPort, String> {
+        let as_expected = |name: &str| match expected {
+            Some(e) if e != name => Err(format!("{e} is not connected any more; {name} is in its place")),
+            _ => Ok(()),
+        };
         #[cfg(any(test, feature = "test-util"))]
         if let Some((_, name)) = self.test_devices.iter().find(|(d, _)| d == id).cloned() {
+            as_expected(&name)?;
             let (thread, consumer) = self.device_thread(id, &name);
             self.opened_test_devices.insert(id.to_owned(), TestDevice(thread));
             return Ok((None, consumer, name));
@@ -411,6 +419,7 @@ impl MidiInputManager {
         let input = Self::client()?;
         let port: MidiInputPort = input.ports().into_iter().find(|p| p.id() == id).ok_or_else(|| format!("MIDI device {id} is not connected"))?;
         let name = input.port_name(&port).unwrap_or_else(|_| id.to_owned());
+        as_expected(&name)?;
         let (thread, consumer) = self.device_thread(id, &name);
         // Device thread: long messages (SysEx) are skipped by the parser.
         let conn =
@@ -418,12 +427,22 @@ impl MidiInputManager {
         Ok((Some(conn), consumer, name))
     }
 
-    /// Enable (connect) a device by id.
+    /// Enable (connect) whichever device is at the port `id`, as kept in the preferences.
     pub fn enable(&mut self, id: &str) -> Result<(), String> {
+        self.enable_if(id, None)
+    }
+
+    /// Enable (connect) the device `name` at the port `id`, as listed by [`Self::devices`]: an
+    /// error, and nothing opened, when another one has taken its place since the last scan.
+    pub fn enable_named(&mut self, id: &str, name: &str) -> Result<(), String> {
+        self.enable_if(id, Some(name))
+    }
+
+    fn enable_if(&mut self, id: &str, expected: Option<&str>) -> Result<(), String> {
         if self.connections.contains_key(id) {
             return Ok(());
         }
-        let (conn, consumer, name) = self.open_port(id)?;
+        let (conn, consumer, name) = self.open_port(id, expected)?;
         let source_index = self.source_for(id);
         let info = MidiDeviceInfo { id: id.to_owned(), name, connected: true, enabled: true, source_index, messages: 0, dropped: 0 };
         self.connections.insert(id.to_owned(), Connection { conn, consumer, held: HeldNotes::default(), info, ended: false });
@@ -745,6 +764,28 @@ mod tests {
         m.rescan();
         assert!(m.opened_test_device("24:0").is_none() && events(&mut m).is_empty());
         assert_eq!(m.unused_velocities().len(), 1, "the first one's setting waits for it");
+    }
+
+    #[test]
+    fn a_device_is_enabled_only_as_the_one_it_was_listed_as() {
+        let mut m = MidiInputManager::new();
+        m.set_stable_port_ids(false);
+        m.plug_test_devices(&[("24:0", "Keys 24:0")]);
+        m.rescan();
+        m.unplug_test_device("24:0");
+        m.plug_test_devices(&[("24:0", "Other 24:0")]);
+        // no scan in between: the port is still listed as the old one's
+        let arrival = m.arrival("24:0");
+        assert!(m.enable_named("24:0", "Keys 24:0").is_err_and(|e| e.contains("Other 24:0")));
+        assert!(m.opened_test_device("24:0").is_none() && m.enabled_ids().is_empty());
+        assert_eq!(m.arrival("24:0"), arrival, "nothing of the other one is touched");
+        // as itself it can be, and the address alone still does for the preferences
+        m.rescan();
+        m.enable_named("24:0", "Other 24:0").unwrap();
+        assert!(m.opened_test_device("24:0").is_some());
+        m.disable("24:0");
+        m.enable("24:0").unwrap();
+        assert!(m.opened_test_device("24:0").is_some());
     }
 
     #[test]

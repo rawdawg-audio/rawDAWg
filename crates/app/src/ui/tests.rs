@@ -20600,7 +20600,7 @@ fn two_midi_devices_of_one_name_have_their_own_velocity_and_are_told_apart_by_th
     assert!(h.node(&format!("Velocity multiplier, {one}")).is_none(), "the question is in its place");
     assert!(h.node(&format!("Velocity setting 1.00×, {two}")).is_some());
     let saves = h.app.prefs_saves.get();
-    click(&mut h, &format!("Velocity setting Fixed 100, {two}"));
+    click(&mut h, &format!("Velocity setting Fixed 100 (1.00×), {two}"));
     assert_eq!((tap_key(&mut h, &mut first, 40), tap_key(&mut h, &mut second, 40)), (40.0, 100.0), "one answer settles both");
     h.frame(vec![]);
     assert!(h.node(&format!("Velocity multiplier, {one}")).is_some() && h.node(&format!("Fixed velocity, {two}")).is_some());
@@ -20616,10 +20616,10 @@ fn two_midi_devices_of_one_name_have_their_own_velocity_and_are_told_apart_by_th
         h.frame(vec![]);
     }
     assert!(h.node(&format!("Fixed velocity, {two}")).is_none(), "no controls for a device that is not here");
-    click(&mut h, "Forget velocity Fixed 100, Keys");
+    click(&mut h, "Forget velocity Fixed 100 (1.00×), Keys");
     assert_eq!(h.app.prefs.midi_velocity.len(), 1);
     assert_eq!(rawdawg_midi::SavedVelocity::from(&h.app.prefs.midi_velocity[0]).adjust, times(2.0));
-    assert!(h.node("Forget velocity Fixed 100, Keys").is_none());
+    assert!(h.node("Forget velocity Fixed 100 (1.00×), Keys").is_none());
 }
 
 #[test]
@@ -20720,6 +20720,58 @@ fn a_click_on_a_midi_device_that_is_replaced_reaches_no_other_device() {
     let at = h.node("Velocity setting 2.00×, B 20:0").unwrap().center();
     h.click_at(at, egui::PointerButton::Primary);
     assert_eq!(h.app.midi.velocity("20:0").multiplier(), 2.0);
+}
+
+#[test]
+fn an_answer_pressed_on_a_velocity_setting_that_comes_into_use_gives_no_other() {
+    // review 6476304316 of PR #99: two settings of one fixed velocity, a different multiplier
+    // under each, read alike and shared an id
+    let mut h = Harness::new(None);
+    h.app.midi.set_stable_port_ids(true);
+    let saved = |port: &str, m| rawdawg_midi::SavedVelocity { name: "Keys".into(), port: Some(port.into()), adjust: rawdawg_midi::VelocityAdjust::new(m, Some(100)) };
+    let kept = vec![saved("usb#a", 2.0), saved("usb#b", 0.5)];
+    h.app.midi.load_velocities(kept.clone());
+    let _keys = h.app.midi.add_test_device("usb#c", "Keys");
+    h.app.midi_devices_changed();
+    h.app.show_settings = true;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let pos = h.node("Velocity setting Fixed 100 (2.00×), Keys").expect("the first one's setting").center();
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.move_to(pos);
+    h.frame(vec![button(true)]);
+    h.app.midi.plug_test_devices(&[("usb#a", "Keys")]);
+    h.app.midi_rescan_counter = 59; // the automatic scan, in the next frame
+    h.frame(vec![button(false)]);
+    assert_eq!(h.app.midi.velocity("usb#a"), kept[0].adjust, "the first one is back");
+    h.frame(vec![]);
+    assert!(h.app.midi.velocity("usb#c").is_default(), "{:?}", h.app.midi.velocity("usb#c"));
+    assert_eq!(h.app.midi.saved_velocities(), kept);
+    // the other one is still offered, and is what its button says
+    let pos = h.node("Velocity setting Fixed 100 (0.50×), Keys").expect("still a question").center();
+    h.click_at(pos, egui::PointerButton::Primary);
+    assert_eq!(h.app.midi.velocity("usb#c"), kept[1].adjust);
+}
+
+#[test]
+fn ticking_a_midi_device_that_was_replaced_since_the_last_scan_enables_no_other() {
+    // review 6476304316 of PR #99: the row was still the old device's, but the port was opened
+    // by its address alone
+    let mut h = settings_with_midi(&[("20:0", "X 20:0")], &[]);
+    let pos = h.node("X 20:0").expect("listed").center();
+    h.app.midi.unplug_test_device("20:0");
+    h.app.midi.plug_test_devices(&[("20:0", "Y 20:0")]);
+    h.app.midi_rescan_counter = 0;
+    h.click_at(pos, egui::PointerButton::Primary);
+    assert!(h.app.midi.opened_test_device("20:0").is_none(), "never opened");
+    assert!(h.app.midi.enabled_ids().is_empty() && h.app.prefs.midi_enabled.is_empty());
+    assert!(h.app.status_line.contains("X 20:0"), "said: {}", h.app.status_line);
+    // the list shows what is there now, and that can be ticked
+    h.frame(vec![]);
+    let pos = h.node("Y 20:0").expect("found").center();
+    h.click_at(pos, egui::PointerButton::Primary);
+    assert!(h.app.midi.opened_test_device("20:0").is_some());
+    assert_eq!(h.app.prefs.midi_enabled, ["20:0"]);
 }
 
 #[test]

@@ -151,9 +151,11 @@ pub(crate) fn running_summary(c: &ActualConfig, st: &StreamStatus) -> String {
     format!("Running: {} · {} · {} Hz · {buffer} · {latency}", c.backend.label(), c.device_name, c.sample_rate_hz)
 }
 
-/// A velocity setting in words.
+/// A velocity setting in words, all of it: under a fixed velocity there is still a multiplier,
+/// which counts again once **Fixed** is off.
 fn velocity_text(a: VelocityAdjust) -> String {
-    a.fixed().map_or_else(|| format!("{:.2}×", a.multiplier()), |v| format!("Fixed {v}"))
+    let multiplier = format!("{:.2}×", a.multiplier());
+    a.fixed().map_or(multiplier.clone(), |v| format!("Fixed {v} ({multiplier})"))
 }
 
 fn last_note(app: &App, ui: &mut egui::Ui, d: &rawdawg_midi::MidiDeviceInfo) {
@@ -173,11 +175,13 @@ fn velocity_choice_row(app: &mut App, ui: &mut egui::Ui, d: &rawdawg_midi::MidiD
                 .on_hover_text("rawDAWg keeps several velocity settings for devices of this name and cannot tell which one this is. Until you choose, it plays as it is (1.00×)");
             for &a in choices {
                 let text = velocity_text(a);
-                let r = ui.push_id(&text, |ui| ui.button(&text)).inner;
-                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Velocity setting {text}, {}", d.name)));
-                if r.clicked() {
-                    chosen = Some(a);
-                }
+                tied_to(ui, ("velocity-choice", &d.id, app.midi.arrival(&d.id), a), |ui| {
+                    let r = ui.button(&text);
+                    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Velocity setting {text}, {}", d.name)));
+                    if r.clicked() {
+                        chosen = Some(a);
+                    }
+                });
             }
             last_note(app, ui, d);
         });
@@ -312,14 +316,14 @@ fn midi_devices(app: &mut App, ui: &mut egui::Ui) {
         if devices.is_empty() {
             ui.label(egui::RichText::new("No MIDI input devices found").color(theme::TEXT_SECONDARY));
         }
-        let mut toggles: Vec<(String, bool)> = Vec::new();
+        let mut toggles: Vec<(&rawdawg_midi::MidiDeviceInfo, bool)> = Vec::new();
         let mut asked: Vec<KeptId> = Vec::new();
         for d in &devices {
             tied_to(ui, ("midi-device", &d.id, &d.name, app.midi.arrival(&d.id)), |ui| {
                 ui.horizontal(|ui| {
                     let mut enabled = d.enabled;
                     if ui.checkbox(&mut enabled, &d.name).changed() {
-                        toggles.push((d.id.clone(), enabled));
+                        toggles.push((d, enabled));
                     }
                     let state = if d.connected { "connected" } else { "disconnected" };
                     let color = if d.connected { theme::ACCENT } else { theme::WARNING };
@@ -348,15 +352,20 @@ fn midi_devices(app: &mut App, ui: &mut egui::Ui) {
             app.midi.rescan();
             app.midi_devices_changed();
         }
-        for (id, enabled) in toggles {
+        for (d, enabled) in toggles {
+            let id = d.id.clone();
             if enabled {
-                match app.midi.enable(&id) {
+                // (the device that was ticked, not whichever has its address by now)
+                match app.midi.enable_named(&id, &d.name) {
                     Ok(()) => {
                         if !app.prefs.midi_enabled.contains(&id) {
                             app.prefs.midi_enabled.push(id);
                         }
                     }
-                    Err(e) => app.status_line = format!("MIDI: {e}"),
+                    Err(e) => {
+                        app.status_line = format!("MIDI: {e}");
+                        app.midi.rescan(); // list what is there now
+                    }
                 }
             } else {
                 if let Some((source, releases)) = app.midi.disable(&id) {

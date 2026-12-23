@@ -79,7 +79,7 @@ The toolbar shows the keys you are holding, by name (middle C is C4), and the ch
 **A MIDI keyboard that plays too quietly (or too loudly).** Keyboards differ in the velocity they send for the same touch. In **Settings › MIDI input**, each device you ticked has a **Velocity** row:
 
 - The slider multiplies the velocity of every note the device plays, from 0.25× to 4.00×. 1.00× leaves it as the device sent it; at 2.00× a velocity of 40 plays as 80. Nothing goes above 127, so a high multiplier makes hard presses all alike.
-- **Fixed** gives every note the same velocity (1–127), however hard you press; the multiplier then does nothing.
+- **Fixed** gives every note the same velocity (1–127), however hard you press; the multiplier then does nothing until you turn **Fixed** off.
 - **Last note** shows what the device sent and what rawDAWg plays, for example `40 → 80`. Press keys as you normally do and raise the slider until your normal touch lands where you want it.
 - **Reset** goes back to 1.00× and no fixed velocity.
 

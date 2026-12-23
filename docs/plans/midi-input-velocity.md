@@ -1,7 +1,7 @@
 # Implementation plan — Velocity adjustment for each MIDI input device
 
 Status: slices 1–4 implemented on branch `feat/midi-input-velocity` (ADR 0023), owner decisions
-at their defaults, then 1 and 4 changed by review 6471695056, and the matching by reviews 6475065674 and 6475447260 (2026-12-23) · Date: 2026-12-22 · Issue:
+at their defaults, then 1 and 4 changed by review 6471695056, and the matching by reviews 6475065674, 6475447260 and 6476304316 (2026-12-23) · Date: 2026-12-22 · Issue:
 [rawdawg-audio/rawDAWg#94](https://github.com/rawdawg-audio/rawDAWg/issues/94) · Requirements:
 IO-01 (physical MIDI controllers: velocity), IO-03 (live note recording); one clause added to
 `docs/UI_UX.md` §"Settings > MIDI" (owner decision 3) · ADR:
@@ -187,7 +187,7 @@ and on-screen piano, MIDI learn and controller mappings, pressure, bend and cont
    is. MIDI-learn mappings still match the full port name. Neither is changed here.
 7. Not verified with hardware on the development machine (no MIDI under WSL): gate MIDI-01.
 
-## Amended by reviews 6471695056, 6475065674 and 6475447260 (2026-12-23)
+## Amended by reviews 6471695056, 6475065674, 6475447260 and 6476304316 (2026-12-23)
 
 Where this section differs from the rest of the plan, this section holds.
 
@@ -263,6 +263,23 @@ Review 6475447260, three more findings, each reproduced by a failing test first:
 The last one is for a gap found on the way: a device that came or went during a drag cut it off,
 and the change was not saved. The preferences are now saved when the pointer is up, whatever has
 become of the row. 17 mutations, all caught.
+
+Review 6476304316, two more findings, each reproduced by a failing test first:
+
+- **Two answers with one fixed velocity** and different multipliers read alike and shared an id, so
+  one could get the other's click: an answer is tied to its whole setting, and shows it.
+- **Ticking a device** opened its port by address: another device that took the address since the
+  last scan was opened and kept as enabled. The name is checked before anything is opened; if it
+  differs, the status line says so and the list is read again.
+
+| Test | Mutations that fail it |
+|---|---|
+| `an_answer_pressed_on_a_velocity_setting_that_comes_into_use_gives_no_other` | the id from the fixed velocity alone |
+| `a_click_on_a_midi_device_that_is_replaced_reaches_no_other_device` | the id without the device's arrival |
+| `ticking_a_midi_device_that_was_replaced_since_the_last_scan_enables_no_other` (no scan in between) | opened by address; the list not read again |
+| `a_device_is_enabled_only_as_the_one_it_was_listed_as` (the manager) | the name not compared; compared only after the other device's state was touched |
+
+6 mutations, all caught.
 
 ## Slices
 

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 /// How a device's note-on velocities are adjusted. Always valid: [`VelocityAdjust::new`] is the
 /// only way to make one from outside values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct VelocityAdjust {
     /// The multiplier in hundredths (25–400).
     percent: u16,
