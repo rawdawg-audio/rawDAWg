@@ -215,7 +215,7 @@ fn velocity_row(app: &mut App, ui: &mut egui::Ui, d: &rawdawg_midi::MidiDeviceIn
 
 pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
     let mut open = app.show_settings;
-    egui::Window::new("Settings").id(egui::Id::unique("Settings")).open(&mut open).default_size([560.0, 480.0]).resizable(true).collapsible(false).show(ctx, |ui| {
+    egui::Window::new("Settings").id(egui::Id::unique("Settings")).open(&mut open).default_size([640.0, 840.0]).vscroll(true).resizable(true).collapsible(false).show(ctx, |ui| {
         ui.heading("Audio");
         let mut apply = false;
         let mut rescan = false;

@@ -20055,6 +20055,32 @@ fn settings_adjusts_the_velocity_of_each_midi_device_and_saves_it_once_a_drag_en
 }
 
 #[test]
+fn everything_in_settings_stays_in_reach_on_a_small_window_with_several_midi_devices() {
+    // each enabled MIDI device adds a row; on the smallest supported window (1024×720) they
+    // pushed the plugin folders off the screen, with no way to scroll to them
+    let mut h = Harness::new(None);
+    h.size = egui::vec2(1024.0, 720.0);
+    let _devices: Vec<_> = ["A", "B", "C", "D"].map(|n| h.app.midi.add_test_device(n, n)).into();
+    h.app.show_settings = true;
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let window = h.ctx.memory(|m| m.area_rect(egui::Id::unique("Settings"))).expect("Settings is open");
+    assert!(window.bottom() <= 720.0, "the window fits: {window:?}");
+    let slider = h.node("Velocity multiplier, A").expect("the first device's row");
+    assert!(window.contains_rect(slider), "{slider:?} in {window:?}");
+    for _ in 0..30 {
+        h.scroll(egui::pos2(window.center().x, window.bottom() - 40.0), -90.0);
+    }
+    let add = h.node("Add folder").expect("the plugin folders");
+    assert!(window.contains_rect(add), "scrolled into view: {add:?} in {window:?}");
+    h.app.settings.plugin_path_input = "/nowhere/plugins".into();
+    h.click_at(add.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert!(h.app.plugin_host.last_error.as_deref().is_some_and(|e| e.contains("is not a folder")), "and it takes the click");
+}
+
+#[test]
 fn a_take_holds_the_adjusted_velocity_and_replays_it_unscaled() {
     // issue #94, the whole way: the device's bytes, the route, the engine, the take, its replay
     // with the setting still on
