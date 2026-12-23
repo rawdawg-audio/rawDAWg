@@ -108,7 +108,9 @@ jobs:
         run: cargo xtask verify --suite headless
       - name: Plugin verification suite (Ubuntu, under Xvfb for the editor window checks)
         if: runner.os == 'Linux'
-        run: xvfb-run -a -s "-screen 0 1280x1024x24" cargo xtask verify --suite plugins
+        # -noreset: without it Xvfb resets when its last window closes, and an editor opened
+        # during the reset fails with "X11: Connection reset by peer"
+        run: xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" cargo xtask verify --suite plugins
       - name: Plugin verification suite
         if: runner.os == 'Windows'
         run: cargo xtask verify --suite plugins
