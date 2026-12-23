@@ -20653,6 +20653,165 @@ fn another_midi_device_at_a_reused_address_is_connected_once_the_one_before_it_i
     assert_eq!(h.app.held_notes.pitches(), [64]);
 }
 
+/// Settings with MIDI devices in it: `plugged` present and not enabled, and `kept` velocity
+/// multipliers by device name.
+fn settings_with_midi(plugged: &[(&str, &str)], kept: &[(&str, f32)]) -> Harness {
+    let mut h = Harness::new(None);
+    h.app.midi.set_stable_port_ids(false); // ALSA addresses, on any system
+    let saved = |(name, m): &(&str, f32)| rawdawg_midi::SavedVelocity { name: (*name).into(), port: None, adjust: rawdawg_midi::VelocityAdjust::new(*m, None) };
+    h.app.midi.load_velocities(kept.iter().map(saved).collect());
+    h.app.midi.plug_test_devices(plugged);
+    h.app.midi.rescan();
+    h.app.midi_devices_changed();
+    h.app.show_settings = true;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h
+}
+
+/// Press at the widget `name`, and let go in the frame whose scan finds the device at `address`
+/// replaced by `by`: the widget under the pointer may then be another one's.
+fn click_while_a_device_is_replaced(h: &mut Harness, name: &str, address: &str, by: &str) {
+    let pos = h.node(name).unwrap_or_else(|| panic!("no {name}")).center();
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.move_to(pos);
+    h.frame(vec![button(true)]);
+    h.app.midi.unplug_test_device(address);
+    h.app.midi.plug_test_devices(&[(address, by)]);
+    h.app.midi_rescan_counter = 59; // the automatic scan, in the next frame
+    h.frame(vec![button(false)]);
+    assert!(h.app.midi.devices().iter().any(|d| d.name == by), "found by that scan");
+    h.frame(vec![]);
+}
+
+#[test]
+fn forget_pressed_on_a_kept_velocity_that_comes_into_use_forgets_no_other() {
+    let mut h = settings_with_midi(&[("20:0", "X")], &[("A", 2.0), ("B", 3.0)]);
+    click_while_a_device_is_replaced(&mut h, "Forget velocity 2.00×, A", "20:0", "A");
+    let kept: Vec<_> = h.app.prefs.midi_velocity.iter().map(|v| (v.name.as_str(), v.multiplier)).collect();
+    assert_eq!(kept, [("A", 2.0), ("B", 3.0)], "review 6475447260 of PR #99: B's was deleted");
+}
+
+#[test]
+fn a_click_on_a_midi_device_that_is_replaced_reaches_no_other_device() {
+    // the tick of a device that is not enabled
+    let mut h = settings_with_midi(&[("20:0", "X")], &[]);
+    click_while_a_device_is_replaced(&mut h, "X", "20:0", "A");
+    assert!(h.app.midi.enabled_ids().is_empty() && h.app.prefs.midi_enabled.is_empty());
+    // Reset and Fixed of an enabled one, whose address (and place in the list) another gets
+    for button in ["Reset velocity, A 20:0", "Fixed velocity, A 20:0"] {
+        let mut h = settings_with_midi(&[("20:0", "A 20:0")], &[("A", 2.0), ("B", 3.0)]);
+        h.app.midi.enable("20:0").unwrap();
+        h.frame(vec![]);
+        h.frame(vec![]);
+        click_while_a_device_is_replaced(&mut h, button, "20:0", "B 20:0");
+        assert!(h.node("Reset velocity, B 20:0").is_some(), "its row is where the other one's was");
+        let kept: Vec<_> = h.app.prefs.midi_velocity.iter().map(|v| (v.name.as_str(), v.multiplier, v.fixed)).collect();
+        assert_eq!(kept, [("A", 2.0, None), ("B", 3.0, None)], "{button}");
+    }
+    // the answer about one device is not another's
+    let mut h = settings_with_midi(&[("20:0", "A 20:0")], &[("A", 2.0), ("A", 0.5), ("B", 2.0), ("B", 0.5)]);
+    h.app.midi.enable("20:0").unwrap();
+    h.frame(vec![]);
+    h.frame(vec![]);
+    click_while_a_device_is_replaced(&mut h, "Velocity setting 2.00×, A 20:0", "20:0", "B 20:0");
+    assert!(h.node("Velocity setting 2.00×, B 20:0").is_some(), "still asked");
+    // and an undisturbed click still arrives
+    let at = h.node("Velocity setting 2.00×, B 20:0").unwrap().center();
+    h.click_at(at, egui::PointerButton::Primary);
+    assert_eq!(h.app.midi.velocity("20:0").multiplier(), 2.0);
+}
+
+#[test]
+fn what_follows_the_midi_devices_in_settings_keeps_its_click_when_the_list_grows() {
+    // its id moved on with the list: the click was lost, or went to a neighbour
+    let mut h = settings_with_midi(&[], &[]);
+    let window = h.ctx.memory(|m| m.area_rect(egui::Id::unique("Settings"))).expect("Settings is open");
+    for _ in 0..30 {
+        h.scroll(egui::pos2(window.center().x, window.bottom() - 40.0), -90.0);
+    }
+    h.app.settings.plugin_path_input = "/nowhere/plugins".into();
+    h.app.midi.plug_test_devices(&[("20:0", "X"), ("24:0", "Y")]);
+    let pos = h.node("Add folder").expect("the plugin folders").center();
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.move_to(pos);
+    h.frame(vec![button(true)]);
+    h.app.midi_rescan_counter = 59; // the automatic scan, in the next frame
+    h.frame(vec![button(false)]);
+    assert_eq!(h.app.midi.devices().len(), 2, "found by that scan");
+    assert!(h.app.plugin_host.last_error.as_deref().is_some_and(|e| e.contains("is not a folder")), "{:?}", h.app.plugin_host.last_error);
+}
+
+#[test]
+fn a_velocity_drag_goes_on_when_the_list_moves_and_is_saved_when_its_device_goes() {
+    let mut h = settings_with_midi(&[("24:0", "M 24:0")], &[]);
+    h.app.midi.enable("24:0").unwrap();
+    h.frame(vec![]);
+    let slider = h.node("Velocity multiplier, M 24:0").expect("the slider");
+    let button =
+        |x: f32, pressed| egui::Event::PointerButton { pos: egui::pos2(x, slider.center().y), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let at = |part: f32| egui::pos2(slider.left() + slider.width() * part, slider.center().y);
+    let now = |h: &Harness| h.app.midi.velocity("24:0").multiplier();
+    h.move_to(slider.center());
+    h.frame(vec![button(slider.center().x, true)]);
+    h.move_to(at(0.4));
+    // a device that is listed before it: the slider is a row further down now
+    h.app.midi.plug_test_devices(&[("20:0", "A")]);
+    h.app.midi_rescan_counter = 59;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(h.node("Velocity multiplier, M 24:0").unwrap().top() > slider.top() + 5.0, "moved");
+    let before = now(&h);
+    h.move_to(at(0.5));
+    h.frame(vec![]);
+    assert!(now(&h) > before, "the drag goes on: {} after {before}", now(&h));
+    // its device goes before the button comes up
+    let (saves, last) = (h.app.prefs_saves.get(), now(&h));
+    h.app.midi.unplug_test_device("24:0");
+    h.app.midi_rescan_counter = 59;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(h.node("Velocity multiplier, M 24:0").is_none());
+    assert_eq!(h.app.prefs_saves.get(), saves, "not while the pointer is down");
+    h.frame(vec![button(at(0.5).x, false)]);
+    h.frame(vec![]);
+    assert_eq!(h.app.prefs_saves.get(), saves + 1);
+    assert_eq!(h.app.prefs.midi_velocity.iter().map(|v| v.multiplier).collect::<Vec<_>>(), [last]);
+}
+
+#[test]
+fn changing_the_velocity_of_a_device_known_by_its_name_alone_asks_whether_it_is_the_same() {
+    // review 6475447260 of PR #99: Reset on a new keyboard deleted what was kept for its twin
+    use egui::PointerButton::Primary;
+    let start = || {
+        let mut h = settings_with_midi(&[("20:0", "Keys 20:0")], &[("Keys", 2.0)]);
+        h.app.midi.enable("20:0").unwrap();
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert!(h.node("Same device as 2.00×, Keys 20:0").is_none(), "nothing changed, nothing asked");
+        h
+    };
+    let click = |h: &mut Harness, name: &str| {
+        let at = h.node(name).unwrap_or_else(|| panic!("no {name}")).center();
+        h.click_at(at, Primary);
+        h.frame(vec![]);
+    };
+    let kept = |h: &Harness| h.app.prefs.midi_velocity.iter().map(|v| v.multiplier).collect::<Vec<_>>();
+    let mut h = start();
+    click(&mut h, "Reset velocity, Keys 20:0");
+    assert_eq!((h.app.midi.velocity("20:0").multiplier(), kept(&h)), (1.0, vec![2.0, 1.0]));
+    assert!(h.node("Forget velocity 2.00×, Keys").is_none(), "asked once, at the device");
+    click(&mut h, "Another device than 2.00×, Keys 20:0");
+    assert_eq!(kept(&h), [2.0, 1.0]);
+    assert!(h.node("Same device as 2.00×, Keys 20:0").is_none() && h.node("Forget velocity 2.00×, Keys").is_some());
+    let mut h = start();
+    click(&mut h, "Reset velocity, Keys 20:0");
+    let saves = h.app.prefs_saves.get();
+    click(&mut h, "Same device as 2.00×, Keys 20:0");
+    assert!(kept(&h).is_empty() && h.node("Same device as 2.00×, Keys 20:0").is_none());
+    assert_eq!(h.app.prefs_saves.get(), saves + 1);
+}
+
 #[test]
 fn a_take_holds_the_adjusted_velocity_and_replays_it_unscaled() {
     // issue #94, the whole way: the device's bytes, the route, the engine, the take, its replay

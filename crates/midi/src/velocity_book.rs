@@ -4,7 +4,8 @@
 //! reconnections belongs to a **unit**, one physical device: a port that appears gets the
 //! setting of a known unit only when no other setting could be meant. Otherwise it plays
 //! unadjusted until the user says which setting is its own ([`VelocityBook::choose`]). How many
-//! units are missing never tells which unit is present.
+//! units are missing never tells which unit is present, and a match by the name alone never
+//! costs the unit it may be wrong about its setting ([`VelocityBook::set`]).
 
 use crate::velocity::{VelocityAdjust, VelocityCell, without_alsa_address};
 use std::collections::{BTreeSet, HashMap};
@@ -21,8 +22,13 @@ pub struct SavedVelocity {
     pub adjust: VelocityAdjust,
 }
 
+/// Names one kept setting for as long as rawDAWg runs, whatever else is kept or comes into use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct KeptId(u64);
+
 /// One physical device, as far as it can be told from others.
 struct Unit {
+    id: KeptId,
     name: String,
     port: Option<String>,
     adjust: VelocityAdjust,
@@ -31,6 +37,16 @@ struct Unit {
     /// It was matched by its name alone, being the only port of it: when a second one appears,
     /// either may be this unit.
     assumed: bool,
+    /// The unit it was assumed to be until its setting was changed: the user has not said yet
+    /// whether it is.
+    instead_of: Option<KeptId>,
+}
+
+/// A port as long as one device is at it.
+struct PortState {
+    arrival: u64,
+    /// The live setting and the monitor.
+    cell: Arc<VelocityCell>,
 }
 
 pub(crate) struct VelocityBook {
@@ -38,17 +54,19 @@ pub(crate) struct VelocityBook {
     /// Windows), rather than an address given in the order devices are plugged in (ALSA).
     stable_ids: bool,
     units: Vec<Unit>,
-    /// The live setting and monitor of each port, by port id.
-    cells: HashMap<String, Arc<VelocityCell>>,
+    /// By port id.
+    ports: HashMap<String, PortState>,
     /// The ports present now: (id, device name).
     present: Vec<(String, String)>,
     /// The names several ports had at once in this session: a name alone says nothing about them.
     several: BTreeSet<String>,
+    /// Counts the units and arrivals, so each has a number no other had.
+    serial: u64,
 }
 
 impl Default for VelocityBook {
     fn default() -> Self {
-        Self { stable_ids: !cfg!(target_os = "linux"), units: Vec::new(), cells: HashMap::new(), present: Vec::new(), several: BTreeSet::new() }
+        Self { stable_ids: !cfg!(target_os = "linux"), units: Vec::new(), ports: HashMap::new(), present: Vec::new(), several: BTreeSet::new(), serial: 0 }
     }
 }
 
@@ -67,18 +85,39 @@ impl VelocityBook {
         self.units.iter().find(|u| u.here && u.port.as_deref() == Some(port))
     }
 
-    fn unit_mut(&mut self, port: &str) -> Option<&mut Unit> {
-        self.units.iter_mut().find(|u| u.here && u.port.as_deref() == Some(port))
+    fn next_serial(&mut self) -> u64 {
+        self.serial += 1;
+        self.serial
+    }
+
+    fn port(&mut self, port: &str) -> &PortState {
+        let arrival = self.next_serial();
+        self.ports.entry(port.to_owned()).or_insert_with(|| PortState { arrival, cell: Arc::default() })
     }
 
     /// The live setting of a port, shared with its device thread.
     pub fn cell(&mut self, port: &str) -> &Arc<VelocityCell> {
-        self.cells.entry(port.to_owned()).or_default()
+        &self.port(port).cell
+    }
+
+    /// Which device is at the port now: another number for each that comes.
+    pub fn arrival(&self, port: &str) -> Option<u64> {
+        self.ports.get(port).map(|p| p.arrival)
+    }
+
+    /// Another unit, at `port` now.
+    fn add(&mut self, name: String, port: &str, adjust: VelocityAdjust, instead_of: Option<KeptId>) {
+        let id = KeptId(self.next_serial());
+        self.units.push(Unit { id, name, port: Some(port.to_owned()), adjust, here: true, assumed: false, instead_of });
     }
 
     /// The settings kept from the last session, in place of everything known so far.
     pub fn load(&mut self, saved: Vec<SavedVelocity>) {
-        self.units = saved.into_iter().map(|s| Unit { name: s.name, port: s.port, adjust: s.adjust, here: false, assumed: false }).collect();
+        self.units.clear();
+        for s in saved {
+            let id = KeptId(self.next_serial());
+            self.units.push(Unit { id, name: s.name, port: s.port, adjust: s.adjust, here: false, assumed: false, instead_of: None });
+        }
         self.resolve();
     }
 
@@ -104,7 +143,7 @@ impl VelocityBook {
         // another device at the same address gets a setting and a monitor of its own
         let before = std::mem::replace(&mut self.present, now);
         let present = &self.present;
-        self.cells.retain(|id, _| present.iter().any(|p| p.0 == *id && before.contains(p)));
+        self.ports.retain(|id, _| present.iter().any(|p| p.0 == *id && before.contains(p)));
         for u in &mut self.units {
             u.here &= present.iter().any(|(id, name)| u.port.as_ref() == Some(id) && u.name == *name);
         }
@@ -131,10 +170,9 @@ impl VelocityBook {
     /// stays that port's. Elsewhere the kept units of one name and setting are alike, and one of
     /// them is taken.
     fn claim(&mut self, port: &str, name: &str, adjust: VelocityAdjust, assumed: bool) {
-        let port = Some(port.to_owned());
         match self.units.iter_mut().find(|u| !self.stable_ids && !u.here && u.name == name && u.adjust == adjust) {
-            Some(u) => (u.port, u.here, u.assumed) = (port, true, assumed),
-            None => self.units.push(Unit { name: name.to_owned(), port, adjust, here: true, assumed }),
+            Some(u) => (u.port, u.here, u.assumed, u.instead_of) = (Some(port.to_owned()), true, assumed, None),
+            None => self.add(name.to_owned(), port, adjust, None),
         }
     }
 
@@ -154,8 +192,9 @@ impl VelocityBook {
             if candidates.iter().all(|a| a.is_default()) {
                 // whichever it is, known or new
                 self.claim(&id, &name, VelocityAdjust::default(), false);
-            } else if !self.stable_ids && !self.several.contains(&name) && candidates.iter().all(|a| *a == candidates[0]) {
-                // the only port of its name, and one setting kept for it
+            } else if !self.stable_ids && !self.several.contains(&name) && candidates.len() == 1 {
+                // the only port of its name, and one unit kept for it (two with equal settings
+                // are two: it may be neither)
                 self.claim(&id, &name, candidates[0], true);
             }
             // else the user says which (`choose`)
@@ -166,24 +205,55 @@ impl VelocityBook {
         }
     }
 
+    /// Change the setting of the device at `port`. A unit it was only assumed to be keeps its own
+    /// (it may be away): the device gets another, until the user says it is the same
+    /// ([`Self::in_doubt`]) or gives it the kept setting back.
     pub fn set(&mut self, port: &str, adjust: VelocityAdjust) {
-        if let Some(u) = self.unit_mut(port) {
-            u.adjust = adjust;
-        } else if let Some((_, name)) = self.present.iter().find(|(id, _)| id == port) {
-            self.units.push(Unit { name: name.clone(), port: Some(port.to_owned()), adjust, here: true, assumed: false });
+        if let Some(i) = self.units.iter().position(|u| u.here && u.port.as_deref() == Some(port)) {
+            let before = self.units[i].instead_of;
+            if self.units[i].adjust == adjust {
+                return;
+            } else if self.units[i].assumed {
+                let u = &mut self.units[i];
+                (u.here, u.assumed) = (false, false);
+                let (id, name) = (u.id, u.name.clone());
+                self.add(name, port, adjust, Some(id));
+            } else if let Some(u) = self.units.iter_mut().find(|u| Some(u.id) == before && !u.here && u.adjust == adjust) {
+                (u.port, u.here, u.assumed) = (Some(port.to_owned()), true, true);
+                self.units.remove(i);
+            } else {
+                self.units[i].adjust = adjust;
+            }
+        } else if let Some((_, name)) = self.present.iter().find(|(id, _)| id == port).cloned() {
+            self.add(name, port, adjust, None);
             self.resolve();
         }
-        if let Some(cell) = self.cells.get(port) {
-            cell.set(adjust);
+        if let Some(p) = self.ports.get(port) {
+            p.cell.set(adjust);
+        }
+    }
+
+    /// The kept setting this port's device was assumed to have before its own was changed, while
+    /// the user has not said whether it is that device: [`Self::forget`] it (the same one), or
+    /// [`Self::keep_both`].
+    pub fn in_doubt(&self, port: &str) -> Option<(KeptId, SavedVelocity)> {
+        let id = self.unit(port)?.instead_of?;
+        self.units.iter().find(|u| u.id == id && !u.here).map(|u| (id, self.as_saved(u)))
+    }
+
+    /// The device at this port is another one than [`Self::in_doubt`].
+    pub fn keep_both(&mut self, port: &str) {
+        if let Some(u) = self.units.iter_mut().find(|u| u.here && u.port.as_deref() == Some(port)) {
+            u.instead_of = None;
         }
     }
 
     pub fn get(&self, port: &str) -> VelocityAdjust {
-        self.cells.get(port).map(|c| c.get()).unwrap_or_default()
+        self.ports.get(port).map(|p| p.cell.get()).unwrap_or_default()
     }
 
     pub fn last(&self, port: &str) -> Option<(u8, u8)> {
-        self.cells.get(port)?.last()
+        self.ports.get(port)?.cell.last()
     }
 
     /// The settings that could be this port's, when that cannot be told: those kept for units it
@@ -220,29 +290,28 @@ impl VelocityBook {
         self.units.iter().any(|u| u.name == unit.name && !u.adjust.is_default())
     }
 
-    fn saved_where(&self, which: impl Fn(&Unit) -> bool) -> Vec<SavedVelocity> {
-        let port = |u: &Unit| u.port.clone().filter(|_| self.stable_ids);
-        self.units.iter().filter(|u| self.kept(u) && which(u)).map(|u| SavedVelocity { name: u.name.clone(), port: port(u), adjust: u.adjust }).collect()
+    fn as_saved(&self, u: &Unit) -> SavedVelocity {
+        SavedVelocity { name: u.name.clone(), port: u.port.clone().filter(|_| self.stable_ids), adjust: u.adjust }
     }
 
     /// What to keep for the next session.
     pub fn saved(&self) -> Vec<SavedVelocity> {
-        self.saved_where(|_| true)
+        self.units.iter().filter(|u| self.kept(u)).map(|u| self.as_saved(u)).collect()
     }
 
     /// The kept settings that no port present now has.
-    pub fn unused(&self) -> Vec<SavedVelocity> {
-        self.saved_where(|u| !u.here)
+    pub fn unused(&self) -> Vec<(KeptId, SavedVelocity)> {
+        self.units.iter().filter(|u| self.kept(u) && !u.here).map(|u| (u.id, self.as_saved(u))).collect()
     }
 
-    /// Drop one of [`Self::unused`] (a device that is gone for good), and match again.
-    pub fn forget(&mut self, saved: &SavedVelocity) {
-        let stable = self.stable_ids;
-        if let Some(i) = self.units.iter().position(|u| !u.here && u.name == saved.name && u.adjust == saved.adjust && (!stable || u.port == saved.port)) {
-            self.units.remove(i);
+    /// Drop one of [`Self::unused`] (a device that is gone for good), and match again. One that
+    /// has come into use since is left alone.
+    pub fn forget(&mut self, id: KeptId) {
+        if let Some(i) = self.units.iter().position(|u| u.id == id && !u.here) {
+            let name = self.units.remove(i).name;
             // (said to be gone: what is left of its name may be told by the name again)
-            if self.present.iter().filter(|(_, n)| *n == saved.name).count() < 2 {
-                self.several.remove(&saved.name);
+            if self.present.iter().filter(|(_, n)| *n == name).count() < 2 {
+                self.several.remove(&name);
             }
             self.resolve();
         }
@@ -281,6 +350,94 @@ mod tests {
     /// What is kept for a device: at a stable port, or (ALSA) one named as [`A`] is.
     fn kept(port: Option<&str>, multiplier: f32) -> SavedVelocity {
         SavedVelocity { name: if port.is_some() { "Keys" } else { "Keys:Keys MIDI 1" }.into(), port: port.map(Into::into), adjust: times(multiplier) }
+    }
+
+    /// Forget the kept setting that is not in use and reads as `saved`.
+    fn forget(b: &mut VelocityBook, saved: &SavedVelocity) {
+        let id = b.unused().iter().find(|(_, s)| s == saved).expect("not in use").0;
+        b.forget(id);
+    }
+
+    fn unused(b: &VelocityBook) -> Vec<SavedVelocity> {
+        b.unused().into_iter().map(|(_, s)| s).collect()
+    }
+
+    #[test]
+    fn a_device_known_by_its_name_alone_does_not_overwrite_the_setting_it_was_given() {
+        // review 6475447260 of PR #99: A was adjusted, B is here alone and gets A's setting
+        let start = || {
+            let mut b = book(false);
+            b.load(vec![kept(None, X2)]);
+            present(&mut b, &[B]);
+            assert_eq!((b.get(B.0), b.in_doubt(B.0)), (times(X2), None));
+            b
+        };
+        // Reset, or any other change, is B's; then A comes back, now or in the next session
+        for changed in [1.0, 3.0] {
+            let mut b = start();
+            b.set(B.0, times(changed));
+            assert_eq!((b.get(B.0), b.saved()), (times(changed), vec![kept(None, X2), kept(None, changed)]));
+            assert_eq!(b.in_doubt(B.0).map(|(_, s)| s), Some(kept(None, X2)));
+            let next = restarted(&b);
+            for mut b in [b, next] {
+                present(&mut b, &[A, B]);
+                assert!(b.choices(A.0).contains(&times(X2)));
+                b.choose(A.0, times(X2));
+                assert_eq!(b.get(A.0), times(X2));
+                assert_eq!(b.in_doubt(B.0), None, "A is here: no more doubt");
+            }
+        }
+        // the user says it is the same device: one setting, the new one
+        let mut b = start();
+        b.set(B.0, times(3.0));
+        b.set(B.0, times(4.0));
+        let (id, _) = b.in_doubt(B.0).expect("one question, however often it changes");
+        b.forget(id);
+        assert_eq!((b.saved(), b.in_doubt(B.0), b.get(B.0)), (vec![kept(None, 4.0)], None, times(4.0)));
+        b.set(B.0, times(1.0));
+        assert!(b.saved().is_empty(), "known now: Reset leaves nothing behind");
+        // or another one: both are kept
+        let mut b = start();
+        b.set(B.0, times(3.0));
+        b.keep_both(B.0);
+        assert_eq!((b.saved(), b.in_doubt(B.0)), (vec![kept(None, X2), kept(None, 3.0)], None));
+        // or it is given the kept setting back: as before the change
+        let mut b = start();
+        b.set(B.0, times(3.0));
+        b.set(B.0, times(X2));
+        assert_eq!((b.saved(), b.in_doubt(B.0)), (vec![kept(None, X2)], None));
+        b.set(B.0, times(1.0));
+        assert_eq!(b.saved(), [kept(None, X2), kept(None, 1.0)], "still only assumed");
+    }
+
+    #[test]
+    fn two_kept_units_are_two_however_equal_their_settings() {
+        // review 6475447260 of PR #99: a third keyboard, alone, played at the setting of both
+        let mut b = book(false);
+        b.load(vec![kept(None, 4.0), kept(None, 4.0)]);
+        present(&mut b, &[C]);
+        assert_eq!((b.get(C.0), b.choices(C.0)), (times(1.0), vec![times(4.0), times(1.0)]));
+        b.choose(C.0, times(1.0));
+        assert_eq!(b.saved().len(), 3);
+    }
+
+    #[test]
+    fn a_kept_setting_is_forgotten_only_while_it_is_not_in_use() {
+        let mut b = book(false);
+        b.load(vec![kept(None, X2)]);
+        let (id, _) = b.unused()[0];
+        present(&mut b, &[A]);
+        b.forget(id);
+        assert_eq!((b.saved(), b.get(A.0)), (vec![kept(None, X2)], times(X2)));
+        // each device that comes to a port is told from the one before
+        let first = b.arrival(A.0);
+        present(&mut b, &[A]);
+        assert_eq!(b.arrival(A.0), first);
+        present(&mut b, &[(A.0, "Other 24:0")]);
+        let other = b.arrival(A.0);
+        present(&mut b, &[]);
+        present(&mut b, &[(A.0, "Other 24:0")]);
+        assert!(first.is_some() && first != other && other.is_some() && b.arrival(A.0) != other);
     }
 
     #[test]
@@ -340,7 +497,7 @@ mod tests {
         present(&mut alone, &[A]);
         assert_eq!((alone.get(A.0), alone.choices(A.0)), (times(1.0), vec![times(X2), times(1.0)]));
         alone.choose(A.0, times(1.0));
-        assert_eq!(alone.unused().iter().map(|s| s.adjust).collect::<Vec<_>>(), [times(X2)], "the other's is kept");
+        assert_eq!(unused(&alone).iter().map(|s| s.adjust).collect::<Vec<_>>(), [times(X2)], "the other's is kept");
         assert_eq!(alone.saved().len(), 2, "and no third unit was made up");
     }
 
@@ -352,7 +509,7 @@ mod tests {
         present(&mut b, &[B, C]);
         b.choose(B.0, times(1.0));
         assert_eq!((b.get(C.0), b.choices(C.0)), (times(1.0), vec![times(X2), times(1.0)]), "C may be A or a new one");
-        assert_eq!(b.unused(), [kept(None, X2)], "A's setting is not used up");
+        assert_eq!(unused(&b), [kept(None, X2)], "A's setting is not used up");
         b.choose(C.0, times(1.0));
         present(&mut b, &[B, C, A]);
         assert_eq!(b.choices(A.0), [times(X2), times(1.0)]);
@@ -471,13 +628,13 @@ mod tests {
             assert_eq!([b.get("usb#a"), b.get("usb#c")], [times(X2); 2]);
             assert!(b.choices("usb#a").is_empty(), "a is where it was: nothing to ask");
             // the old socket's is dropped by the user, and only that one
-            b.forget(&kept(Some("usb#b"), X2));
+            forget(&mut b, &kept(Some("usb#b"), X2));
             assert_eq!(b.saved().iter().filter_map(|s| s.port.as_deref()).collect::<Vec<_>>(), ["usb#a", "usb#c"]);
         }
         // so also while both are away: the one the user names, not its equal
         let mut b = book(true);
         b.load(["usb#a", "usb#b"].map(|p| kept(Some(p), X2)).into());
-        b.forget(&kept(Some("usb#b"), X2));
+        forget(&mut b, &kept(Some("usb#b"), X2));
         assert_eq!(b.saved(), [kept(Some("usb#a"), X2)]);
         // the default too is kept for the port that has it
         let mut b = book(true);
@@ -517,8 +674,7 @@ mod tests {
         let mut next = restarted(&b);
         present(&mut next, &[A]);
         assert_eq!(next.unused().len(), 2);
-        let sold = next.unused().into_iter().find(|s| s.adjust == times(0.5)).unwrap();
-        next.forget(&sold);
+        forget(&mut next, &kept(None, 0.5));
         assert_eq!(next.get(A.0), times(X2), "only one is left it can be");
         assert!(next.unused().is_empty());
         assert_eq!(next.saved().len(), 1);
@@ -526,7 +682,7 @@ mod tests {
         present(&mut b, &[]);
         present(&mut b, &[C]);
         assert_eq!(b.choices(C.0).len(), 3);
-        b.forget(&kept(None, 0.5));
+        forget(&mut b, &kept(None, 0.5));
         assert_eq!((b.get(C.0), b.choices(C.0).len()), (times(X2), 0));
     }
 

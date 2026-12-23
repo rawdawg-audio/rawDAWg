@@ -1,7 +1,7 @@
 # Implementation plan — Velocity adjustment for each MIDI input device
 
 Status: slices 1–4 implemented on branch `feat/midi-input-velocity` (ADR 0023), owner decisions
-at their defaults, then 1 and 4 changed by review 6471695056, and the matching by review 6475065674 (2026-12-23) · Date: 2026-12-22 · Issue:
+at their defaults, then 1 and 4 changed by review 6471695056, and the matching by reviews 6475065674 and 6475447260 (2026-12-23) · Date: 2026-12-22 · Issue:
 [rawdawg-audio/rawDAWg#94](https://github.com/rawdawg-audio/rawDAWg/issues/94) · Requirements:
 IO-01 (physical MIDI controllers: velocity), IO-03 (live note recording); one clause added to
 `docs/UI_UX.md` §"Settings > MIDI" (owner decision 3) · ADR:
@@ -187,7 +187,7 @@ and on-screen piano, MIDI learn and controller mappings, pressure, bend and cont
    is. MIDI-learn mappings still match the full port name. Neither is changed here.
 7. Not verified with hardware on the development machine (no MIDI under WSL): gate MIDI-01.
 
-## Amended by reviews 6471695056 and 6475065674 (2026-12-23)
+## Amended by reviews 6471695056, 6475065674 and 6475447260 (2026-12-23)
 
 Where this section differs from the rest of the plan, this section holds.
 
@@ -238,6 +238,31 @@ Review 6475065674, three more findings, each reproduced by a failing test first:
 | `devices_at_the_default_need_no_choice_and_nothing_kept` | defaults kept |
 
 22 mutations, all caught (three only after tests were extended for them).
+
+Review 6475447260, three more findings, each reproduced by a failing test first:
+
+- **A provisional match** (one port, one kept unit of its name, on Linux) let a change overwrite
+  the kept setting, and Reset delete it: the change is an entry of its own, and Settings asks
+  whether it is the same device.
+- **Equal settings** of two kept units passed for one unit: units are counted, not settings.
+- **Forget** was tied to its place in the list, so a scan between press and release could hand the
+  click to another entry. Found with it: the same for the tick, the controls and the answers of a
+  device replaced at its address, and for the buttons below the list when it grows.
+
+| Test | Mutations that fail it |
+|---|---|
+| `a_device_known_by_its_name_alone_does_not_overwrite_the_setting_it_was_given` | the kept one overwritten; the doubt not ended by its return, by **No** or by the kept setting given back; that taken for certain |
+| `changing_the_velocity_of_a_device_known_by_its_name_alone_asks_whether_it_is_the_same` (Settings) | **No** does nothing; **Yes** not saved; the entry listed twice |
+| `two_kept_units_are_two_however_equal_their_settings` | settings compared, not counted |
+| `a_kept_setting_is_forgotten_only_while_it_is_not_in_use` | one in use forgotten; one number for two devices at a port |
+| `forget_pressed_on_a_kept_velocity_that_comes_into_use_forgets_no_other` (press and release across a scan) | the id from the place in the list |
+| `a_click_on_a_midi_device_that_is_replaced_reaches_no_other_device` (tick, Reset, Fixed, an answer) | the id from the port |
+| `what_follows_the_midi_devices_in_settings_keeps_its_click_when_the_list_grows` | the list not in a scope of its own |
+| `a_velocity_drag_goes_on_when_the_list_moves_and_is_saved_when_its_device_goes` | ids that move with the list; the change not saved; saved in every frame of the drag |
+
+The last one is for a gap found on the way: a device that came or went during a drag cut it off,
+and the change was not saved. The preferences are now saved when the pointer is up, whatever has
+become of the row. 17 mutations, all caught.
 
 ## Slices
 

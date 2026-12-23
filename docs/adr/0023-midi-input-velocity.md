@@ -1,6 +1,6 @@
 # ADR 0023 — A MIDI device's velocity is adjusted once, on its own thread, and kept for each unit
 
-Status: accepted · Date: 2026-12-22, points 4 to 7 revised 2026-12-23 (reviews 6471695056 and 6475065674) · Issue #94 · Plan: `docs/plans/midi-input-velocity.md` ·
+Status: accepted · Date: 2026-12-22, points 4 to 7 revised 2026-12-23 (reviews 6471695056, 6475065674 and 6475447260) · Issue #94 · Plan: `docs/plans/midi-input-velocity.md` ·
 Requirements: IO-01, IO-03; `docs/UI_UX.md` "Settings > MIDI" gains one clause
 
 ## Context
@@ -34,9 +34,14 @@ kept across restarts and reconnections.
      The answer makes an entry for the new port and leaves every other entry with its own port.
    - Linux: midir's id is the ALSA address, given in plug order, and midir ends the port's name
      with it (`"Keys:Keys MIDI 1 24:0"`). It is left out of the name and never kept. The name
-     alone tells the unit only when one setting is kept for it and no second port has had that
-     name in this session. When a second one appears later, the first keeps playing as it does,
-     and the second is asked about: it may be the unit the setting was kept for.
+     alone tells the unit only when one unit is kept for it (two with equal settings are two) and
+     no second port has had that name in this session. When a second one appears later, the first
+     keeps playing as it does, and the second is asked about: it may be the unit the setting was
+     kept for.
+   - Such a match by name is provisional: it plays the kept setting and never changes it. When the
+     device's setting is changed, Reset included, the change is an entry of its own, the kept one
+     stays, and the row asks whether this is the same device: **Yes, replace it** drops the kept
+     one, **No, keep both** ends the question. Unanswered, both are kept.
    - Units at the default whose name has no other setting are alike and need no question.
    - Everywhere else nothing is guessed, least of all from how many units are missing: the port
      plays unadjusted (1.00×), the status line says so, and its row in Settings asks which setting
@@ -56,6 +61,12 @@ kept across restarts and reconnections.
    name differs, the old device ends as if unplugged (its connection closed, its held notes and
    its source cancelled) and only then is the new one connected, in the same frame, with its own
    setting and monitor. Both have the same event source, so the cancellation has to come first.
+8. **A click belongs to what it was pressed on.** Scans change the list in Settings under the
+   pointer, and egui gives a click to the widget that has the pressed one's id, which comes from
+   its place unless told otherwise. Every control of a device is under an id of that device's
+   arrival at its port, and **Forget** under the id of its entry (`KeptId`, never used twice),
+   wherever the list moves them: when what was pressed is gone, the click goes nowhere. A changed
+   setting is saved once the pointer is up, even if its row went meanwhile.
 
 ## Alternatives
 
@@ -86,6 +97,8 @@ kept across restarts and reconnections.
 - A change applies from the device's next note-on; held notes end as they would have.
 - A device's setting and monitor are its own: no other connected device changes or shows them.
 - A kept setting is applied only when no other could be meant, or as the user said.
+- A kept setting is changed or dropped only by the device known to be its own, or by the user
+  saying so for that very entry.
 - A take holds each note's velocity exactly as played, 1/127 included.
 
 ## Accepted limitations
@@ -93,8 +106,9 @@ kept across restarts and reconnections.
 - On Linux several units of one name are asked about in every session, unless all are at the
   default, and so is one that is plugged in again beside its twin: ALSA tells nothing apart about
   them.
-- On Linux a single unit gets the only setting kept for its name, though it may be another unit of
-  that model, never seen before.
+- On Linux a single unit plays the only setting kept for its name, though it may be another unit of
+  that model, never seen before. Changing that setting therefore asks, once in each session, whether
+  it is the same device.
 - A device unplugged and another of the same name plugged in at its address between two scans (a
   second apart) is not noticed: the connection stays dead until it is unplugged for longer, or
   unticked and ticked (as before this ADR).

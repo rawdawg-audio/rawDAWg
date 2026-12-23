@@ -338,6 +338,8 @@ pub(crate) struct App {
     pub midi_dirty: HashMap<rawdawg_types::InstanceId, std::time::Instant>,
     /// Enabled MIDI devices whose velocity setting waits for the user's choice, by id.
     midi_unsettled: Vec<String>,
+    /// A velocity setting was changed and the preferences are not saved yet (the pointer is down).
+    velocity_unsaved: bool,
     persist_prefs: bool,
     /// How many times the preferences were to be saved (tests never write the user's file).
     #[cfg(test)]
@@ -642,6 +644,7 @@ impl App {
             midi_learn: None,
             midi_dirty: HashMap::new(),
             midi_unsettled: Vec::new(),
+            velocity_unsaved: false,
             persist_prefs,
             #[cfg(test)]
             prefs_saves: Default::default(),
@@ -3260,6 +3263,9 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        if self.velocity_unsaved {
+            self.save_prefs();
+        }
         // clean shutdown: the next start must not offer safe mode because of us
         self.plugin_host.clear_marker();
         // nor recovery of work that closed without unsaved changes (a never-saved project's
@@ -3461,6 +3467,11 @@ impl App {
         }
         if self.show_settings {
             settings::show(self, ui.ctx());
+        }
+        // (here and not in the row that changed it, which may be gone before the pointer is up)
+        if self.velocity_unsaved && !ui.ctx().input(|i| i.pointer.any_down()) {
+            self.velocity_unsaved = false;
+            self.save_prefs();
         }
         export::poll(self);
         if self.export.open {

@@ -6,7 +6,7 @@
 
 use crate::parser::MidiParser;
 use crate::velocity::{VelocityAdjust, VelocityCell};
-use crate::velocity_book::{SavedVelocity, VelocityBook};
+use crate::velocity_book::{KeptId, SavedVelocity, VelocityBook};
 use midir::{Ignore, MidiInput as MidirInput, MidiInputConnection, MidiInputPort};
 use rawdawg_rt::queue::{ControlQueue, QueueConsumer, QueueProducer};
 use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
@@ -358,13 +358,31 @@ impl MidiInputManager {
     }
 
     /// The kept settings no present device has.
-    pub fn unused_velocities(&self) -> Vec<SavedVelocity> {
+    pub fn unused_velocities(&self) -> Vec<(KeptId, SavedVelocity)> {
         self.velocities.unused()
     }
 
-    /// Drop one of [`Self::unused_velocities`].
-    pub fn forget_velocity(&mut self, saved: &SavedVelocity) {
-        self.velocities.forget(saved);
+    /// Drop one of [`Self::unused_velocities`], if no device has come to use it since.
+    pub fn forget_velocity(&mut self, id: KeptId) {
+        self.velocities.forget(id);
+    }
+
+    /// The kept setting the device at port `id` was given by its name alone, once its own was
+    /// changed: whether it is that device is the user's to say, by [`Self::forget_velocity`] (it
+    /// is) or [`Self::keep_both_velocities`]. The kept one is safe until then.
+    pub fn velocity_in_doubt(&self, id: &str) -> Option<(KeptId, SavedVelocity)> {
+        self.velocities.in_doubt(id)
+    }
+
+    /// The device at port `id` is not the one of [`Self::velocity_in_doubt`].
+    pub fn keep_both_velocities(&mut self, id: &str) {
+        self.velocities.keep_both(id);
+    }
+
+    /// Which device is at the port `id` now: another number for each one that comes to it, so a
+    /// control can be tied to the device and not to the port. `None` when there is none.
+    pub fn arrival(&self, id: &str) -> Option<u64> {
+        self.velocities.arrival(id)
     }
 
     /// What a device's callback thread owns, and the queue it fills.

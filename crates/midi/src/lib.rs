@@ -13,4 +13,4 @@ pub use input::TestDevice;
 pub use input::{LiveTap, MidiClock, MidiDeviceInfo, MidiEvent, MidiInputManager, MidiTime, TapFactory};
 pub use parser::{MidiParser, NoteRegistry};
 pub use velocity::VelocityAdjust;
-pub use velocity_book::SavedVelocity;
+pub use velocity_book::{KeptId, SavedVelocity};
