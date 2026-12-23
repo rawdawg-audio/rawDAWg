@@ -317,9 +317,10 @@ Review 6477385209, one finding, reproduced by a failing test first:
 too early, checked only for a ticked device).
 
 Against the ALSA sequencer itself, `cargo xtask verify --suite headless` runs MIDI-02 where there is
-one (BLOCKED otherwise, as on the development machine): `alsa_sequencer_a_device_is_enabled_heard_and_replaced`
+one, or in a small VM that has one (`xtask/alsa-vm.sh`, `docs/TESTING.md`; BLOCKED with neither): `alsa_sequencer_a_device_is_enabled_heard_and_replaced`
 and `alsa_sequencer_a_subscription_ends_with_its_port_and_does_not_come_back`, with ports of another
-client. CI loads the kernel module for it on Ubuntu.
+client. CI runs them in the VM on Ubuntu. Both fail there with the subscription check answering
+always yes, and answering always no.
 
 ## Slices
 

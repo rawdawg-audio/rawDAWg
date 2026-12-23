@@ -28,6 +28,13 @@ cargo xtask package --format portable  # Windows only
 cargo xtask icon --source <png>        # regenerate assets/icons/favicon.ico from a square master of at least 256 px (ADR 0014)
 ```
 
+MIDI-02 (headless suite, Linux) needs an ALSA sequencer, which CI runners and WSL2 do not have. There its tests run in a small VM with Ubuntu's stock kernel; with `RAWDAWG_ALSA_VM` set the check passes or fails, and without it or a sequencer it is BLOCKED. On an x86-64 Ubuntu with `qemu-system-x86`, `cpio` and `zstd` (nothing else is installed, no root needed; KVM is used where there is one):
+
+```sh
+xtask/alsa-vm.sh prepare target/alsa-vm    # fetches the kernel, its sound modules and busybox (55 MB) through apt
+RAWDAWG_ALSA_VM="$PWD/target/alsa-vm" cargo xtask verify --suite headless
+```
+
 `verify` must fail nonzero for failed required tests, report blocked/skipped separately and fail the full release verification if gates remain missing. Add supported CLI `rawdawg --headless-render <project> --output <file>` and `--safe-mode` and `--open <path>`; parse errors explicit, no GUI/audio device for headless. CI on Windows and Ubuntu runs fmt/clippy/tests/build/headless render and native packaging when implemented, features in explicit matrix (do not force all-features if incompatible or SDK gated); ASIO builds and optional host backends separately when dependencies available. Upload CI evidence/test artifacts and unsigned package artifacts only through authorized CI workflow; no automatic public releases. Pin actions; run dependency audit and license report (cargo-deny/audit or equivalent, document exceptions). Use sanitizers/Miri where feasible on unsafe primitives, fuzz file parsers/graph/ABI validation with bounded fixtures. Never install random downloaded binaries solely for tests.
 
 ## 3. Numerical and real-time tests
