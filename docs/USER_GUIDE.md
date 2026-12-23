@@ -83,7 +83,9 @@ The toolbar shows the keys you are holding, by name (middle C is C4), and the ch
 - **Last note** shows what the device sent and what rawDAWg plays, for example `40 → 80`. Press keys as you normally do and raise the slider until your normal touch lands where you want it.
 - **Reset** goes back to 1.00× and no fixed velocity.
 
-A change is heard from the next note, also while playing or recording. It counts everywhere: in rawDAWg's instruments, in CLAP and VST3 plugins, and in what you record (a take keeps the adjusted velocities; changing the setting later does not change it). Pedals, wheels and aftertouch are not affected. rawDAWg remembers the setting for each device by its name, also when you unplug it; two keyboards with the same name share one setting.
+A change is heard from the next note, also while playing or recording. It counts everywhere: in rawDAWg's instruments, in CLAP and VST3 plugins, and in what you record (a take keeps the adjusted velocities; changing the setting later does not change it). Pedals, wheels and aftertouch are not affected. rawDAWg remembers each device's setting, also when you unplug it.
+
+Two keyboards of the same model each have their own setting. When rawDAWg cannot tell which one it sees, it does not guess: the device plays as it is (1.00×), and its row asks **which setting is this device's?** Play a key to see at **Last note** which keyboard the row is, then click its setting. On Ubuntu this is asked each time you start rawDAWg, as long as their settings differ; on Windows only when a keyboard is new or moved to another socket. A setting kept for a device that is not connected is listed below the devices; **Forget** drops it, for a keyboard you no longer have.
 
 ### Shaping the sound
 

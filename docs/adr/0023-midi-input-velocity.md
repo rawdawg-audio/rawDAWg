@@ -1,6 +1,6 @@
-# ADR 0023 — A MIDI device's velocity is adjusted once, on its own thread, and kept by its name
+# ADR 0023 — A MIDI device's velocity is adjusted once, on its own thread, and kept for each unit
 
-Status: accepted · Date: 2026-12-22 · Issue #94 · Plan: `docs/plans/midi-input-velocity.md` ·
+Status: accepted · Date: 2026-12-22, points 4 to 6 revised 2026-12-23 (review 6471695056) · Issue #94 · Plan: `docs/plans/midi-input-velocity.md` ·
 Requirements: IO-01, IO-03; `docs/UI_UX.md` "Settings > MIDI" gains one clause
 
 ## Context
@@ -25,21 +25,42 @@ kept across restarts and reconnections.
 3. **Sharing.** The setting is one atomic word (`VelocityCell`): the UI stores it, the device
    thread loads it once per note. No lock, no reconnection, and no note mixes two settings. A
    second word holds the last note's raw and adjusted velocity for the monitor.
-4. **What a device is.** The setting belongs to the device's **name** (`MidiDeviceInfo::key`). On
-   Linux midir ends a port's name with its ALSA address (`"Keys:Keys MIDI 1 24:0"`); that part is
-   left out. `MidiInputManager` keeps one cell per key and gives it to every thread it opens for
-   such a device.
-5. **Keeping.** `Preferences::midi_velocity`, a map from the key to the multiplier and the fixed
-   velocity. The default has no entry. `VelocityAdjust::new` makes any stored numbers valid.
+4. **What a device is.** The live setting and the monitor belong to the **port** (midir's id), so
+   two connected devices never share one, whatever their names. What is kept belongs to a **unit**,
+   one physical device (`VelocityBook`, `crates/midi/src/velocity_book.rs`). When a port appears it
+   is matched with the kept units of its name that are not here:
+   - Windows: midir's id is the device interface path and names the unit. The same id has its
+     setting. Another id is a new unit, or a known one in another socket.
+   - Linux: midir's id is the ALSA address, given in plug order, and midir ends the port's name
+     with it (`"Keys:Keys MIDI 1 24:0"`). It is left out of the name and never kept. One port and
+     one kept unit of a name are the same device.
+   - Wherever more than one setting could be meant, nothing is guessed: the port plays unadjusted
+     (1.00×), the status line says so, and its row in Settings asks which setting is its own.
+     Units with equal settings need no question.
+   The match is made after a port that went is closed and before one that came is opened.
+5. **Keeping.** `Preferences::midi_velocity`, a list of name, port (Windows only), multiplier and
+   fixed velocity. A device at the default has an entry only when another unit shares its name:
+   without it, it would be taken for the other one next time. Settings lists the kept settings
+   not in use, each with **Forget**, for a device that is gone. Numbers out of range are made valid
+   (`any_velocity`, `VelocityAdjust::new`), and an entry that cannot be read costs only itself
+   (each is taken from the file as raw text first: `serde_json`'s `raw_value`).
+6. **The take.** A take keeps every velocity above 0 as it was played (it used to raise those
+   under 0.01, so MIDI velocity 1, 1/127, was not kept).
 
 ## Alternatives
 
 - **In the route's tap, or in the UI.** The other of the two would get the raw note.
 - **In the engine, by source.** Work on the audio thread, for something decided before it.
 - **When a take is played back.** A take would then depend on a preference of the moment.
-- **Keyed by midir's id**, as `midi_enabled` is. On Linux the id is the ALSA address, given in
-  the order devices are plugged in: a keyboard would lose its setting, or another device arriving
-  at that address would take it over.
+- **Kept by midir's id alone**, as `midi_enabled` is. On Linux the id is the ALSA address, given
+  in the order devices are plugged in: a keyboard would lose its setting, or another device
+  arriving at that address would take it over.
+- **Kept by name alone** (the first version of this ADR). Two units of a model shared one live
+  setting and one monitor; issue #94 asks for each device its own.
+- **Guessing by order** when several units fit. A 4× multiplier on the wrong keyboard, unsaid.
+- **Finding the unit's USB path or serial number on Linux** (sysfs), past midir. Few keyboards
+  have a serial number, and a path names the socket. It could later answer the question for the
+  user without changing what is kept.
 
 ## Invariants
 
@@ -49,12 +70,19 @@ kept across restarts and reconnections.
   events. What ADR 0011 must hold is untouched.
 - The result is 1–127. At 1.00× with no fixed velocity, events are bit-identical to the parser's.
 - A change applies from the device's next note-on; held notes end as they would have.
+- A device's setting and monitor are its own: no other connected device changes or shows them.
+- A kept setting is applied only when no other could be meant, or as the user said.
+- A take holds each note's velocity exactly as played, 1/127 included.
 
 ## Accepted limitations
 
-- Two devices of one name (two units of a model on Linux) share one setting and one monitor. A
-  device the system renames starts at the default.
-- A take keeps velocities of at least 0.01 (as before), slightly above MIDI velocity 1.
+- On Linux two units of one name with different settings are asked about in every session: ALSA
+  tells nothing apart about them.
+- On Linux a single unit gets the only setting kept for its name, though it may be another unit of
+  that model, never seen before. Two units exchanged at the same addresses between two scans (a
+  second apart) are not noticed.
+- On Windows a keyboard moved to another socket is asked about once.
+- A device the system renames starts at the default.
 - The multiplier is linear and saturates; velocity curves are out of scope. Release velocity
   (which rawDAWg does not keep) and pressure are not adjusted.
 - Which devices are enabled is still kept by midir's id: on Linux a device back at another
@@ -64,12 +92,11 @@ kept across restarts and reconnections.
 
 Preferences written before load with no settings; an older version ignores the new field and
 drops it when it saves. Projects, presets and exported plugins are unchanged. `rawdawg_midi`
-gains `VelocityAdjust`, `MidiInputManager::{set_velocity, velocity, last_velocity}` and
-`MidiDeviceInfo::key`; its `test-util` feature (devices without a MIDI backend) is enabled by
-dev-dependencies only.
+gains `VelocityAdjust`, `SavedVelocity` and the velocity methods of `MidiInputManager`; its
+`test-util` feature (devices without a MIDI backend) is enabled by dev-dependencies only.
 
 ## Verification
 
-Tests in `crates/midi` (`velocity.rs`, `input.rs`), `crates/app` (`prefs.rs`, `ui/tests.rs`) and
+Tests in `crates/midi` (`velocity.rs`, `velocity_book.rs`, `input.rs`), `crates/audio-engine` (`record.rs`), `crates/app` (`prefs.rs`, `ui/tests.rs`) and
 `crates/plugin-host/tests/note_release.rs`, listed with their mutations in the plan. Not verified
 with a real keyboard: gate MIDI-01.

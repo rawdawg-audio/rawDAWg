@@ -102,14 +102,9 @@ impl VelocityCell {
     }
 }
 
-/// What identifies a device for its velocity setting: its name. On Linux midir ends a port's
-/// name with its ALSA address (`"Keys:Keys MIDI 1 24:0"`), which follows the order devices were
-/// plugged in, so it is left out.
-pub(crate) fn device_key(name: &str) -> &str {
-    if cfg!(target_os = "linux") { without_alsa_address(name) } else { name }
-}
-
-fn without_alsa_address(name: &str) -> &str {
+/// A port's name without the ALSA address midir ends it with on Linux (`"Keys:Keys MIDI 1 24:0"`),
+/// which follows the order devices were plugged in.
+pub(crate) fn without_alsa_address(name: &str) -> &str {
     let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     match name.rsplit_once(' ') {
         Some((rest, address)) if address.split_once(':').is_some_and(|(client, port)| number(client) && number(port)) => rest,
@@ -173,13 +168,11 @@ mod tests {
     }
 
     #[test]
-    fn the_device_key_drops_the_alsa_address_and_nothing_else() {
+    fn the_device_name_drops_the_alsa_address_and_nothing_else() {
         assert_eq!(without_alsa_address("microKEY2:microKEY2 MIDI 1 24:0"), "microKEY2:microKEY2 MIDI 1");
         assert_eq!(without_alsa_address("microKEY2:microKEY2 MIDI 1 128:12"), "microKEY2:microKEY2 MIDI 1");
         for name in ["microKEY2", "Launchkey 49", "Keys: 24", "Keys 24:", "Keys :0", "Keys a:0", "24:0", ""] {
             assert_eq!(without_alsa_address(name), name);
         }
-        let named = device_key("Keys 24:0");
-        assert_eq!(named, if cfg!(target_os = "linux") { "Keys" } else { "Keys 24:0" });
     }
 }

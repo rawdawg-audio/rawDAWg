@@ -151,13 +151,72 @@ pub(crate) fn running_summary(c: &ActualConfig, st: &StreamStatus) -> String {
     format!("Running: {} · {} · {} Hz · {buffer} · {latency}", c.backend.label(), c.device_name, c.sample_rate_hz)
 }
 
+/// A velocity setting in words.
+fn velocity_text(a: VelocityAdjust) -> String {
+    a.fixed().map_or_else(|| format!("{:.2}×", a.multiplier()), |v| format!("Fixed {v}"))
+}
+
+fn last_note(app: &App, ui: &mut egui::Ui, d: &rawdawg_midi::MidiDeviceInfo) {
+    let last = app.midi.last_velocity(&d.id).map_or_else(|| "—".to_owned(), |(raw, adjusted)| format!("{raw} → {adjusted}"));
+    ui.label(egui::RichText::new(format!("Last note {last}")).color(theme::TEXT_SECONDARY)).on_hover_text("The velocity (1–127) the device sent and the one played and recorded");
+}
+
+/// In place of [`velocity_row`] while it cannot be told which of several kept settings is this
+/// device's (two units of one name): the user says, and it is not asked again while it stays
+/// connected. The last note shows which of them is being played.
+fn velocity_choice_row(app: &mut App, ui: &mut egui::Ui, d: &rawdawg_midi::MidiDeviceInfo, choices: &[VelocityAdjust]) {
+    let mut chosen = None;
+    ui.push_id(("midi-velocity-choice", &d.id), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(ui.spacing().indent);
+            ui.label(egui::RichText::new("Velocity: which setting is this device's?").color(theme::WARNING))
+                .on_hover_text("rawDAWg keeps several velocity settings for devices of this name and cannot tell which one this is. Until you choose, it plays as it is (1.00×)");
+            for &a in choices {
+                let text = velocity_text(a);
+                let r = ui.button(&text);
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Velocity setting {text}, {}", d.name)));
+                if r.clicked() {
+                    chosen = Some(a);
+                }
+            }
+            last_note(app, ui, d);
+        });
+    });
+    if let Some(a) = chosen {
+        app.midi.choose_velocity(&d.id, a);
+        app.midi_devices_changed();
+    }
+}
+
+/// The velocity settings kept for devices that are not here, each with a way to drop it.
+fn unused_velocities(app: &mut App, ui: &mut egui::Ui) {
+    let mut forget = None;
+    for (i, saved) in app.midi.unused_velocities().into_iter().enumerate() {
+        ui.push_id(("midi-velocity-unused", i), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let text = velocity_text(saved.adjust);
+                ui.label(egui::RichText::new(format!("Velocity kept for {}, not in use: {text}", saved.name)).color(theme::TEXT_SECONDARY));
+                let r = ui.button("Forget").on_hover_text("For a device you no longer have");
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Forget velocity {text}, {}", saved.name)));
+                if r.clicked() {
+                    forget = Some(saved);
+                }
+            });
+        });
+    }
+    if let Some(saved) = forget {
+        app.midi.forget_velocity(&saved);
+        app.midi_devices_changed();
+    }
+}
+
 /// An enabled MIDI device's velocity setting and its last note (ADR 0023). A change applies from
 /// the device's next note; the preferences are saved when the change is finished (a drag: when
 /// the button is released), not on every frame of it.
 fn velocity_row(app: &mut App, ui: &mut egui::Ui, d: &rawdawg_midi::MidiDeviceInfo) {
     /// The fixed velocity **Fixed** starts at.
     const FIXED_START: u8 = 100;
-    let before = app.midi.velocity(&d.key);
+    let before = app.midi.velocity(&d.id);
     let mut after = before;
     let mut finished = false;
     let done = |r: &egui::Response| r.drag_stopped() || (r.changed() && !r.dragged());
@@ -193,9 +252,7 @@ fn velocity_row(app: &mut App, ui: &mut egui::Ui, d: &rawdawg_midi::MidiDeviceIn
             if r.changed() {
                 after = VelocityAdjust::new(before.multiplier(), Some(fixed));
             }
-            let last = app.midi.last_velocity(&d.key).map_or_else(|| "—".to_owned(), |(raw, adjusted)| format!("{raw} → {adjusted}"));
-            ui.label(egui::RichText::new(format!("Last note {last}")).color(theme::TEXT_SECONDARY))
-                .on_hover_text("The velocity (1–127) the device sent and the one played and recorded");
+            last_note(app, ui, d);
             let r = ui.add_enabled(!before.is_default(), egui::Button::new("Reset")).on_hover_text("Back to 1.00×, no fixed velocity");
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !before.is_default(), format!("Reset velocity, {}", d.name)));
             if r.clicked() {
@@ -205,8 +262,8 @@ fn velocity_row(app: &mut App, ui: &mut egui::Ui, d: &rawdawg_midi::MidiDeviceIn
         });
     });
     if after != before {
-        app.midi.set_velocity(&d.key, after);
-        app.prefs.set_midi_velocity(&d.key, after);
+        app.midi.set_velocity(&d.id, after);
+        app.keep_midi_velocities();
     }
     if finished {
         app.save_prefs();
@@ -368,12 +425,20 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                     );
                 }
             });
-            if d.enabled {
-                velocity_row(app, ui, d);
+            // (one that is unplugged has its setting with those not in use, below)
+            if d.enabled && d.connected {
+                let choices = app.midi.velocity_choices(&d.id);
+                if choices.is_empty() {
+                    velocity_row(app, ui, d);
+                } else {
+                    velocity_choice_row(app, ui, d, &choices);
+                }
             }
         }
+        unused_velocities(app, ui);
         if ui.button("Rescan MIDI").clicked() {
             app.midi.rescan();
+            app.midi_devices_changed();
         }
         for (id, enabled) in toggles {
             if enabled {
@@ -392,6 +457,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                 app.prefs.midi_enabled.retain(|x| x != &id);
             }
             app.save_prefs();
+            app.midi_devices_changed();
         }
         ui.separator();
         ui.heading("Plugins");

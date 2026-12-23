@@ -6,9 +6,11 @@
 pub mod input;
 pub mod parser;
 mod velocity;
+mod velocity_book;
 
 #[cfg(any(test, feature = "test-util"))]
 pub use input::TestDevice;
 pub use input::{LiveTap, MidiClock, MidiDeviceInfo, MidiEvent, MidiInputManager, MidiTime, TapFactory};
 pub use parser::{MidiParser, NoteRegistry};
 pub use velocity::VelocityAdjust;
+pub use velocity_book::SavedVelocity;

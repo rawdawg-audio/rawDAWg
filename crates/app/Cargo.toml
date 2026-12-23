@@ -34,7 +34,7 @@ image = { workspace = true }
 env_logger = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 directories = { workspace = true }
 unicase = { workspace = true }
 

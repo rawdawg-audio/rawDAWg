@@ -20431,8 +20431,8 @@ fn tap_key(h: &mut Harness, device: &mut rawdawg_midi::TestDevice, velocity: u8)
 
 #[test]
 fn a_saved_velocity_setting_is_applied_when_the_app_starts() {
-    let mut prefs = Preferences::default();
-    prefs.set_midi_velocity("Soft keys", rawdawg_midi::VelocityAdjust::new(2.0, None));
+    let kept = rawdawg_midi::SavedVelocity { name: "Soft keys".into(), port: Some("20:0".into()), adjust: rawdawg_midi::VelocityAdjust::new(2.0, None) };
+    let prefs = Preferences { midi_velocity: vec![kept.into()], ..Preferences::default() };
     let ctx = egui::Context::default();
     let opts = GuiOptions {
         open: None,
@@ -20476,9 +20476,10 @@ fn settings_adjusts_the_velocity_of_each_midi_device_and_saves_it_once_a_drag_en
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, h.size);
     assert!(screen.contains_rect(slider) && screen.contains_rect(row), "in reach: {slider:?} {row:?}");
     assert_eq!(tap_key(&mut h, &mut soft, 40), 40.0, "1.00× leaves the velocity as it is");
-    let setting = |h: &Harness, key: &str| {
-        let live = h.app.midi.velocity(key);
-        assert_eq!(h.app.prefs.midi_velocity.get(key).map(|v| v.adjust()).unwrap_or_default(), live, "what is kept is what plays");
+    let setting = |h: &Harness, name: &str| {
+        let live = h.app.midi.velocity(if name == "Soft" { "20:0" } else { "24:0" });
+        let kept = h.app.prefs.midi_velocity.iter().find(|v| v.name == name).map(|v| rawdawg_midi::SavedVelocity::from(v).adjust);
+        assert_eq!(kept.unwrap_or_default(), live, "what is kept is what plays");
         (live.multiplier(), live.fixed())
     };
     // drag to the right end, 4.00×: heard while dragging, saved once, when the button comes up
@@ -20554,37 +20555,113 @@ fn everything_in_settings_stays_in_reach_on_a_small_window_with_several_midi_dev
 }
 
 #[test]
+fn two_midi_devices_of_one_name_have_their_own_velocity_and_are_told_apart_by_the_user() {
+    // review 6471695056 of PR #99: two units of a model shared one setting and one monitor
+    use egui::PointerButton::Primary;
+    let times = |m| rawdawg_midi::VelocityAdjust::new(m, None);
+    let click = |h: &mut Harness, name: &str| {
+        let at = h.node(name).unwrap_or_else(|| panic!("no {name}")).center();
+        h.click_at(at, Primary);
+        h.frame(vec![]);
+    };
+    let (one, two) = ("Keys 24:0", "Keys 28:0");
+    let mut h = Harness::new(None);
+    h.app.midi.set_stable_port_ids(false); // ALSA addresses, on any system
+    let mut first = h.app.midi.add_test_device("24:0", one);
+    let mut second = h.app.midi.add_test_device("28:0", two);
+    h.app.midi_devices_changed();
+    h.app.show_settings = true;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let fixed = h.node(&format!("Fixed velocity, {one}")).expect("Fixed");
+    h.click_at(fixed.center(), Primary);
+    assert_eq!((tap_key(&mut h, &mut first, 40), tap_key(&mut h, &mut second, 40)), (100.0, 40.0));
+    h.frame(vec![]);
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t == "Last note 40 → 100") && texts.iter().any(|t| t == "Last note 40 → 40"), "each its own monitor: {texts:?}");
+    let kept = h.app.prefs.midi_velocity.clone();
+    assert_eq!(kept.len(), 2, "both kept: the other one is not to be taken for it");
+
+    // the next session: which is which cannot be told, so nothing is guessed and the user is asked
+    let mut h = Harness::new(None);
+    h.app.midi.set_stable_port_ids(false);
+    h.app.midi.load_velocities(kept.iter().map(Into::into).collect());
+    let mut first = h.app.midi.add_test_device("24:0", one);
+    let mut second = h.app.midi.add_test_device("28:0", two);
+    h.app.midi_devices_changed();
+    assert!(h.app.status_line.contains("Settings › MIDI input"), "said: {}", h.app.status_line);
+    h.app.status_line.clear();
+    h.app.midi_devices_changed();
+    assert!(h.app.status_line.is_empty(), "once");
+    h.app.show_settings = true;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert_eq!((tap_key(&mut h, &mut first, 40), tap_key(&mut h, &mut second, 40)), (40.0, 40.0));
+    assert!(h.node(&format!("Velocity multiplier, {one}")).is_none(), "the question is in its place");
+    assert!(h.node(&format!("Velocity setting 1.00×, {two}")).is_some());
+    let saves = h.app.prefs_saves.get();
+    click(&mut h, &format!("Velocity setting Fixed 100, {two}"));
+    assert_eq!((tap_key(&mut h, &mut first, 40), tap_key(&mut h, &mut second, 40)), (40.0, 100.0), "one answer settles both");
+    h.frame(vec![]);
+    assert!(h.node(&format!("Velocity multiplier, {one}")).is_some() && h.node(&format!("Fixed velocity, {two}")).is_some());
+    assert_eq!(h.app.prefs.midi_velocity, kept, "the same two settings");
+    assert_eq!(h.app.prefs_saves.get(), saves, "so nothing to save");
+
+    // one of them is gone for good: forgotten, the other needs no question any more
+    h.app.midi.set_velocity("24:0", times(2.0));
+    h.app.midi.unplug_test_device("28:0");
+    h.app.midi.rescan();
+    h.app.midi_devices_changed();
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert!(h.node(&format!("Fixed velocity, {two}")).is_none(), "no controls for a device that is not here");
+    click(&mut h, "Forget velocity Fixed 100, Keys");
+    assert_eq!(h.app.prefs.midi_velocity.len(), 1);
+    assert_eq!(rawdawg_midi::SavedVelocity::from(&h.app.prefs.midi_velocity[0]).adjust, times(2.0));
+    assert!(h.node("Forget velocity Fixed 100, Keys").is_none());
+}
+
+#[test]
 fn a_take_holds_the_adjusted_velocity_and_replays_it_unscaled() {
     // issue #94, the whole way: the device's bytes, the route, the engine, the take, its replay
-    // with the setting still on
-    let mut h = Harness::with_engine();
-    h.audio_held = true; // rendered here, to hear it
-    let mut keys = h.app.midi.add_test_device("20:0", "Soft");
-    h.app.midi.set_velocity("Soft", rawdawg_midi::VelocityAdjust::new(2.0, None));
-    let peak = |h: &mut Harness, frames: usize| {
-        let mut peak = 0.0f32;
-        for _ in 0..frames {
-            h.frame(vec![]);
-            peak = h.play_blocks(BLOCKS_PER_FRAME).iter().fold(peak, |p, v| p.max(v.abs()));
-        }
-        peak
+    // with the setting still on. At the lowest velocity too, which a take used to raise to 0.01
+    // (review 6471695056 of PR #99)
+    use rawdawg_midi::VelocityAdjust;
+    let velocity_heard = |adjust: VelocityAdjust, want: f32| {
+        let mut h = Harness::with_engine();
+        h.audio_held = true; // rendered here, to hear it
+        let mut keys = h.app.midi.add_test_device("20:0", "Soft");
+        h.app.midi.set_velocity("20:0", adjust);
+        let peak = |h: &mut Harness, frames: usize| {
+            let mut peak = 0.0f32;
+            for _ in 0..frames {
+                h.frame(vec![]);
+                peak = h.play_blocks(BLOCKS_PER_FRAME).iter().fold(peak, |p, v| p.max(v.abs()));
+            }
+            peak
+        };
+        h.app.prefs.count_in_bars = 0;
+        h.app.set_record_armed(true);
+        h.app.play_pressed();
+        peak(&mut h, 2);
+        keys.send(1_000, &[0x90, 60, 40]);
+        let live = peak(&mut h, 60);
+        keys.send(900_000, &[0x90, 60, 0]);
+        peak(&mut h, 30);
+        h.app.set_record_armed(false);
+        peak(&mut h, 2);
+        let notes: Vec<_> = h.app.project.patterns[0].lanes.iter().flat_map(|l| &l.notes).map(|n| (n.pitch, n.velocity)).collect();
+        assert_eq!(notes, [(60, want)], "the take holds the note as adjusted");
+        assert!(live > 0.001, "heard live: {live}");
+        h.app.send(EngineCommand::Stop);
+        peak(&mut h, 200);
+        h.app.play_pressed();
+        let replay = peak(&mut h, 60);
+        assert!((replay / live - 1.0).abs() < 0.02, "replayed as it was played: {replay} for {live}");
+        live
     };
-    h.app.prefs.count_in_bars = 0;
-    h.app.set_record_armed(true);
-    h.app.play_pressed();
-    peak(&mut h, 2);
-    keys.send(1_000, &[0x90, 60, 40]);
-    let live = peak(&mut h, 60);
-    keys.send(900_000, &[0x90, 60, 0]);
-    peak(&mut h, 30);
-    h.app.set_record_armed(false);
-    peak(&mut h, 2);
-    let notes: Vec<_> = h.app.project.patterns[0].lanes.iter().flat_map(|l| &l.notes).map(|n| (n.pitch, n.velocity)).collect();
-    assert_eq!(notes, [(60, 80.0 / 127.0)], "the take holds the note as adjusted");
-    assert!(live > 0.01, "heard live");
-    h.app.send(EngineCommand::Stop);
-    peak(&mut h, 200);
-    h.app.play_pressed();
-    let replay = peak(&mut h, 60);
-    assert!((replay / live - 1.0).abs() < 0.02, "replayed as it was played: {replay} for {live}");
+    let normal = velocity_heard(VelocityAdjust::new(2.0, None), 80.0 / 127.0);
+    let lowest = velocity_heard(VelocityAdjust::new(1.0, Some(1)), 1.0 / 127.0);
+    assert!(lowest < normal, "{lowest} under {normal}");
 }

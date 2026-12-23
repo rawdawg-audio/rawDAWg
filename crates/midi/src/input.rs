@@ -5,7 +5,8 @@
 //! Notes therefore do not wait for the coordinator (the UI frame) to reach the engine.
 
 use crate::parser::MidiParser;
-use crate::velocity::{VelocityAdjust, VelocityCell, device_key};
+use crate::velocity::{VelocityAdjust, VelocityCell};
+use crate::velocity_book::{SavedVelocity, VelocityBook};
 use midir::{Ignore, MidiInput as MidirInput, MidiInputConnection, MidiInputPort};
 use rawdawg_rt::queue::{ControlQueue, QueueConsumer, QueueProducer};
 use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
@@ -108,9 +109,6 @@ pub struct MidiDeviceInfo {
     /// Opaque stable id from midir.
     pub id: String,
     pub name: String,
-    /// Identifies the device for its velocity setting ([`MidiInputManager::set_velocity`]): its
-    /// name without what changes when it is plugged in again. Devices of one name share it.
-    pub key: String,
     pub connected: bool,
     pub enabled: bool,
     /// Small index used as `EventSource::MidiDevice(index)`.
@@ -159,9 +157,9 @@ pub struct MidiInputManager {
     last_error: Option<String>,
     queue_capacity: usize,
     tap_factory: Option<TapFactory>,
-    /// The velocity setting of each device, by [`MidiDeviceInfo::key`]: kept while the device is
-    /// disabled or unplugged, and there before it is first seen.
-    velocities: HashMap<String, Arc<VelocityCell>>,
+    /// The velocity setting and monitor of each port, and the settings kept for devices that are
+    /// disabled, unplugged or not seen yet.
+    velocities: VelocityBook,
     /// Devices of the tests ([`Self::add_test_device`]), present at every scan.
     #[cfg(any(test, feature = "test-util"))]
     test_devices: Vec<(String, String)>,
@@ -186,7 +184,7 @@ impl MidiInputManager {
             last_error: None,
             queue_capacity: 1024,
             tap_factory: None,
-            velocities: HashMap::new(),
+            velocities: VelocityBook::default(),
             #[cfg(any(test, feature = "test-util"))]
             test_devices: Vec::new(),
         };
@@ -235,13 +233,15 @@ impl MidiInputManager {
         #[cfg(any(test, feature = "test-util"))]
         self.present.extend(self.test_devices.iter().cloned());
         let present_ids: Vec<String> = self.present.iter().map(|(id, _)| id.clone()).collect();
-        for id in self.apply_presence(&present_ids) {
+        let back = self.apply_presence(&present_ids);
+        // what went is stopped and what is back not open yet: no note meets another's setting
+        self.velocities.set_present(&self.present);
+        for id in back {
             if let Ok((conn, consumer, name)) = self.open_port(&id)
                 && let Some(c) = self.connections.get_mut(&id)
             {
                 c.conn = Some(conn);
                 c.consumer = consumer;
-                c.info.key = device_key(&name).to_owned();
                 c.info.name = name;
                 c.info.connected = true;
             }
@@ -289,7 +289,6 @@ impl MidiInputManager {
                 out.push(MidiDeviceInfo {
                     id: id.clone(),
                     name: name.clone(),
-                    key: device_key(name).to_owned(),
                     connected: true,
                     enabled: false,
                     source_index: *self.source_by_id.get(id).unwrap_or(&u16::MAX),
@@ -307,34 +306,62 @@ impl MidiInputManager {
         out
     }
 
-    fn velocity_cell(&mut self, key: &str) -> &Arc<VelocityCell> {
-        self.velocities.entry(key.to_owned()).or_default()
+    /// The velocity settings kept from the last session, before any device is enabled.
+    pub fn load_velocities(&mut self, saved: Vec<SavedVelocity>) {
+        self.velocities.load(saved);
     }
 
-    /// How the note-on velocities of the devices with this [`MidiDeviceInfo::key`] are adjusted,
-    /// from their next note on. The device need not be enabled, or connected.
-    pub fn set_velocity(&mut self, key: &str, adjust: VelocityAdjust) {
-        self.velocity_cell(key).set(adjust);
+    /// The velocity settings to keep for the next session.
+    pub fn saved_velocities(&self) -> Vec<SavedVelocity> {
+        self.velocities.saved()
     }
 
-    pub fn velocity(&self, key: &str) -> VelocityAdjust {
-        self.velocities.get(key).map(|c| c.get()).unwrap_or_default()
+    /// How the note-on velocities of the port `id` are adjusted, from its next note on. The
+    /// device need not be enabled, but present.
+    pub fn set_velocity(&mut self, id: &str, adjust: VelocityAdjust) {
+        self.velocities.set(id, adjust);
     }
 
-    /// The velocity of the device's last note-on, as received and as adjusted (1–127).
-    pub fn last_velocity(&self, key: &str) -> Option<(u8, u8)> {
-        self.velocities.get(key)?.last()
+    pub fn velocity(&self, id: &str) -> VelocityAdjust {
+        self.velocities.get(id)
+    }
+
+    /// The velocity of the port's last note-on, as received and as adjusted (1–127).
+    pub fn last_velocity(&self, id: &str) -> Option<(u8, u8)> {
+        self.velocities.last(id)
+    }
+
+    /// The kept settings that could be this port's when it cannot be told which is (several units
+    /// of one name): it plays unadjusted until [`Self::choose_velocity`]. Empty otherwise.
+    pub fn velocity_choices(&self, id: &str) -> Vec<VelocityAdjust> {
+        self.velocities.choices(id)
+    }
+
+    /// The port `id` is the unit with this setting, one of [`Self::velocity_choices`].
+    pub fn choose_velocity(&mut self, id: &str, adjust: VelocityAdjust) {
+        self.velocities.choose(id, adjust);
+    }
+
+    /// The kept settings no present device has.
+    pub fn unused_velocities(&self) -> Vec<SavedVelocity> {
+        self.velocities.unused()
+    }
+
+    /// Drop one of [`Self::unused_velocities`].
+    pub fn forget_velocity(&mut self, saved: &SavedVelocity) {
+        self.velocities.forget(saved);
     }
 
     /// What a device's callback thread owns, and the queue it fills.
     fn device_thread(&mut self, id: &str, name: &str) -> (DeviceThread, QueueConsumer<MidiEvent>) {
         let (producer, consumer) = ControlQueue::create::<MidiEvent>(self.queue_capacity);
         let source_index = self.source_for(id);
+        self.velocities.arrived(id, name);
         let thread = DeviceThread {
             producer,
             parser: MidiParser::new(),
             source: EventSource::MidiDevice(source_index),
-            velocity: self.velocity_cell(device_key(name)).clone(),
+            velocity: self.velocities.cell(id).clone(),
             tap: self.tap_factory.as_ref().map(|make| make(source_index, name)),
         };
         (thread, consumer)
@@ -364,8 +391,7 @@ impl MidiInputManager {
 
     fn connected(&mut self, id: &str, name: String, conn: Option<MidiInputConnection<DeviceThread>>, consumer: QueueConsumer<MidiEvent>) {
         let source_index = self.source_for(id);
-        let key = device_key(&name).to_owned();
-        let info = MidiDeviceInfo { id: id.to_owned(), name, key, connected: true, enabled: true, source_index, messages: 0, dropped: 0 };
+        let info = MidiDeviceInfo { id: id.to_owned(), name, connected: true, enabled: true, source_index, messages: 0, dropped: 0 };
         self.connections.insert(id.to_owned(), Connection { conn, consumer, held: HeldNotes::default(), info, ended: false });
     }
 
@@ -373,11 +399,33 @@ impl MidiInputManager {
     /// midir's callback is the real path (parser, velocity, tap, queue).
     #[cfg(any(test, feature = "test-util"))]
     pub fn add_test_device(&mut self, id: &str, name: &str) -> TestDevice {
+        let port = (id.to_owned(), name.to_owned());
+        if !self.test_devices.contains(&port) {
+            self.test_devices.push(port.clone());
+            self.present.push(port);
+        }
         let (thread, consumer) = self.device_thread(id, name);
-        self.test_devices.push((id.to_owned(), name.to_owned()));
-        self.present.push((id.to_owned(), name.to_owned()));
         self.connected(id, name.to_owned(), None, consumer);
         TestDevice(thread)
+    }
+
+    /// Tests only: test devices to be found at the next scan, not enabled.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn plug_test_devices(&mut self, ports: &[(&str, &str)]) {
+        self.test_devices.extend(ports.iter().map(|(id, name)| ((*id).to_owned(), (*name).to_owned())));
+    }
+
+    /// Tests only: a test device is gone from the next scan on.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn unplug_test_device(&mut self, id: &str) {
+        self.test_devices.retain(|(d, _)| d != id);
+    }
+
+    /// Tests only: whether port ids name the unit (as on Windows) or are addresses in plug order
+    /// (as on Linux), whatever system the test runs on.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_stable_port_ids(&mut self, stable: bool) {
+        self.velocities.set_stable_ids(stable);
     }
 
     /// Disable a device. Its thread is stopped first (midir's `close` returns only once no
@@ -531,12 +579,12 @@ mod tests {
             })
         }));
         let mut device = m.add_test_device("a", "Keys");
-        m.set_velocity("Keys", VelocityAdjust::new(2.0, None));
+        m.set_velocity("a", VelocityAdjust::new(2.0, None));
         device.send(1_000, &[0x90, 60, 40]);
         let queued = events(&mut m);
         assert_eq!(velocities(&queued), [80.0 / 127.0]);
         assert_eq!(*seen.lock().unwrap(), queued, "the engine's route and the display get one note");
-        assert_eq!(m.last_velocity("Keys"), Some((40, 80)));
+        assert_eq!(m.last_velocity("a"), Some((40, 80)));
     }
 
     #[test]
@@ -546,7 +594,7 @@ mod tests {
         let play = |adjust: VelocityAdjust| {
             let mut m = MidiInputManager::new();
             let mut device = m.add_test_device("a", "Keys");
-            m.set_velocity("Keys", adjust);
+            m.set_velocity("a", adjust);
             device.send(1_000, messages);
             events(&mut m)
         };
@@ -571,9 +619,9 @@ mod tests {
         let mut m = MidiInputManager::new();
         let mut device = m.add_test_device("a", "Keys");
         device.send(1_000, &[0x90, 60, 40]);
-        m.set_velocity("Keys", VelocityAdjust::new(2.0, None));
+        m.set_velocity("a", VelocityAdjust::new(2.0, None));
         device.send(2_000, &[0x80, 60, 0, 0x90, 60, 40]);
-        m.set_velocity("Keys", VelocityAdjust::new(2.0, Some(7)));
+        m.set_velocity("a", VelocityAdjust::new(2.0, Some(7)));
         device.send(3_000, &[0x80, 60, 0, 0x90, 60, 40]);
         assert_eq!(velocities(&events(&mut m)), [40.0, 80.0, 7.0].map(|v| v / 127.0));
     }
@@ -581,21 +629,58 @@ mod tests {
     #[test]
     fn each_device_keeps_its_own_setting_and_a_returning_device_finds_it() {
         let mut m = MidiInputManager::new();
-        // set before the device was ever seen, as at startup
-        m.set_velocity("Soft", VelocityAdjust::new(2.0, None));
-        let mut soft = m.add_test_device("20:0", "Soft");
-        let mut hard = m.add_test_device("24:0", "Hard");
+        m.set_stable_port_ids(false);
+        // kept from before the device was seen, as at startup
+        m.load_velocities(vec![SavedVelocity { name: "Soft".into(), port: None, adjust: VelocityAdjust::new(2.0, None) }]);
+        let mut soft = m.add_test_device("20:0", "Soft 20:0");
+        let mut hard = m.add_test_device("24:0", "Hard 24:0");
         hard.send(1_000, &[0x90, 60, 40]);
         assert_eq!(velocities(&events(&mut m)), [40.0 / 127.0], "the other device's setting is its own");
         soft.send(1_000, &[0x90, 60, 40]);
         assert_eq!(velocities(&events(&mut m)), [80.0 / 127.0]);
         // unplugged and back, its port opened again (at another address): the same setting
-        m.disable("20:0");
-        let mut back = m.add_test_device("28:0", "Soft");
+        m.unplug_test_device("20:0");
+        m.rescan();
+        let mut back = m.add_test_device("28:0", "Soft 28:0");
         back.send(2_000, &[0x90, 60, 30]);
         assert_eq!(velocities(&events(&mut m)), [60.0 / 127.0]);
-        assert_eq!(m.velocity("Soft"), VelocityAdjust::new(2.0, None));
-        assert!(m.velocity("Hard").is_default());
+        assert!(m.velocity("24:0").is_default());
+    }
+
+    #[test]
+    fn two_connected_devices_of_one_name_play_and_show_their_own_velocity() {
+        // review 6471695056 of PR #99: two units of a model shared one setting and one monitor
+        for stable in [false, true] {
+            let mut m = MidiInputManager::new();
+            m.set_stable_port_ids(stable);
+            let mut first = m.add_test_device("24:0", "Keys:Keys MIDI 1 24:0");
+            let mut second = m.add_test_device("28:0", "Keys:Keys MIDI 1 28:0");
+            m.set_velocity("24:0", VelocityAdjust::new(2.0, None));
+            second.send(1_000, &[0x90, 60, 40]);
+            assert_eq!(velocities(&events(&mut m)), [40.0 / 127.0]);
+            assert_eq!((m.last_velocity("24:0"), m.last_velocity("28:0")), (None, Some((40, 40))));
+            first.send(1_000, &[0x90, 60, 40]);
+            assert_eq!(velocities(&events(&mut m)), [80.0 / 127.0]);
+            assert_eq!((m.last_velocity("24:0"), m.last_velocity("28:0")), (Some((40, 80)), Some((40, 40))));
+        }
+    }
+
+    #[test]
+    fn a_choice_reaches_the_running_device() {
+        let mut m = MidiInputManager::new();
+        m.set_stable_port_ids(false);
+        let soft = VelocityAdjust::new(2.0, None);
+        m.load_velocities([soft, VelocityAdjust::default()].map(|adjust| SavedVelocity { name: "Keys".into(), port: None, adjust }).into());
+        let mut keys = m.add_test_device("24:0", "Keys 24:0");
+        keys.send(1_000, &[0x90, 60, 40]);
+        assert_eq!(velocities(&events(&mut m)), [40.0 / 127.0], "unadjusted until it is known");
+        m.choose_velocity("24:0", soft);
+        keys.send(2_000, &[0x90, 60, 40]);
+        assert_eq!(velocities(&events(&mut m)), [80.0 / 127.0], "without opening it again");
+        // a scan changes nothing of it
+        m.rescan();
+        keys.send(3_000, &[0x90, 60, 40]);
+        assert_eq!(velocities(&events(&mut m)), [80.0 / 127.0]);
     }
 
     #[test]
@@ -604,7 +689,7 @@ mod tests {
         // an enabled device, as `enable` leaves it, without a MIDI backend: no open port
         let (mut producer, consumer) = ControlQueue::create::<MidiEvent>(16);
         let src = EventSource::MidiDevice(4);
-        let info = MidiDeviceInfo { id: "keys".into(), name: "keys".into(), key: "keys".into(), connected: true, enabled: true, source_index: 4, messages: 0, dropped: 0 };
+        let info = MidiDeviceInfo { id: "keys".into(), name: "keys".into(), connected: true, enabled: true, source_index: 4, messages: 0, dropped: 0 };
         m.connections.insert("keys".into(), Connection { conn: None, consumer, held: HeldNotes::default(), info, ended: false });
         // a note played and its key released while the pedal holds it: no key is down
         let t = MidiTime { device_us: 1, arrival_us: 1 };

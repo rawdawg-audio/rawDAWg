@@ -336,6 +336,8 @@ pub(crate) struct App {
     pub slots: HashMap<rawdawg_types::InstanceId, usize>,
     pub midi_learn: Option<rawdawg_project::AutomationTarget>,
     pub midi_dirty: HashMap<rawdawg_types::InstanceId, std::time::Instant>,
+    /// Enabled MIDI devices whose velocity setting waits for the user's choice, by id.
+    midi_unsettled: Vec<String>,
     persist_prefs: bool,
     /// How many times the preferences were to be saved (tests never write the user's file).
     #[cfg(test)]
@@ -536,9 +538,7 @@ impl App {
         };
         let live_route = crate::live_route::LiveRoute::new();
         let mut midi = MidiInputManager::with_tap(live_route.tap_factory());
-        for (key, velocity) in &prefs.midi_velocity {
-            midi.set_velocity(key, velocity.adjust());
-        }
+        midi.load_velocities(prefs.midi_velocity.iter().map(Into::into).collect());
         for id in prefs.midi_enabled.clone() {
             if let Err(e) = midi.enable(&id) {
                 log::info!("MIDI device {id} not enabled: {e}");
@@ -641,6 +641,7 @@ impl App {
             slots: HashMap::new(),
             midi_learn: None,
             midi_dirty: HashMap::new(),
+            midi_unsettled: Vec::new(),
             persist_prefs,
             #[cfg(test)]
             prefs_saves: Default::default(),
@@ -648,6 +649,7 @@ impl App {
         app.synth_panel.presets.dir = opts.presets_dir.clone().or_else(presets::user_preset_dir);
         app.rebuild_mirrors();
         app.recompile();
+        app.midi_devices_changed();
         if let Some(path) = &preset_to_import {
             app.import_preset_file(path);
         }
@@ -1852,10 +1854,34 @@ impl App {
         }
     }
 
+    /// The velocity settings to keep, from the devices as they are now. Whether that is news.
+    pub(crate) fn keep_midi_velocities(&mut self) -> bool {
+        let now: Vec<_> = self.midi.saved_velocities().into_iter().map(Into::into).collect();
+        let changed = self.prefs.midi_velocity != now;
+        self.prefs.midi_velocity = now;
+        changed
+    }
+
+    /// After MIDI devices may have come, gone or been enabled: keep what is new about their
+    /// velocity settings (a second device of one name), and say when one plays without its
+    /// setting because rawDAWg cannot tell which of several it is.
+    pub(crate) fn midi_devices_changed(&mut self) {
+        if self.keep_midi_velocities() {
+            self.save_prefs();
+        }
+        let unsettled = |d: &rawdawg_midi::MidiDeviceInfo| d.enabled && d.connected && !self.midi.velocity_choices(&d.id).is_empty();
+        let now: Vec<String> = self.midi.devices().into_iter().filter(unsettled).map(|d| d.id).collect();
+        if now.iter().any(|id| !self.midi_unsettled.contains(id)) {
+            self.status_line = "Several velocity settings fit a MIDI device: choose its own in Settings › MIDI input".into();
+        }
+        self.midi_unsettled = now;
+    }
+
     fn poll_midi(&mut self) {
         self.midi_rescan_counter += 1;
         if self.midi_rescan_counter.is_multiple_of(60) {
             self.midi.rescan();
+            self.midi_devices_changed();
         }
         self.sync_live_route();
         // cancellations still owed (a stopped device's, a full queue's) go out as soon as
