@@ -3,6 +3,8 @@
 //! queueing it for the coordinator thread, which displays it and maps controllers. A device's
 //! velocity setting is applied there first (ADR 0023).
 
+#[cfg(target_os = "linux")]
+mod alsa_port;
 pub mod input;
 pub mod parser;
 mod velocity;

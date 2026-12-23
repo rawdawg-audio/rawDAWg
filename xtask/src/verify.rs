@@ -1054,6 +1054,23 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
             Ok((format!("save-as/reopen/move renders identical ({} frames), recovery candidate found and parsed, stand-in plugin with opaque state preserved, missing asset silent then relinked", ref_l.len()), Some(base.display().to_string())))
         },
     ));
+    #[cfg(target_os = "linux")]
+    {
+        const MIDI02: &str = "MIDI-02 MIDI input on the ALSA sequencer: a port enabled, heard, replaced at its address, and never taken for another";
+        if std::fs::OpenOptions::new().read(true).write(true).open("/dev/snd/seq").is_ok() {
+            checks.push(check(MIDI02, &["IO-01"], || {
+                let o = Command::new("cargo").args(["test", "-q", "-p", "rawdawg-midi", "--lib", "alsa_sequencer_", "--", "--ignored", "--test-threads=1"]).output()?;
+                let text = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+                if !o.status.success() || !text.contains("2 passed") {
+                    let tail: Vec<&str> = text.lines().filter(|l| ["panicked", "FAILED", "error", "assertion", "left:", "right:"].iter().any(|w| l.contains(w))).take(8).collect();
+                    bail!("the ALSA sequencer tests failed: {}", tail.join(" | "));
+                }
+                Ok(("2 tests with virtual ports of another client (no hardware)".into(), None))
+            }));
+        } else {
+            checks.push(blocked(MIDI02, &["IO-01"], "no ALSA sequencer here (/dev/snd/seq cannot be opened): needs the kernel module snd-seq"));
+        }
+    }
     checks.push(check("HL-07 audio device enumeration (no device required)", &["PLAT-02"], || {
         let snap = rawdawg_audio_io::enumerate();
         let path = out.join("devices.json");

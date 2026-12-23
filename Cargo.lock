@@ -3661,6 +3661,7 @@ dependencies = [
 name = "rawdawg-midi"
 version = "0.1.0"
 dependencies = [
+ "alsa",
  "log",
  "midir",
  "rawdawg-rt",

@@ -13,7 +13,7 @@ use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// One parsed MIDI event as queued by a device thread for the coordinator.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -159,7 +159,9 @@ type OpenPort = (Option<MidiInputConnection<DeviceThread>>, QueueConsumer<MidiEv
 
 /// A port found by its id, not opened: what can still tell the name of the device there.
 enum FoundPort {
-    Midir(MidirInput, MidiInputPort),
+    /// The last is the name of the port of our own that is to be subscribed to it, which no
+    /// other one has.
+    Midir(MidirInput, MidiInputPort, String),
     #[cfg(any(test, feature = "test-util"))]
     Test(String),
 }
@@ -193,10 +195,29 @@ pub struct MidiInputManager {
     /// The device threads of the test devices opened since [`Self::opened_test_device`].
     #[cfg(any(test, feature = "test-util"))]
     opened_test_devices: HashMap<String, TestDevice>,
-    /// What happens while the next test device is subscribed to
-    /// ([`Self::swap_test_device_at_subscription`]).
+    /// Who takes a test device's address when it is subscribed to.
     #[cfg(any(test, feature = "test-util"))]
-    at_subscription: Option<(String, String, Vec<u8>)>,
+    newcomer: Option<Newcomer>,
+    /// The device a [`Newcomer`] that does not stay put out, and the looks left until it is back.
+    #[cfg(any(test, feature = "test-util"))]
+    put_out: Option<(String, String, usize)>,
+    /// Whether the last subscription to a test device still is one (it ends with its port).
+    #[cfg(any(test, feature = "test-util"))]
+    test_subscribed: bool,
+}
+
+/// Tests only: a device that takes the port `id` after it was looked up, just before it is
+/// subscribed to.
+#[cfg(any(test, feature = "test-util"))]
+struct Newcomer {
+    id: String,
+    name: String,
+    /// What it sends at once.
+    bytes: Vec<u8>,
+    /// It goes after so many further looks at the port, the one before it is back at the address,
+    /// and what it sent is still to be read by the input thread. `None`: it stays, and what it
+    /// sent is read at once.
+    leaves_after: Option<usize>,
 }
 
 impl Default for MidiInputManager {
@@ -224,7 +245,11 @@ impl MidiInputManager {
             #[cfg(any(test, feature = "test-util"))]
             opened_test_devices: HashMap::new(),
             #[cfg(any(test, feature = "test-util"))]
-            at_subscription: None,
+            newcomer: None,
+            #[cfg(any(test, feature = "test-util"))]
+            put_out: None,
+            #[cfg(any(test, feature = "test-util"))]
+            test_subscribed: false,
         };
         m.rescan();
         m
@@ -438,9 +463,11 @@ impl MidiInputManager {
     /// other one is touched then.
     ///
     /// midir's ALSA backend looks the address up again to subscribe to it, so yet another device
-    /// can be the one subscribed to. The name is therefore read once more afterwards, and until
-    /// then nothing is let in. That is enough: ALSA ends a subscription with its port, so a
-    /// device that takes the address later is not subscribed to.
+    /// can be the one subscribed to, even if the expected one is back at the address right after.
+    /// Until it is known which one it is, nothing is let in. The order is the proof: the name is
+    /// read after subscribing, and after that the subscription is still there. It ends with its
+    /// port and never comes back, so the port it was made to had the address all along, and the
+    /// name is that port's. What waits in the input queue is then from that port too.
     fn open_port(&mut self, id: &str, expected: Option<&str>) -> Result<OpenPort, String> {
         let port = self.find_port(id)?;
         let name = self.name_at(&port).ok_or_else(|| format!("MIDI device {id} is not connected"))?;
@@ -448,7 +475,14 @@ impl MidiInputManager {
         let (thread, consumer) = self.device_thread(id, &name);
         let let_in = thread.let_in.clone();
         let conn = self.subscribe(&port, thread)?;
-        if let Err(e) = same_device(&name, self.name_at(&port).as_deref()) {
+        let known = same_device(&name, self.name_at(&port).as_deref()).and_then(|()| {
+            let subscribed = self.is_subscribed(&port);
+            subscribed.then_some(()).ok_or_else(|| format!("{name} was unplugged while it was being opened"))
+        });
+        let_in.store(known.is_ok(), Ordering::Release);
+        #[cfg(any(test, feature = "test-util"))]
+        self.end_of_test_open(id);
+        if let Err(e) = known {
             if let Some(conn) = conn {
                 let _ = conn.close();
             }
@@ -456,7 +490,6 @@ impl MidiInputManager {
             self.opened_test_devices.remove(id);
             return Err(e);
         }
-        let_in.store(true, Ordering::Release);
         Ok((conn, consumer, name))
     }
 
@@ -467,13 +500,17 @@ impl MidiInputManager {
         }
         let input = Self::client()?;
         let port = input.ports().into_iter().find(|p| p.id() == id).ok_or_else(|| format!("MIDI device {id} is not connected"))?;
-        Ok(FoundPort::Midir(input, port))
+        static OPENED: AtomicU64 = AtomicU64::new(0);
+        let ours = format!("rawDAWg input {}-{}", std::process::id(), OPENED.fetch_add(1, Ordering::Relaxed));
+        Ok(FoundPort::Midir(input, port, ours))
     }
 
     /// The name of the device that is at the port at this moment.
-    fn name_at(&self, port: &FoundPort) -> Option<String> {
+    fn name_at(&mut self, port: &FoundPort) -> Option<String> {
+        #[cfg(any(test, feature = "test-util"))]
+        self.look_at_test_port();
         match port {
-            FoundPort::Midir(input, port) => input.port_name(port).ok(),
+            FoundPort::Midir(input, port, _) => input.port_name(port).ok(),
             #[cfg(any(test, feature = "test-util"))]
             FoundPort::Test(id) => self.test_devices.iter().find(|(d, _)| d == id).map(|(_, name)| name.clone()),
         }
@@ -483,21 +520,76 @@ impl MidiInputManager {
     fn subscribe(&mut self, port: &FoundPort, thread: DeviceThread) -> Result<Option<MidiInputConnection<DeviceThread>>, String> {
         match port {
             // Device thread: long messages (SysEx) are skipped by the parser.
-            FoundPort::Midir(_, port) => Self::client()?
-                .connect(port, "rawDAWg input", move |timestamp_us, bytes, thread: &mut DeviceThread| thread.receive(timestamp_us, bytes), thread)
+            FoundPort::Midir(_, port, ours) => Self::client()?
+                .connect(port, ours, move |timestamp_us, bytes, thread: &mut DeviceThread| thread.receive(timestamp_us, bytes), thread)
                 .map(Some)
                 .map_err(|e| e.to_string()),
             #[cfg(any(test, feature = "test-util"))]
             FoundPort::Test(id) => {
-                let mut device = TestDevice(thread);
-                if let Some((at, name, bytes)) = self.at_subscription.take_if(|s| s.0 == *id) {
-                    self.test_devices.retain(|(d, _)| *d != at);
-                    self.test_devices.push((at, name));
-                    device.send(1, &bytes);
+                let mut device = TestDevice { thread, unread: Vec::new() };
+                self.test_subscribed = true;
+                if let Some(new) = self.newcomer.take_if(|n| n.id == *id) {
+                    let before = self.name_test_device(id, new.name);
+                    device.unread = new.bytes;
+                    match new.leaves_after {
+                        Some(looks) => self.put_out = Some((id.clone(), before, looks)),
+                        None => device.read(),
+                    }
                 }
                 self.opened_test_devices.insert(id.clone(), device);
                 Ok(None)
             }
+        }
+    }
+
+    /// Whether what [`Self::subscribe`] connected is still connected to the port.
+    fn is_subscribed(&mut self, port: &FoundPort) -> bool {
+        #[cfg(any(test, feature = "test-util"))]
+        self.look_at_test_port();
+        match port {
+            #[cfg(target_os = "linux")]
+            FoundPort::Midir(_, port, ours) => crate::alsa_port::sends_to(&port.id(), ours).unwrap_or_else(|e| {
+                log::warn!("MIDI: cannot read the subscriptions of {}: {e}", port.id());
+                false
+            }),
+            // Windows: the id is the device's own, never another's, and its driver tells nothing
+            // more (ADR 0023, accepted limitations)
+            #[cfg(not(target_os = "linux"))]
+            FoundPort::Midir(..) => true,
+            #[cfg(any(test, feature = "test-util"))]
+            FoundPort::Test(_) => self.test_subscribed,
+        }
+    }
+
+    /// Tests only: another device is at the port `id` from now on. Returns the one before.
+    #[cfg(any(test, feature = "test-util"))]
+    fn name_test_device(&mut self, id: &str, name: String) -> String {
+        let port = self.test_devices.iter_mut().find(|(d, _)| d == id).expect("a test device");
+        std::mem::replace(&mut port.1, name)
+    }
+
+    /// Tests only: time passes before each look at a port: a [`Newcomer`] may go.
+    #[cfg(any(test, feature = "test-util"))]
+    fn look_at_test_port(&mut self) {
+        match self.put_out.take() {
+            Some((id, before, 0)) => {
+                self.name_test_device(&id, before);
+                self.test_subscribed = false;
+            }
+            Some((id, before, looks)) => self.put_out = Some((id, before, looks - 1)),
+            None => {}
+        }
+    }
+
+    /// Tests only: a [`Newcomer`] that does not stay is gone at the latest when its port was
+    /// opened or not, and then the input thread reads what it had sent.
+    #[cfg(any(test, feature = "test-util"))]
+    fn end_of_test_open(&mut self, id: &str) {
+        while self.put_out.is_some() {
+            self.look_at_test_port();
+        }
+        if let Some(device) = self.opened_test_devices.get_mut(id) {
+            device.read();
         }
     }
 
@@ -561,7 +653,15 @@ impl MidiInputManager {
     /// before it is subscribed to, and sends `bytes` at once.
     #[cfg(any(test, feature = "test-util"))]
     pub fn swap_test_device_at_subscription(&mut self, id: &str, name: &str, bytes: &[u8]) {
-        self.at_subscription = Some((id.to_owned(), name.to_owned(), bytes.to_vec()));
+        self.newcomer = Some(Newcomer { id: id.to_owned(), name: name.to_owned(), bytes: bytes.to_vec(), leaves_after: None });
+    }
+
+    /// Tests only: as [`Self::swap_test_device_at_subscription`], but `name` goes again after the
+    /// port was looked at `looks` times more, and the device before it is back at the address.
+    /// The input thread reads what `name` sent only after that.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn visit_test_device_at_subscription(&mut self, id: &str, name: &str, bytes: &[u8], looks: usize) {
+        self.newcomer = Some(Newcomer { id: id.to_owned(), name: name.to_owned(), bytes: bytes.to_vec(), leaves_after: Some(looks) });
     }
 
     /// Tests only: whether port ids name the unit (as on Windows) or are addresses in plug order
@@ -622,13 +722,22 @@ impl MidiInputManager {
 
 /// Tests only: plays the part of midir's callback for [`MidiInputManager::add_test_device`].
 #[cfg(any(test, feature = "test-util"))]
-pub struct TestDevice(DeviceThread);
+pub struct TestDevice {
+    thread: DeviceThread,
+    /// Sent, and not read by the input thread yet.
+    unread: Vec<u8>,
+}
 
 #[cfg(any(test, feature = "test-util"))]
 impl TestDevice {
     /// The device sends `bytes`, stamped `timestamp_us` on its own clock.
     pub fn send(&mut self, timestamp_us: u64, bytes: &[u8]) {
-        self.0.receive(timestamp_us, bytes);
+        self.thread.receive(timestamp_us, bytes);
+    }
+
+    fn read(&mut self) {
+        let bytes = std::mem::take(&mut self.unread);
+        self.thread.receive(1, &bytes);
     }
 }
 
@@ -942,6 +1051,126 @@ mod tests {
             m.opened_test_device("24:0").expect("as itself").send(2, &[0x90, 60, 40]);
             assert_eq!(velocities(&heard.lock().unwrap()), [40.0 / 127.0], "way {way}");
         }
+    }
+
+    #[test]
+    fn a_device_that_had_the_address_only_while_it_was_subscribed_to_is_not_let_in() {
+        // review 6477385209 of PR #99: the name was right again by the second look, and the
+        // subscription made to the other device was let in, with the note it had left behind
+        use std::sync::Mutex;
+        for (way, looks) in (0..3).flat_map(|way| (0..3).map(move |looks| (way, looks))) {
+            let heard: Arc<Mutex<Vec<TimedEvent>>> = Arc::default();
+            let log = heard.clone();
+            let mut m = MidiInputManager::with_tap(Arc::new(move |_, _| {
+                let log = log.clone();
+                Box::new(move |event, _| {
+                    log.lock().unwrap().push(*event);
+                    true
+                })
+            }));
+            m.set_stable_port_ids(false);
+            m.add_test_device("24:0", "Keys 24:0");
+            if way == 2 {
+                m.unplug_test_device("24:0");
+                m.rescan();
+                m.poll();
+                m.plug_test_devices(&[("24:0", "Keys 24:0")]);
+            } else {
+                m.disable("24:0");
+            }
+            m.visit_test_device_at_subscription("24:0", "Other 24:0", &[0x90, 60, 40], looks);
+            let opened = match way {
+                0 => m.enable_named("24:0", "Keys 24:0").is_ok(),
+                1 => m.enable("24:0").is_ok(),
+                // a scan that finds the enabled device back
+                _ => {
+                    m.rescan();
+                    m.devices()[0].connected
+                }
+            };
+            let case = format!("way {way}, gone after {looks} looks");
+            assert!(heard.lock().unwrap().is_empty(), "{case}: nothing of it reaches the engine");
+            assert!(m.poll().is_empty() && m.last_velocity("24:0").is_none(), "{case}: nor the display");
+            assert!(!opened && m.opened_test_device("24:0").is_none(), "{case}: nothing is subscribed to");
+            // the device is there, and can be opened
+            m.rescan();
+            if way != 2 {
+                m.enable_named("24:0", "Keys 24:0").unwrap();
+            }
+            assert!(m.devices()[0].enabled && m.devices()[0].connected, "{case}");
+            m.opened_test_device("24:0").expect("as itself").send(2, &[0x90, 60, 40]);
+            assert_eq!(heard.lock().unwrap().len(), 1, "{case}");
+        }
+    }
+
+    /// The velocities heard within two seconds, once there are `count`.
+    #[cfg(target_os = "linux")]
+    fn wait_for_velocities(m: &mut MidiInputManager, count: usize) -> Vec<f32> {
+        let mut heard = Vec::new();
+        for _ in 0..200 {
+            heard.extend(velocities(&events(m)));
+            if heard.len() >= count {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        heard
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs the ALSA sequencer; run by `cargo xtask verify` (MIDI-02)"]
+    fn alsa_sequencer_a_device_is_enabled_heard_and_replaced() {
+        use crate::alsa_port::test_source::Source;
+        let keys = Source::new("rawDAWg test keys");
+        let id = keys.id();
+        let mut m = MidiInputManager::new();
+        let listed = |m: &MidiInputManager| m.devices().into_iter().find(|d| d.id == id).expect("listed");
+        let name = listed(&m).name;
+        assert!(name.starts_with("rawDAWg test keys:"), "{name}");
+        m.enable_named(&id, &name).unwrap();
+        m.set_velocity(&id, VelocityAdjust::new(2.0, None));
+        keys.note_on(60, 40);
+        assert_eq!(wait_for_velocities(&mut m, 1), [80.0 / 127.0]);
+        // another program's port takes the address: the old one ends, then the new one is heard
+        drop(keys);
+        let other = Source::at(&id, "rawDAWg test other");
+        assert!(m.enable_named(&id, "rawDAWg test other").is_err(), "not enabled by that name yet");
+        m.rescan();
+        assert!(!listed(&m).connected);
+        m.poll();
+        m.rescan();
+        assert!(listed(&m).connected && listed(&m).name.starts_with("rawDAWg test other:"));
+        other.note_on(60, 40);
+        assert_eq!(wait_for_velocities(&mut m, 1), [40.0 / 127.0]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs the ALSA sequencer; run by `cargo xtask verify` (MIDI-02)"]
+    fn alsa_sequencer_a_subscription_ends_with_its_port_and_does_not_come_back() {
+        // review 6477385209 of PR #99, on the sequencer itself, step by step as `open_port` does
+        use crate::alsa_port::test_source::Source;
+        let keys = Source::new("rawDAWg test keys");
+        let id = keys.id();
+        let mut m = MidiInputManager::new();
+        let port = m.find_port(&id).unwrap();
+        let name = m.name_at(&port).unwrap();
+        drop(keys);
+        let visitor = Source::at(&id, "rawDAWg test visitor");
+        let (thread, _consumer) = m.device_thread(&id, &name);
+        let conn = m.subscribe(&port, thread).unwrap();
+        assert!(m.is_subscribed(&port), "to the visitor");
+        assert_ne!(m.name_at(&port).as_ref(), Some(&name));
+        visitor.note_on(60, 40);
+        drop(visitor);
+        assert!(!m.is_subscribed(&port), "to nobody");
+        let _keys = Source::at(&id, "rawDAWg test keys");
+        assert_eq!(m.name_at(&port).as_ref(), Some(&name), "the name alone looks right");
+        assert!(!m.is_subscribed(&port), "but nothing is subscribed to it");
+        drop(conn);
+        // opened again it is the one
+        assert!(m.open_port(&id, Some(&name)).is_ok());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 # ADR 0023 — A MIDI device's velocity is adjusted once, on its own thread, and kept for each unit
 
 Status: accepted · Date: 2026-12-22, points 4 to 7 revised 2026-12-23 (reviews 6471695056, 6475065674,
-6475447260, 6476304316 and 6476643712) · Issue #94 · Plan: `docs/plans/midi-input-velocity.md` ·
+6475447260, 6476304316, 6476643712 and 6477385209) · Issue #94 · Plan: `docs/plans/midi-input-velocity.md` ·
 Requirements: IO-01, IO-03; `docs/UI_UX.md` "Settings > MIDI" gains one clause
 
 ## Context
@@ -76,11 +76,22 @@ kept across restarts and reconnections.
    before (point 7 and the start of the app).
 9. **Nothing is heard from a port before it is known whose it is.** midir's ALSA backend looks the
    address up once more when it subscribes, so the device subscribed to can be another than the one
-   whose name was read. Every open (a tick, the start of the app, a scan) therefore subscribes with
-   the device thread dropping what it gets, reads the name again, and only then lets it in; if the
-   name differs, the connection is closed and the open fails. A swap after that is harmless: ALSA
-   ends a subscription with its port, and does not pass it on to the next one at the address. What a
-   device sends in that moment is lost, as if the port had been opened a moment later.
+   whose name was read, even when the expected one is back at the address right after. Every open (a
+   tick, the start of the app, a scan) therefore:
+
+   1. subscribes, with the device thread dropping what it gets;
+   2. reads the name at the address again;
+   3. asks the sequencer whether our own port is still among the subscribers of that address;
+   4. only then lets the device in. Otherwise the connection is closed, with whatever waits in its
+      queue, and the open fails.
+
+   The order is the proof. ALSA ends a subscription with its port and never gives it to the next one
+   at the address, so one that is still there in step 3 was made to the port that had the address
+   all through step 2, whose name was read. The other way round, the name could be a later port's.
+   Step 3 uses the `alsa` crate (Linux only, the one midir and cpal use already), because midir does
+   not expose its connection; our port gets a name no other has (`rawDAWg input <process>-<count>`)
+   to be found by. What a device sends in that moment is lost, as if the port had been opened a
+   moment later.
 
 ## Alternatives
 
@@ -125,8 +136,10 @@ kept across restarts and reconnections.
   it is the same device.
 - A device unplugged and another of the same name plugged in at its address between two scans (a
   second apart) is not noticed: the connection stays dead until it is unplugged for longer, or
-  unticked and ticked (as before this ADR). The same goes for one that comes while the port is being
-  opened: the names are all there is to compare.
+  unticked and ticked (as before this ADR).
+- On Windows midir looks up the system's current number of a device by its id and opens that number.
+  If the numbers move between those two calls, another device is opened, and nothing tells: midir
+  exposes neither the number nor the handle.
 - An enabled device that is replaced during the start of the app, while its port is opened, is not
   connected in that session until it is ticked, as one that is not plugged in then.
 - On Windows a keyboard moved to another socket is asked about once for each socket, and its

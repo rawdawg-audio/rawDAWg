@@ -1,7 +1,7 @@
 # Implementation plan — Velocity adjustment for each MIDI input device
 
 Status: slices 1–4 implemented on branch `feat/midi-input-velocity` (ADR 0023), owner decisions
-at their defaults, then 1 and 4 changed by review 6471695056, and the matching by reviews 6475065674, 6475447260, 6476304316 and 6476643712 (2026-12-23) · Date: 2026-12-22 · Issue:
+at their defaults, then 1 and 4 changed by review 6471695056, and the matching by reviews 6475065674, 6475447260, 6476304316, 6476643712 and 6477385209 (2026-12-23) · Date: 2026-12-22 · Issue:
 [rawdawg-audio/rawDAWg#94](https://github.com/rawdawg-audio/rawDAWg/issues/94) · Requirements:
 IO-01 (physical MIDI controllers: velocity), IO-03 (live note recording); one clause added to
 `docs/UI_UX.md` §"Settings > MIDI" (owner decision 3) · ADR:
@@ -187,7 +187,7 @@ and on-screen piano, MIDI learn and controller mappings, pressure, bend and cont
    is. MIDI-learn mappings still match the full port name. Neither is changed here.
 7. Not verified with hardware on the development machine (no MIDI under WSL): gate MIDI-01.
 
-## Amended by reviews 6471695056, 6475065674, 6475447260, 6476304316 and 6476643712 (2026-12-23)
+## Amended by reviews 6471695056, 6475065674, 6475447260, 6476304316, 6476643712 and 6477385209 (2026-12-23)
 
 Where this section differs from the rest of the plan, this section holds.
 
@@ -299,8 +299,27 @@ Review 6476643712, two more findings, each reproduced by a failing test first:
 | `ticking_a_midi_device_that_is_replaced_while_its_port_is_opened_enables_and_plays_no_other` (the app) | no second look |
 
 6 mutations, all caught; the check before the subscription was removed once more too, and is still
-caught by the two tests of the review before. That midir's ALSA backend behaves so is read from its
-source (0.11.2), not seen on a machine: there is no ALSA sequencer here (MIDI-01).
+caught by the two tests of the review before.
+
+Review 6477385209, one finding, reproduced by a failing test first:
+
+- **The second look** still asked who has the address, not whom the subscription was made to. With
+  the first device back by then, the connection made to the other one was let in, with a note it had
+  left in the queue. After the name, the sequencer is now asked whether our subscription is still at
+  that address (ADR 0023, point 9). The test device can leave again after 0, 1 or 2 looks at the
+  port, and leaves a note that is read only after the open.
+
+| Test | Mutations that fail it |
+|---|---|
+| `a_device_that_had_the_address_only_while_it_was_subscribed_to_is_not_let_in` (ticked, by address, by a scan; gone after 0, 1, 2 looks) | the subscription not asked for; asked for before the name; the name not read; the gate opened in any case |
+
+7 mutations of the whole open, all caught (with three of the review before: no gate, the gate opened
+too early, checked only for a ticked device).
+
+Against the ALSA sequencer itself, `cargo xtask verify --suite headless` runs MIDI-02 where there is
+one (BLOCKED otherwise, as on the development machine): `alsa_sequencer_a_device_is_enabled_heard_and_replaced`
+and `alsa_sequencer_a_subscription_ends_with_its_port_and_does_not_come_back`, with ports of another
+client. CI loads the kernel module for it on Ubuntu.
 
 ## Slices
 

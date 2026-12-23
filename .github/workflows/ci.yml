@@ -104,6 +104,14 @@ jobs:
           if grep -qx 'ASIO' backends.txt; then echo "ASIO in a Linux build"; exit 1; fi
       - name: Fixtures
         run: cargo xtask fixtures
+      # real ALSA ports for MIDI-02. After the tests, whose device lists it would add to. If the
+      # runner's kernel has no such module the check says BLOCKED, as on a developer's machine
+      - name: Load the ALSA sequencer (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo modprobe snd-seq || { sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" && sudo modprobe snd-seq; } || true
+          sudo chmod a+rw /dev/snd/seq || true
+          ls -l /dev/snd || true
       - name: Headless verification suite
         run: cargo xtask verify --suite headless
       - name: Plugin verification suite (Ubuntu, under Xvfb for the editor window checks)
