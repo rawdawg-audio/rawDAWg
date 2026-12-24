@@ -10004,9 +10004,9 @@ fn held_keys_are_named_in_the_toolbar_and_light_up_in_the_piano_roll() {
     assert!(h.app.held_notes.pitches().is_empty());
     assert!(lit(&mut h).is_empty());
     // a MIDI keyboard's keys show too, and a panic (Esc) clears them
-    h.app.live(TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 40, 64, 0.7));
-    h.app.live(TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 41, 67, 0.7));
-    h.app.live(TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 42, 72, 0.7));
+    h.app.live(h.app.selected_channel, TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 40, 64, 0.7));
+    h.app.live(h.app.selected_channel, TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 41, 67, 0.7));
+    h.app.live(h.app.selected_channel, TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, 42, 72, 0.7));
     h.frame(vec![]);
     assert!(toolbar_text(&mut h).iter().any(|t| t == "E4 G4 C5 · C/E"));
     h.key(egui::Key::Escape, egui::Modifiers::NONE);
@@ -20925,4 +20925,161 @@ fn a_take_holds_the_adjusted_velocity_and_replays_it_unscaled() {
     let normal = velocity_heard(VelocityAdjust::new(2.0, None), 80.0 / 127.0);
     let lowest = velocity_heard(VelocityAdjust::new(1.0, Some(1)), 1.0 / 127.0);
     assert!(lowest < normal, "{lowest} under {normal}");
+}
+
+/// A test app playing the real engine with two synth channels, the first one selected.
+fn two_synths() -> (Harness, rawdawg_types::ChannelId, rawdawg_types::ChannelId) {
+    let mut h = Harness::with_engine();
+    h.app.add_synth_channel();
+    h.app.typing_enabled = true;
+    let (a, b) = (h.app.project.channels[0].id, h.app.project.channels[1].id);
+    h.frame(vec![]);
+    click_in(&mut h, a);
+    (h, a, b)
+}
+
+/// Open the channel rack and click the IN button of `channel`.
+fn click_in(h: &mut Harness, channel: rawdawg_types::ChannelId) {
+    h.app.editor_view = EditorView::Rack;
+    h.frame(vec![]);
+    let row = h.app.project.channels.iter().position(|c| c.id == channel).unwrap();
+    let button = h.drawn_nodes().into_iter().filter(|(t, _)| t == "IN").nth(row).expect("the channel's IN button").1;
+    h.click_at(button.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.selected_channel, Some(channel), "IN selects the channel");
+}
+
+/// How loud the engine is once what was let go has died away.
+fn loudness_later(h: &mut Harness) -> f32 {
+    h.play_blocks(1500);
+    rawdawg_dsp::math::rms(&h.play_blocks(40))
+}
+
+#[test]
+fn a_typed_note_ends_when_its_key_is_let_go_after_another_channel_is_selected() {
+    // issue #49: the release went to the channel selected by then, and the note sounded on
+    let none = egui::Modifiers::NONE;
+    let (mut h, a, b) = two_synths();
+    h.key_event(egui::Key::Z, true, false, none);
+    click_in(&mut h, b);
+    assert!(loudness_later(&mut h) > 0.01, "the key is still down: its note sounds on");
+    // a key pressed now plays the newly selected channel, and each ends its own note
+    h.key_event(egui::Key::C, true, false, none);
+    h.key_event(egui::Key::Z, false, false, none);
+    h.app.apply(Command::SetChannelMute { id: a, mute: true });
+    assert!(loudness_later(&mut h) > 0.01, "the second key is still down, on the channel selected when it was pressed");
+    h.app.apply(Command::SetChannelMute { id: a, mute: false });
+    h.key_event(egui::Key::C, false, false, none);
+    let left = loudness_later(&mut h);
+    assert!(left < 1e-3, "a note sounds on with no key down: {left}");
+    // focus lost with a key down on the channel selected before
+    let (mut h, _, b) = two_synths();
+    h.key_event(egui::Key::Z, true, false, none);
+    click_in(&mut h, b);
+    assert!(loudness_later(&mut h) > 0.01);
+    h.frame_unfocused();
+    let left = loudness_later(&mut h);
+    assert!(left < 1e-3, "a note sounds on after the focus was lost: {left}");
+    // the channel deleted with its key down: nothing sounds, also once it is back
+    let (mut h, a, b) = two_synths();
+    h.key_event(egui::Key::Z, true, false, none);
+    click_in(&mut h, b);
+    h.app.apply(Command::RemoveChannel { id: a });
+    h.key_event(egui::Key::Z, false, false, none);
+    h.app.undo();
+    assert!(h.app.project.channel(a).is_some(), "Undo brings the channel back");
+    let left = loudness_later(&mut h);
+    assert!(left < 1e-3, "a note of the deleted channel sounds: {left}");
+}
+
+#[test]
+fn a_typed_note_a_midi_pedal_holds_ends_with_the_pedal_after_another_channel_is_selected() {
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    let none = egui::Modifiers::NONE;
+    let (mut h, _, b) = two_synths();
+    let mut device = h.app.live_route.tap("a keyboard");
+    let pedal = |value| TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 64, value });
+    assert!(device(&pedal(1.0), midi_now()));
+    h.frame(vec![]);
+    h.play_blocks(40);
+    h.key_event(egui::Key::Z, true, false, none);
+    click_in(&mut h, b);
+    h.key_event(egui::Key::Z, false, false, none);
+    assert!(loudness_later(&mut h) > 0.01, "the pedal holds the note");
+    assert!(device(&pedal(0.0), midi_now()));
+    let left = loudness_later(&mut h);
+    assert!(left < 1e-3, "the note sounds on with key and pedal up: {left}");
+}
+
+/// A MIDI message sent just now.
+fn midi_now() -> rawdawg_midi::MidiTime {
+    let t = rawdawg_rt::clock::now_us();
+    rawdawg_midi::MidiTime { device_us: t, arrival_us: t }
+}
+
+#[test]
+fn a_pedal_the_ui_played_and_one_the_device_played_lift_where_they_went_down() {
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    // MIDI learn waits: the device's thread leaves every controller to the UI, which learns the
+    // first and plays the rest. The pedal goes down on one of the two paths and comes up on the
+    // other, with another channel selected meanwhile
+    let src = EventSource::MidiDevice(0);
+    let pedal = |value| TimedEvent::new(0, src, 0, EventKind::Control { cc: 64, value });
+    for ui_presses in [true, false] {
+        for ui_lifts in [true, false] {
+            let (mut h, _, b) = two_synths();
+            let mut device = h.app.live_route.tap("a keyboard");
+            let mut play = |h: &mut Harness, event, by_ui| {
+                let time = midi_now();
+                if by_ui {
+                    h.app.midi_event(rawdawg_midi::MidiEvent { event, time, routed: false });
+                } else {
+                    assert!(device(&event, time));
+                }
+                h.play_blocks(40);
+            };
+            play(&mut h, pedal(1.0), ui_presses);
+            play(&mut h, TimedEvent::note_on(0, src, 0, 1, 60, 0.9), false);
+            play(&mut h, TimedEvent::note_off(0, src, 0, 1, 60), false);
+            click_in(&mut h, b);
+            let case = format!("pressed through the UI: {ui_presses}, lifted through it: {ui_lifts}");
+            assert!(loudness_later(&mut h) > 0.01, "the pedal holds the note ({case})");
+            play(&mut h, pedal(0.0), ui_lifts);
+            let left = loudness_later(&mut h);
+            assert!(left < 1e-3, "the note sounds on with the pedal up ({case}): {left}");
+        }
+    }
+}
+
+#[test]
+fn an_on_screen_piano_note_ends_when_the_button_is_let_go_whatever_is_selected_or_shown() {
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    // the piano hidden with the button down (F6 shows the piano roll), and shown again or not;
+    // another channel selected meanwhile (as a new channel or a duplicate is), or not
+    for hidden in [true, false] {
+        for switch in [true, false] {
+            let (mut h, _, b) = two_synths();
+            h.app.editor_view = EditorView::Synth;
+            h.frame(vec![]);
+            let hint = h.scroll_into_view("the on-screen piano", |h| h.node("Click or drag to play"));
+            let key = egui::pos2(hint.left() + 30.0, hint.top() - 20.0);
+            h.move_to(key);
+            h.frame(vec![button(key, true)]);
+            h.frame(vec![]);
+            assert_eq!(h.app.held_notes.pitches().len(), 1, "the mouse holds one key");
+            if switch {
+                h.app.selected_channel = Some(b);
+            }
+            if hidden {
+                h.app.editor_view = EditorView::PianoRoll;
+            }
+            h.frame(vec![]);
+            let case = format!("hidden: {hidden}, another channel selected: {switch}");
+            assert!(loudness_later(&mut h) > 0.01, "the button is still down ({case})");
+            h.frame(vec![button(key, false)]);
+            h.frame(vec![]);
+            let left = loudness_later(&mut h);
+            assert!(left < 1e-3, "the note sounds on with the button up ({case}): {left}");
+            assert!(h.app.held_notes.pitches().is_empty(), "and its key stays lit ({case})");
+        }
+    }
 }

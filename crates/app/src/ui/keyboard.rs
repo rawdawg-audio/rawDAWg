@@ -1,13 +1,14 @@
 //! On-screen piano: click/drag to audition on the selected channel (IO-02).
 
 use super::App;
+use super::held::HeldKey;
 use crate::theme;
-use rawdawg_types::events::{EventSource, TimedEvent};
+use rawdawg_types::events::EventSource;
 
 #[derive(Default)]
 pub(crate) struct KeyboardState {
-    /// Note currently held by the mouse: (note id, pitch).
-    held: Option<(u32, u8)>,
+    /// The key currently held by the mouse.
+    held: Option<HeldKey>,
     pub low_pitch: u8,
     pub octaves: u8,
 }
@@ -50,7 +51,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         Some(whites[idx])
     };
     // every key being played lights up (typing keys, MIDI, the mouse here or in the piano roll)
-    let lit = |p: u8| app.keyboard.held.is_some_and(|h| h.1 == p) || app.held_notes.contains(p);
+    let lit = |p: u8| app.keyboard.held.is_some_and(|h| h.pitch == p) || app.held_notes.contains(p);
     for (i, w) in whites.iter().enumerate() {
         let x = rect.min.x + i as f32 * white_w;
         let r = egui::Rect::from_min_max(egui::pos2(x, rect.min.y), egui::pos2(x + white_w - 1.0, rect.max.y));
@@ -78,24 +79,9 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     // interaction: press starts a note, dragging across keys glides by re-triggering, release stops
     let pointer = response.interact_pointer_pos();
     let wanted = if response.dragged() || response.is_pointer_button_down_on() { pointer.and_then(pitch_at) } else { None };
-    let vel = app.prefs.typing_velocity;
-    match (app.keyboard.held, wanted) {
-        (None, Some(p)) => {
-            let id = app.alloc_note_id();
-            app.keyboard.held = Some((id, p));
-            app.live(TimedEvent::note_on(0, EventSource::Mouse, 0, id, p, vel));
-        }
-        (Some((id, old)), Some(p)) if p != old => {
-            app.live(TimedEvent::note_off(0, EventSource::Mouse, 0, id, old));
-            let nid = app.alloc_note_id();
-            app.keyboard.held = Some((nid, p));
-            app.live(TimedEvent::note_on(0, EventSource::Mouse, 0, nid, p, vel));
-        }
-        (Some((id, old)), None) => {
-            app.keyboard.held = None;
-            app.live(TimedEvent::note_off(0, EventSource::Mouse, 0, id, old));
-        }
-        _ => {}
+    if app.keyboard.held.map(|h| h.pitch) != wanted {
+        finish_abandoned(app);
+        app.keyboard.held = wanted.map(|p| app.press_key(EventSource::Mouse, p));
     }
     ui.horizontal(|ui| {
         if ui.small_button("<").clicked() {
@@ -110,4 +96,12 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         ui.label(egui::RichText::new("Click or drag to play").color(theme::TEXT_SECONDARY));
     });
+}
+
+/// Lets go of the key the mouse holds, if any: also at the end of a frame with no button down in
+/// which the piano was not drawn (another view was shown mid-press), so it did not see the release.
+pub(crate) fn finish_abandoned(app: &mut App) {
+    if let Some(key) = app.keyboard.held.take() {
+        app.release_key(key);
+    }
 }
