@@ -8,6 +8,15 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - **Environment used:** Ubuntu 22.04 (WSL2, WSLg), Rust 1.99.0, 16 cores. Audio output available through WSLg's PulseAudio bridge via ALSA (`Default Audio Device`), which is *not* a real Ubuntu desktop/hardware device. No Windows machine, no display screenshots captured, no MIDI hardware, no independent plugin hosts or validators installed.
 - **Build label:** pre-release (version 0.1.0 in `Cargo.toml`; releases are versioned by tag through `.github/workflows/release.yml`).
 
+### A release goes to the channel its key was pressed on (2026-12-23, IO-01, IO-02, issue #49, branch `fix/live-input-release-channel` from `main` at `9626518`, ADR 0011 Scope amended, plan `docs/plans/live-input-release-channel.md`)
+
+- Fixed: a key of the typing keyboard or the on-screen piano let go after another channel was selected left its note sounding until Panic (the release went to the channel selected by then). The key is remembered with its channel (`App::press_key`, `release_key`).
+- Fixed with it, same symptom: the on-screen piano hidden with the button down (F6, F7) did not see the release (`keyboard::finish_abandoned`); a sustain pedal the UI played after MIDI learn or a mapping did not use it was unknown to the route's pedal memory (`LiveRoute::deliver_kept` replaces the command-queue path).
+- Accepted (ADR 0011): pitch bend, mod wheel, pressure and other controllers follow the selection; a pedal lifted while MIDI learn waits is learned, not played.
+- Tests: four new, playing the real engine; each failed before the change. Seven mutations, all caught (plan).
+- Commands (WSL2, 2026-12-23), exit 0: `cargo fmt --all -- --check`, `git diff --check`, both clippy runs, `cargo xtask verify --suite headless` (MIDI-02 BLOCKED: no `/dev/snd/seq` here) and, beside it, `env -u WAYLAND_DISPLAY cargo xtask verify --suite plugins` (PL-03/04/05 BLOCKED as before). Tests with `ALSA_CONFIG_PATH=/dev/null`: every program `cargo test --workspace --locked --no-run` built, run in its crate's folder (the other crates' four at a time, then the app's alone), and `cargo test --workspace --locked --doc`: 1531 passed, 0 failed, 8 ignored.
+- Open: a real keyboard and pedal (MIDI-01), a desktop (GUI-01), CI (not pushed).
+
 ### Velocity of each MIDI input device (2026-12-22, IO-01, IO-03, issue #94, branch `feat/midi-input-velocity` from `main` at `92ee1c5`, ADR 0023, plan `docs/plans/midi-input-velocity.md`)
 
 - Done: in Settings › MIDI input each enabled device has a velocity multiplier (0.25×–4.00×), an optional fixed velocity, a monitor of its last note (`40 → 80`) and Reset. The device's thread adjusts a note-on once, after the parser and before the route and the display (`DeviceThread::receive`, `VelocityCell`: one atomic word, no reconnection), so native instruments, hosted plugins and takes get the same note. Kept in the preferences (`midi_velocity`) by the device's name without its ALSA address.

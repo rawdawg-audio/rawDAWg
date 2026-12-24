@@ -288,16 +288,31 @@ impl LiveRoute {
         {
             return false;
         }
-        let Some(selected) = st.channel else { return true };
-        let RouteState { target, overflowed, owed, generation, sounding, pedals, .. } = &mut *st;
-        let Some((sender, sample_rate)) = target.as_mut() else { return true };
+        Self::place(&mut st, timing, event, time);
+        true
+    }
+
+    /// A controller [`Self::deliver`] left to the UI, which did not use it after all (MIDI learn
+    /// took the one before it, a mapping was removed meanwhile): it goes where the device's own
+    /// thread would have sent it. So the route knows of every pedal it sent down, whichever
+    /// thread saw it, and lifts it there (issue #49). `timing` is the UI's own for that device.
+    pub fn deliver_kept(&self, timing: &mut SourceTiming, event: &TimedEvent, time: MidiTime) {
+        Self::place(&mut self.lock(), timing, event, time);
+    }
+
+    /// Place `event` on the audio stream and queue it, on the selected channel or where its note
+    /// or pedal went down. Nothing without an engine or a selected channel.
+    fn place(st: &mut RouteState, timing: &mut SourceTiming, event: &TimedEvent, time: MidiTime) {
+        let Some(selected) = st.channel else { return };
+        let RouteState { target, overflowed, owed, generation, sounding, pedals, .. } = st;
+        let Some((sender, sample_rate)) = target.as_mut() else { return };
         let source = event.source;
         // a cancellation owed to this source comes first; until it is queued its events wait
         // behind it by being dropped (counted), never ahead of it
         Self::queue_owed(sender, owed);
         if owed.contains(&source) {
             sender.status().live_input_overflows.incr();
-            return true;
+            return;
         }
         if timing.generation != *generation {
             // this device last played into another engine: its frames meant that stream
@@ -339,7 +354,7 @@ impl LiveRoute {
                     let off = TimedEvent::new(0, source, s.midi_channel, EventKind::NoteOff { note_id: s.note_id, pitch: s.pitch });
                     if !sender.send_event(s.channel, off, timing.after_last(placed)) {
                         Self::overflow(sender, overflowed, owed, sounding, source);
-                        return true;
+                        return;
                     }
                 }
             }
@@ -367,7 +382,7 @@ impl LiveRoute {
                     let up = TimedEvent { kind: EventKind::Control { cc: 64, value: 0.0 }, ..*event };
                     if rack != selected && !sender.send_event(rack, up, timing.after_last(placed)) {
                         Self::overflow(sender, overflowed, owed, sounding, source);
-                        return true;
+                        return;
                     }
                 }
             }
@@ -385,7 +400,6 @@ impl LiveRoute {
         } else {
             Self::overflow(sender, overflowed, owed, sounding, source);
         }
-        true
     }
 
     /// `source` lost an event to a full queue (counted): cancel it after everything it sent,

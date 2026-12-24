@@ -207,6 +207,11 @@ finding can be judged against it.
 - *A device's note-off goes where its note went.* The route remembers the channel each of a
   device's notes went to (bounded) and sends its note-off there, and the device's releases
   when it ends, also after another channel was selected as **IN** (review 6137408530).
+- *Every other live input does the same* (issue #49, 2026-12-23). A key of the typing keyboard or
+  the on-screen piano is remembered with the channel it was pressed on (`App::press_key`,
+  `release_key`). A sustain pedal is lifted on every channel it went down on, whichever thread saw
+  the press and the lift: a controller the UI kept (MIDI learn, a mapping) and did not use goes
+  back to the route (`LiveRoute::deliver_kept`) instead of the command queue.
 - *Ending a device releases its notes*, in rawDAWg's instruments and in hosted plugins.
   Disabling and unplugging queue a note-off for each note the device holds, on the MIDI
   channel it was played on, before the device's cancellation, so a plugin gets the same
@@ -233,9 +238,11 @@ finding can be judged against it.
   before this change). A plugin note whose note-off was lost to an overflow can then keep
   sounding until the user stops it. Tracking which notes each hosted plugin received, per
   device and channel, is a change to the plugin host, not to this route.
-- *Switching IN while holding, outside the direct route*: notes from the typing keyboard and
-  the on-screen piano, and controllers of any input (the sustain pedal too), go to the channel
-  selected when they arrive, as before this change (issue #49).
+- *Controllers other than the sustain pedal follow the selection*: pitch bend, mod wheel, pressure
+  and the rest go to the channel selected when they arrive. A wheel held off centre while **IN**
+  changes leaves the first channel bent until the wheel moves there again.
+- *MIDI learn takes the next controller, whatever it is*: a pedal lifted while learn waits is
+  learned, not played, and stays down where it was.
 - *Transport notes across a plan swap* follow the plan's channel index, not the instrument
   (as before this change; issue #48). This also covers the transport releases kept for the
   next block.

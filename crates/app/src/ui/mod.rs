@@ -371,8 +371,8 @@ pub(crate) struct App {
     edits_session: u64,
     pub prefs: Preferences,
     pub typing_enabled: bool,
-    /// Held typing notes: key → (note id, pitch) so release uses the original pitch.
-    held: HashMap<egui::Key, (u32, u8)>,
+    /// Held typing notes: each is released with the pitch and on the channel it started with.
+    held: HashMap<egui::Key, held::HeldKey>,
     pub next_note_id: u32,
     pub safe_mode: bool,
     pub status_line: String,
@@ -425,9 +425,9 @@ pub(crate) struct App {
     pub editor_clip: egui::Rect,
     pub settings: settings::SettingsState,
     midi_rescan_counter: u32,
-    /// Per MIDI device: its clock mapped onto the process clock, and its latency (timestamped
-    /// input, `rawdawg_audio_engine::timing`).
-    midi_clocks: HashMap<u16, (rawdawg_midi::MidiClock, rawdawg_audio_engine::timing::JitterBuffer)>,
+    /// Per MIDI device: the timing of the controllers the UI kept and plays after all
+    /// (`App::play_kept_control`).
+    midi_timings: HashMap<u16, crate::live_route::SourceTiming>,
     /// MIDI device threads send notes straight to the engine through this (the UI thread only
     /// shows them); it follows the running engine, the selected channel and the mapped CCs.
     pub(crate) live_route: std::sync::Arc<crate::live_route::LiveRoute>,
@@ -599,7 +599,7 @@ impl App {
             editor_clip: egui::Rect::NOTHING,
             settings: settings::SettingsState::from_request(&req),
             midi_rescan_counter: 0,
-            midi_clocks: HashMap::new(),
+            midi_timings: HashMap::new(),
             live_route,
             ending_releases: Vec::new(),
             offline_playhead: 0,
@@ -1538,41 +1538,40 @@ impl App {
         id
     }
 
-    pub(crate) fn live(&mut self, event: TimedEvent) {
+    /// A key of the typing keyboard or the on-screen piano goes down: it plays the selected
+    /// channel. Give what this returns to [`Self::release_key`] when it comes up.
+    pub(crate) fn press_key(&mut self, source: EventSource, pitch: u8) -> held::HeldKey {
+        let key = held::HeldKey { source, note_id: self.alloc_note_id(), pitch, channel: self.selected_channel };
+        self.live(key.channel, TimedEvent::note_on(0, source, 0, key.note_id, pitch, self.prefs.typing_velocity));
+        key
+    }
+
+    /// The key comes up: its note ends on the channel it went to.
+    pub(crate) fn release_key(&mut self, key: held::HeldKey) {
+        self.live(key.channel, TimedEvent::note_off(0, key.source, 0, key.note_id, key.pitch));
+    }
+
+    fn live(&mut self, channel: Option<ChannelId>, event: TimedEvent) {
         #[cfg(test)]
         self.live_log.push(event);
         // every key press and release, whether or not a channel plays it (tracking twice
         // through `send` is harmless: it is idempotent)
         self.held_notes.track(&event);
-        if let Some(channel) = self.selected_channel {
+        if let Some(channel) = channel {
             self.send(EngineCommand::Live { channel, event });
         }
     }
 
-    /// A timestamped MIDI event the device's thread left to the UI (a controller the UI did not
-    /// map after all): placed on the audio
-    /// stream at the time it was sent plus a steady latency, so delivery jitter (USB, the MIDI
-    /// thread, the UI frame) does not move it. Notes normally never come this way
-    /// (`crate::live_route`): the UI frame would be part of their latency.
-    fn live_timed(&mut self, event: TimedEvent, time: rawdawg_midi::MidiTime) {
-        let EventSource::MidiDevice(dev) = event.source else { return self.live(event) };
-        if time.is_untimed() {
-            return self.live(event);
-        }
-        let AudioState::Running(sys) = &self.audio else { return self.live(event) };
-        // no consistent stamp (no block rendered yet, or the reader kept meeting the writer):
-        // as soon as possible
-        let Some(stamp) = sys.handle.status.block_stamp() else { return self.live(event) };
-        let sr = sys.sample_rate.0;
-        let (clock, jitter) = self.midi_clocks.entry(dev).or_default();
-        let wall = clock.wall_time(time);
-        let target = rawdawg_audio_engine::timing::place_event(jitter, stamp.start_frame, stamp.wall_us, stamp.frames, sr, wall, rawdawg_rt::clock::now_us());
+    /// A controller the device's thread left to the UI, which did not map it after all: it goes
+    /// to the engine the way the device's other events do (`LiveRoute::deliver_kept`), placed on
+    /// the audio stream at the time it was sent plus a steady latency, so delivery jitter (USB,
+    /// the MIDI thread, the UI frame) does not move it. Notes never come this way: the UI frame
+    /// would be part of their latency.
+    fn play_kept_control(&mut self, event: TimedEvent, time: rawdawg_midi::MidiTime) {
+        let EventSource::MidiDevice(device) = event.source else { return };
         #[cfg(test)]
         self.live_log.push(event);
-        self.held_notes.track(&event);
-        if let Some(channel) = self.selected_channel {
-            self.send(EngineCommand::LiveAt { channel, event, stream_frame: target });
-        }
+        self.live_route.deliver_kept(self.midi_timings.entry(device).or_default(), &event, time);
     }
 
     /// Add a fresh synth channel below the selected one and select it (one undo step).
@@ -1616,10 +1615,9 @@ impl App {
         let text_focused = ctx.memory(|m| m.focused().is_some());
         let modifiers = ctx.input(|i| i.modifiers);
         let release_all = !self.typing_enabled || text_focused || !ctx.input(|i| i.focused) || self.selected_channel.is_none() || !self.main_window_takes_keys(ctx);
-        let mut to_send: Vec<TimedEvent> = Vec::new();
         if release_all {
-            for (_, (id, pitch)) in self.held.drain() {
-                to_send.push(TimedEvent::note_off(0, EventSource::TypingKeyboard, 0, id, pitch));
+            for (_, key) in std::mem::take(&mut self.held) {
+                self.release_key(key);
             }
         } else {
             let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
@@ -1640,17 +1638,13 @@ impl App {
                         if !(0..=127).contains(&pitch) {
                             continue;
                         }
-                        let id = self.alloc_note_id();
-                        self.held.insert(key, (id, pitch as u8));
-                        to_send.push(TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, id, pitch as u8, self.prefs.typing_velocity));
-                    } else if let Some((id, pitch)) = self.held.remove(&key) {
-                        to_send.push(TimedEvent::note_off(0, EventSource::TypingKeyboard, 0, id, pitch));
+                        let held = self.press_key(EventSource::TypingKeyboard, pitch as u8);
+                        self.held.insert(key, held);
+                    } else if let Some(held) = self.held.remove(&key) {
+                        self.release_key(held);
                     }
                 }
             }
-        }
-        for ev in to_send {
-            self.live(ev);
         }
     }
 
@@ -1690,11 +1684,13 @@ impl App {
     /// auditioned notes and working copy with it). Controls' gestures are ended by
     /// `end_control_gestures_left_open`, every frame. The piano roll's drag is the exception: it
     /// follows its own button, so `piano_roll::follow_unseen_gesture` ends it, every frame, also
-    /// while another button is held; here the roll only stops its auditioned notes.
+    /// while another button is held; here the roll only stops its auditioned notes. The on-screen
+    /// piano's key comes up.
     fn finish_abandoned_gestures(&mut self) {
         synth_panel::finish_abandoned(self);
         waveform::finish_abandoned(self);
         piano_roll::finish_abandoned(self);
+        keyboard::finish_abandoned(self);
         automation::finish_abandoned(self);
     }
 
@@ -1936,7 +1932,7 @@ impl App {
         if self.handle_midi_control(&input.event) {
             return;
         }
-        self.live_timed(input.event, input.time);
+        self.play_kept_control(input.event, input.time);
     }
 
     /// A MIDI device ended (disabled, or unplugged), its thread stopped: release its held
