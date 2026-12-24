@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 rawdawg-types = { path = "../types" }
 rawdawg-dsp = { path = "../dsp" }
+rawdawg-rt = { path = "../rt" }
 rawdawg-synthesizer = { path = "../synthesizer" }
 rawdawg-effects = { path = "../effects" }
 rawdawg-plugin-api = { path = "../plugin-api" }

@@ -654,10 +654,34 @@ impl Harness {
         self.frame(vec![egui::Event::PointerMoved(pos)]);
     }
 
+    /// One main-window frame of `events` with `modifiers` held; the pointer shape it shows.
+    fn cursor_frame(&mut self, mut events: Vec<egui::Event>, modifiers: egui::Modifiers) -> egui::CursorIcon {
+        events.insert(0, egui::Event::ModifiersChanged(modifiers));
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), events, ..Default::default() };
+        self.run(input).platform_output.cursor_icon
+    }
+
+    /// Moves the pointer to `pos` with `modifiers` held; the pointer shape shown there.
+    fn cursor_at(&mut self, pos: egui::Pos2, modifiers: egui::Modifiers) -> egui::CursorIcon {
+        self.pointer = pos;
+        self.cursor_frame(vec![egui::Event::PointerMoved(pos)], modifiers)
+    }
+
     fn click_at(&mut self, pos: egui::Pos2, button: egui::PointerButton) {
         self.move_to(pos);
         self.frame(vec![egui::Event::PointerButton { pos, button, pressed: true, modifiers: egui::Modifiers::NONE }]);
         self.frame(vec![egui::Event::PointerButton { pos, button, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        self.frame(vec![]);
+    }
+
+    /// A left click as a hand makes it: the button stays down for a few frames, the pointer still.
+    fn held_click(&mut self, pos: egui::Pos2) {
+        self.move_to(pos);
+        self.frame(vec![primary(pos, true)]);
+        for _ in 0..4 {
+            self.frame(vec![]);
+        }
+        self.frame(vec![primary(pos, false)]);
         self.frame(vec![]);
     }
 
@@ -717,6 +741,20 @@ impl Harness {
     fn key_event(&mut self, key: egui::Key, pressed: bool, repeat: bool, modifiers: egui::Modifiers) {
         // the platform reports a change of held modifiers before the key, as egui expects
         self.frame(vec![egui::Event::ModifiersChanged(modifiers), egui::Event::Key { key, physical_key: None, pressed, repeat, modifiers }]);
+    }
+
+    /// One frame with `events`; the texts the app put on the system clipboard in it.
+    fn frame_copied(&mut self, events: Vec<egui::Event>) -> Vec<String> {
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), events, ..Default::default() };
+        self.run(input)
+            .platform_output
+            .commands
+            .into_iter()
+            .filter_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t),
+                _ => None,
+            })
+            .collect()
     }
 
     fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
@@ -800,6 +838,2131 @@ fn piano_roll_draws_moves_and_deletes_notes_with_the_mouse() {
     let mut pitches: Vec<u8> = h.lane_notes().iter().filter(|n| n.tick == Tick(2880)).map(|n| n.pitch).collect();
     pitches.sort_unstable();
     assert_eq!(pitches, vec![60, 64, 67], "major chord at the pointer");
+}
+
+/// A C major chord drawn at the pattern's start in the piano roll (selected, the roll the key
+/// target), and the lane's notes.
+fn roll_with_a_chord() -> (Harness, Vec<rawdawg_project::Note>) {
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    h.app.piano_roll.chord = super::piano_roll::Chord::Major;
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    h.click_at(super::piano_roll::grid_point(&h.app.piano_roll, surface, 30, 60.5), egui::PointerButton::Primary);
+    h.app.piano_roll.chord = super::piano_roll::Chord::None;
+    let notes = h.lane_notes();
+    assert_eq!(notes.iter().map(|n| (n.tick.0, n.pitch)).collect::<Vec<_>>(), vec![(0, 60), (0, 64), (0, 67)]);
+    assert_eq!(h.app.piano_roll.selection, notes.iter().map(|n| n.id).collect(), "the drawn chord is selected");
+    assert_eq!(h.app.key_target, super::KeyTarget::PianoRoll);
+    (h, notes)
+}
+
+#[test]
+fn piano_roll_copies_and_pastes_through_the_clipboard_events_the_window_sends() {
+    // Ctrl+C and Ctrl+V reach the app as Event::Copy and Event::Paste, never as keys (egui-winit)
+    let (mut h, notes) = roll_with_a_chord();
+    let revision = h.app.history.revision();
+    let copied = h.frame_copied(vec![egui::Event::Copy]);
+    assert_eq!(copied, vec![super::piano_roll::clipboard_text(3)], "a description on the system clipboard, so the next Ctrl+V arrives");
+    assert_eq!(h.app.status_line, "3 notes copied");
+    assert_eq!((h.lane_notes(), h.app.history.revision()), (notes.clone(), revision), "copy changes nothing");
+    // pasted at the playhead (in view), whatever text the system clipboard holds now
+    h.app.seek(1920);
+    h.frame(vec![egui::Event::Paste("text copied in another program".into())]);
+    let lane = h.lane_notes();
+    assert_eq!(lane.len(), 6, "{lane:?}");
+    let pasted: Vec<_> = lane.iter().filter(|n| notes.iter().all(|o| o.id != n.id)).copied().collect();
+    assert_eq!(pasted.iter().map(|n| (n.tick.0, n.pitch, n.duration_ticks.0)).collect::<Vec<_>>(), vec![(1920, 60, 240), (1920, 64, 240), (1920, 67, 240)]);
+    assert!(notes.iter().all(|o| lane.contains(o)), "the copied notes are untouched");
+    assert_eq!(h.app.piano_roll.selection, pasted.iter().map(|n| n.id).collect(), "the pasted notes, and only they, are selected");
+    assert_eq!(h.app.status_line, "Pasted 3 notes at 1.3.000. Drag them where you want");
+    // one undo step
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(h.lane_notes(), notes, "one undo takes the whole paste back");
+    // an image on the system clipboard is a paste too (egui-winit sends PasteImage then)
+    h.frame(vec![egui::Event::PasteImage(std::sync::Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::BLACK)))]);
+    assert_eq!(h.lane_notes().len(), 6, "pasted again");
+}
+
+#[test]
+fn piano_roll_cuts_through_the_clipboard_event_in_one_undo_step() {
+    let (mut h, notes) = roll_with_a_chord();
+    let copied = h.frame_copied(vec![egui::Event::Cut]);
+    assert_eq!(copied, vec![super::piano_roll::clipboard_text(3)]);
+    assert!(h.lane_notes().is_empty(), "cut removes the selected notes");
+    assert!(h.app.piano_roll.selection.is_empty());
+    assert_eq!(h.app.status_line, "3 notes cut");
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(h.lane_notes(), notes, "one undo brings all three back");
+    h.key(egui::Key::Z, egui::Modifiers { ctrl: true, shift: true, ..Default::default() });
+    assert!(h.lane_notes().is_empty(), "redone");
+    // and the cut notes paste back where the playhead is
+    h.app.seek(960);
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    assert_eq!(h.lane_notes().iter().map(|n| (n.tick.0, n.pitch)).collect::<Vec<_>>(), vec![(960, 60), (960, 64), (960, 67)]);
+    // with nothing selected, cut and copy change nothing and keep the clipboard
+    h.app.piano_roll.selection.clear();
+    let (lane, revision) = (h.lane_notes(), h.app.history.revision());
+    assert!(h.frame_copied(vec![egui::Event::Cut]).is_empty(), "nothing put on the system clipboard");
+    assert!(h.frame_copied(vec![egui::Event::Copy]).is_empty());
+    assert_eq!((h.lane_notes(), h.app.history.revision()), (lane, revision));
+    assert_eq!(h.app.piano_roll.clipboard.len(), 3, "the clipboard keeps the cut notes");
+}
+
+/// The selected pattern's (length, steps, step size).
+fn pattern_length(h: &Harness) -> (i64, u16, i64) {
+    let p = h.app.project.pattern(h.app.project.selected_pattern.unwrap()).unwrap();
+    (p.length_ticks.0, p.steps, p.step_ticks.0)
+}
+
+#[test]
+fn a_paste_past_the_pattern_end_grows_the_pattern_and_keeps_every_note_whole() {
+    let (mut h, notes) = roll_with_a_chord();
+    // the chord a half note long, copied
+    let (pid, cid) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    h.app.apply(Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: notes.iter().map(|n| rawdawg_project::Note { duration_ticks: Tick(1920), ..*n }).collect() });
+    let notes = h.lane_notes();
+    h.frame(vec![egui::Event::Copy]);
+    let before = pattern_length(&h);
+    assert_eq!(before.0, 3840, "a one-bar pattern");
+    // pasted at beat 4: the notes cross the end by a bar's three quarters
+    h.app.seek(2880);
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    let lane = h.lane_notes();
+    let pasted: Vec<_> = lane.iter().filter(|n| notes.iter().all(|o| o.id != n.id)).map(|n| (n.tick.0, n.pitch, n.duration_ticks.0)).collect();
+    assert_eq!(pasted, vec![(2880, 60, 1920), (2880, 64, 1920), (2880, 67, 1920)], "every note pasted, none shortened");
+    assert_eq!(pattern_length(&h), (7680, before.1 * 2, before.2), "the pattern grew to the bar the notes end in");
+    assert!(h.app.status_line.starts_with("Pasted 3 notes at 1.4.000; the pattern grew to 2 bars"), "{}", h.app.status_line);
+    // one undo takes back the notes and the growth
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!((h.lane_notes(), pattern_length(&h)), (notes, before));
+}
+
+#[test]
+fn a_paste_that_would_pass_the_longest_pattern_pastes_nothing() {
+    let (mut h, notes) = roll_with_a_chord();
+    h.frame(vec![egui::Event::Copy]);
+    let (pid, cid) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    let bars = super::piano_roll::MAX_GROWN_BARS;
+    h.app.apply(Command::SetPatternLength { id: pid, length_ticks: Tick(bars * 3840), steps: (bars * 16) as u16, step_ticks: Tick(240) });
+    // the last notes stretched to the very end, so the copied chord pasted at the view's start
+    // (the playhead at 0 is out of view) would cross it
+    h.app.apply(Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: notes.iter().map(|n| rawdawg_project::Note { duration_ticks: Tick(480), ..*n }).collect() });
+    h.frame(vec![egui::Event::Copy]);
+    h.app.seek(0);
+    h.app.piano_roll.scroll_tick = (bars * 3840 - 240) as f32;
+    h.frame(vec![]);
+    let (lane, length, revision) = (h.lane_notes(), pattern_length(&h), h.app.history.revision());
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    assert_eq!((h.lane_notes(), pattern_length(&h), h.app.history.revision()), (lane, length, revision), "nothing pasted, not a part of it");
+    assert!(h.app.status_line.starts_with("Not pasted: the notes would reach past 128 bars"), "{}", h.app.status_line);
+}
+
+#[test]
+fn pasted_notes_out_of_view_are_scrolled_into_it() {
+    let (mut h, notes) = roll_with_a_chord();
+    h.frame(vec![egui::Event::Copy]);
+    // scrolled up to the highest octaves: the chord (C4 E4 G4) is out of view
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    h.scroll(super::piano_roll::grid_point(&h.app.piano_roll, surface, 1920, 70.0), 5000.0);
+    assert!(notes.iter().all(|n| !h.app.piano_roll.pitch_in_view(n.pitch)), "scrolled away from the chord");
+    h.app.seek(1920);
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    h.frame(vec![]);
+    let pasted: Vec<_> = h.lane_notes().into_iter().filter(|n| notes.iter().all(|o| o.id != n.id)).collect();
+    assert_eq!(pasted.iter().map(|n| n.pitch).collect::<Vec<_>>(), vec![60, 64, 67], "the pitches as copied");
+    assert!(pasted.iter().all(|n| h.app.piano_roll.pitch_in_view(n.pitch)), "the pasted notes are in view");
+}
+
+#[test]
+fn a_press_on_notes_pasted_onto_their_originals_takes_the_pasted_ones() {
+    // a paste at the playhead often lands exactly on the notes it was copied from; which of two
+    // such notes the lane lists first depends on their random ids, so this runs many pastes
+    let (mut h, notes) = roll_with_a_chord();
+    h.frame(vec![egui::Event::Copy]);
+    h.app.seek(0);
+    for run in 0..16 {
+        h.frame(vec![egui::Event::Paste("x".into())]);
+        let pasted = h.app.piano_roll.selection.clone();
+        assert_eq!(pasted.len(), 3);
+        let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+        let from = super::piano_roll::grid_point(&h.app.piano_roll, surface, 30, 64.5);
+        let to = super::piano_roll::grid_point(&h.app.piano_roll, surface, 960 + 30, 64.5);
+        h.drag(from, to, egui::PointerButton::Primary);
+        let lane = h.lane_notes();
+        assert!(notes.iter().all(|o| lane.contains(o)), "run {run}: the originals stay where they were");
+        assert!(lane.iter().filter(|n| pasted.contains(&n.id)).all(|n| n.tick.0 == 960), "run {run}: the pasted chord moved");
+        // back to the originals alone: the move, then the paste, undone
+        h.key(egui::Key::Z, egui::Modifiers::CTRL);
+        h.key(egui::Key::Z, egui::Modifiers::CTRL);
+        assert_eq!(h.lane_notes(), notes, "run {run}");
+    }
+}
+
+/// The piano roll showing `notes` (tick, length, pitch) added to the lane, all of them selected,
+/// the roll the key target; the lane's notes.
+fn roll_with_selected(notes: &[(i64, i64, u8)]) -> (Harness, Vec<rawdawg_project::Note>) {
+    roll_with_selected_in(1, notes)
+}
+
+/// [`roll_with_selected`] in a pattern `bars` 4/4 bars long.
+fn roll_with_selected_in(bars: i64, notes: &[(i64, i64, u8)]) -> (Harness, Vec<rawdawg_project::Note>) {
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    let (pid, cid) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    if bars != 1 {
+        assert!(h.app.try_apply(Command::SetPatternLength { id: pid, length_ticks: Tick(bars * 3840), steps: (bars * 16) as u16, step_ticks: Tick(240) }));
+    }
+    let notes: Vec<_> = notes
+        .iter()
+        .map(|&(tick, len, pitch)| rawdawg_project::Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: rawdawg_types::NoteId::new(),
+            tick: Tick(tick),
+            duration_ticks: Tick(len),
+            pitch,
+            velocity: 0.8,
+            channel: 0,
+        })
+        .collect();
+    h.app.apply(Command::AddNotes { pattern_id: pid, channel_id: cid, notes });
+    h.app.key_target = super::KeyTarget::PianoRoll;
+    h.key(egui::Key::A, egui::Modifiers::CTRL);
+    let lane = h.lane_notes();
+    assert_eq!(h.app.piano_roll.selection, lane.iter().map(|n| n.id).collect(), "Ctrl+A selected them");
+    (h, lane)
+}
+
+/// The lane's notes as (tick, length, pitch).
+fn shapes(notes: &[rawdawg_project::Note]) -> Vec<(i64, i64, u8)> {
+    notes.iter().map(|n| (n.tick.0, n.duration_ticks.0, n.pitch)).collect()
+}
+
+/// Presses the primary button at `from`, moves through `path` and releases at its last point.
+fn drag_through(h: &mut Harness, from: egui::Pos2, path: &[egui::Pos2]) {
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.move_to(from);
+    h.frame(vec![button(from, true)]);
+    for p in path {
+        h.frame(vec![egui::Event::PointerMoved(*p)]);
+    }
+    let last = *path.last().unwrap_or(&from);
+    h.frame(vec![button(last, false)]);
+    h.frame(vec![]);
+}
+
+#[test]
+fn the_select_tool_drags_a_pasted_group_and_boxes_on_empty_grid() {
+    let (mut h, notes) = roll_with_a_chord();
+    h.frame(vec![egui::Event::Copy]);
+    h.app.seek(1920);
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    let pasted = h.app.piano_roll.selection.clone();
+    h.app.piano_roll.tool = super::piano_roll::Tool::Select;
+    // a press on a pasted note moves the whole pasted chord, a beat right and a tone up
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let from = super::piano_roll::grid_point(&h.app.piano_roll, surface, 1920 + 30, 64.5);
+    let to = super::piano_roll::grid_point(&h.app.piano_roll, surface, 2880 + 30, 66.5);
+    h.drag(from, to, egui::PointerButton::Primary);
+    let lane = h.lane_notes();
+    let moved: Vec<_> = lane.iter().filter(|n| pasted.contains(&n.id)).map(|n| (n.tick.0, n.pitch)).collect();
+    assert_eq!(moved, vec![(2880, 62), (2880, 66), (2880, 69)], "the pasted group moved as one");
+    assert!(notes.iter().all(|o| lane.contains(o)), "the originals stay");
+    assert_eq!(h.app.piano_roll.selection, pasted, "still the pasted notes selected, no box drawn");
+    // on empty grid the Select tool still boxes: around the originals
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let a = super::piano_roll::grid_point(&h.app.piano_roll, surface, 0, 69.0);
+    let b = super::piano_roll::grid_point(&h.app.piano_roll, surface, 480, 59.0);
+    h.drag(a + egui::vec2(1.0, 0.0), b, egui::PointerButton::Primary);
+    assert_eq!(h.app.piano_roll.selection, notes.iter().map(|n| n.id).collect(), "the box selected the originals");
+    assert_eq!(h.lane_notes().len(), 6, "no note drawn");
+}
+
+#[test]
+fn a_dragged_group_keeps_its_shape_against_the_edges() {
+    let (mut h, notes) = roll_with_selected(&[(480, 240, 60), (720, 240, 64), (960, 240, 67)]);
+    // two beats left from the middle note: the group stops with its first note at 0
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let from = super::piano_roll::grid_point(&h.app.piano_roll, surface, 750, 64.5);
+    let to = super::piano_roll::grid_point(&h.app.piano_roll, surface, 750 - 1920, 64.5);
+    h.drag(from, to, egui::PointerButton::Primary);
+    assert_eq!(shapes(&h.lane_notes()), vec![(0, 240, 60), (240, 240, 64), (480, 240, 67)], "distances kept in time");
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(h.lane_notes(), notes);
+    // far up: the group stops with its highest note at 127
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let from = super::piano_roll::grid_point(&h.app.piano_roll, surface, 750, 64.5);
+    let to = super::piano_roll::grid_point(&h.app.piano_roll, surface, 750, 64.5 + 90.0);
+    h.drag(from, to, egui::PointerButton::Primary);
+    assert_eq!(shapes(&h.lane_notes()), vec![(480, 240, 120), (720, 240, 124), (960, 240, 127)], "distances kept in pitch");
+}
+
+#[test]
+fn a_group_dragged_past_the_end_grows_the_pattern_in_one_undo_step() {
+    let (mut h, notes) = roll_with_a_chord();
+    let before = pattern_length(&h);
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let from = super::piano_roll::grid_point(&h.app.piano_roll, surface, 30, 64.5);
+    let to = super::piano_roll::grid_point(&h.app.piano_roll, surface, 3840 + 30, 64.5);
+    h.drag(from, to, egui::PointerButton::Primary);
+    assert_eq!(h.lane_notes().iter().map(|n| (n.tick.0, n.pitch)).collect::<Vec<_>>(), vec![(3840, 60), (3840, 64), (3840, 67)]);
+    assert_eq!(pattern_length(&h), (7680, before.1 * 2, before.2), "the pattern grew to the bar the notes end in");
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!((h.lane_notes(), pattern_length(&h)), (notes, before), "one undo takes back the move and the growth");
+}
+
+#[test]
+fn a_drag_past_the_end_and_back_leaves_the_pattern_as_it_was() {
+    let (mut h, _) = roll_with_a_chord();
+    let before = pattern_length(&h);
+    let at = |h: &mut Harness, tick: i64| {
+        let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+        super::piano_roll::grid_point(&h.app.piano_roll, surface, tick, 64.5)
+    };
+    // moved past the end (the pattern grows meanwhile), then back inside, released
+    let (from, out, back) = (at(&mut h, 30), at(&mut h, 3840 + 30), at(&mut h, 960 + 30));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.move_to(from);
+    h.frame(vec![button(from, true)]);
+    h.frame(vec![egui::Event::PointerMoved(out)]);
+    assert_eq!(pattern_length(&h).0, 7680, "grown while the notes are past the end");
+    h.frame(vec![egui::Event::PointerMoved(back)]);
+    h.frame(vec![button(back, false)]);
+    h.frame(vec![]);
+    assert_eq!(h.lane_notes().iter().map(|n| n.tick.0).collect::<Vec<_>>(), vec![960, 960, 960]);
+    assert_eq!(pattern_length(&h), before, "length, steps and step size as before the drag");
+    // the same for a resize: stretched past the end, then back
+    let (edge, far, near) = (at(&mut h, 960 + 230), at(&mut h, 3840 + 480), at(&mut h, 960 + 480));
+    drag_through(&mut h, edge, &[far, near]);
+    assert_eq!(shapes(&h.lane_notes()), vec![(960, 480, 60), (960, 480, 64), (960, 480, 67)], "stretched past the end, then back to half a beat");
+    assert_eq!(pattern_length(&h), before, "the resize gave the growth back too");
+}
+
+#[test]
+fn arrow_keys_move_a_group_as_one_block_and_grow_the_pattern() {
+    let (mut h, notes) = roll_with_selected(&[(0, 240, 60), (240, 240, 64)]);
+    let revision = h.app.history.revision();
+    // Left at the start: nothing moves, nothing squashed
+    h.key(egui::Key::ArrowLeft, egui::Modifiers::NONE);
+    assert_eq!((h.lane_notes(), h.app.history.revision()), (notes.clone(), revision));
+    // the group ending at the pattern's end, one step right: the pattern grows
+    let (mut h, notes) = roll_with_selected(&[(3360, 240, 60), (3600, 240, 64)]);
+    let before = pattern_length(&h);
+    h.key(egui::Key::ArrowRight, egui::Modifiers::NONE);
+    assert_eq!(shapes(&h.lane_notes()), vec![(3600, 240, 60), (3840, 240, 64)]);
+    assert_eq!(pattern_length(&h).0, 7680);
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!((h.lane_notes(), pattern_length(&h)), (notes, before), "one undo step");
+}
+
+/// The piano roll grid point at (`tick`, `pitch`) as it is drawn now.
+fn roll_point(h: &mut Harness, tick: i64, pitch: f32) -> egui::Pos2 {
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    super::piano_roll::grid_point(&h.app.piano_roll, surface, tick, pitch)
+}
+
+const ARROW: egui::CursorIcon = egui::CursorIcon::Default;
+const STRETCH: egui::CursorIcon = egui::CursorIcon::ResizeHorizontal;
+const MOVE: egui::CursorIcon = egui::CursorIcon::Move;
+
+/// Points on the note at (`tick`, `len`, `pitch`) as drawn now: 3 points inside its right end (in
+/// the stretch zone) and 9 points inside it (just left of the zone, on its body).
+fn note_ends(h: &mut Harness, tick: i64, len: i64, pitch: u8) -> (egui::Pos2, egui::Pos2) {
+    let end = roll_point(h, tick + len, f32::from(pitch) + 0.5);
+    (end - egui::vec2(3.0, 0.0), end - egui::vec2(9.0, 0.0))
+}
+
+fn primary(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+}
+
+#[test]
+fn the_pointer_shows_resize_on_a_notes_edge_and_move_on_its_body() {
+    let (mut h, _) = roll_with_selected(&[(960, 480, 64)]);
+    for tool in [super::piano_roll::Tool::Draw, super::piano_roll::Tool::Select] {
+        h.app.piano_roll.tool = tool;
+        let (edge, inside) = note_ends(&mut h, 960, 480, 64);
+        let body = roll_point(&mut h, 960 + 60, 64.5);
+        let empty = roll_point(&mut h, 2880, 64.5);
+        assert_eq!(h.cursor_at(edge, egui::Modifiers::NONE), STRETCH, "{tool:?}: on the right edge");
+        assert_eq!(h.cursor_at(inside, egui::Modifiers::NONE), MOVE, "{tool:?}: just left of the edge");
+        assert_eq!(h.cursor_at(body, egui::Modifiers::NONE), MOVE, "{tool:?}: on the body");
+        assert_eq!(h.cursor_at(empty, egui::Modifiers::NONE), ARROW, "{tool:?}: on empty grid");
+        // Shift on the only selected note: a press only deselects it, and drags nothing
+        assert_eq!(h.cursor_at(edge, egui::Modifiers::SHIFT), ARROW, "{tool:?}: Shift on the edge");
+        assert_eq!(h.cursor_at(body, egui::Modifiers::SHIFT), ARROW, "{tool:?}: Shift on the body");
+    }
+}
+
+#[test]
+fn a_press_where_the_resize_arrow_shows_stretches_the_note() {
+    let (mut h, notes) = roll_with_selected(&[(960, 480, 64)]);
+    let (edge, inside) = note_ends(&mut h, 960, 480, 64);
+    let beat = roll_point(&mut h, 960, 64.5).x - roll_point(&mut h, 0, 64.5).x;
+    assert_eq!(h.cursor_at(edge, egui::Modifiers::NONE), STRETCH);
+    h.drag(edge, edge + egui::vec2(beat, 0.0), egui::PointerButton::Primary);
+    assert_eq!(shapes(&h.lane_notes()), vec![(960, 1440, 64)], "a drag from where the resize arrow showed stretched the note by a beat");
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(h.lane_notes(), notes);
+    assert_eq!(h.cursor_at(inside, egui::Modifiers::NONE), MOVE);
+    h.drag(inside, inside + egui::vec2(beat, 0.0), egui::PointerButton::Primary);
+    assert_eq!(shapes(&h.lane_notes()), vec![(1920, 480, 64)], "a drag from where the move arrow showed moved the note by a beat");
+
+    // a note whose right end is 3 points past the grid's right side: the 4 points of its stretch
+    // zone on screen still stretch it, and the pointer says so
+    let (mut h, _) = roll_with_selected_in(4, &[(0, 240, 60)]);
+    let visible = h.app.piano_roll.grid_rects().1;
+    let (x0, beat) = (roll_point(&mut h, 0, 64.5).x, roll_point(&mut h, 960, 64.5).x - roll_point(&mut h, 0, 64.5).x);
+    let end_tick = ((visible.max.x + 3.0 - x0) / beat * 960.0).round() as i64;
+    let (pid, cid) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    let mut clipped = h.lane_notes()[0];
+    clipped.id = rawdawg_types::NoteId::new();
+    clipped.tick = Tick(end_tick - 1440);
+    clipped.duration_ticks = Tick(1440);
+    clipped.pitch = 64;
+    h.app.apply(Command::AddNotes { pattern_id: pid, channel_id: cid, notes: vec![clipped] });
+    h.frame(vec![]);
+    let end_x = roll_point(&mut h, end_tick, 64.5).x;
+    assert!(end_x > visible.max.x && end_x - 7.0 < visible.max.x - 2.0, "the note's end ({end_x}) is just past the grid's right side ({})", visible.max.x);
+    let in_zone = egui::pos2(visible.max.x - 2.0, roll_point(&mut h, 0, 64.5).y);
+    assert_eq!(h.cursor_at(in_zone, egui::Modifiers::NONE), STRETCH, "the visible part of the zone");
+    assert_eq!(h.cursor_at(egui::pos2(end_x - 9.0, in_zone.y), egui::Modifiers::NONE), MOVE, "left of the zone");
+    h.drag(in_zone, in_zone - egui::vec2(beat, 0.0), egui::PointerButton::Primary);
+    let after = h.lane_notes().into_iter().find(|n| n.id == clipped.id).unwrap();
+    assert_eq!(after.tick, clipped.tick, "stretched, not moved");
+    assert!(after.duration_ticks.0 < 1440 && after.duration_ticks.0 >= 1440 - 960 - 240, "shortened by about a beat: {:?}", after.duration_ticks);
+}
+
+#[test]
+fn a_shift_press_that_only_deselects_shows_and_starts_no_drag() {
+    let (mut h, notes) = roll_with_selected(&[(960, 480, 64)]);
+    let shift = egui::Modifiers::SHIFT;
+    let beat = roll_point(&mut h, 960, 64.5).x - roll_point(&mut h, 0, 64.5).x;
+    let depth = h.app.history.undo_len();
+    for on_edge in [true, false] {
+        h.key(egui::Key::A, egui::Modifiers::CTRL);
+        settle_roll(&mut h);
+        let from = if on_edge { note_ends(&mut h, 960, 480, 64).0 } else { roll_point(&mut h, 960 + 60, 64.5) };
+        assert_eq!(h.cursor_at(from, shift), ARROW, "Shift over the only selected note");
+        assert_eq!(h.cursor_frame(vec![primary(from, true)], shift), ARROW, "pressed: it is deselected, nothing dragged");
+        assert!(h.app.piano_roll.selection.is_empty() && !h.app.piano_roll.gesture_active());
+        assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(from + egui::vec2(beat, 0.0))], shift), ARROW, "dragged");
+        assert_eq!(h.cursor_frame(vec![primary(from + egui::vec2(beat, 0.0), false)], shift), ARROW, "released");
+        assert_eq!((h.lane_notes(), h.app.history.undo_len()), (notes.clone(), depth), "nothing changed, no undo step");
+        assert!(!h.app.history.gesture_active());
+    }
+    // Shift over a note not selected: the press adds it, and drags it
+    settle_roll(&mut h);
+    let body = roll_point(&mut h, 960 + 60, 64.5);
+    assert_eq!(h.cursor_at(body, shift), MOVE, "Shift over an unselected note");
+    assert_eq!(h.cursor_frame(vec![primary(body, true)], shift), MOVE);
+    h.cursor_frame(vec![egui::Event::PointerMoved(body + egui::vec2(beat, 0.0))], shift);
+    h.cursor_frame(vec![primary(body + egui::vec2(beat, 0.0), false)], shift);
+    assert_eq!(shapes(&h.lane_notes()), vec![(1920, 480, 64)], "moved by a beat, on its key");
+}
+
+#[test]
+fn a_quantize_preview_keeps_note_drags_and_their_pointers_off() {
+    let (mut h, _) = roll_with_selected(&[(2880, 480, 64)]);
+    let (edge, inside) = note_ends(&mut h, 2880, 480, 64);
+    let empty = roll_point(&mut h, 960 + 30, 60.5);
+    let beat = roll_point(&mut h, 960, 64.5).x - roll_point(&mut h, 0, 64.5).x;
+    let quantize = h.node("Quantize…").expect("the piano roll's Quantize button");
+    h.click_at(quantize.center(), egui::PointerButton::Primary);
+    let preview = h.node("Preview (hear it before applying)").expect("the quantize dialog");
+    h.click_at(preview.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert!(h.app.history.gesture_active() && super::piano_roll::quantize_previewing(&h.app), "the preview holds the undo gesture");
+    let (notes, depth) = (h.lane_notes(), h.app.history.undo_len());
+    for (from, what) in [(edge, "a note's edge"), (inside, "a note's body"), (empty, "empty grid")] {
+        assert_eq!(h.cursor_at(from, egui::Modifiers::NONE), ARROW, "over {what}");
+        assert_eq!(h.cursor_frame(vec![primary(from, true)], egui::Modifiers::NONE), ARROW, "pressed on {what}");
+        assert!(!h.app.piano_roll.gesture_active(), "no drag starts on {what}");
+        assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(from + egui::vec2(beat, 0.0))], egui::Modifiers::NONE), ARROW, "dragged from {what}");
+        h.cursor_frame(vec![primary(from + egui::vec2(beat, 0.0), false)], egui::Modifiers::NONE);
+        assert_eq!(h.lane_notes(), notes, "nothing moved, stretched or drawn from {what}");
+        assert!(super::piano_roll::quantize_previewing(&h.app) && h.app.history.gesture_active(), "the preview still holds the gesture");
+        assert_eq!(h.app.history.undo_len(), depth);
+    }
+}
+
+/// Frames until the roll's grid stops moving: when the selection changes, the header's count
+/// changes and the roll's view settles a few frames later.
+fn settle_roll(h: &mut Harness) {
+    let mut last = roll_point(h, 0, 64.0);
+    for _ in 0..10 {
+        h.frame(vec![]);
+        let now = roll_point(h, 0, 64.0);
+        if now == last {
+            return;
+        }
+        last = now;
+    }
+}
+
+/// The roll with notes (960, 480, E4) and (2880, 480, C4), neither selected.
+fn roll_with_two_notes_unselected() -> Harness {
+    let (mut h, _) = roll_with_selected(&[(960, 480, 64), (2880, 480, 60)]);
+    // a click on empty grid with the Select tool clears the selection
+    h.app.piano_roll.tool = super::piano_roll::Tool::Select;
+    let empty = roll_point(&mut h, 1920 + 60, 70.5);
+    h.click_at(empty, egui::PointerButton::Primary);
+    settle_roll(&mut h);
+    h.app.piano_roll.tool = super::piano_roll::Tool::Draw;
+    assert!(h.app.piano_roll.selection.is_empty());
+    h
+}
+
+#[test]
+fn the_resize_arrow_stays_for_the_whole_stretch() {
+    let mut h = roll_with_two_notes_unselected();
+    let (edge, _) = note_ends(&mut h, 960, 480, 64);
+    let other_body = roll_point(&mut h, 2880 + 60, 60.5);
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let outside = egui::pos2(other_body.x, surface.min.y - 40.0);
+    let empty = roll_point(&mut h, 1920 + 60, 70.5);
+    h.move_to(edge);
+    assert_eq!(h.cursor_frame(vec![primary(edge, true)], egui::Modifiers::NONE), STRETCH, "pressed");
+    assert_eq!(h.cursor_frame(vec![], egui::Modifiers::NONE), STRETCH, "held without moving");
+    for (p, what) in [(other_body, "over another note's body"), (outside, "outside the roll"), (empty, "over empty grid")] {
+        assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(p)], egui::Modifiers::NONE), STRETCH, "while stretching, {what}");
+    }
+    assert_eq!(h.cursor_frame(vec![primary(empty, false)], egui::Modifiers::NONE), ARROW, "released on empty grid");
+    assert_eq!(shapes(&h.lane_notes()), vec![(960, 960, 64), (2880, 480, 60)], "only the pressed note was stretched, to where it was let go");
+}
+
+#[test]
+fn a_second_button_neither_ends_nor_replaces_a_note_drag() {
+    let mut h = roll_with_two_notes_unselected();
+    let (edge, _) = note_ends(&mut h, 960, 480, 64);
+    let other_body = roll_point(&mut h, 2880 + 60, 60.5);
+    let empty = roll_point(&mut h, 3300, 70.5);
+    let secondary = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
+    let (notes, depth) = (h.lane_notes(), h.app.history.undo_len());
+    h.move_to(edge);
+    h.cursor_frame(vec![primary(edge, true)], egui::Modifiers::NONE);
+    // a right-click on another note (which would delete it) while stretching
+    assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(other_body)], egui::Modifiers::NONE), STRETCH);
+    assert_eq!(h.cursor_frame(vec![secondary(other_body, true)], egui::Modifiers::NONE), STRETCH, "right button pressed on a note");
+    assert_eq!(h.cursor_frame(vec![secondary(other_body, false)], egui::Modifiers::NONE), STRETCH, "and let go: the stretch goes on");
+    assert!(h.lane_notes().iter().any(|n| n.id == notes[1].id), "the other note was not erased");
+    // a right-click on empty grid (which would open the grid menu) while stretching
+    assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(empty)], egui::Modifiers::NONE), STRETCH);
+    assert_eq!(h.cursor_frame(vec![secondary(empty, true)], egui::Modifiers::NONE), STRETCH);
+    assert_eq!(h.cursor_frame(vec![secondary(empty, false)], egui::Modifiers::NONE), STRETCH, "the stretch goes on");
+    assert!(h.app.piano_roll.gesture_active());
+    assert!(grid_menu_items(&mut h).is_empty(), "no grid menu opened");
+    assert_eq!(h.cursor_frame(vec![primary(empty, false)], egui::Modifiers::NONE), ARROW, "the left button let go: the stretch ended");
+    let lane = h.lane_notes();
+    assert_eq!(lane.len(), 2);
+    let stretched = lane.iter().find(|n| n.id == notes[0].id).unwrap();
+    assert!(stretched.tick == Tick(960) && stretched.duration_ticks.0 > 480, "stretched: {:?}", shapes(&lane));
+    assert_eq!(h.app.history.undo_len(), depth + 1, "one undo step");
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(h.lane_notes(), notes, "one undo takes it back");
+
+    // a right-click before egui sees a drag (the left button held, moved 4 points from just
+    // inside the note's end onto empty grid): the roll took no right press, so no menu
+    // (review 6452532137)
+    let (edge, _) = note_ends(&mut h, 960, 480, 64);
+    let start = edge + egui::vec2(1.0, 0.0);
+    let off = start + egui::vec2(4.0, 0.0);
+    h.move_to(start);
+    h.cursor_frame(vec![primary(start, true)], egui::Modifiers::NONE);
+    assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(off)], egui::Modifiers::NONE), STRETCH);
+    assert!(h.app.piano_roll.gesture_active(), "stretching");
+    h.cursor_frame(vec![secondary(off, true)], egui::Modifiers::NONE);
+    assert_eq!(h.cursor_frame(vec![secondary(off, false)], egui::Modifiers::NONE), STRETCH, "the stretch goes on");
+    assert!(grid_menu_items(&mut h).is_empty(), "no grid menu from a right press the roll did not take");
+    h.cursor_frame(vec![primary(off, false)], egui::Modifiers::NONE);
+    assert_eq!(h.lane_notes(), notes, "within the same grid step: nothing changed");
+}
+
+#[test]
+fn the_move_arrow_stays_while_notes_are_dragged() {
+    let mut h = roll_with_two_notes_unselected();
+    let body = roll_point(&mut h, 960 + 60, 64.5);
+    let (other_edge, _) = note_ends(&mut h, 2880, 480, 60);
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let outside = egui::pos2(other_edge.x, surface.min.y - 40.0);
+    let empty = roll_point(&mut h, 1920 + 60, 70.5);
+    h.move_to(body);
+    assert_eq!(h.cursor_frame(vec![primary(body, true)], egui::Modifiers::NONE), MOVE, "pressed");
+    assert_eq!(h.cursor_frame(vec![], egui::Modifiers::NONE), MOVE, "held without moving");
+    for (p, what) in [(other_edge, "over another note's edge"), (outside, "outside the roll"), (empty, "over empty grid")] {
+        assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(p)], egui::Modifiers::NONE), MOVE, "while moving, {what}");
+    }
+    let moved = roll_point(&mut h, 960 + 60 + 1920, 64.5);
+    h.cursor_frame(vec![egui::Event::PointerMoved(moved)], egui::Modifiers::NONE);
+    assert_eq!(h.cursor_frame(vec![primary(moved, false)], egui::Modifiers::NONE), MOVE, "released on the moved note's body");
+    let mut lane = shapes(&h.lane_notes());
+    lane.sort_unstable();
+    assert_eq!(lane, vec![(2880, 480, 60), (2880, 480, 64)], "only the pressed note moved");
+    assert_eq!(h.cursor_at(empty, egui::Modifiers::NONE), ARROW, "then over empty grid");
+}
+
+#[test]
+fn the_length_drag_after_drawing_a_note_shows_the_resize_arrow() {
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    let at = roll_point(&mut h, 960 + 30, 60.5);
+    let further = roll_point(&mut h, 1920 + 30, 60.5);
+    assert_eq!(h.cursor_at(at, egui::Modifiers::NONE), ARROW, "empty grid");
+    assert_eq!(h.cursor_frame(vec![primary(at, true)], egui::Modifiers::NONE), STRETCH, "the press drew a note and drags its length");
+    assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(further)], egui::Modifiers::NONE), STRETCH, "dragging its length");
+    h.cursor_frame(vec![primary(further, false)], egui::Modifiers::NONE);
+    assert_eq!(shapes(&h.lane_notes()), vec![(960, 1200, 60)], "the drawn note took the dragged length");
+}
+
+/// The piano roll of a two-bar pattern with `notes` (tick, length, pitch, velocity), none of them
+/// touched yet.
+fn roll_with_velocities(notes: &[(i64, i64, u8, f32)]) -> Harness {
+    let (mut h, _) = roll_with_selected_in(2, &notes.iter().map(|n| (n.0, n.1, n.2)).collect::<Vec<_>>());
+    let (pid, cid) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    let set = h.lane_notes().into_iter().map(|n| rawdawg_project::Note { velocity: notes.iter().find(|x| (x.0, x.2) == (n.tick.0, n.pitch)).unwrap().3, ..n }).collect();
+    h.app.apply(Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: set });
+    h.app.piano_roll.selection.clear();
+    settle_roll(&mut h);
+    h
+}
+
+/// The lane's notes that start at `tick`, as (length, pitch, velocity), lowest first.
+fn notes_at(h: &Harness, tick: i64) -> Vec<(i64, u8, f32)> {
+    let mut v: Vec<_> = h.lane_notes().iter().filter(|n| n.tick.0 == tick).map(|n| (n.duration_ticks.0, n.pitch, n.velocity)).collect();
+    v.sort_by_key(|n| n.1);
+    v
+}
+
+/// Clicks a note's body in the piano roll, 60 ticks after its start.
+fn touch_note(h: &mut Harness, tick: i64, pitch: u8) {
+    let at = roll_point(h, tick + 60, f32::from(pitch) + 0.5);
+    h.held_click(at);
+    settle_roll(h);
+}
+
+/// Draws at (`tick`, `pitch`) with a click `into` ticks after `tick`.
+fn draw_note(h: &mut Harness, tick: i64, into: i64, pitch: u8) {
+    let at = roll_point(h, tick + into, f32::from(pitch) + 0.5);
+    h.held_click(at);
+    settle_roll(h);
+}
+
+#[test]
+fn a_held_click_draws_a_note_of_the_same_length_anywhere_in_the_cell() {
+    let mut h = roll_with_velocities(&[]);
+    let depth = h.app.history.undo_len();
+    for (i, into) in [30, 125, 200, 230].into_iter().enumerate() {
+        draw_note(&mut h, i as i64 * 960, into, 60);
+        assert_eq!(notes_at(&h, i as i64 * 960), vec![(240, 60, 0.8)], "clicked {into} ticks into the cell");
+    }
+    assert_eq!(h.app.history.undo_len(), depth + 4, "one undo step each");
+}
+
+#[test]
+fn a_click_on_a_notes_edge_keeps_its_off_grid_length() {
+    for len in [150, 487, 730] {
+        let mut h = roll_with_velocities(&[(960, len, 64, 0.8)]);
+        let depth = h.app.history.undo_len();
+        let (edge, _) = note_ends(&mut h, 960, len, 64);
+        assert_eq!(h.cursor_at(edge, egui::Modifiers::NONE), STRETCH);
+        h.held_click(edge);
+        assert_eq!((notes_at(&h, 960), h.app.history.undo_len()), (vec![(len, 64, 0.8)], depth), "a click changes no length");
+        // three points are a slip of the hand, not a stretch
+        settle_roll(&mut h);
+        let (edge, _) = note_ends(&mut h, 960, len, 64);
+        h.drag(edge, edge + egui::vec2(3.0, 0.0), egui::PointerButton::Primary);
+        assert_eq!((notes_at(&h, 960), h.app.history.undo_len()), (vec![(len, 64, 0.8)], depth), "nor does a slip");
+        // a stretch lands on the grid
+        settle_roll(&mut h);
+        let (edge, _) = note_ends(&mut h, 960, len, 64);
+        let beat = roll_point(&mut h, 960, 64.5).x - roll_point(&mut h, 0, 64.5).x;
+        h.drag(edge, edge + egui::vec2(beat, 0.0), egui::PointerButton::Primary);
+        let stretched = notes_at(&h, 960)[0].0;
+        assert!(stretched % 240 == 0 && (stretched - len - 960).abs() <= 120, "stretched by a beat onto the grid: {len} -> {stretched}");
+        assert_eq!(h.app.history.undo_len(), depth + 1);
+    }
+}
+
+#[test]
+fn dragging_after_drawing_lengthens_and_shortens_the_note() {
+    let mut h = roll_with_velocities(&[(0, 960, 64, 0.8)]);
+    let depth = h.app.history.undo_len();
+    let step = (roll_point(&mut h, 960, 60.5).x - roll_point(&mut h, 0, 60.5).x) / 4.0;
+    for (pitch, steps, len) in [(60, 2.0, 1440), (62, -2.0, 480), (66, -6.0, 240)] {
+        touch_note(&mut h, 0, 64);
+        let from = roll_point(&mut h, 2880 + 200, f32::from(pitch) + 0.5);
+        h.drag(from, from + egui::vec2(steps * step, 0.0), egui::PointerButton::Primary);
+        settle_roll(&mut h);
+        let drawn: Vec<_> = notes_at(&h, 2880).into_iter().filter(|n| n.1 == pitch).collect();
+        assert_eq!(drawn, vec![(len, pitch, 0.8)], "a 1/4 note drawn and dragged {steps} steps");
+    }
+    assert_eq!(h.app.history.undo_len(), depth + 3, "one undo step each");
+    // a note shorter than the grid: dragging left does not lengthen it
+    let mut h = roll_with_velocities(&[(0, 100, 64, 0.8)]);
+    touch_note(&mut h, 0, 64);
+    let from = roll_point(&mut h, 1920 + 200, 60.5);
+    h.drag(from, from - egui::vec2(3.0 * step, 0.0), egui::PointerButton::Primary);
+    assert_eq!(notes_at(&h, 1920), vec![(100, 60, 0.8)]);
+}
+
+#[test]
+fn a_click_on_a_note_moves_nothing_at_any_window_width() {
+    // the header's note count changes with the selection: at no width may that wrap the header
+    // and slide the grid under the pressed pointer
+    for width in (1000..=1960).step_by(40) {
+        let mut h = Harness::new(None);
+        h.size.x = width as f32;
+        h.app.editor_view = EditorView::PianoRoll;
+        h.frame(vec![]);
+        settle_roll(&mut h);
+        let grid = h.app.piano_roll.grid_rects().0;
+        draw_note(&mut h, 480, 30, 64);
+        assert_eq!((shapes(&h.lane_notes()), h.app.piano_roll.grid_rects().0), (vec![(480, 240, 64)], grid), "drawn, {width} wide");
+        h.app.piano_roll.selection.clear();
+        settle_roll(&mut h);
+        let depth = h.app.history.undo_len();
+        touch_note(&mut h, 480, 64);
+        assert_eq!(h.app.piano_roll.selection.len(), 1, "the click selected it");
+        assert_eq!((shapes(&h.lane_notes()), h.app.history.undo_len()), (vec![(480, 240, 64)], depth), "clicked, {width} wide");
+        assert_eq!(h.app.piano_roll.grid_rects().0, grid, "{width} wide");
+    }
+}
+
+#[test]
+fn a_drawn_note_copies_the_length_and_velocity_of_the_clicked_note() {
+    use super::piano_roll::{Snap, Tool};
+    let mut h = roll_with_velocities(&[(0, 960, 64, 0.35), (1200, 487, 67, 1.0)]);
+    let before = h.lane_notes();
+    let depth = h.app.history.undo_len();
+    // the last note clicked counts, whatever the snap is when the next one is drawn
+    touch_note(&mut h, 1200, 67);
+    touch_note(&mut h, 0, 64);
+    h.app.piano_roll.snap = Snap::Eighth;
+    draw_note(&mut h, 2880, 400, 60);
+    assert_eq!(notes_at(&h, 2880), vec![(960, 60, 0.35)], "the clicked quarter note");
+    draw_note(&mut h, 3840, 30, 62);
+    assert_eq!(notes_at(&h, 3840), vec![(960, 62, 0.35)], "and the one after it");
+    h.app.piano_roll.snap = Snap::Sixteenth;
+    // clicked on its edge, with the Select tool: its exact length, on the grid or not
+    h.app.piano_roll.tool = Tool::Select;
+    let (edge, _) = note_ends(&mut h, 1200, 487, 67);
+    h.held_click(edge);
+    settle_roll(&mut h);
+    h.app.piano_roll.tool = Tool::Draw;
+    draw_note(&mut h, 4800, 200, 60);
+    assert_eq!(notes_at(&h, 4800), vec![(487, 60, 1.0)], "the off-grid note clicked on its edge");
+    assert_eq!(h.app.history.undo_len(), depth + 3, "the clicks on notes are no undo steps");
+    assert!(before.iter().all(|n| h.lane_notes().contains(n)), "and change no note");
+    // one of several selected notes: the pressed one counts; so does a Shift press
+    h.key(egui::Key::A, egui::Modifiers::CTRL);
+    settle_roll(&mut h);
+    touch_note(&mut h, 0, 64);
+    draw_note(&mut h, 5760, 30, 60);
+    assert_eq!(notes_at(&h, 5760), vec![(960, 60, 0.35)], "the pressed note of a selection");
+    let at = roll_point(&mut h, 1200 + 60, 67.5);
+    h.move_to(at);
+    h.cursor_frame(vec![primary(at, true)], egui::Modifiers::SHIFT);
+    h.cursor_frame(vec![primary(at, false)], egui::Modifiers::SHIFT);
+    h.cursor_frame(vec![], egui::Modifiers::NONE);
+    settle_roll(&mut h);
+    draw_note(&mut h, 5760, 30, 70);
+    assert_eq!(notes_at(&h, 5760), vec![(960, 60, 0.35), (487, 70, 1.0)], "the Shift-pressed note");
+}
+
+#[test]
+fn a_drawn_chord_copies_the_clicked_note() {
+    let mut h = roll_with_velocities(&[(0, 960, 64, 0.35)]);
+    touch_note(&mut h, 0, 64);
+    h.app.piano_roll.chord = super::piano_roll::Chord::Major;
+    draw_note(&mut h, 1920, 200, 60);
+    assert_eq!(notes_at(&h, 1920), vec![(960, 60, 0.35), (960, 64, 0.35), (960, 67, 0.35)]);
+}
+
+#[test]
+fn a_note_is_previewed_at_its_own_velocity_however_quiet() {
+    // how loud a clicked note of `velocity`, and the note drawn after it, are previewed, on a synth
+    // whose level is the velocity (sensitivity 100 %)
+    let heard = |velocity: f32| {
+        let mut h = Harness::with_engine();
+        h.app.editor_view = EditorView::PianoRoll;
+        let instance = h.app.project.channels[0].instrument.id;
+        let patch = rawdawg_synthesizer::Patch { velocity_sensitivity: 1.0, ..h.app.synth_mirrors[&instance].patch().clone() };
+        super::synth_panel::commit_patch(&mut h.app, instance, patch);
+        h.frame(vec![]);
+        let (pid, cid) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+        let first = roll_point(&mut h, 30, 60.5);
+        h.click_at(first, egui::PointerButton::Primary);
+        let note = rawdawg_project::Note { velocity, ..h.lane_notes()[0] };
+        h.app.apply(Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: vec![note] });
+        settle_roll(&mut h);
+        let mut preview = |tick: i64| {
+            h.play_blocks(1500); // the last preview dies away
+            let at = roll_point(&mut h, tick + 60, 60.5);
+            h.move_to(at);
+            h.frame(vec![primary(at, true)]);
+            let level = rawdawg_dsp::math::rms(&h.play_blocks(80));
+            h.frame(vec![primary(at, false)]);
+            settle_roll(&mut h);
+            level
+        };
+        let levels = [preview(0), preview(1920)];
+        assert_eq!(notes_at(&h, 1920), vec![(240, 60, velocity)], "drawn with the clicked note's velocity");
+        levels
+    };
+    let full = heard(1.0);
+    assert!(full.iter().all(|l| *l > 0.01), "heard: {full:?}");
+    // (1/127: the quietest note of a MIDI file)
+    for velocity in [1.0 / 127.0, 0.03, 0.1, 0.5] {
+        for (what, level, full) in heard(velocity).into_iter().zip(full).zip(["clicked", "drawn"]).map(|((l, f), w)| (w, l, f)) {
+            let ratio = level / full;
+            assert!((ratio / velocity - 1.0).abs() < 0.1, "the {what} note of velocity {velocity} is previewed at {ratio} of full level");
+        }
+    }
+}
+
+/// The piano roll with a test engine and one note (0, 240, C4) drawn.
+fn heard_roll() -> Harness {
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    let first = roll_point(&mut h, 30, 60.5);
+    h.click_at(first, egui::PointerButton::Primary);
+    settle_roll(&mut h);
+    h
+}
+
+/// How loud the next blocks are.
+fn level(h: &mut Harness) -> f32 {
+    rawdawg_dsp::math::rms(&h.play_blocks(80))
+}
+
+#[test]
+fn a_note_drawn_after_a_project_switch_is_previewed_on_the_channel_it_goes_to() {
+    let mut h = heard_roll();
+    // the roll's channel chosen in its list, then another project: the roll edits that one's
+    let old = h.app.project.channels[0].id;
+    h.app.piano_roll.channel = Some(old);
+    h.app.new_project();
+    assert!(h.app.project.channel(old).is_none(), "the chosen channel is gone");
+    h.frame(vec![]);
+    settle_roll(&mut h);
+    h.play_blocks(1500);
+    assert!(level(&mut h) < 1e-4, "silent before");
+    let at = roll_point(&mut h, 960 + 30, 60.5);
+    h.move_to(at);
+    h.frame(vec![primary(at, true)]);
+    assert_eq!(notes_at(&h, 960), vec![(240, 60, 0.8)], "drawn in the new project's channel");
+    let heard = level(&mut h);
+    assert!(heard > 0.01, "and heard there: {heard}");
+    h.frame(vec![primary(at, false)]);
+    h.play_blocks(1500);
+    assert!(level(&mut h) < 1e-4, "until the release");
+    // a clicked note, a moved one and a key of the ruler too
+    let key = egui::pos2(h.app.piano_roll.grid_rects().0.min.x - 40.0, at.y);
+    let up = roll_point(&mut h, 960 + 30, 62.5);
+    for (from, to) in [(at, at), (at, up), (key, key)] {
+        h.move_to(from);
+        h.frame(vec![primary(from, true)]);
+        if to != from {
+            h.play_blocks(1500); // (the clicked pitch held meanwhile)
+            h.frame(vec![egui::Event::PointerMoved(to)]);
+        }
+        let heard = level(&mut h);
+        assert!(heard > 0.01, "pressed at {from:?}, moved to {to:?}: {heard}");
+        h.frame(vec![primary(to, false)]);
+        h.play_blocks(1500);
+        assert!(level(&mut h) < 1e-4, "silent after the release");
+    }
+}
+
+#[test]
+fn a_preview_ends_on_the_channel_it_started_on() {
+    let mut h = heard_roll();
+    h.app.add_synth_channel();
+    h.app.editor_view = EditorView::PianoRoll;
+    let (first, second) = (h.app.project.channels[0].id, h.app.project.channels[1].id);
+    h.app.piano_roll.channel = Some(first);
+    settle_roll(&mut h);
+    h.play_blocks(1500);
+    let at = roll_point(&mut h, 960 + 30, 60.5);
+    h.move_to(at);
+    h.frame(vec![primary(at, true)]);
+    assert!(level(&mut h) > 0.01, "the drawn note is heard");
+    // the roll shows another channel before the release (a take kept meanwhile does that)
+    h.app.piano_roll.channel = Some(second);
+    h.frame(vec![primary(at, false)]);
+    h.play_blocks(1500);
+    let after = level(&mut h);
+    assert!(after < 1e-4, "its key was let go where it was pressed: {after}");
+}
+
+/// Sets the velocity of the selected note at `tick` to about `velocity` in the velocity lane.
+fn draw_velocity(h: &mut Harness, tick: i64, velocity: f32) {
+    let x = roll_point(h, tick, 60.5).x;
+    let y = h.app.piano_roll.grid_rects().0.max.y + 72.0 - 60.0 * velocity;
+    h.held_click(egui::pos2(x, y));
+    settle_roll(h);
+}
+
+#[test]
+fn only_a_drag_that_changes_the_touched_note_changes_the_next_one() {
+    let undo = |h: &mut Harness| {
+        h.key(egui::Key::Z, egui::Modifiers::CTRL);
+        settle_roll(h);
+    };
+    let ab = [(0, 480, 64, 0.8), (1920, 480, 60, 0.8)];
+    let mut h = roll_with_velocities(&ab);
+    // A touched, its velocity drawn down, then undone: the next note keeps the drawn velocity
+    touch_note(&mut h, 0, 64);
+    draw_velocity(&mut h, 0, 0.3);
+    let drawn = notes_at(&h, 0)[0].2;
+    assert!((drawn - 0.3).abs() < 0.02, "{drawn}");
+    undo(&mut h);
+    assert_eq!(notes_at(&h, 0), vec![(480, 64, 0.8)], "undone");
+    // B alone box-selected with Ctrl (which touches no note), and its velocity drawn
+    let (from, to) = (roll_point(&mut h, 1800, 61.8), roll_point(&mut h, 2500, 59.2));
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE };
+    h.move_to(from);
+    h.cursor_frame(vec![egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: ctrl }], ctrl);
+    h.cursor_frame(vec![egui::Event::PointerMoved(to)], ctrl);
+    h.cursor_frame(vec![primary(to, false)], ctrl);
+    h.cursor_frame(vec![], egui::Modifiers::NONE);
+    settle_roll(&mut h);
+    let b = h.lane_notes().iter().find(|n| n.pitch == 60).unwrap().id;
+    assert_eq!(h.app.piano_roll.selection, [b].into_iter().collect(), "only B selected");
+    draw_velocity(&mut h, 1920, 0.6);
+    assert!((notes_at(&h, 1920)[0].2 - 0.6).abs() < 0.02, "B's velocity drawn");
+    assert_eq!(notes_at(&h, 0), vec![(480, 64, 0.8)]);
+    draw_note(&mut h, 2880, 30, 67);
+    assert_eq!(notes_at(&h, 2880), vec![(480, 67, drawn)], "B's drag left the next note alone");
+
+    // a drag changes only the value it changed: A stretched and undone, then its velocity drawn
+    let mut h = roll_with_velocities(&ab);
+    let (edge, _) = note_ends(&mut h, 0, 480, 64);
+    let beat = roll_point(&mut h, 960, 64.5).x - roll_point(&mut h, 0, 64.5).x;
+    h.drag(edge, edge + egui::vec2(beat, 0.0), egui::PointerButton::Primary);
+    settle_roll(&mut h);
+    assert_eq!(notes_at(&h, 0), vec![(1440, 64, 0.8)]);
+    undo(&mut h);
+    draw_velocity(&mut h, 0, 0.3);
+    let drawn = notes_at(&h, 0)[0];
+    assert!(drawn.0 == 480 && (drawn.2 - 0.3).abs() < 0.02, "{drawn:?}");
+    draw_note(&mut h, 2880, 30, 67);
+    assert_eq!(notes_at(&h, 2880), vec![(1440, 67, drawn.2)], "the stretched length, the drawn velocity");
+
+    // a drag the history refuses (the quantize preview holds it) changes nothing: A's velocity
+    // drawn and undone, then drawn again under the preview
+    let mut h = roll_with_velocities(&ab);
+    touch_note(&mut h, 0, 64);
+    draw_velocity(&mut h, 0, 0.3);
+    let drawn = notes_at(&h, 0)[0].2;
+    undo(&mut h);
+    let quantize = h.node("Quantize…").expect("the piano roll's Quantize button");
+    h.click_at(quantize.center(), egui::PointerButton::Primary);
+    let preview = h.node("Preview (hear it before applying)").expect("the quantize dialog");
+    h.click_at(preview.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert!(super::piano_roll::quantize_previewing(&h.app) && h.app.history.gesture_active());
+    draw_velocity(&mut h, 0, 0.6);
+    assert_eq!(notes_at(&h, 0), vec![(480, 64, 0.8)], "refused");
+    let cancel = h.node("Cancel").expect("the dialog's Cancel");
+    h.click_at(cancel.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert!(!h.app.history.gesture_active());
+    draw_note(&mut h, 2880, 30, 67);
+    assert_eq!(notes_at(&h, 2880), vec![(480, 67, drawn)], "the refused drag left the next note alone");
+}
+
+#[test]
+fn a_stretch_or_velocity_drag_sets_the_next_note() {
+    let two = [(0, 240, 60, 0.5), (960, 480, 64, 0.8)];
+    let mut h = roll_with_velocities(&two);
+    let beat = roll_point(&mut h, 960, 64.5).x - roll_point(&mut h, 0, 64.5).x;
+    // both selected, stretched by the second one: the next note is as long as that one
+    h.key(egui::Key::A, egui::Modifiers::CTRL);
+    settle_roll(&mut h);
+    let (edge, _) = note_ends(&mut h, 960, 480, 64);
+    h.drag(edge, edge + egui::vec2(beat / 2.0, 0.0), egui::PointerButton::Primary);
+    settle_roll(&mut h);
+    assert_eq!(shapes(&h.lane_notes()), vec![(0, 720, 60), (960, 960, 64)], "both stretched by half a beat");
+    draw_note(&mut h, 2880, 200, 62);
+    assert_eq!(notes_at(&h, 2880), vec![(960, 62, 0.8)], "the note that was grabbed, not the first");
+    // its velocity drawn in the lane below (it is the selected note)
+    let grid = h.app.piano_roll.grid_rects().0;
+    let at = egui::pos2(roll_point(&mut h, 2880, 62.5).x, grid.max.y + 72.0 - 18.0);
+    h.held_click(at);
+    settle_roll(&mut h);
+    let velocity = notes_at(&h, 2880)[0].2;
+    assert!((velocity - 0.3).abs() < 0.02, "the velocity lane set it: {velocity}");
+    draw_note(&mut h, 4800, 30, 62);
+    assert_eq!(notes_at(&h, 4800), vec![(960, 62, velocity)], "the next note has it too");
+
+    // a stretch released with the roll hidden (F6)
+    let mut h = roll_with_velocities(&two);
+    let (edge, _) = note_ends(&mut h, 960, 480, 64);
+    h.move_to(edge);
+    h.frame(vec![primary(edge, true)]);
+    let to = edge + egui::vec2(beat, 0.0);
+    h.frame(vec![egui::Event::PointerMoved(to)]);
+    h.key(egui::Key::F6, egui::Modifiers::NONE);
+    assert_eq!(h.app.editor_view, EditorView::Rack);
+    h.frame(vec![primary(to, false)]);
+    h.key(egui::Key::F7, egui::Modifiers::NONE);
+    settle_roll(&mut h);
+    assert_eq!(notes_at(&h, 960), vec![(1440, 64, 0.8)]);
+    draw_note(&mut h, 2880, 30, 62);
+    assert_eq!(notes_at(&h, 2880), vec![(1440, 62, 0.8)]);
+}
+
+#[test]
+fn a_cancelled_stretch_does_not_set_the_next_note() {
+    let mut h = roll_with_velocities(&[(0, 480, 64, 0.5)]);
+    let (edge, _) = note_ends(&mut h, 0, 480, 64);
+    let far = roll_point(&mut h, 1920, 64.5);
+    h.move_to(edge);
+    h.frame(vec![primary(edge, true)]);
+    h.frame(vec![egui::Event::PointerMoved(far)]);
+    assert!(h.lane_notes()[0].duration_ticks.0 > 1440, "stretching");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    h.frame(vec![primary(far, false)]);
+    settle_roll(&mut h);
+    assert_eq!(shapes(&h.lane_notes()), vec![(0, 480, 64)], "Escape restored it");
+    draw_note(&mut h, 2880, 30, 60);
+    assert_eq!(notes_at(&h, 2880), vec![(480, 60, 0.5)], "the pressed note as it was before the drag");
+}
+
+#[test]
+fn a_cancelled_drawing_leaves_the_touched_note_the_one_to_copy() {
+    for dragged in [false, true] {
+        let mut h = roll_with_velocities(&[(0, 480, 64, 0.8)]);
+        touch_note(&mut h, 0, 64);
+        // drawing a second note, cancelled with Escape before the release
+        let at = roll_point(&mut h, 1920 + 30, 60.5);
+        let to = if dragged { roll_point(&mut h, 2880 + 30, 60.5) } else { at };
+        h.move_to(at);
+        h.frame(vec![primary(at, true)]);
+        h.frame(vec![egui::Event::PointerMoved(to)]);
+        assert_eq!(notes_at(&h, 1920).len(), 1, "drawing");
+        h.key(egui::Key::Escape, egui::Modifiers::NONE);
+        h.frame(vec![primary(to, false)]);
+        settle_roll(&mut h);
+        assert_eq!(shapes(&h.lane_notes()), vec![(0, 480, 64)], "Escape took it back");
+        // the touched note is still the one the next note follows
+        draw_velocity(&mut h, 0, 0.3);
+        let velocity = notes_at(&h, 0)[0].2;
+        assert!((velocity - 0.3).abs() < 0.02, "{velocity}");
+        draw_note(&mut h, 2880, 30, 67);
+        assert_eq!(notes_at(&h, 2880), vec![(480, 67, velocity)], "dragged before Escape: {dragged}");
+    }
+}
+
+#[test]
+fn a_note_drawn_and_dragged_sets_the_next_one() {
+    let mut h = roll_with_velocities(&[]);
+    let step = roll_point(&mut h, 240, 60.5).x - roll_point(&mut h, 0, 60.5).x;
+    let at = roll_point(&mut h, 30, 60.5);
+    h.drag(at, at + egui::vec2(3.0 * step, 0.0), egui::PointerButton::Primary);
+    settle_roll(&mut h);
+    assert_eq!(notes_at(&h, 0), vec![(960, 60, 0.8)]);
+    draw_note(&mut h, 1920, 30, 60);
+    assert_eq!(notes_at(&h, 1920), vec![(960, 60, 0.8)]);
+}
+
+/// Asserts that nothing is selected in the roll, that its header counts `count` notes, and that
+/// the velocity lane sets the note at `tick`, as it does with no selection.
+fn assert_nothing_selected(h: &mut Harness, count: usize, tick: i64, after: &str) {
+    settle_roll(h);
+    assert!(h.app.piano_roll.selection.is_empty(), "after {after}: {:?}", h.app.piano_roll.selection);
+    let label = format!("{count} notes");
+    assert!(h.drawn_texts().contains(&label), "after {after}: the header says {label:?}");
+    draw_velocity(h, tick, 0.3);
+    let velocity = notes_at(h, tick)[0].2;
+    assert!((velocity - 0.3).abs() < 0.02, "after {after}: the velocity lane works ({velocity})");
+}
+
+#[test]
+fn a_drawn_note_undone_is_no_longer_selected() {
+    // a drawn note undone with Ctrl+Z, and with the toolbar's button
+    for button in [false, true] {
+        let mut h = roll_with_velocities(&[(0, 480, 64, 0.8)]);
+        draw_note(&mut h, 1920, 30, 60);
+        assert_eq!(h.app.piano_roll.selection.len(), 1, "the drawn note is selected");
+        if button {
+            let undo = h.node("Undo").expect("the toolbar's Undo");
+            h.click_at(undo.center(), egui::PointerButton::Primary);
+        } else {
+            h.key(egui::Key::Z, egui::Modifiers::CTRL);
+        }
+        assert_eq!(h.lane_notes().len(), 1, "undone");
+        assert_nothing_selected(&mut h, 1, 0, "an undone drawing");
+    }
+}
+
+#[test]
+fn a_drawing_cancelled_with_the_roll_hidden_leaves_nothing_selected() {
+    let mut h = roll_with_velocities(&[(0, 480, 64, 0.8)]);
+    let at = roll_point(&mut h, 1920 + 30, 60.5);
+    h.move_to(at);
+    h.frame(vec![primary(at, true)]);
+    h.key(egui::Key::F6, egui::Modifiers::NONE);
+    assert_eq!(h.app.editor_view, EditorView::Rack);
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    h.frame(vec![primary(at, false)]);
+    h.key(egui::Key::F7, egui::Modifiers::NONE);
+    assert_eq!((h.app.editor_view, h.lane_notes().len()), (EditorView::PianoRoll, 1));
+    assert_nothing_selected(&mut h, 1, 0, "a drawing cancelled with the roll hidden");
+}
+
+#[test]
+fn a_paste_undone_leaves_nothing_selected() {
+    let mut h = roll_with_velocities(&[(0, 480, 64, 0.8)]);
+    touch_note(&mut h, 0, 64);
+    h.frame(vec![egui::Event::Copy]);
+    h.app.seek(1920);
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    assert_eq!(h.lane_notes().len(), 2, "pasted");
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(h.lane_notes().len(), 1);
+    assert_nothing_selected(&mut h, 1, 0, "an undone paste");
+}
+
+#[test]
+fn a_selected_note_its_rack_step_removes_is_no_longer_selected() {
+    let mut h = roll_with_velocities(&[(0, 480, 64, 0.8), (960, 240, 60, 0.8)]);
+    touch_note(&mut h, 960, 60);
+    h.key(egui::Key::F6, egui::Modifiers::NONE);
+    let cid = h.app.selected_channel.unwrap();
+    let step = h.rect(egui::Id::unique(("step", cid, 4usize)));
+    h.click_at(step.center(), egui::PointerButton::Primary);
+    assert_eq!(h.lane_notes().len(), 1, "the step switched off");
+    h.key(egui::Key::F7, egui::Modifiers::NONE);
+    assert_nothing_selected(&mut h, 1, 0, "a step switched off");
+}
+
+#[test]
+fn a_selection_does_not_follow_into_another_pattern() {
+    let mut h = roll_with_velocities(&[(0, 480, 64, 0.8)]);
+    touch_note(&mut h, 0, 64);
+    let mut other = h.app.project.patterns[0].clone();
+    other.id = rawdawg_types::PatternId::new();
+    for n in &mut other.lanes[0].notes {
+        n.id = rawdawg_types::NoteId::new();
+    }
+    let id = other.id;
+    h.app.apply(Command::Batch { commands: vec![Command::AddPattern { pattern: other }, Command::SelectPattern { id: Some(id) }] });
+    assert_nothing_selected(&mut h, 1, 0, "a change of pattern");
+}
+
+#[test]
+fn a_note_undone_with_its_lane_comes_back_unselected() {
+    // a pattern with no lane for the channel (a project file may lack it): the first note drawn
+    // makes the lane, and its Undo takes the lane away again
+    let mut h = roll_with_velocities(&[]);
+    let (pid, cid) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    h.app.apply(Command::RemoveLane { pattern_id: pid, channel_id: cid });
+    settle_roll(&mut h);
+    let lanes = |h: &Harness| h.app.project.pattern(pid).unwrap().lanes.len();
+    assert_eq!(lanes(&h), 0);
+    draw_note(&mut h, 1920, 30, 60);
+    assert_eq!((lanes(&h), h.app.piano_roll.selection.len()), (1, 1), "the drawn note is selected");
+    h.key(egui::Key::F6, egui::Modifiers::NONE);
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(lanes(&h), 0, "undone, lane and all");
+    assert!(h.app.piano_roll.selection.is_empty(), "no lane, nothing selected");
+    h.key(egui::Key::Y, egui::Modifiers::CTRL);
+    h.key(egui::Key::F7, egui::Modifiers::NONE);
+    assert_nothing_selected(&mut h, 1, 1920, "Undo and Redo of a lane's first note");
+}
+
+#[test]
+fn undo_keeps_the_notes_still_there_selected_and_redo_brings_the_rest_back() {
+    let ctrl = egui::Modifiers::CTRL;
+    let mut h = roll_with_velocities(&[(0, 480, 64, 0.8)]);
+    draw_note(&mut h, 1920, 30, 60);
+    h.key(egui::Key::A, ctrl);
+    settle_roll(&mut h);
+    let notes = h.lane_notes();
+    assert_eq!(h.app.piano_roll.selection.len(), 2);
+    h.key(egui::Key::Z, ctrl);
+    settle_roll(&mut h);
+    let kept = h.lane_notes()[0].id;
+    assert_eq!(h.app.piano_roll.selection, [kept].into_iter().collect(), "the note still there stays selected");
+    assert!(h.drawn_texts().contains(&"1 of 1 selected".to_owned()));
+    let redo = egui::Modifiers { ctrl: true, command: true, shift: true, ..egui::Modifiers::NONE };
+    h.key(egui::Key::Z, redo);
+    settle_roll(&mut h);
+    assert_eq!(h.lane_notes(), notes, "redone");
+    assert_eq!(h.app.piano_roll.selection, [kept].into_iter().collect(), "the redone note comes back unselected");
+    // already in the frame of the Undo, for what reads the selection after the keys (the grid's
+    // menu, the quantize dialog)
+    let mut h = roll_with_velocities(&[(0, 480, 64, 0.8)]);
+    draw_note(&mut h, 1920, 30, 60);
+    h.frame(vec![key_down(egui::Key::Z, ctrl)]);
+    assert_eq!(h.lane_notes().len(), 1);
+    assert!(h.app.piano_roll.selection.is_empty(), "in the very frame of the Undo");
+}
+
+#[test]
+fn undo_redo_and_delete_in_one_frame_keep_the_restored_note() {
+    let ctrl = egui::Modifiers::CTRL;
+    let mut h = roll_with_velocities(&[(0, 480, 64, 0.8)]);
+    draw_note(&mut h, 1920, 30, 60);
+    let notes = h.lane_notes();
+    assert_eq!(h.app.piano_roll.selection.len(), 1, "the drawn note is selected");
+    h.frame(vec![key_down(egui::Key::Z, ctrl), key_down(egui::Key::Y, ctrl), key_down(egui::Key::Delete, egui::Modifiers::NONE)]);
+    assert_eq!(h.lane_notes(), notes, "the redone note came back unselected: Delete has nothing to delete");
+    assert_eq!(h.app.status_line, "Redid: Add notes");
+    assert_nothing_selected(&mut h, 2, 0, "Undo, Redo and Delete in one frame");
+}
+
+#[test]
+fn a_note_a_redo_deletes_comes_back_unselected() {
+    let ctrl = egui::Modifiers::CTRL;
+    let mut h = roll_with_velocities(&[(0, 480, 64, 0.8), (960, 240, 60, 0.8)]);
+    touch_note(&mut h, 960, 60);
+    h.key(egui::Key::Delete, egui::Modifiers::NONE);
+    h.key(egui::Key::Z, ctrl);
+    let notes = h.lane_notes();
+    touch_note(&mut h, 960, 60);
+    assert_eq!((notes.len(), h.app.piano_roll.selection.len()), (2, 1));
+    h.frame(vec![key_down(egui::Key::Y, ctrl), key_down(egui::Key::Z, ctrl), key_down(egui::Key::Delete, egui::Modifiers::NONE)]);
+    assert_eq!(h.lane_notes(), notes, "deleted by the Redo, brought back by the Undo, unselected");
+    assert_nothing_selected(&mut h, 2, 0, "Redo of a deletion and Undo in one frame");
+}
+
+#[test]
+fn a_note_undone_and_redone_with_the_roll_hidden_comes_back_unselected() {
+    // drawn beside another note, and as the first of its lane (which the Undo leaves empty)
+    for others in [&[(0, 480, 64, 0.8)][..], &[]] {
+        for buttons in [false, true] {
+            let mut h = roll_with_velocities(others);
+            draw_note(&mut h, 1920, 30, 60);
+            let notes = h.lane_notes();
+            assert_eq!(h.app.piano_roll.selection.len(), 1, "the drawn note is selected");
+            h.key(egui::Key::F6, egui::Modifiers::NONE);
+            assert_eq!(h.app.editor_view, EditorView::Rack);
+            for (name, key, left) in [("Undo", egui::Key::Z, others.len()), ("Redo", egui::Key::Y, notes.len())] {
+                if buttons {
+                    let button = h.node(name).expect("the toolbar's button");
+                    h.click_at(button.center(), egui::PointerButton::Primary);
+                } else {
+                    h.key(key, egui::Modifiers::CTRL);
+                }
+                assert_eq!(h.lane_notes().len(), left, "{name}");
+                assert!(h.app.piano_roll.selection.is_empty(), "after {name}, with the roll hidden");
+            }
+            assert_eq!(h.lane_notes(), notes);
+            h.key(egui::Key::F7, egui::Modifiers::NONE);
+            assert_nothing_selected(&mut h, notes.len(), 1920, "Undo and Redo with the roll hidden");
+        }
+    }
+}
+
+#[test]
+fn a_midi_import_undone_with_the_roll_hidden_leaves_nothing_selected() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-import-selection-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let mid = root.join("song.mid");
+    // imported with the project's first pattern shown, and with its second
+    for second in [false, true] {
+        let (mut h, a, b) = roll_on_the_second_of_two_patterns();
+        let shown = if second { b } else { a };
+        if !second {
+            h.key(egui::Key::Z, egui::Modifiers::CTRL);
+        }
+        settle_roll(&mut h);
+        assert_eq!(h.app.project.selected_pattern, Some(shown));
+        if !mid.exists() {
+            let mut song = h.app.project.clone();
+            let track = rawdawg_project::Track { id: rawdawg_types::TrackId::new(), name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
+            song.clips = vec![rawdawg_project::Clip {
+                split_from: None,
+                id: rawdawg_types::ClipId::new(),
+                track_id: track.id,
+                start_tick: Tick(0),
+                length_ticks: Tick(3840),
+                muted: false,
+                content: rawdawg_project::ClipContent::Pattern { pattern_id: a, source_offset_ticks: Tick(0), looped: false },
+            }];
+            song.tracks = vec![track];
+            std::fs::write(&mid, rawdawg_project::smf::export_song(&song).unwrap()).unwrap();
+        }
+        touch_note(&mut h, 130, 64);
+        assert_eq!(h.app.piano_roll.selection.len(), 1);
+        h.key(egui::Key::F6, egui::Modifiers::NONE);
+        let (patterns, depth) = (h.app.project.patterns.len(), h.app.history.undo_len());
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size)),
+            dropped_files: vec![std::sync::Arc::new(TestDrop(mid.clone()))],
+            ..Default::default()
+        };
+        h.run(input);
+        assert!(h.app.status_line.starts_with("Imported 1 MIDI track"), "{}", h.app.status_line);
+        let imported = h.app.project.patterns.last().unwrap().id;
+        assert_eq!((h.app.project.patterns.len(), h.app.project.selected_pattern), (patterns + 1, Some(imported)), "the imported pattern is the one shown");
+        assert_eq!(h.app.history.undo_len(), depth + 1, "in one undo step");
+        h.key(egui::Key::Z, egui::Modifiers::CTRL);
+        assert_eq!((h.app.project.patterns.len(), h.app.project.selected_pattern), (patterns, Some(shown)), "undone: the pattern shown before the import");
+        h.key(egui::Key::F7, egui::Modifiers::NONE);
+        assert_nothing_selected(&mut h, 2, 130, "an undone MIDI import");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_step_switched_off_and_undone_with_the_roll_hidden_comes_back_unselected() {
+    let mut h = roll_with_velocities(&[(0, 480, 64, 0.8), (960, 240, 60, 0.8)]);
+    touch_note(&mut h, 960, 60);
+    h.key(egui::Key::F6, egui::Modifiers::NONE);
+    let cid = h.app.selected_channel.unwrap();
+    let step = h.rect(egui::Id::unique(("step", cid, 4usize)));
+    h.click_at(step.center(), egui::PointerButton::Primary);
+    assert_eq!(h.lane_notes().len(), 1, "the step switched off");
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(h.lane_notes().len(), 2, "and back");
+    h.key(egui::Key::F7, egui::Modifiers::NONE);
+    assert_nothing_selected(&mut h, 2, 0, "a step switched off and undone");
+}
+
+/// The roll on pattern B, selected last (an undoable step) after pattern A, each with two notes
+/// off the grid. Returns the ids of A and B.
+fn roll_on_the_second_of_two_patterns() -> (Harness, rawdawg_types::PatternId, rawdawg_types::PatternId) {
+    let mut h = roll_with_velocities(&[(130, 240, 64, 0.8), (1090, 240, 67, 0.8)]);
+    let mut other = h.app.project.patterns[0].clone();
+    let (a, b) = (other.id, rawdawg_types::PatternId::new());
+    other.id = b;
+    for n in &mut other.lanes[0].notes {
+        n.id = rawdawg_types::NoteId::new();
+    }
+    h.app.apply(Command::AddPattern { pattern: other });
+    h.app.apply(Command::SelectPattern { id: Some(b) });
+    settle_roll(&mut h);
+    assert_eq!(h.app.project.selected_pattern, Some(b));
+    (h, a, b)
+}
+
+/// The starts of the notes in `pattern`, in time order.
+fn starts_in(h: &Harness, pattern: rawdawg_types::PatternId) -> Vec<i64> {
+    let mut v: Vec<i64> = h.app.project.pattern(pattern).unwrap().lanes.iter().flat_map(|l| l.notes.iter().map(|n| n.tick.0)).collect();
+    v.sort_unstable();
+    v
+}
+
+/// Presses on `at`, then lets go of it in one frame with `keys` before the release.
+fn click_with_keys(h: &mut Harness, at: egui::Pos2, keys: Vec<egui::Event>) {
+    h.move_to(at);
+    h.frame(vec![primary(at, true)]);
+    h.frame(keys.into_iter().chain([primary(at, false)]).collect());
+}
+
+fn open_quantize(h: &mut Harness) {
+    let quantize = h.node("Quantize…").expect("the piano roll's Quantize button");
+    h.click_at(quantize.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+}
+
+#[test]
+fn a_quantize_applied_in_the_frame_its_target_changes_edits_nothing() {
+    let undo = || vec![key_down(egui::Key::Z, egui::Modifiers::CTRL)];
+    // the Undo taken by the roll (the key target), and by the main window (before the roll draws)
+    for roll_takes_keys in [true, false] {
+        let (mut h, a, b) = roll_on_the_second_of_two_patterns();
+        touch_note(&mut h, 130, 64);
+        assert_eq!(h.app.piano_roll.selection.len(), 1);
+        open_quantize(&mut h);
+        if !roll_takes_keys {
+            h.app.key_target = super::KeyTarget::None;
+        }
+        let apply = h.node("Apply").expect("the quantize dialog's Apply").center();
+        click_with_keys(&mut h, apply, undo());
+        assert_eq!(h.app.project.selected_pattern, Some(a), "undone: the roll shows A");
+        assert_eq!((starts_in(&h, a), starts_in(&h, b)), (vec![130, 1090], vec![130, 1090]), "no note of either moved");
+        assert!(h.app.status_line.starts_with("Not quantized"), "it says why: {}", h.app.status_line);
+        assert!(h.app.piano_roll.quantize.is_some(), "the dialog stays, now for A");
+        assert!(h.app.history.can_redo(), "nothing was edited after the Undo");
+        // confirmed again, it quantizes what it shows by then: every note of A
+        h.frame(vec![]);
+        h.click_at(apply, egui::PointerButton::Primary);
+        assert_eq!((starts_in(&h, a), starts_in(&h, b)), (vec![240, 1200], vec![130, 1090]));
+        assert!(h.app.piano_roll.quantize.is_none(), "applied and closed");
+    }
+
+    // with nothing selected, "all notes in the lane" were those of B
+    let (mut h, a, b) = roll_on_the_second_of_two_patterns();
+    open_quantize(&mut h);
+    let apply = h.node("Apply").expect("the quantize dialog's Apply").center();
+    click_with_keys(&mut h, apply, undo());
+    assert_eq!((starts_in(&h, a), starts_in(&h, b)), (vec![130, 1090], vec![130, 1090]), "no note of either moved");
+    assert!(h.app.piano_roll.quantize.is_some());
+
+    // also between patterns with no notes: an Apply of nothing would still take the Redo away
+    let mut h = roll_with_velocities(&[]);
+    let mut other = h.app.project.patterns[0].clone();
+    other.id = rawdawg_types::PatternId::new();
+    let id = other.id;
+    h.app.apply(Command::AddPattern { pattern: other });
+    h.app.apply(Command::SelectPattern { id: Some(id) });
+    settle_roll(&mut h);
+    open_quantize(&mut h);
+    let apply = h.node("Apply").expect("the quantize dialog's Apply").center();
+    click_with_keys(&mut h, apply, undo());
+    assert_ne!(h.app.project.selected_pattern, Some(id), "undone");
+    assert!(h.app.history.can_redo() && h.app.piano_roll.quantize.is_some(), "the Redo is still there");
+
+    // the same lane: the only selected note undone is not a choice of all the others
+    let mut h = roll_with_velocities(&[(130, 240, 64, 0.8)]);
+    draw_note(&mut h, 1920, 30, 60);
+    open_quantize(&mut h);
+    let apply = h.node("Apply").expect("the quantize dialog's Apply").center();
+    click_with_keys(&mut h, apply, undo());
+    assert_eq!(h.lane_notes().iter().map(|n| n.tick.0).collect::<Vec<_>>(), vec![130], "the drawn note undone, the other not moved");
+    assert!(h.app.piano_roll.quantize.is_some());
+
+    // "all notes in the lane" were the ones there: a deleted note the Undo brings back (or one
+    // the Redo deletes again) makes them others
+    for (key, roll_takes_keys) in [(egui::Key::Z, true), (egui::Key::Z, false), (egui::Key::Y, true), (egui::Key::Y, false)] {
+        let mut h = roll_with_velocities(&[(130, 240, 64, 0.8), (1090, 240, 67, 0.8)]);
+        touch_note(&mut h, 1090, 67);
+        h.key(egui::Key::Delete, egui::Modifiers::NONE);
+        if key == egui::Key::Y {
+            h.key(egui::Key::Z, egui::Modifiers::CTRL);
+        }
+        assert!(h.app.piano_roll.selection.is_empty());
+        let starts = |h: &Harness| h.lane_notes().iter().map(|n| n.tick.0).collect::<Vec<_>>();
+        open_quantize(&mut h);
+        if !roll_takes_keys {
+            h.app.key_target = super::KeyTarget::None;
+        }
+        let apply = h.node("Apply").expect("the quantize dialog's Apply").center();
+        click_with_keys(&mut h, apply, vec![key_down(key, egui::Modifiers::CTRL)]);
+        let (left, quantized) = if key == egui::Key::Z { (vec![130, 1090], vec![240, 1200]) } else { (vec![130], vec![240]) };
+        assert_eq!(starts(&h), left, "{key:?}: no note quantized");
+        assert_eq!((h.app.history.can_redo(), h.app.piano_roll.quantize.is_some()), (key == egui::Key::Z, true), "{key:?}: no edit made, the dialog still open");
+        assert!(h.app.status_line.starts_with("Not quantized"), "{}", h.app.status_line);
+        h.click_at(apply, egui::PointerButton::Primary);
+        assert_eq!(starts(&h), quantized, "{key:?}: confirmed again");
+    }
+
+    // an Undo that leaves the target as it was does not hold the Apply up
+    let mut h = roll_with_velocities(&[(130, 240, 64, 0.8), (1090, 240, 67, 0.8)]);
+    touch_note(&mut h, 130, 64);
+    draw_velocity(&mut h, 130, 0.3);
+    open_quantize(&mut h);
+    let apply = h.node("Apply").expect("the quantize dialog's Apply").center();
+    click_with_keys(&mut h, apply, undo());
+    assert_eq!((notes_at(&h, 240), notes_at(&h, 1090)), (vec![(240, 64, 0.8)], vec![(240, 67, 0.8)]), "undone, then the selected note quantized");
+}
+
+#[test]
+fn the_quantize_dialog_copies_the_selection_only_when_it_changes() {
+    let taken = || super::piano_roll::TARGETS_TAKEN.get();
+    let idle = |h: &mut Harness| {
+        for _ in 0..10 {
+            h.frame(vec![]);
+        }
+    };
+    let mut h = roll_with_velocities(&[(130, 240, 64, 0.8), (1090, 240, 67, 0.8)]);
+    h.key(egui::Key::A, egui::Modifiers::CTRL);
+    assert_eq!(h.app.piano_roll.selection.len(), 2);
+    let before = taken();
+    idle(&mut h);
+    assert_eq!(taken(), before, "never while the dialog is closed");
+    open_quantize(&mut h);
+    let opened = taken();
+    assert!(opened > before, "taken for the dialog's first frame");
+    idle(&mut h);
+    assert_eq!(taken(), opened, "nor in an idle frame of the open dialog");
+    let preview = h.node("Preview (hear it before applying)").expect("the quantize dialog");
+    h.click_at(preview.center(), egui::PointerButton::Primary);
+    let previewing = taken();
+    idle(&mut h);
+    assert_eq!(taken(), previewing, "nor while it previews");
+    // (none selected is all of them: the same two notes)
+    h.app.piano_roll.selection.clear();
+    idle(&mut h);
+    assert_eq!(taken(), previewing, "nor for the same notes chosen another way");
+    touch_note(&mut h, 240, 64);
+    assert_eq!(h.app.piano_roll.selection.len(), 1);
+    assert!(taken() > previewing, "again when the notes are others");
+}
+
+#[test]
+fn a_quantize_to_bars_uses_the_bars_an_undo_left() {
+    let mut h = roll_with_velocities(&[(2900, 240, 64, 0.8)]);
+    h.app.piano_roll.snap = super::piano_roll::Snap::Bar;
+    let mut meter = h.app.project.meter.clone();
+    meter[0].numerator = 3;
+    h.app.apply(Command::SetMeterMap { meter });
+    settle_roll(&mut h);
+    open_quantize(&mut h);
+    let apply = h.node("Apply").expect("the quantize dialog's Apply").center();
+    click_with_keys(&mut h, apply, vec![key_down(egui::Key::Z, egui::Modifiers::CTRL)]);
+    assert_eq!(h.lane_notes()[0].tick.0, 3840, "to a bar of 4/4, not of the undone 3/4 (2880)");
+}
+
+#[test]
+fn a_quantize_preview_follows_the_notes_apply_would_change() {
+    let mut h = roll_with_velocities(&[(130, 240, 64, 0.8), (1090, 240, 67, 0.8)]);
+    touch_note(&mut h, 130, 64);
+    let starts = |h: &Harness| h.lane_notes().iter().map(|n| (n.pitch, n.tick.0)).collect::<std::collections::BTreeMap<_, _>>();
+    let depth = h.app.history.undo_len();
+    open_quantize(&mut h);
+    let preview = h.node("Preview (hear it before applying)").expect("the quantize dialog");
+    h.click_at(preview.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert_eq!(starts(&h), [(64, 240), (67, 1090)].into(), "the selected note previewed");
+    // another note selected while it previews: that one is heard moved, the first as it was
+    touch_note(&mut h, 1090, 67);
+    assert_eq!(starts(&h), [(64, 130), (67, 1200)].into(), "the preview follows the selection");
+    assert_eq!(h.app.history.undo_len(), depth);
+    let apply = h.node("Apply").expect("the quantize dialog's Apply");
+    h.click_at(apply.center(), egui::PointerButton::Primary);
+    assert_eq!(starts(&h), [(64, 130), (67, 1200)].into(), "applied as previewed");
+    assert_eq!(h.app.history.undo_len(), depth + 1, "one undo step");
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(starts(&h), [(64, 130), (67, 1090)].into());
+}
+
+#[test]
+fn the_grid_menu_closes_when_its_pattern_is_left() {
+    for item in ["Select all Ctrl+A", "Paste here Ctrl+V", "Delete Del"] {
+        let (mut h, a, b) = roll_on_the_second_of_two_patterns();
+        touch_note(&mut h, 130, 64);
+        h.frame(vec![egui::Event::Copy]);
+        let empty = roll_point(&mut h, 1920 + 100, 60.5);
+        h.click_at(empty, egui::PointerButton::Secondary);
+        let at = h.node(item).expect("the grid menu").center();
+        click_with_keys(&mut h, at, vec![key_down(egui::Key::Z, egui::Modifiers::CTRL)]);
+        assert_eq!(h.app.project.selected_pattern, Some(a), "undone: the roll shows A");
+        assert_eq!((starts_in(&h, a), starts_in(&h, b)), (vec![130, 1090], vec![130, 1090]), "{item} edits neither");
+        assert!(h.app.piano_roll.selection.is_empty(), "{item} selects nothing of the pattern left");
+        h.frame(vec![]);
+        assert!(grid_menu_items(&mut h).is_empty(), "the menu closed");
+    }
+}
+
+#[test]
+fn the_next_note_keeps_its_values_after_the_touched_note_is_deleted() {
+    let mut h = roll_with_velocities(&[(0, 720, 64, 0.5), (960, 240, 67, 1.0)]);
+    touch_note(&mut h, 0, 64);
+    // deleted by a right-click; the other note is right-clicked away too, which touches nothing
+    for (tick, pitch) in [(0, 64.5), (960, 67.5)] {
+        let at = roll_point(&mut h, tick + 60, pitch);
+        h.click_at(at, egui::PointerButton::Secondary);
+        settle_roll(&mut h);
+    }
+    assert!(h.lane_notes().is_empty());
+    draw_note(&mut h, 1920, 200, 60);
+    assert_eq!(notes_at(&h, 1920), vec![(720, 60, 0.5)]);
+}
+
+#[test]
+fn a_copied_length_past_the_end_grows_the_pattern_in_one_undo_step() {
+    let mut h = roll_with_velocities(&[(0, 1920, 64, 0.5)]);
+    let pid = h.app.project.selected_pattern.unwrap();
+    let length = |h: &Harness| h.app.project.pattern(pid).unwrap().length_ticks.0;
+    touch_note(&mut h, 0, 64);
+    let depth = h.app.history.undo_len();
+    draw_note(&mut h, 7680 - 960, 30, 60);
+    assert_eq!(notes_at(&h, 7680 - 960), vec![(1920, 60, 0.5)], "drawn whole");
+    assert_eq!((length(&h), h.app.history.undo_len()), (3 * 3840, depth + 1), "the pattern grew by a bar");
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!((length(&h), h.lane_notes().len()), (2 * 3840, 1), "one Ctrl+Z takes both back");
+}
+
+#[test]
+fn ctrl_over_a_note_shows_the_normal_arrow() {
+    let (mut h, _) = roll_with_selected(&[(960, 480, 64)]);
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    let (edge, _) = note_ends(&mut h, 960, 480, 64);
+    let body = roll_point(&mut h, 960 + 60, 64.5);
+    assert_eq!(h.cursor_at(edge, ctrl), ARROW, "Ctrl on the edge (a press box-selects)");
+    assert_eq!(h.cursor_at(body, ctrl), ARROW, "Ctrl on the body");
+    assert_eq!(h.cursor_frame(vec![], egui::Modifiers::NONE), MOVE, "Ctrl let go");
+}
+
+#[test]
+fn a_box_selection_over_notes_shows_the_normal_arrow() {
+    let (mut h, _) = roll_with_selected(&[(960, 480, 64)]);
+    h.app.piano_roll.tool = super::piano_roll::Tool::Select;
+    let start = roll_point(&mut h, 2880, 70.5);
+    let (edge, _) = note_ends(&mut h, 960, 480, 64);
+    let body = roll_point(&mut h, 960 + 60, 64.5);
+    h.move_to(start);
+    assert_eq!(h.cursor_frame(vec![primary(start, true)], egui::Modifiers::NONE), ARROW, "a box starts on empty grid");
+    assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(edge)], egui::Modifiers::NONE), ARROW, "boxing over a note's edge");
+    assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(body)], egui::Modifiers::NONE), ARROW, "boxing over a note's body");
+    assert_eq!(h.cursor_frame(vec![primary(body, false)], egui::Modifiers::NONE), MOVE, "released on the boxed note's body");
+}
+
+#[test]
+fn a_note_too_narrow_for_an_edge_shows_only_the_move_arrow() {
+    // a 1/64 note is 5 points wide at the default zoom: no stretch zone, a press moves it
+    let (mut h, _) = roll_with_selected(&[(960, 60, 64)]);
+    let (edge, _) = note_ends(&mut h, 960, 60, 64);
+    let right_end = roll_point(&mut h, 960 + 60, 64.5) - egui::vec2(1.0, 0.0);
+    assert_eq!(h.cursor_at(edge, egui::Modifiers::NONE), MOVE);
+    assert_eq!(h.cursor_at(right_end, egui::Modifiers::NONE), MOVE);
+}
+
+/// The grid menu's items drawn now, with whether each is enabled.
+fn grid_menu_items(h: &mut Harness) -> Vec<(String, bool)> {
+    // (each labelled with its shortcut, as drawn: "Cut Ctrl+X"), top to bottom
+    let wanted = ["Cut Ctrl+X", "Copy Ctrl+C", "Paste here Ctrl+V", "Delete Del", "Select all Ctrl+A"];
+    let mut items: Vec<_> = h
+        .accessibility_nodes()
+        .iter()
+        .filter(|n| n.role() == egui::Role::Button && n.label().is_some_and(|l| wanted.contains(&l)))
+        .map(|n| (Harness::node_rect(n).min.y, n.label().unwrap_or_default().to_owned(), !n.is_disabled()))
+        .collect();
+    items.sort_by(|a, b| a.0.total_cmp(&b.0));
+    items.into_iter().map(|(_, l, e)| (l, e)).collect()
+}
+
+#[test]
+fn the_grid_menu_cuts_copies_and_pastes_at_the_clicked_grid_line() {
+    let (mut h, notes) = roll_with_a_chord();
+    // a right-click on empty grid opens the menu, the selection kept
+    let empty = roll_point(&mut h, 1920 + 100, 72.5);
+    h.click_at(empty, egui::PointerButton::Secondary);
+    assert_eq!(h.lane_notes(), notes, "a right-click on empty grid deletes nothing");
+    let items = grid_menu_items(&mut h);
+    assert_eq!(items.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), vec!["Cut Ctrl+X", "Copy Ctrl+C", "Paste here Ctrl+V", "Delete Del", "Select all Ctrl+A"], "{items:?}");
+    assert_eq!(items.iter().map(|(_, e)| *e).collect::<Vec<_>>(), vec![true, true, false, true, true], "Paste here waits for a copy");
+    // Copy from the menu
+    let copy = h.node("Copy Ctrl+C").expect("Copy in the menu");
+    h.click_at(copy.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.status_line, "3 notes copied");
+    assert!(grid_menu_items(&mut h).is_empty(), "the menu closed");
+    // Paste here: at the grid line at or before the right-click (1/16 grid: 1920)
+    h.click_at(empty, egui::PointerButton::Secondary);
+    let paste = h.node("Paste here Ctrl+V").expect("Paste here in the menu");
+    h.click_at(paste.center(), egui::PointerButton::Primary);
+    let pasted: Vec<_> = h.lane_notes().into_iter().filter(|n| notes.iter().all(|o| o.id != n.id)).collect();
+    assert_eq!(pasted.iter().map(|n| (n.tick.0, n.pitch)).collect::<Vec<_>>(), vec![(1920, 60), (1920, 64), (1920, 67)]);
+    assert_eq!(h.app.piano_roll.selection, pasted.iter().map(|n| n.id).collect(), "the pasted notes selected");
+    // Cut from the menu takes the pasted (selected) notes, in one undo step
+    h.click_at(empty, egui::PointerButton::Secondary);
+    let cut = h.node("Cut Ctrl+X").expect("Cut in the menu");
+    h.click_at(cut.center(), egui::PointerButton::Primary);
+    assert_eq!(h.lane_notes(), notes, "the pasted notes cut");
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(h.lane_notes().len(), 6, "one undo brings them back");
+    // Select all, then Delete
+    h.click_at(empty, egui::PointerButton::Secondary);
+    let all = h.node("Select all Ctrl+A").expect("Select all in the menu");
+    h.click_at(all.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.piano_roll.selection.len(), 6);
+    h.click_at(empty, egui::PointerButton::Secondary);
+    let delete = h.node("Delete Del").expect("Delete in the menu");
+    h.click_at(delete.center(), egui::PointerButton::Primary);
+    assert!(h.lane_notes().is_empty(), "every note deleted");
+}
+
+#[test]
+fn a_right_click_on_a_note_deletes_it_and_opens_no_menu() {
+    let (mut h, notes) = roll_with_a_chord();
+    let on_note = roll_point(&mut h, 30, 64.5);
+    h.click_at(on_note, egui::PointerButton::Secondary);
+    assert_eq!(h.lane_notes().iter().map(|n| n.pitch).collect::<Vec<_>>(), vec![60, 67], "the note under the pointer deleted");
+    assert!(grid_menu_items(&mut h).is_empty(), "and no menu");
+    // a right-drag that erases opens none either, also where it ends on empty grid
+    let from = roll_point(&mut h, 30, 60.5);
+    let to = roll_point(&mut h, 1920, 60.5);
+    h.drag(from, to, egui::PointerButton::Secondary);
+    assert_eq!(h.lane_notes().len(), 1);
+    assert!(grid_menu_items(&mut h).is_empty());
+    let _ = notes;
+}
+
+#[test]
+fn the_click_that_closes_the_grid_menu_edits_nothing() {
+    let (mut h, notes) = roll_with_a_chord();
+    {
+        let at = roll_point(&mut h, 1920 + 100, 72.5);
+        h.click_at(at, egui::PointerButton::Secondary);
+    }
+    assert!(!grid_menu_items(&mut h).is_empty(), "the menu is open");
+    // a left-click on empty grid with the Draw tool closes it and draws no note
+    let revision = h.app.history.revision();
+    {
+        let at = roll_point(&mut h, 2880 + 100, 62.5);
+        h.click_at(at, egui::PointerButton::Primary);
+    }
+    assert!(grid_menu_items(&mut h).is_empty(), "closed");
+    assert_eq!((h.lane_notes(), h.app.history.revision()), (notes.clone(), revision), "no note drawn");
+    // the next click draws
+    {
+        let at = roll_point(&mut h, 2880 + 100, 62.5);
+        h.click_at(at, egui::PointerButton::Primary);
+    }
+    assert_eq!(h.lane_notes().len(), 4);
+}
+
+#[test]
+fn the_grid_menu_disables_what_has_nothing_to_act_on() {
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    {
+        let at = roll_point(&mut h, 960, 60.5);
+        h.click_at(at, egui::PointerButton::Secondary);
+    }
+    let items = grid_menu_items(&mut h);
+    assert_eq!(items.len(), 5, "{items:?}");
+    assert!(items.iter().all(|(_, enabled)| !enabled), "nothing selected, nothing copied, no notes: {items:?}");
+    let paste = h.node("Paste here Ctrl+V").expect("Paste here in the menu");
+    h.click_at(paste.center(), egui::PointerButton::Primary);
+    assert!(h.lane_notes().is_empty() && !h.app.history.can_undo(), "a disabled item does nothing");
+}
+
+#[test]
+fn clipboard_commands_of_one_frame_act_in_their_order() {
+    // phrase B (C5) on the clipboard, phrase A (C4) selected
+    let (mut h, notes) = roll_with_selected(&[(0, 240, 60), (960, 240, 72)]);
+    let (a, b) = (notes[0], notes[1]);
+    h.app.piano_roll.selection = [b.id].into_iter().collect();
+    h.frame(vec![egui::Event::Copy]);
+    h.app.piano_roll.selection = [a.id].into_iter().collect();
+    // a Paste then a Cut in one frame: the paste selects the new copy of B, the cut takes it
+    h.app.seek(1920);
+    h.frame(vec![egui::Event::Paste("x".into()), egui::Event::Cut]);
+    assert_eq!(h.lane_notes(), notes, "A and B stay; the pasted copy was cut");
+    assert_eq!(h.app.piano_roll.clipboard.iter().map(|n| n.pitch).collect::<Vec<_>>(), vec![72], "the cut copy of B is on the clipboard");
+    // two pastes in one frame are two pastes
+    h.frame(vec![egui::Event::Paste("x".into()), egui::Event::Paste("x".into())]);
+    assert_eq!(h.lane_notes().iter().filter(|n| n.tick.0 == 1920 && n.pitch == 72).count(), 2, "{:?}", shapes(&h.lane_notes()));
+}
+
+#[test]
+fn nudging_in_a_pattern_longer_than_drawing_grows_keeps_the_notes_where_they_are() {
+    // an imported MIDI file can make a pattern longer than the 128 bars drawing grows to
+    let bar129 = 128 * 3840;
+    let (mut h, _) = roll_with_selected_in(130, &[(bar129, 240, 60)]);
+    h.key(egui::Key::ArrowUp, egui::Modifiers::NONE);
+    assert_eq!(shapes(&h.lane_notes()), vec![(bar129, 240, 61)], "a pitch-only nudge keeps the time");
+    h.key(egui::Key::ArrowRight, egui::Modifiers::NONE);
+    assert_eq!(shapes(&h.lane_notes()), vec![(bar129 + 240, 240, 61)], "right moves it right");
+    assert_eq!(pattern_length(&h).0, 130 * 3840, "the pattern as long as it was");
+}
+
+#[test]
+fn a_sparse_pasted_group_out_of_view_is_scrolled_to_one_of_its_notes() {
+    // two notes five octaves apart, and a view between them that shows neither
+    let (mut h, notes) = roll_with_selected(&[(0, 240, 36), (0, 240, 96)]);
+    h.frame(vec![egui::Event::Copy]);
+    assert!(!h.app.piano_roll.pitch_in_view(36) && !h.app.piano_roll.pitch_in_view(96) && h.app.piano_roll.pitch_in_view(66), "the view is between them");
+    h.app.seek(1920);
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    h.frame(vec![]);
+    let pasted: Vec<_> = h.lane_notes().into_iter().filter(|n| notes.iter().all(|o| o.id != n.id)).collect();
+    assert_eq!(pasted.len(), 2);
+    assert!(pasted.iter().any(|n| h.app.piano_roll.pitch_in_view(n.pitch)), "a pasted note is in view");
+}
+
+#[test]
+fn a_paste_past_the_lane_limit_changes_nothing() {
+    // two notes copied, then the lane filled to the limit saving allows
+    let (mut h, notes) = roll_with_selected(&[(0, 480, 60), (0, 480, 64)]);
+    h.frame(vec![egui::Event::Copy]);
+    let (pid, cid) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    let limit = rawdawg_project::validate::Limits::default().max_notes_per_lane;
+    let filler: Vec<_> = (0..limit - notes.len()).map(|_| rawdawg_project::Note { id: rawdawg_types::NoteId::new(), pitch: 20, ..notes[0] }).collect();
+    assert!(h.app.try_apply(Command::AddNotes { pattern_id: pid, channel_id: cid, notes: filler }));
+    // pasted where the pattern would have to grow
+    h.app.seek(3600);
+    h.frame(vec![]);
+    let (count, length, revision, selection) = (h.lane_notes().len(), pattern_length(&h), h.app.history.revision(), h.app.piano_roll.selection.clone());
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    assert_eq!((h.lane_notes().len(), pattern_length(&h), h.app.history.revision()), (count, length, revision), "nothing added, the pattern not grown");
+    assert_eq!(h.app.piano_roll.selection, selection, "the selection kept");
+    assert!(h.app.status_line.starts_with("Not pasted: a lane holds at most 200000 notes"), "{}", h.app.status_line);
+    assert!(rawdawg_project::validate(&h.app.project).is_ok(), "the project can still be saved");
+}
+
+#[test]
+fn a_paste_then_ctrl_z_in_one_frame_undoes_the_paste() {
+    // the chord drawn before is the edit at the top of the history
+    let (mut h, notes) = roll_with_a_chord();
+    h.frame(vec![egui::Event::Copy]);
+    h.app.seek(1920);
+    h.frame(vec![]);
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    let z = |pressed, modifiers| egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed, repeat: false, modifiers };
+    h.frame(vec![egui::Event::Paste("x".into()), z(true, ctrl)]);
+    h.frame(vec![z(false, ctrl)]);
+    assert_eq!(h.lane_notes(), notes, "the paste undone, the chord kept");
+    assert!(h.app.history.can_redo(), "and the paste can be redone");
+    let shift = egui::Modifiers { shift: true, ..ctrl };
+    h.frame(vec![z(true, shift)]);
+    h.frame(vec![z(false, shift)]);
+    assert_eq!(h.lane_notes().len(), 6, "redone");
+    // with the roll not drawn in a frame (its editor hidden), its Ctrl+Z is not lost
+    h.parts &= !16;
+    h.frame(vec![z(true, ctrl)]);
+    h.frame(vec![z(false, ctrl)]);
+    assert_eq!(h.lane_notes(), notes, "undone at the frame's end");
+}
+
+#[test]
+fn in_song_mode_ctrl_v_pastes_at_the_playhead_the_roll_draws() {
+    // a one-bar pattern, the song's playhead in bar 2: the roll draws it there, not wrapped
+    let (mut h, notes) = roll_with_a_chord();
+    h.frame(vec![egui::Event::Copy]);
+    h.app.transport_mode = rawdawg_audio_engine::TransportMode::Song;
+    h.app.seek(4800);
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    let pasted: Vec<_> = h.lane_notes().into_iter().filter(|n| notes.iter().all(|o| o.id != n.id)).map(|n| n.tick.0).collect();
+    assert_eq!(pasted, vec![4800, 4800, 4800], "pasted at the playhead as drawn");
+    assert_eq!(pattern_length(&h).0, 7680, "the pattern grew to hold them");
+}
+
+#[test]
+fn a_pasted_phrase_with_no_note_on_screen_is_scrolled_to_one() {
+    // the phrase's first note (C2) is below the view at the playhead; its second (C4) has its
+    // row in view but lies ten bars to the right: no pasted note can be grabbed
+    let (mut h, notes) = roll_with_selected_in(12, &[(0, 240, 36), (40 * 960, 240, 60)]);
+    h.frame(vec![egui::Event::Copy]);
+    assert!(!h.app.piano_roll.pitch_in_view(36) && h.app.piano_roll.pitch_in_view(60), "C2 out of view, C4's row in it");
+    h.app.seek(0);
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    h.frame(vec![]);
+    let pasted: Vec<_> = h.lane_notes().into_iter().filter(|n| notes.iter().all(|o| o.id != n.id)).collect();
+    assert_eq!(pasted.len(), 2);
+    assert!(pasted.iter().any(|n| h.app.piano_roll.note_in_view(n)), "a pasted note's rectangle is in the grid");
+    // and it is the one a press there takes
+    let shown = *pasted.iter().find(|n| h.app.piano_roll.note_in_view(n)).unwrap();
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let at = super::piano_roll::grid_point(&h.app.piano_roll, surface, shown.tick.0 + 30, f32::from(shown.pitch) + 0.5);
+    let to = at + egui::vec2(0.0, -2.0 * h.app.piano_roll.row_h);
+    h.drag(at, to, egui::PointerButton::Primary);
+    assert!(h.lane_notes().iter().any(|n| n.id == shown.id && n.pitch == shown.pitch + 2), "{:?}", shapes(&h.lane_notes()));
+}
+
+#[test]
+fn opening_the_roll_with_f7_in_the_frame_of_a_paste_and_ctrl_z_undoes_the_paste() {
+    // a phrase copied, the roll left with F6 (it stays the key target), then F7, a Paste and a
+    // Ctrl+Z in one frame: the roll the F7 shows takes the paste and the undo, in that order
+    let (mut h, notes) = roll_with_a_chord();
+    h.frame(vec![egui::Event::Copy]);
+    h.key(egui::Key::F6, egui::Modifiers::NONE);
+    assert_eq!((h.app.editor_view, h.app.key_target), (EditorView::Rack, super::KeyTarget::PianoRoll));
+    h.app.seek(1920);
+    h.frame(vec![]);
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    let key = |key, pressed, modifiers| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    h.frame(vec![key(egui::Key::F7, true, egui::Modifiers::NONE), egui::Event::Paste("x".into()), key(egui::Key::Z, true, ctrl)]);
+    h.frame(vec![key(egui::Key::F7, false, egui::Modifiers::NONE), key(egui::Key::Z, false, ctrl)]);
+    assert_eq!(h.app.editor_view, EditorView::PianoRoll);
+    assert_eq!(h.lane_notes(), notes, "the paste undone, the chord drawn before it kept");
+    assert!(h.app.history.can_redo(), "and the paste can be redone");
+}
+
+#[test]
+fn escape_closes_the_grid_menu_and_keeps_the_selection() {
+    let (mut h, notes) = roll_with_a_chord();
+    {
+        let at = roll_point(&mut h, 1920 + 100, 72.5);
+        h.click_at(at, egui::PointerButton::Secondary);
+    }
+    assert!(!grid_menu_items(&mut h).is_empty(), "the menu is open");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(grid_menu_items(&mut h).is_empty(), "Escape closed it");
+    assert_eq!(h.app.piano_roll.selection, notes.iter().map(|n| n.id).collect(), "the selection behind it kept");
+}
+
+#[test]
+fn a_window_in_front_of_the_roll_keeps_its_keys_from_it() {
+    // notes selected in the roll, the playlist the key target, the user guide over the roll
+    let (mut h, notes) = roll_with_a_chord();
+    h.app.key_target = super::KeyTarget::Playlist;
+    h.app.show_help = true;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    // (the only window open: the one area of the middle order)
+    let guide = |h: &Harness| {
+        h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().find(|l| l.order == egui::Order::Middle).and_then(|l| m.area_rect(l.id))).expect("the user guide window")
+    };
+    // its title bar dragged so the window covers the roll's middle
+    let title = guide(&h).center_top() + egui::vec2(0.0, 10.0);
+    h.drag(title, surface.center() - egui::vec2(0.0, 40.0), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    let window = guide(&h);
+    let covered = window.intersect(surface);
+    assert!(covered.is_positive(), "the guide covers part of the roll: {window:?} {surface:?}");
+    // Ctrl+X with the pointer on the guide where it covers the roll: nothing cut
+    h.move_to(covered.center());
+    h.frame(vec![egui::Event::Cut]);
+    assert_eq!(h.lane_notes(), notes, "no key reached the roll behind the window");
+    // the same with the pointer on the roll beside the guide: cut
+    let beside = [egui::pos2(surface.min.x + 70.0, surface.max.y - 100.0), egui::pos2(surface.max.x - 20.0, surface.max.y - 100.0)]
+        .into_iter()
+        .find(|p| !window.contains(*p))
+        .expect("a point of the roll the guide leaves free");
+    h.move_to(beside);
+    h.frame(vec![egui::Event::Cut]);
+    assert!(h.lane_notes().is_empty(), "the roll under the pointer takes the cut");
+}
+
+#[test]
+fn a_paste_then_ctrl_s_in_one_frame_saves_the_pasted_notes() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-paste-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let (mut h, notes) = roll_with_a_chord();
+    h.app.save_project_as(root.join("Song"));
+    let on_disk = |root: &std::path::Path| -> usize {
+        let p = rawdawg_project::load_project_dir(&root.join("Song.rawdawg")).unwrap();
+        p.patterns.iter().flat_map(|p| &p.lanes).map(|l| l.notes.len()).sum()
+    };
+    assert_eq!(on_disk(&root), 3);
+    h.frame(vec![egui::Event::Copy]);
+    h.app.seek(1920);
+    h.frame(vec![]);
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    let s = |pressed| egui::Event::Key { key: egui::Key::S, physical_key: None, pressed, repeat: false, modifiers: ctrl };
+    // Paste, then Ctrl+S: the save holds the pasted notes
+    h.frame(vec![egui::Event::Paste("x".into()), s(true)]);
+    h.frame(vec![s(false)]);
+    assert_eq!(h.lane_notes().len(), 6);
+    assert_eq!(on_disk(&root), 6, "saved after the paste");
+    assert!(!h.app.history.is_dirty());
+    // Ctrl+S, then Paste: saved before it, the paste unsaved
+    h.app.seek(2880);
+    h.frame(vec![]);
+    h.frame(vec![s(true), egui::Event::Paste("x".into())]);
+    h.frame(vec![s(false)]);
+    assert_eq!((h.lane_notes().len(), on_disk(&root)), (9, 6), "saved before the paste");
+    assert!(h.app.history.is_dirty());
+    let _ = notes;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_undo_that_selects_another_pattern_moves_the_later_keys_with_it() {
+    // pattern A with a note, a copy of it as B, B chosen in the pattern chooser (an undoable
+    // selection): an Undo, a Select all and a Cut in one frame act on A, which the Undo selected
+    let (mut h, notes) = roll_with_selected(&[(0, 240, 60)]);
+    let a = h.app.project.selected_pattern.unwrap();
+    let b = h.app.project.pattern(a).unwrap().duplicate("B".into());
+    let b_id = b.id;
+    let b_notes: Vec<_> = b.lanes.iter().flat_map(|l| l.notes.clone()).collect();
+    h.app.apply(Command::AddPattern { pattern: b });
+    h.app.apply(Command::SelectPattern { id: Some(b_id) });
+    h.frame(vec![]);
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: ctrl };
+    h.frame(vec![key(egui::Key::Z), key(egui::Key::A), egui::Event::Cut]);
+    h.frame(vec![]);
+    assert_eq!(h.app.project.selected_pattern, Some(a), "the Undo selected A again");
+    let lane = |h: &Harness, id| h.app.project.pattern(id).unwrap().lanes.iter().flat_map(|l| l.notes.clone()).collect::<Vec<_>>();
+    assert!(lane(&h, a).is_empty(), "A's note was selected and cut");
+    assert_eq!(lane(&h, b_id), b_notes, "B, no longer shown, untouched");
+    let _ = notes;
+}
+
+#[test]
+fn a_copy_before_ctrl_s_in_the_frame_open_is_clicked_still_saves_first() {
+    // ADR 0013: a Ctrl+S in the frame File › Open… is clicked saves, then Open opens; a Copy
+    // before it changes nothing it writes
+    let music = save_as_fixture("copy-save-open");
+    let (mut h, _) = roll_with_a_chord();
+    h.app.save_project_as(music.join("Song"));
+    h.frame(vec![egui::Event::Copy]);
+    h.app.seek(1920);
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    assert!(h.app.history.is_dirty() && h.lane_notes().len() == 6);
+    h.frame(vec![]);
+    let file = h.node("File").expect("File menu");
+    h.click_at(file.center(), egui::PointerButton::Primary);
+    let item = h.node("Open…").expect("Open… in the File menu").center();
+    let button = |pressed| egui::Event::PointerButton { pos: item, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let ctrl_s = egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL };
+    h.frame(vec![egui::Event::PointerMoved(item), button(true)]);
+    h.frame(vec![button(false), egui::Event::Copy, ctrl_s]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::Open), "Open opened in that frame");
+    assert!(!h.app.history.is_dirty(), "the Ctrl+S saved before it");
+    let on_disk = rawdawg_project::load_project_dir(&music.join("Song.rawdawg")).unwrap();
+    assert_eq!(on_disk.patterns.iter().flat_map(|p| &p.lanes).map(|l| l.notes.len()).sum::<usize>(), 6, "with the pasted notes");
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
+fn a_copy_before_a_ctrl_s_that_opens_save_as_still_fills_the_clipboard() {
+    // a project never saved: Ctrl+S opens Save As, which holds the main window; the Copy before
+    // it in the same frame still copies
+    let (mut h, notes) = roll_with_a_chord();
+    assert!(h.app.piano_roll.clipboard.is_empty());
+    let ctrl_s = egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL };
+    h.frame(vec![egui::Event::Copy, ctrl_s]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::SaveAs), "Save As opened");
+    assert_eq!(h.app.piano_roll.clipboard.iter().map(|n| n.pitch).collect::<Vec<_>>(), notes.iter().map(|n| n.pitch).collect::<Vec<_>>(), "the chord copied");
+}
+
+#[test]
+fn a_nudge_after_an_undo_of_the_meter_snaps_to_the_restored_bar() {
+    // a note at the start selected, Bar snap, the time signature changed to 3/4 last
+    let (mut h, _) = roll_with_selected_in(2, &[(0, 240, 60)]);
+    h.app.piano_roll.snap = super::piano_roll::Snap::Bar;
+    let mut meter = h.app.project.meter.clone();
+    meter[0].numerator = 3;
+    assert!(h.app.try_apply(Command::SetMeterMap { meter }));
+    h.frame(vec![]);
+    // Undo (back to 4/4) and Right in one frame: one 4/4 bar right
+    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    h.frame(vec![key(egui::Key::Z, ctrl), key(egui::Key::ArrowRight, egui::Modifiers::NONE)]);
+    assert_eq!(h.app.project.meter[0].numerator, 4, "the meter undone");
+    assert_eq!(shapes(&h.lane_notes()), vec![(3840, 240, 60)], "moved by a 4/4 bar");
+}
+
+#[test]
+fn a_press_on_a_note_then_copy_copies_that_note_with_or_without_a_save() {
+    // note A selected; a press on note B, a Copy (and a Ctrl+S) in one frame: the press selects
+    // B first, as the roll's pointer edits come before its keys. In a saved project the Ctrl+S
+    // writes; in a never-saved one it would open Save As, which refuses to open with the button
+    // held (review 6448706220): the Copy still waits for the press
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-press-copy-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    for (save, saved) in [(false, true), (true, true), (true, false)] {
+        let (mut h, notes) = roll_with_selected(&[(0, 240, 60), (960, 240, 64)]);
+        if saved {
+            h.app.save_project_as(root.join(format!("Song{save}")));
+            assert!(!h.app.history.is_dirty());
+        }
+        h.app.piano_roll.selection = [notes[0].id].into_iter().collect();
+        let b = roll_point(&mut h, 960 + 60, 64.5);
+        h.move_to(b);
+        let press = |pressed| egui::Event::PointerButton { pos: b, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let mut events = vec![press(true), egui::Event::Copy];
+        if save {
+            events.push(egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL });
+        }
+        h.frame(events);
+        h.frame(vec![press(false)]);
+        assert_eq!(h.app.piano_roll.clipboard.iter().map(|n| n.pitch).collect::<Vec<_>>(), vec![64], "save {save}, saved {saved}: B copied");
+        assert_eq!(h.app.piano_roll.selection, [notes[1].id].into_iter().collect(), "save {save}, saved {saved}: B selected");
+        assert!(h.app.files.dialog.is_none(), "save {save}, saved {saved}: no Save As");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_undo_that_leaves_the_roll_without_a_pattern_still_runs_the_redo_after_it() {
+    // a project whose only pattern was added last (the toolbar's +): Ctrl+Z takes it away, the
+    // roll has no lane left, and the Ctrl+Y in the same frame brings it back
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::PianoRoll;
+    let old = h.app.project.patterns[0].clone();
+    assert!(h.app.try_apply(Command::RemovePattern { id: old.id }));
+    let pattern = old.duplicate("Pattern 2".into());
+    let id = pattern.id;
+    assert!(h.app.try_apply(Command::Batch { commands: vec![Command::AddPattern { pattern }, Command::SelectPattern { id: Some(id) }] }));
+    h.app.key_target = super::KeyTarget::PianoRoll;
+    h.frame(vec![]);
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: ctrl };
+    h.frame(vec![key(egui::Key::Z), key(egui::Key::Y)]);
+    h.frame(vec![]);
+    assert_eq!(h.app.project.patterns.iter().map(|p| p.id).collect::<Vec<_>>(), vec![id], "undone, then redone");
+    assert_eq!(h.app.project.selected_pattern, Some(id));
+    // a lane command with no lane to act on between them is skipped, the Redo still runs
+    h.frame(vec![key(egui::Key::Z), key(egui::Key::A), key(egui::Key::Y)]);
+    h.frame(vec![]);
+    assert_eq!(h.app.project.patterns.iter().map(|p| p.id).collect::<Vec<_>>(), vec![id], "undone, then redone past the Select all");
+}
+
+#[test]
+fn a_paste_in_a_shortened_editor_lands_on_the_part_of_the_grid_on_screen() {
+    // an editor made too short for the roll (its top edge dragged down): its scroll area shows
+    // only the top of the grid
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    // (the panel's edge is just above the editor's heading, the lower of the two "Piano roll")
+    let heading = h.drawn_nodes().into_iter().filter(|(t, _)| t == "Piano roll").map(|(_, r)| r).max_by(|a, b| a.min.y.total_cmp(&b.min.y)).expect("the editor's heading");
+    let clipped = |h: &Harness| {
+        let (grid, visible) = h.app.piano_roll.grid_rects();
+        visible.height() < grid.height() - 3.0 * h.app.piano_roll.row_h
+    };
+    for above in [8.0, 6.0, 10.0, 4.0, 12.0] {
+        let edge = egui::pos2(heading.max.x + 300.0, heading.min.y - above);
+        h.drag(edge, edge + egui::vec2(0.0, 320.0), egui::PointerButton::Primary);
+        h.frame(vec![]);
+        if clipped(&h) {
+            break;
+        }
+    }
+    let (grid, visible) = h.app.piano_roll.grid_rects();
+    let row_h = h.app.piano_roll.row_h;
+    assert!(visible.is_positive() && visible.height() < grid.height() - 2.0 * row_h, "the grid is clipped: {grid:?} {visible:?}");
+    // a pitch whose row is in the laid-out grid but below its part on screen
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let row = |p: u8| {
+        let top = super::piano_roll::grid_point(&h.app.piano_roll, surface, 0, f32::from(p) + 1.0).y;
+        (top, top + row_h)
+    };
+    let pitch = (0..=127u8).rev().find(|p| row(*p).0 >= visible.max.y && row(*p).1 <= grid.max.y).expect("a row laid out but off screen");
+    let (pid, cid) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    let note = rawdawg_project::Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: rawdawg_types::NoteId::new(),
+        tick: Tick(0),
+        duration_ticks: Tick(240),
+        pitch,
+        velocity: 0.8,
+        channel: 0,
+    };
+    h.app.apply(Command::AddNotes { pattern_id: pid, channel_id: cid, notes: vec![note] });
+    h.app.piano_roll.selection = [note.id].into_iter().collect();
+    h.app.key_target = super::KeyTarget::PianoRoll;
+    h.frame(vec![egui::Event::Copy]);
+    h.app.seek(1920);
+    h.frame(vec![egui::Event::Paste("x".into())]);
+    h.frame(vec![]);
+    let pasted = *h.lane_notes().iter().find(|n| n.id != note.id).expect("pasted");
+    assert!(h.app.piano_roll.note_in_view(&pasted), "the pasted note is on screen");
+    // and it can be grabbed there: dragged two rows up
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let at = super::piano_roll::grid_point(&h.app.piano_roll, surface, pasted.tick.0 + 30, f32::from(pasted.pitch) + 0.5);
+    h.drag(at, at - egui::vec2(0.0, 2.0 * row_h), egui::PointerButton::Primary);
+    assert!(h.lane_notes().iter().any(|n| n.id == pasted.id && n.pitch == pasted.pitch + 2), "{:?}", shapes(&h.lane_notes()));
+}
+
+#[test]
+fn a_focused_text_field_keeps_its_clipboard_events_from_the_piano_roll() {
+    let (mut h, notes) = roll_with_a_chord();
+    h.frame_copied(vec![egui::Event::Copy]);
+    // the browser's search field takes the focus; the roll is still the key target
+    let browser = h.node("Browser").expect("the browser's heading");
+    let field = h
+        .accessibility_nodes()
+        .iter()
+        .filter(|n| n.role() == egui::Role::TextInput)
+        .map(Harness::node_rect)
+        .filter(|r| r.min.y >= browser.max.y && r.center().x < browser.max.x + 200.0)
+        .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .expect("the browser's search field, below its heading");
+    h.click_at(field.center(), egui::PointerButton::Primary);
+    assert!(h.ctx.memory(|m| m.focused().is_some()), "the field has the focus");
+    assert_eq!(h.app.key_target, super::KeyTarget::PianoRoll);
+    let revision = h.app.history.revision();
+    h.frame(vec![egui::Event::Paste("pad".into())]);
+    assert_eq!(h.app.browser_search, "pad", "the field received the pasted text");
+    assert!(h.frame_copied(vec![egui::Event::Cut]).iter().all(|t| *t != super::piano_roll::clipboard_text(3)));
+    assert_eq!((h.lane_notes(), h.app.history.revision()), (notes, revision), "nothing pasted into or cut from the lane");
 }
 
 #[test]
@@ -1239,7 +3402,19 @@ fn projects_save_as_autosave_recover_lock_and_relink() {
     h.app.apply(Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(480), pitch: 64, velocity: 0.7, channel: 0 }],
+        notes: vec![Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(0),
+            duration_ticks: Tick(480),
+            pitch: 64,
+            velocity: 0.7,
+            channel: 0,
+        }],
     });
     assert!(h.app.history.is_dirty());
     h.app.autosave_now(&dir);
@@ -3524,7 +5699,19 @@ fn a_live_morph_plays_every_wavetable_frame_freeze_keeps() {
     let instance = h.app.project.channels[0].instrument.id;
     let pid = h.app.project.selected_pattern.unwrap();
     let ch = h.app.project.channels[0].id;
-    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0 };
+    let note = rawdawg_project::Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: rawdawg_types::NoteId::new(),
+        tick: Tick(0),
+        duration_ticks: Tick(3360),
+        pitch: 48,
+        velocity: 0.9,
+        channel: 0,
+    };
     h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: ch, notes: vec![note] });
     h.app.editor_view = EditorView::Synth;
     // corners of two wavetable frames, played at Motion 100% (the second frame): silent in A, B and
@@ -3572,6 +5759,9 @@ fn a_live_morph_plays_every_wavetable_frame_freeze_keeps() {
         p
     };
     h.app.synth_panel.evolve.morph_corners = [Some(corner(0.0)), Some(corner(0.0)), Some(corner(0.0)), Some(corner(1.0))];
+    // (Freeze may have scrolled the panel: the pad is found again)
+    let freeze = h.scroll_into_view("Freeze as current sound", |h| h.node("Freeze as current sound"));
+    let (top_left, bottom_right) = (egui::pos2(freeze.left() + 8.0, freeze.top() - 215.0), egui::pos2(freeze.left() + 212.0, freeze.top() - 14.0));
     pause(&mut h);
     h.click_at(top_left, egui::PointerButton::Primary);
     let near_a = rms(&h.listen_loop());
@@ -3661,7 +5851,19 @@ fn a_live_morph_reaches_the_running_synth_and_cancel_rebuilds_it() {
 fn play_a_held_note(h: &mut Harness) {
     let pid = h.app.project.selected_pattern.unwrap();
     let ch = h.app.project.channels[0].id;
-    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0 };
+    let note = rawdawg_project::Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: rawdawg_types::NoteId::new(),
+        tick: Tick(0),
+        duration_ticks: Tick(3360),
+        pitch: 48,
+        velocity: 0.9,
+        channel: 0,
+    };
     h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: ch, notes: vec![note] });
     h.key(egui::Key::Space, egui::Modifiers::NONE);
 }
@@ -4768,6 +6970,11 @@ fn evolve_previews_are_level_matched_for_listening_only() {
     // a note to listen to
     let pid = h.app.project.selected_pattern.unwrap();
     let note = rawdawg_project::Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
         id: rawdawg_types::NoteId::new(),
         tick: rawdawg_types::units::Tick(0),
         duration_ticks: rawdawg_types::units::Tick(960),
@@ -4832,6 +7039,11 @@ fn incompatible_corners_become_a_morph_rack_whose_pad_and_xy_automation_work() {
     let instance = ch.instrument.id;
     let pid = h.app.project.selected_pattern.unwrap();
     let note = rawdawg_project::Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
         id: rawdawg_types::NoteId::new(),
         tick: rawdawg_types::units::Tick(0),
         duration_ticks: rawdawg_types::units::Tick(960),
@@ -4932,6 +7144,7 @@ fn pattern_automation_is_created_captured_in_both_modes_and_learns_from_midi_con
     let tid = TrackId::new();
     h.app.apply(Command::AddTrack { track: Track { id: tid, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None }, index: None });
     let clip = Clip {
+        split_from: None,
         id: ClipId::new(),
         track_id: tid,
         start_tick: rawdawg_types::units::Tick(plen * 2),
@@ -5103,7 +7316,19 @@ fn the_recovery_offer_compares_the_autosave_and_plays_either_version_before_choo
     h.app.apply(Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(960), pitch: 60, velocity: 0.8, channel: 0 }],
+        notes: vec![Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(0),
+            duration_ticks: Tick(960),
+            pitch: 60,
+            velocity: 0.8,
+            channel: 0,
+        }],
     });
     h.app.apply(Command::RenameChannel { id: cid, name: "Lead".into() });
     // a sample imported after the save (only the autosave knows it)
@@ -5580,7 +7805,19 @@ fn midi_export_follows_the_scope_and_refuses_an_empty_file() {
     let notes = [60u8, 64, 67]
         .iter()
         .enumerate()
-        .map(|(i, p)| rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(i as i64 * 480), duration_ticks: Tick(240), pitch: *p, velocity: 0.8, channel: 0 })
+        .map(|(i, p)| rawdawg_project::Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: rawdawg_types::NoteId::new(),
+            tick: Tick(i as i64 * 480),
+            duration_ticks: Tick(240),
+            pitch: *p,
+            velocity: 0.8,
+            channel: 0,
+        })
         .collect();
     h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: cid, notes });
     assert!(h.app.project.clips.is_empty());
@@ -5623,7 +7860,19 @@ fn export_asks_before_replacing_and_its_path_belongs_to_the_project() {
     h.app.apply(rawdawg_project::Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0 }],
+        notes: vec![rawdawg_project::Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: rawdawg_types::NoteId::new(),
+            tick: Tick(0),
+            duration_ticks: Tick(240),
+            pitch: 60,
+            velocity: 0.8,
+            channel: 0,
+        }],
     });
     h.app.export.open = true;
     h.app.export.song = false;
@@ -5648,7 +7897,19 @@ fn export_asks_before_replacing_and_its_path_belongs_to_the_project() {
     h.app.apply(rawdawg_project::Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(480), duration_ticks: Tick(960), pitch: 72, velocity: 0.5, channel: 0 }],
+        notes: vec![rawdawg_project::Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: rawdawg_types::NoteId::new(),
+            tick: Tick(480),
+            duration_ticks: Tick(960),
+            pitch: 72,
+            velocity: 0.5,
+            channel: 0,
+        }],
     });
     h.app.export.path = shared.display().to_string();
     h.frame(vec![]);
@@ -5806,7 +8067,19 @@ fn save_and_close_on_a_new_project_closes_after_the_save_as() {
     h.app.apply(rawdawg_project::Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0 }],
+        notes: vec![rawdawg_project::Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: rawdawg_types::NoteId::new(),
+            tick: Tick(0),
+            duration_ticks: Tick(240),
+            pitch: 60,
+            velocity: 0.8,
+            channel: 0,
+        }],
     });
     let click = |h: &mut Harness, text: &str| {
         h.frame(vec![]);
@@ -6471,17 +8744,113 @@ fn a_drag_whose_editor_is_hidden_before_its_release_ends_and_lets_the_file_windo
     let at = super::piano_roll::grid_point(&h.app.piano_roll, surface, 960 + 100, 64.5);
     h.move_to(at);
     h.frame(vec![button(true, at)]);
-    h.frame(vec![egui::Event::PointerMoved(at + egui::vec2(40.0, 0.0))]);
+    let none = egui::Modifiers::NONE;
+    assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(at + egui::vec2(40.0, 0.0))], none), STRETCH, "dragging the drawn note's length");
     assert!(h.app.piano_roll.gesture_active() && h.app.piano_roll.auditioning(), "drawing a note, heard");
-    h.frame(vec![key(egui::Key::F6, true)]);
-    h.frame(vec![key(egui::Key::F6, false)]);
+    assert_eq!(h.cursor_frame(vec![key(egui::Key::F6, true)], none), STRETCH, "the roll hidden, its drag goes on");
+    assert_eq!(h.cursor_frame(vec![key(egui::Key::F6, false)], none), STRETCH, "and shows its pointer");
     assert_eq!(h.app.editor_view, EditorView::Rack);
     assert!(h.app.piano_roll.gesture_active(), "the hidden roll saw no release yet");
-    h.frame(vec![button(false, at + egui::vec2(40.0, 0.0))]);
+    assert_eq!(h.cursor_frame(vec![button(false, at + egui::vec2(40.0, 0.0))], none), ARROW, "released: the normal arrow");
     h.frame(vec![]);
     assert!(!h.app.piano_roll.gesture_active() && !h.app.history.gesture_active(), "the release ended the roll's gesture");
     assert!(!h.app.piano_roll.auditioning(), "and its note stopped sounding");
     assert_eq!((h.lane_notes().len(), h.app.history.undo_len()), (notes + 1, depth + 1), "the drawn note kept, one undo step");
+    // the same drag, hidden: Escape cancels it as in the roll (review 6452294680)
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let (before, depth) = (h.lane_notes(), h.app.history.undo_len());
+    let at = super::piano_roll::grid_point(&h.app.piano_roll, surface, 1920 + 100, 62.5);
+    h.move_to(at);
+    h.frame(vec![button(true, at)]);
+    assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(at + egui::vec2(40.0, 0.0))], none), STRETCH);
+    h.frame(vec![key(egui::Key::F6, true)]);
+    h.frame(vec![key(egui::Key::F6, false)]);
+    assert_eq!(h.app.editor_view, EditorView::Rack);
+    assert_eq!(h.cursor_frame(vec![key(egui::Key::Escape, true)], none), ARROW, "Escape ended the hidden drag");
+    assert!(!h.app.piano_roll.gesture_active() && !h.app.history.gesture_active() && !h.app.piano_roll.auditioning());
+    assert_eq!((h.lane_notes(), h.app.history.undo_len()), (before.clone(), depth), "the drawn note taken back, no undo step");
+    h.frame(vec![key(egui::Key::Escape, false)]);
+    h.frame(vec![button(false, at + egui::vec2(40.0, 0.0))]);
+    h.frame(vec![]);
+    assert_eq!((h.lane_notes(), h.app.history.undo_len()), (before.clone(), depth), "and the release commits nothing");
+    // hidden, with the right button pressed too: letting go of the left one ends the drag
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    let surface = h.rect(egui::Id::unique("piano-roll-surface"));
+    let at = super::piano_roll::grid_point(&h.app.piano_roll, surface, 2880 + 100, 60.5);
+    let secondary = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
+    h.move_to(at);
+    h.frame(vec![button(true, at)]);
+    let to = at + egui::vec2(40.0, 0.0);
+    h.frame(vec![egui::Event::PointerMoved(to)]);
+    h.frame(vec![key(egui::Key::F6, true)]);
+    h.frame(vec![key(egui::Key::F6, false)]);
+    assert_eq!(h.app.editor_view, EditorView::Rack);
+    assert_eq!(h.cursor_frame(vec![secondary(true, to)], none), STRETCH, "the right button pressed too: the drag goes on");
+    assert_eq!(h.cursor_frame(vec![button(false, to)], none), ARROW, "the left one let go, the right one held: the drag ended");
+    assert!(!h.app.piano_roll.gesture_active() && !h.app.history.gesture_active());
+    assert_eq!((h.lane_notes().len(), h.app.history.undo_len()), (before.len() + 1, depth + 1), "the drawn note kept, one undo step");
+    h.frame(vec![secondary(false, to)]);
+    h.frame(vec![]);
+    // hidden, the left button let go and pressed again within one frame: the release ends the
+    // drag (one undo step), and the new hold does not continue it (review 6452532137)
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    settle_roll(&mut h);
+    let at = roll_point(&mut h, 960 + 100, 62.5);
+    let (count, depth) = (h.lane_notes().len(), h.app.history.undo_len());
+    h.move_to(at);
+    h.frame(vec![button(true, at)]);
+    assert_eq!(h.lane_notes().len(), count + 1, "the press drew a note");
+    let to = at + egui::vec2(40.0, 0.0);
+    h.frame(vec![egui::Event::PointerMoved(to)]);
+    h.frame(vec![key(egui::Key::F6, true)]);
+    h.frame(vec![key(egui::Key::F6, false)]);
+    assert_eq!(h.app.editor_view, EditorView::Rack);
+    assert_eq!(h.cursor_frame(vec![button(false, to), button(true, to)], none), ARROW, "released and pressed again: the drag ended");
+    assert!(!h.app.piano_roll.gesture_active() && !h.app.history.gesture_active());
+    let drawn = h.lane_notes();
+    assert_eq!((drawn.len(), h.app.history.undo_len()), (count + 1, depth + 1), "the drawn note kept, one undo step");
+    // the roll shown again with the new press still held: moving edits nothing
+    h.frame(vec![key(egui::Key::F7, true)]);
+    h.frame(vec![key(egui::Key::F7, false)]);
+    assert_eq!(h.app.editor_view, EditorView::PianoRoll);
+    assert_eq!(h.cursor_frame(vec![egui::Event::PointerMoved(to + egui::vec2(80.0, 0.0))], none), ARROW, "the new hold drags nothing");
+    h.frame(vec![button(false, to + egui::vec2(80.0, 0.0))]);
+    h.frame(vec![]);
+    assert_eq!((h.lane_notes(), h.app.history.undo_len()), (drawn, depth + 1), "nothing changed after the drag ended");
+    // hidden, the left button let go then Escape in one frame: the release ends the drag first,
+    // so the note is kept, whether the right button is held or not (review 6452635929)
+    for right_held in [false, true] {
+        h.app.editor_view = EditorView::PianoRoll;
+        h.frame(vec![]);
+        settle_roll(&mut h);
+        let at = roll_point(&mut h, 1920 + 100, if right_held { 66.5 } else { 68.5 });
+        let (count, depth) = (h.lane_notes().len(), h.app.history.undo_len());
+        h.move_to(at);
+        h.frame(vec![button(true, at)]);
+        assert_eq!(h.lane_notes().len(), count + 1, "the press drew a note");
+        let to = at + egui::vec2(40.0, 0.0);
+        h.frame(vec![egui::Event::PointerMoved(to)]);
+        h.frame(vec![key(egui::Key::F6, true)]);
+        h.frame(vec![key(egui::Key::F6, false)]);
+        assert_eq!(h.app.editor_view, EditorView::Rack);
+        if right_held {
+            h.frame(vec![secondary(true, to)]);
+        }
+        assert_eq!(h.cursor_frame(vec![button(false, to), key(egui::Key::Escape, true)], none), ARROW, "right held: {right_held}");
+        assert!(!h.app.piano_roll.gesture_active() && !h.app.history.gesture_active(), "right held: {right_held}");
+        assert_eq!((h.lane_notes().len(), h.app.history.undo_len()), (count + 1, depth + 1), "the drawn note kept, one undo step (right held: {right_held})");
+        h.frame(vec![key(egui::Key::Escape, false)]);
+        if right_held {
+            h.frame(vec![secondary(false, to)]);
+        }
+        h.frame(vec![]);
+    }
+    h.app.editor_view = EditorView::Rack;
+    h.frame(vec![]);
     both_open(&mut h, "a piano-roll drag");
 
     // the automation editor: a point dragged, F6 before the release
@@ -6565,7 +8934,19 @@ fn a_quantize_preview_is_applied_or_cancelled_before_saving_or_switching_project
     let root = std::env::temp_dir().join(format!("rawdawg-ui-quantize-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let off_grid = |tick| Note { id: rawdawg_types::NoteId::new(), tick: Tick(tick), duration_ticks: Tick(200), pitch: 60, velocity: 0.8, channel: 0 };
+    let off_grid = |tick| Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: rawdawg_types::NoteId::new(),
+        tick: Tick(tick),
+        duration_ticks: Tick(200),
+        pitch: 60,
+        velocity: 0.8,
+        channel: 0,
+    };
     let ticks = |h: &Harness| h.lane_notes().iter().map(|n| n.tick.0).collect::<Vec<_>>();
     let set_notes = |h: &mut Harness, notes: Vec<Note>| {
         let (pattern_id, channel_id) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
@@ -6668,7 +9049,19 @@ fn automatic_writes_record_the_committed_project_not_a_quantize_preview() {
     let root = std::env::temp_dir().join(format!("rawdawg-ui-committed-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let off_grid = |tick| Note { id: rawdawg_types::NoteId::new(), tick: Tick(tick), duration_ticks: Tick(200), pitch: 60, velocity: 0.8, channel: 0 };
+    let off_grid = |tick| Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: rawdawg_types::NoteId::new(),
+        tick: Tick(tick),
+        duration_ticks: Tick(200),
+        pitch: 60,
+        velocity: 0.8,
+        channel: 0,
+    };
     let ticks_of = |p: &rawdawg_project::Project, cid| {
         p.pattern(p.selected_pattern.unwrap()).unwrap().lanes.iter().filter(|l| l.channel_id == cid).flat_map(|l| l.notes.iter().map(|n| n.tick.0)).collect::<Vec<_>>()
     };
@@ -6768,7 +9161,19 @@ fn a_save_in_the_middle_of_a_drag_writes_the_committed_project() {
     let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     let mut h = Harness::new(None);
     let (pattern_id, channel_id) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
-    let note = Note { id: rawdawg_types::NoteId::new(), tick: Tick(960), duration_ticks: Tick(480), pitch: 64, velocity: 0.8, channel: 0 };
+    let note = Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: rawdawg_types::NoteId::new(),
+        tick: Tick(960),
+        duration_ticks: Tick(480),
+        pitch: 64,
+        velocity: 0.8,
+        channel: 0,
+    };
     h.app.apply(Command::AddNotes { pattern_id, channel_id, notes: vec![note] });
     let dir = root.join("A.rawdawg");
     h.app.save_project_as(dir.clone());
@@ -6831,7 +9236,19 @@ fn a_control_dragged_during_a_quantize_preview_never_resolves_it() {
     let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     let mut h = Harness::new(None);
     let (pattern_id, channel_id) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
-    let note = Note { id: rawdawg_types::NoteId::new(), tick: Tick(130), duration_ticks: Tick(200), pitch: 60, velocity: 0.8, channel: 0 };
+    let note = Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: rawdawg_types::NoteId::new(),
+        tick: Tick(130),
+        duration_ticks: Tick(200),
+        pitch: 60,
+        velocity: 0.8,
+        channel: 0,
+    };
     h.app.apply(Command::AddNotes { pattern_id, channel_id, notes: vec![note] });
     let dir = root.join("A.rawdawg");
     h.app.save_project_as(dir.clone());
@@ -7626,10 +10043,12 @@ fn the_amplitude_envelope_is_edited_by_dragging_its_points_and_the_values_follow
         sustain: phys(h, params::AMP_SUSTAIN),
         release_s: phys(h, params::AMP_RELEASE),
     };
-    let rect = h.scroll_into_view("the envelope", |h| {
+    // the envelope and the Release row below it, in view together
+    h.scroll_into_view("the envelope and its Release row", |h| {
         h.frame(vec![]);
-        h.ctx.read_response(id).map(|r| r.rect)
+        Some(h.ctx.read_response(id)?.rect.union(h.node("Release")?))
     });
+    let rect = h.ctx.read_response(id).map(|r| r.rect).expect("the envelope");
     for name in ["Attack", "Decay", "Sustain", "Release"] {
         assert!(h.node(name).is_some(), "{name} slider");
     }
@@ -7909,17 +10328,26 @@ fn with_audio_off_the_toolbar_shows_the_playhead_and_paste_goes_into_view() {
     h.app.key_target = super::KeyTarget::PianoRoll;
     let (pid, cid) = (h.app.project.patterns[0].id, h.app.project.channels[0].id);
     h.app.apply(Command::SetPatternLength { id: pid, length_ticks: Tick(8 * 3840), steps: 16 * 8, step_ticks: Tick(240) });
-    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0 };
+    let note = rawdawg_project::Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: rawdawg_types::NoteId::new(),
+        tick: Tick(0),
+        duration_ticks: Tick(240),
+        pitch: 60,
+        velocity: 0.8,
+        channel: 0,
+    };
     h.app.apply(Command::AddNotes { pattern_id: pid, channel_id: cid, notes: vec![note] });
     h.app.seek(0);
     h.app.piano_roll.clipboard = vec![rawdawg_project::Note { tick: Tick(0), ..note }];
     h.app.piano_roll.scroll_tick = 4.0 * 3840.0;
     h.frame(vec![]);
-    // Ctrl on Linux and Windows: egui's ctrl and command flags both set
-    let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
-    h.key_event(egui::Key::V, true, false, ctrl);
-    h.key_event(egui::Key::V, false, false, ctrl);
-    h.frame(vec![]);
+    // Ctrl+V: the window system sends it as a paste (egui-winit), not as a key
+    h.frame(vec![egui::Event::Paste("x".into())]);
     let ticks: Vec<i64> = h.app.project.pattern(pid).unwrap().lanes.iter().find(|l| l.channel_id == cid).unwrap().notes.iter().map(|n| n.tick.0).collect();
     assert!(ticks.iter().any(|t| *t >= 4 * 3840), "pasted at the view start: {ticks:?}");
 }
@@ -7966,7 +10394,19 @@ fn export_replaces_only_what_it_named_and_its_path_follows_the_project() {
     h.app.apply(Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 60, velocity: 0.8, channel: 0 }],
+        notes: vec![rawdawg_project::Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: rawdawg_types::NoteId::new(),
+            tick: Tick(0),
+            duration_ticks: Tick(240),
+            pitch: 60,
+            velocity: 0.8,
+            channel: 0,
+        }],
     });
     h.app.export.song = false;
     std::fs::write(root.join("a.mid"), b"old a").unwrap();
@@ -8075,7 +10515,19 @@ fn transpose_moves_one_oscillator_by_whole_semitones_apart_from_its_octave_and_i
     assert_eq!(saved(&h).layers.len(), 2);
     let pattern = h.app.project.selected_pattern.unwrap();
     let channel = h.app.project.channels[0].id;
-    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(960), pitch: 57, velocity: 0.8, channel: 0 };
+    let note = rawdawg_project::Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: rawdawg_types::NoteId::new(),
+        tick: Tick(0),
+        duration_ticks: Tick(960),
+        pitch: 57,
+        velocity: 0.8,
+        channel: 0,
+    };
     h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pattern, channel_id: channel, notes: vec![note] });
     let render = |p: &rawdawg_project::Project| render_project(p, &OfflineOptions { tail_seconds: 0.0, ..OfflineOptions::default() }).expect("render").0;
     let untransposed = render(&h.app.project);
@@ -8335,7 +10787,19 @@ fn saved_song(root: &std::path::Path, name: &str, notes: usize, revision: u64) -
     let mut p = rawdawg_project::Project::new_default(name, serde_json::to_value(rawdawg_synthesizer::Patch::default()).unwrap());
     p.revision = revision;
     p.patterns[0].lanes[0].notes = (0..notes)
-        .map(|i| rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(i as i64 * 240), duration_ticks: Tick(120), pitch: 60, velocity: 0.8, channel: 0 })
+        .map(|i| rawdawg_project::Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: rawdawg_types::NoteId::new(),
+            tick: Tick(i as i64 * 240),
+            duration_ticks: Tick(120),
+            pitch: 60,
+            velocity: 0.8,
+            channel: 0,
+        })
         .collect();
     rawdawg_project::save_project_dir(&dir, &p).unwrap();
     dir
@@ -8346,7 +10810,19 @@ fn add_note(h: &mut Harness, tick: i64) {
     h.app.apply(Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(tick), duration_ticks: Tick(120), pitch: 64, velocity: 0.8, channel: 0 }],
+        notes: vec![rawdawg_project::Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: rawdawg_types::NoteId::new(),
+            tick: Tick(tick),
+            duration_ticks: Tick(120),
+            pitch: 64,
+            velocity: 0.8,
+            channel: 0,
+        }],
     });
 }
 
@@ -9218,7 +11694,19 @@ fn export_creates_a_folder_typed_with_the_name() {
     h.app.apply(Command::AddNotes {
         pattern_id: pid,
         channel_id: cid,
-        notes: vec![rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(480), pitch: 60, velocity: 0.8, channel: 0 }],
+        notes: vec![rawdawg_project::Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: rawdawg_types::NoteId::new(),
+            tick: Tick(0),
+            duration_ticks: Tick(480),
+            pitch: 60,
+            velocity: 0.8,
+            channel: 0,
+        }],
     });
     h.app.project_path = Some(root.clone());
     h.app.export.song = false;
@@ -13511,6 +15999,9 @@ fn the_editors_take_no_keys_while_a_file_window_holds_the_main_window() {
             h.key_event(key, false, false, modifiers);
             h.frame(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
         }
+        // Ctrl+X and Ctrl+V, as the window system sends them
+        h.frame(vec![egui::Event::Cut]);
+        h.frame(vec![egui::Event::Paste("x".into())]);
     };
     // a note drawn in the piano roll and clicked: selected, the piano roll the editor that
     // takes the keys
@@ -14093,7 +16584,19 @@ fn volume_changes_made_while_playing_are_heard_at_once_and_exported_as_heard() {
     let pid = h.app.project.selected_pattern.unwrap();
     let ch = h.app.project.channels[0].clone();
     // a note held for most of the bar: every loop starts and ends in silence
-    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0 };
+    let note = rawdawg_project::Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: rawdawg_types::NoteId::new(),
+        tick: Tick(0),
+        duration_ticks: Tick(3360),
+        pitch: 48,
+        velocity: 0.9,
+        channel: 0,
+    };
     h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: ch.id, notes: vec![note] });
     h.key(egui::Key::Space, egui::Modifiers::NONE);
     let exported = |h: &Harness| {
@@ -14166,7 +16669,19 @@ fn playing_note() -> Harness {
 fn playing_note_in(mut h: Harness) -> Harness {
     let pid = h.app.project.selected_pattern.unwrap();
     let cid = h.app.project.channels[0].id;
-    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 48, velocity: 0.9, channel: 0 };
+    let note = rawdawg_project::Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: rawdawg_types::NoteId::new(),
+        tick: Tick(0),
+        duration_ticks: Tick(3360),
+        pitch: 48,
+        velocity: 0.9,
+        channel: 0,
+    };
     h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: cid, notes: vec![note] });
     h.key(egui::Key::Space, egui::Modifiers::NONE);
     h.listen_loop();
@@ -14265,7 +16780,19 @@ fn a_master_change_for_a_synth_whose_plan_is_still_queued_is_heard_once_it_plays
     let d = rawdawg_synthesizer::params::DESCRIPTORS.iter().find(|d| d.id.0 == rawdawg_synthesizer::params::MASTER_GAIN).unwrap();
     super::synth_panel::apply_edits(&mut h.app, instance, vec![(d.id, d.to_normalized(-30.0), true, true)]);
     let pid = h.app.project.selected_pattern.unwrap();
-    let note = rawdawg_project::Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(3360), pitch: 60, velocity: 0.9, channel: 0 };
+    let note = rawdawg_project::Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: rawdawg_types::NoteId::new(),
+        tick: Tick(0),
+        duration_ticks: Tick(3360),
+        pitch: 60,
+        velocity: 0.9,
+        channel: 0,
+    };
     h.app.apply(Command::AddNotes { pattern_id: pid, channel_id: ch, notes: vec![note] });
     assert!(h.app.plan_error.is_none(), "{:?}", h.app.plan_error);
     h.audio_held = false;
@@ -16427,6 +18954,7 @@ fn splitting_a_clip_keeps_which_of_two_clips_bends_at_one_frame_wins() {
         let tracks: Vec<_> = (0..2).map(|_| rawdawg_types::TrackId::new()).collect();
         h.app.project.tracks = tracks.iter().map(|id| Track { id: *id, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None }).collect();
         let clip = |track, pattern_id| Clip {
+            split_from: None,
             id: rawdawg_types::ClipId::new(),
             track_id: track,
             start_tick: Tick(0),
@@ -16480,6 +19008,7 @@ fn a_split_on_one_track_keeps_its_place_against_a_clip_ending_at_the_same_point(
         let tracks: Vec<_> = (0..2).map(|_| rawdawg_types::TrackId::new()).collect();
         h.app.project.tracks = tracks.iter().map(|id| Track { id: *id, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None }).collect();
         let clip = |track, pattern_id, len: i64| Clip {
+            split_from: None,
             id: rawdawg_types::ClipId::new(),
             track_id: track,
             start_tick: Tick(0),
@@ -16531,7 +19060,19 @@ fn deleting_a_channel_and_undoing_it_brings_back_its_recorded_expression() {
     let channel = h.app.selected_channel.expect("a channel");
     let pid = h.app.project.patterns[0].id;
     let lane = h.app.project.patterns[0].lanes.iter_mut().find(|l| l.channel_id == channel).expect("its lane");
-    lane.notes = vec![Note { id: rawdawg_types::NoteId::new(), tick: Tick(0), duration_ticks: Tick(960), pitch: 60, velocity: 0.9, channel: 0 }];
+    lane.notes = vec![Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: rawdawg_types::NoteId::new(),
+        tick: Tick(0),
+        duration_ticks: Tick(960),
+        pitch: 60,
+        velocity: 0.9,
+        channel: 0,
+    }];
     let ctl = |tick: i64, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
     lane.controllers = vec![ctl(100, ControllerKind::PitchBend { value: 0.5 }), ctl(200, ControllerKind::Cc { cc: 64, value: 1.0 })];
     let before = lane.clone();
@@ -17167,4 +19708,1221 @@ fn a_stroke_under_way_keeps_sounding_on_the_engine_that_replaced_the_one_that_pl
     play_a_held_note(&mut h);
     let heard = rms(&h.listen_loop());
     assert!(heard > 0.01, "the new engine plays the stroke's sine: {heard}");
+}
+
+// ---- SYN-11: the arpeggiator in the synth view ----
+
+const ARP_CONTROLS: [&str; 6] = ["Arp On", "Arp Mode", "Arp Rate", "Arp Octaves", "Arp Gate", "Arp Latch"];
+
+/// The arpeggiator of the first channel's synth as the project stores it.
+fn stored_arp(h: &Harness) -> rawdawg_synthesizer::arp::ArpSettings {
+    serde_json::from_value::<rawdawg_synthesizer::Patch>(h.app.project.channels[0].instrument.state.clone()).unwrap().arp
+}
+
+/// What the engine's synth plays for parameter `id`.
+fn engine_value(h: &Harness, id: u32) -> f32 {
+    h.engine.as_ref().unwrap().plan().channels[0].processor.param(rawdawg_types::ParamId(id)).unwrap()
+}
+
+#[test]
+fn the_arp_row_is_the_synths_alone_off_by_default_with_its_six_controls() {
+    let shown = |h: &mut Harness| {
+        h.app.editor_view = EditorView::Synth;
+        h.frame(vec![]);
+        h.frame(vec![]);
+        ARP_CONTROLS.iter().filter(|n| h.node(n).is_some()).count()
+    };
+    let mut h = Harness::new(None);
+    let before = h.app.project.clone();
+    assert_eq!(shown(&mut h), 6);
+    assert_eq!(h.app.project, before, "looking changes nothing");
+    assert!(stored_arp(&h).is_default());
+    // a sampler and a SoundFont have none
+    let mut h = Harness::sampler_demo();
+    for ci in 0..h.app.project.channels.len() {
+        h.app.selected_channel = Some(h.app.project.channels[ci].id);
+        let what = h.app.project.channels[ci].instrument.type_id.as_str().to_owned();
+        assert_eq!(shown(&mut h), 0, "{what}");
+    }
+}
+
+#[test]
+fn switching_the_arpeggiator_on_is_one_undo_step_heard_at_once_and_escape_ends_a_latched_chord() {
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    h.frame(vec![]);
+    let steps = h.app.history.undo_len();
+    click(&mut h, "Arp On");
+    assert!(stored_arp(&h).on);
+    assert_eq!(h.app.history.undo_len(), steps + 1, "one undo step");
+    click(&mut h, "Arp Latch");
+    h.frame(vec![]);
+    assert_eq!((engine_value(&h, rawdawg_synthesizer::arp::P_ON), engine_value(&h, rawdawg_synthesizer::arp::P_LATCH)), (1.0, 1.0));
+    // a key pressed and let go: Latch keeps it playing
+    h.key(egui::Key::Z, egui::Modifiers::NONE);
+    h.play_blocks(200);
+    assert!(h.play_blocks(100).iter().any(|s| *s > 0.01), "latched: it plays on after the key came up");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    h.play_blocks(200);
+    assert!(h.play_blocks(200).iter().all(|s| *s == 0.0), "silent after Escape");
+    // undo takes the two switches back
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert!(stored_arp(&h).is_default(), "{}", h.app.status_line);
+}
+
+#[test]
+fn a_gate_drag_is_live_and_one_undo_step_and_the_lists_change_one_value_each() {
+    use rawdawg_synthesizer::arp::{Mode, P_GATE, Rate};
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    h.frame(vec![]);
+    let steps = h.app.history.undo_len();
+    let r = h.node("Arp Gate").expect("the gate slider");
+    let (from, to) = (r.center(), egui::pos2(r.right() - 2.0, r.center().y));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.move_to(from);
+    h.frame(vec![button(from, true)]);
+    for i in 1..=4 {
+        h.frame(vec![egui::Event::PointerMoved(from + (to - from) * (i as f32 / 4.0))]);
+    }
+    h.frame(vec![]);
+    assert!(engine_value(&h, P_GATE) > 0.9, "the engine plays the dragged gate: {}", engine_value(&h, P_GATE));
+    assert_eq!(stored_arp(&h).gate, 0.5, "the project has not got it yet");
+    h.frame(vec![button(to, false)]);
+    h.frame(vec![]);
+    assert!(stored_arp(&h).gate > 0.9, "kept when let go");
+    assert_eq!(h.app.history.undo_len(), steps + 1, "one undo step for the drag");
+    click(&mut h, "Arp Mode");
+    click(&mut h, "Down");
+    click(&mut h, "Arp Rate");
+    click(&mut h, "1/4T");
+    assert_eq!((stored_arp(&h).mode, stored_arp(&h).rate), (Mode::Down, Rate::QuarterTriplet));
+    assert_eq!(h.app.history.undo_len(), steps + 3);
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!((stored_arp(&h).mode, stored_arp(&h).rate), (Mode::Down, Rate::Sixteenth), "undo takes one value back");
+}
+
+#[test]
+fn a_right_click_on_the_arp_row_offers_reset_midi_learn_and_automation_and_no_randomize_lock() {
+    use rawdawg_synthesizer::arp::{P_ON, P_RATE};
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::Synth;
+    h.frame(vec![]);
+    let synth = h.app.project.channels[0].instrument.id;
+    let at = h.node("Arp Rate").unwrap().center();
+    h.click_at(at, egui::PointerButton::Secondary);
+    let texts = h.drawn_texts();
+    for item in ["Reset to default", "MIDI learn (then move a controller)", "Create automation clip", "Automate in this pattern"] {
+        assert!(texts.iter().any(|t| t == item), "{item}: {texts:?}");
+    }
+    assert!(!texts.iter().any(|t| t == "Lock for randomize"));
+    click(&mut h, "Create automation clip");
+    let curve = h.app.project.automation.last().expect("a curve");
+    assert_eq!((curve.target.instance_id, curve.target.param_id), (synth, P_RATE));
+    assert_eq!(super::automation::target_label(&h.app, &curve.target), format!("{} · Arp Rate", h.app.project.channels[0].name));
+    // MIDI learn: the next controller moved switches the arpeggiator
+    h.app.editor_view = EditorView::Synth;
+    h.frame(vec![]);
+    let at = h.node("Arp On").unwrap().center();
+    h.click_at(at, egui::PointerButton::Secondary);
+    click(&mut h, "MIDI learn (then move a controller)");
+    let cc =
+        |value: f32| rawdawg_types::events::TimedEvent::new(0, rawdawg_types::events::EventSource::MidiDevice(0), 0, rawdawg_types::events::EventKind::Control { cc: 20, value });
+    assert!(h.app.handle_midi_control(&cc(1.0)), "learned");
+    assert!(h.app.project.midi_mappings.iter().any(|m| m.target.instance_id == synth && m.target.param_id == P_ON));
+    assert!(h.app.handle_midi_control(&cc(0.0)) && h.app.handle_midi_control(&cc(1.0)), "moved");
+    h.app.commit_midi_changes(true);
+    assert!(stored_arp(&h).on, "the controller switched it on");
+}
+
+#[test]
+fn the_rack_shows_arp_while_a_synths_arpeggiator_is_on_and_its_click_opens_the_synth() {
+    let mut h = Harness::new(None);
+    let badge = |h: &mut Harness| {
+        h.app.editor_view = EditorView::Rack;
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h.drawn_texts().iter().any(|t| t == "ARP")
+    };
+    assert!(!badge(&mut h));
+    h.app.editor_view = EditorView::Synth;
+    h.frame(vec![]);
+    click(&mut h, "Arp On");
+    assert!(badge(&mut h));
+    click(&mut h, "ARP");
+    assert_eq!(h.app.editor_view, EditorView::Synth, "the click opens the synth");
+    click(&mut h, "Arp On");
+    assert!(!badge(&mut h));
+}
+
+#[test]
+fn loading_a_preset_and_reset_to_init_bring_their_own_arpeggiator() {
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    h.frame(vec![]);
+    click(&mut h, "Arp On");
+    let synth = h.app.project.channels[0].instrument.id;
+    // a factory preset holds none: the arpeggiator goes off with the old sound, and undo brings
+    // both back
+    let preset = rawdawg_synthesizer::presets::factory_presets().into_iter().next().expect("a preset").patch;
+    assert!(preset.arp.is_default());
+    super::synth_panel::commit_patch(&mut h.app, synth, preset);
+    h.frame(vec![]);
+    assert!(!stored_arp(&h).on);
+    assert_eq!(engine_value(&h, rawdawg_synthesizer::arp::P_ON), 0.0);
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    h.frame(vec![]);
+    assert!(stored_arp(&h).on);
+    assert_eq!(engine_value(&h, rawdawg_synthesizer::arp::P_ON), 1.0);
+    click(&mut h, "Reset to Init");
+    assert!(!stored_arp(&h).on);
+}
+
+#[test]
+fn a_take_holds_the_chord_played_and_replays_to_what_the_arpeggiator_played_live() {
+    use rawdawg_types::events::{EventSource, TimedEvent};
+    // the take gets the keys, not the steps; replayed through the same synth it sounds as it did
+    // live. The chord is pressed and let go on ticks (2 500 and 59 000 frames are ticks 100 and
+    // 2 360) and between steps: a take places a key on a tick, so a step within a tick of a key
+    // can differ
+    let mut h = Harness::new(None);
+    let arp = rawdawg_synthesizer::arp::ArpSettings { on: true, mode: rawdawg_synthesizer::arp::Mode::UpDown, octaves: 2, ..Default::default() };
+    h.app.project.channels[0].instrument.state = serde_json::to_value(rawdawg_synthesizer::Patch { arp, ..Default::default() }).unwrap();
+    let src = EventSource::MidiDevice(0);
+    let key = |id: u32, pitch: u8| Some(TimedEvent::note_on(0, src, 0, id, pitch, 0.9));
+    let up = |id: u32, pitch: u8| Some(TimedEvent::note_off(0, src, 0, id, pitch));
+    let (live, replay) = record_and_replay(
+        &mut h,
+        &[(key(1, 60), src, 2_500), (key(2, 64), src, 2_500), (key(3, 67), src, 2_500), (up(1, 60), src, 59_000), (up(2, 64), src, 59_000), (up(3, 67), src, 59_000)],
+        300,
+    );
+    let channel = h.app.project.channels[0].id;
+    let mut notes: Vec<(u8, i64)> = h.app.project.patterns[0].lanes.iter().find(|l| l.channel_id == channel).unwrap().notes.iter().map(|n| (n.pitch, n.tick.0)).collect();
+    notes.sort();
+    assert_eq!(notes, [(60, 100), (64, 100), (67, 100)], "the take holds the chord as played");
+    assert!(live.iter().any(|p| *p > 0.01));
+    assert!(live.iter().zip(&replay).all(|(a, b)| (a - b).abs() < 1e-6), "the replay sounds as it did live, block for block");
+}
+
+#[test]
+fn a_song_take_keeps_a_choke_after_its_notes_end_and_plays_it() {
+    // review 6406164792 (1): a latched arpeggio recorded in Song mode, C4's key-up at tick 100 and
+    // its choke at tick 5000, past the first bar: the take's pattern and clip reach the choke, and
+    // the song stops there
+    use rawdawg_audio_engine::commands::RecordedEvent;
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    let mut h = Harness::new(None);
+    let arp = rawdawg_synthesizer::arp::ArpSettings { on: true, latch: true, ..Default::default() };
+    let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..rawdawg_synthesizer::Patch::default().amp_env };
+    h.app.project.channels[0].instrument.state = serde_json::to_value(rawdawg_synthesizer::Patch { amp_env: short, arp, ..Default::default() }).unwrap();
+    let cid = h.app.project.channels[0].id;
+    let tempo = h.app.project.tempo_map().unwrap();
+    let sr = h.app.project.sample_rate_hz;
+    let pid = rawdawg_types::PatternId::new();
+    let mut take = rawdawg_audio_engine::record::Take::new(pid, cid, i64::MAX / 4, 0, false, tempo, sr, 0.0);
+    let dev = EventSource::MidiDevice(0);
+    // 25 frames a tick (120 BPM, 48 kHz)
+    for (frame, event) in [
+        (0, TimedEvent::note_on(0, dev, 0, 1, 60, 0.8)),
+        (2500, TimedEvent::note_off(0, dev, 0, 1, 60)),
+        (125_000, TimedEvent::new(0, dev, 0, EventKind::NoteChoke { note_id: 1, pitch: 60 })),
+    ] {
+        take.push(RecordedEvent { frame, clock: frame, event });
+    }
+    h.app.record.take = Some(take);
+    h.app.record.song_pattern = Some((pid, "Take".into()));
+    h.app.finish_take(200_000);
+    let pattern = h.app.project.pattern(pid).expect("the take's pattern");
+    let clip = h.app.project.clips.iter().find(|c| matches!(c.content, rawdawg_project::ClipContent::Pattern { pattern_id, .. } if pattern_id == pid)).expect("its clip");
+    assert!(pattern.length_ticks.0 >= 5000 && clip.length_ticks.0 >= 5000, "the take reaches its choke: {} {}", pattern.length_ticks.0, clip.length_ticks.0);
+    let opts = rawdawg_audio_engine::offline::OfflineOptions {
+        mode: rawdawg_audio_engine::commands::TransportMode::Song,
+        end_tick: Some(rawdawg_types::units::Tick(12 * 960)),
+        ..Default::default()
+    };
+    let (l, _, _) = rawdawg_audio_engine::offline::render_project(&h.app.project, &opts).unwrap();
+    let last = l.iter().rposition(|v| v.abs() > 1e-4).unwrap_or(0);
+    // (a step every 6000 frames, sounding half of it: the one at 120 000 plays, the one at
+    // 126 000, after the choke at 125 000, does not)
+    assert!((120_000..126_000).contains(&last), "the song stops at the choke: {last}");
+}
+
+#[test]
+fn a_split_between_a_key_up_and_its_choke_changes_nothing_heard() {
+    // review 6415184228 (2): a latched arpeggio from a note at tick 0, its key-up at 240 and its
+    // choke at 1440, in a one-bar clip; the playlist's Split at 960, between them: the song sounds
+    // the same before and after (the left half's note runs on through the right half, which
+    // carries on its source). A plain held note across the split too
+    use rawdawg_project::{Clip, ClipContent, Note, Track};
+    use rawdawg_types::units::Tick;
+    for (choke, latch) in [(Some(1440), true), (None, false)] {
+        let mut h = Harness::new(None);
+        let arp = rawdawg_synthesizer::arp::ArpSettings { on: latch, latch, ..Default::default() };
+        let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..rawdawg_synthesizer::Patch::default().amp_env };
+        h.app.project.channels[0].instrument.state = serde_json::to_value(rawdawg_synthesizer::Patch { amp_env: short, arp, ..Default::default() }).unwrap();
+        let pid = h.app.project.patterns[0].id;
+        // (unlatched: a note held across the split, to 1200)
+        let duration = if latch { 240 } else { 1200 };
+        h.app.project.patterns[0].lanes[0].notes = vec![Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: choke.map(Tick),
+            id: rawdawg_types::NoteId::new(),
+            tick: Tick(0),
+            duration_ticks: Tick(duration),
+            pitch: 60,
+            velocity: 0.8,
+            channel: 0,
+        }];
+        let tid = rawdawg_types::TrackId::new();
+        h.app.project.tracks = vec![Track { id: tid, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None }];
+        let clip = Clip {
+            split_from: None,
+            id: rawdawg_types::ClipId::new(),
+            track_id: tid,
+            start_tick: Tick(0),
+            length_ticks: Tick(3840),
+            muted: false,
+            content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(0), looped: false },
+        };
+        h.app.project.clips = vec![clip.clone()];
+        rawdawg_project::validate(&h.app.project).unwrap();
+        let render = |h: &Harness| {
+            let opts =
+                rawdawg_audio_engine::offline::OfflineOptions { mode: rawdawg_audio_engine::commands::TransportMode::Song, end_tick: Some(Tick(3840)), ..Default::default() };
+            rawdawg_audio_engine::offline::render_project(&h.app.project, &opts).unwrap().0
+        };
+        let before = render(&h);
+        let mut cmds = Vec::new();
+        super::playlist::split_clips_at(&mut h.app, &mut cmds, &[clip], 960);
+        for cmd in cmds {
+            h.app.apply(cmd);
+        }
+        assert_eq!(h.app.project.clips.len(), 2, "split");
+        let after = render(&h);
+        let last = |v: &[f32]| v.iter().rposition(|s| s.abs() > 1e-4).unwrap_or(0);
+        assert!(last(&before) > 960 * 25, "latch {latch}: it sounds past the split: {}", last(&before));
+        assert_eq!(last(&after), last(&before), "latch {latch}: it ends where it did");
+        let diff = before.iter().zip(&after).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(diff < 1e-6, "latch {latch}: the same sound: {diff}");
+    }
+}
+
+#[test]
+fn a_split_beside_another_clip_stopping_at_the_split_changes_nothing_heard() {
+    // review 6415184228's adversarial pass: C4 from tick 100 to 800 in clip A (track 1, 0 to
+    // 1000); clip D (track 2) plays the same pattern from 240 to 480, entering at 240, and comes
+    // first in the list. Split A at 480: A's left half stops where D does, and its right half is
+    // A's continuation, not D's. The song sounds as before
+    use rawdawg_project::{Clip, ClipContent, Note, Track};
+    use rawdawg_types::units::Tick;
+    // (review 6415820971: D on A's own track too, earlier in the list)
+    for same_track in [false, true] {
+        let mut h = Harness::new(None);
+        let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..rawdawg_synthesizer::Patch::default().amp_env };
+        h.app.project.channels[0].instrument.state = serde_json::to_value(rawdawg_synthesizer::Patch { amp_env: short, ..Default::default() }).unwrap();
+        let pid = h.app.project.patterns[0].id;
+        h.app.project.patterns[0].lanes[0].notes = vec![Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: rawdawg_types::NoteId::new(),
+            tick: Tick(100),
+            duration_ticks: Tick(700),
+            pitch: 60,
+            velocity: 0.8,
+            channel: 0,
+        }];
+        let track = |name: &str| Track { id: rawdawg_types::TrackId::new(), name: name.into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
+        let (t1, t2) = (track("1"), track("2"));
+        let clip = |track_id, start: i64, length: i64, offset: i64| Clip {
+            split_from: None,
+            id: rawdawg_types::ClipId::new(),
+            track_id,
+            start_tick: Tick(start),
+            length_ticks: Tick(length),
+            muted: false,
+            content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(offset), looped: false },
+        };
+        let a = clip(t1.id, 0, 1000, 0);
+        h.app.project.clips = vec![clip(if same_track { t1.id } else { t2.id }, 240, 240, 240), a.clone()];
+        h.app.project.tracks = vec![t1, t2];
+        rawdawg_project::validate(&h.app.project).unwrap();
+        let render = |h: &Harness| {
+            let opts =
+                rawdawg_audio_engine::offline::OfflineOptions { mode: rawdawg_audio_engine::commands::TransportMode::Song, end_tick: Some(Tick(1200)), ..Default::default() };
+            rawdawg_audio_engine::offline::render_project(&h.app.project, &opts).unwrap().0
+        };
+        let before = render(&h);
+        let mut cmds = Vec::new();
+        super::playlist::split_clips_at(&mut h.app, &mut cmds, &[a], 480);
+        for cmd in cmds {
+            h.app.apply(cmd);
+        }
+        assert_eq!(h.app.project.clips.len(), 3, "split");
+        let after = render(&h);
+        let last = |v: &[f32]| v.iter().rposition(|s| s.abs() > 1e-4).unwrap_or(0);
+        assert!(last(&before) > 800 * 25, "same track {same_track}: C4 sounds to tick 800: {}", last(&before));
+        assert_eq!(last(&after), last(&before), "same track {same_track}: and still does after the split");
+    }
+}
+
+#[test]
+fn a_split_keeps_its_right_half_against_an_earlier_clip_stopping_at_the_split() {
+    // review 6415820971 (1): on one track, D plays the pattern from 0 to 480 and A from 100 to
+    // 1000 (entering at 100); E4 from tick 50 and C4 from tick 100, both to 800. D's notes stop at
+    // 480, A's C4 sounds to 800. Split A at 480: its right half carries on A, not D (which starts
+    // earlier and stops at the same point): the song sounds as before
+    use rawdawg_project::{Clip, ClipContent, Note, Track};
+    use rawdawg_types::units::Tick;
+    let mut h = Harness::new(None);
+    let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..rawdawg_synthesizer::Patch::default().amp_env };
+    h.app.project.channels[0].instrument.state = serde_json::to_value(rawdawg_synthesizer::Patch { amp_env: short, ..Default::default() }).unwrap();
+    let pid = h.app.project.patterns[0].id;
+    let note = |tick: i64, pitch: u8| Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: rawdawg_types::NoteId::new(),
+        tick: Tick(tick),
+        duration_ticks: Tick(800 - tick),
+        pitch,
+        velocity: 0.8,
+        channel: 0,
+    };
+    h.app.project.patterns[0].lanes[0].notes = vec![note(50, 64), note(100, 60)];
+    let t = Track { id: rawdawg_types::TrackId::new(), name: "1".into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
+    let clip = |start: i64, length: i64| Clip {
+        split_from: None,
+        id: rawdawg_types::ClipId::new(),
+        track_id: t.id,
+        start_tick: Tick(start),
+        length_ticks: Tick(length),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(start), looped: false },
+    };
+    let a = clip(100, 900);
+    h.app.project.clips = vec![clip(0, 480), a.clone()];
+    h.app.project.tracks = vec![t.clone()];
+    rawdawg_project::validate(&h.app.project).unwrap();
+    let render = |h: &Harness| {
+        let opts = rawdawg_audio_engine::offline::OfflineOptions { mode: rawdawg_audio_engine::commands::TransportMode::Song, end_tick: Some(Tick(1200)), ..Default::default() };
+        rawdawg_audio_engine::offline::render_project(&h.app.project, &opts).unwrap().0
+    };
+    let before = render(&h);
+    let mut cmds = Vec::new();
+    super::playlist::split_clips_at(&mut h.app, &mut cmds, &[a], 480);
+    for cmd in cmds {
+        h.app.apply(cmd);
+    }
+    assert_eq!(h.app.project.clips.len(), 3, "split");
+    let after = render(&h);
+    let diff = before.iter().zip(&after).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(diff < 1e-6, "the same sound: {diff}");
+}
+
+#[test]
+fn copies_of_a_splits_halves_keep_their_link_and_a_copied_right_half_alone_does_not() {
+    // review 6416545368: a split's right half records its left half; copies (Ctrl-drag,
+    // Duplicate) keep that link between the copies of both halves, and a copy of the right half
+    // alone is a clip of its own
+    use rawdawg_project::{Clip, ClipContent};
+    use rawdawg_types::units::Tick;
+    let h = Harness::new(None);
+    let pid = h.app.project.patterns[0].id;
+    let left = Clip {
+        split_from: None,
+        id: rawdawg_types::ClipId::new(),
+        track_id: rawdawg_types::TrackId::new(),
+        start_tick: Tick(0),
+        length_ticks: Tick(480),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(0), looped: false },
+    };
+    let right = Clip { split_from: Some(left.id), id: rawdawg_types::ClipId::new(), start_tick: Tick(480), ..left.clone() };
+    let both = super::playlist::copy_clips([(left.clone(), Some(Tick(3840))), (right.clone(), Some(Tick(4320)))].into_iter());
+    assert_eq!(both[1].split_from, Some(both[0].id), "the copies keep their link");
+    assert!(both[0].id != left.id && both[1].id != right.id);
+    let alone = super::playlist::copy_clips([(right, None)].into_iter());
+    assert_eq!(alone[0].split_from, None, "a right half copied alone is a clip of its own");
+}
+
+#[test]
+fn two_splits_in_either_order_change_nothing_heard() {
+    // review 6416545368's adversarial pass: a note from 400 to 600 in a clip [0, 960). Split at
+    // 480, then at 240 (the left half again), or at 240 then 480: the right half the first split
+    // made carries on the new middle piece, and the song sounds as before
+    use rawdawg_project::{Clip, ClipContent, Note, Track};
+    use rawdawg_types::units::Tick;
+    for order in [[480, 240], [240, 480]] {
+        let mut h = Harness::new(None);
+        let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..rawdawg_synthesizer::Patch::default().amp_env };
+        h.app.project.channels[0].instrument.state = serde_json::to_value(rawdawg_synthesizer::Patch { amp_env: short, ..Default::default() }).unwrap();
+        let pid = h.app.project.patterns[0].id;
+        h.app.project.patterns[0].lanes[0].notes = vec![Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: rawdawg_types::NoteId::new(),
+            tick: Tick(400),
+            duration_ticks: Tick(200),
+            pitch: 60,
+            velocity: 0.8,
+            channel: 0,
+        }];
+        let t = Track { id: rawdawg_types::TrackId::new(), name: "1".into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
+        let k = Clip {
+            split_from: None,
+            id: rawdawg_types::ClipId::new(),
+            track_id: t.id,
+            start_tick: Tick(0),
+            length_ticks: Tick(960),
+            muted: false,
+            content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(0), looped: false },
+        };
+        h.app.project.clips = vec![k.clone()];
+        h.app.project.tracks = vec![t];
+        let render = |h: &Harness| {
+            let opts =
+                rawdawg_audio_engine::offline::OfflineOptions { mode: rawdawg_audio_engine::commands::TransportMode::Song, end_tick: Some(Tick(1200)), ..Default::default() };
+            rawdawg_audio_engine::offline::render_project(&h.app.project, &opts).unwrap().0
+        };
+        let before = render(&h);
+        for at in order {
+            // (the clip that spans the point: the original keeps its id on its left half)
+            let c = h.app.project.clips.iter().find(|c| c.start_tick.0 < at && c.end_tick().0 > at).unwrap().clone();
+            let mut cmds = Vec::new();
+            super::playlist::split_clips_at(&mut h.app, &mut cmds, &[c], at);
+            for cmd in cmds {
+                h.app.apply(cmd);
+            }
+        }
+        assert_eq!(h.app.project.clips.len(), 3, "{order:?}: three pieces");
+        let after = render(&h);
+        let diff = before.iter().zip(&after).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(diff < 1e-6, "{order:?}: the same sound: {diff}");
+    }
+}
+
+#[test]
+fn ctrl_d_duplicates_a_splits_halves_with_their_link() {
+    // review 6416545368's adversarial pass: Duplicate (Ctrl+D in the playlist) through the app
+    use rawdawg_project::{Clip, ClipContent};
+    use rawdawg_types::units::Tick;
+    let mut h = Harness::new(None);
+    let pid = h.app.project.patterns[0].id;
+    let track = h.app.project.tracks.first().map(|t| t.id).unwrap_or_else(|| {
+        let t = rawdawg_project::Track { id: rawdawg_types::TrackId::new(), name: "1".into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
+        let id = t.id;
+        h.app.project.tracks.push(t);
+        id
+    });
+    let left = Clip {
+        split_from: None,
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(0),
+        length_ticks: Tick(480),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(0), looped: false },
+    };
+    let right = Clip {
+        split_from: Some(left.id),
+        id: rawdawg_types::ClipId::new(),
+        start_tick: Tick(480),
+        content: ClipContent::Pattern { pattern_id: pid, source_offset_ticks: Tick(480), looped: false },
+        ..left.clone()
+    };
+    h.app.project.clips = vec![left.clone(), right.clone()];
+    h.frame(vec![]);
+    h.app.playlist.selection = [left.id, right.id].into_iter().collect();
+    h.app.key_target = super::KeyTarget::Playlist;
+    h.key(egui::Key::D, egui::Modifiers::CTRL);
+    h.frame(vec![]);
+    assert_eq!(h.app.project.clips.len(), 4, "both halves duplicated");
+    let copy_left = h.app.project.clips.iter().find(|c| c.id != left.id && c.split_from.is_none()).expect("the left half's copy").id;
+    let copy_right = h.app.project.clips.iter().find(|c| c.id != right.id && c.split_from.is_some()).expect("the right half's copy");
+    assert_eq!(copy_right.split_from, Some(copy_left), "the copies keep their link");
+}
+
+#[test]
+fn a_split_leaves_another_clips_entry_state_as_it_was() {
+    // review 6417011446 (2): pattern P (a bend to 0.5 at tick 100, a note at 600) in clip A
+    // [0, 960) on track 1, and in clip D on track 2 from 480 entering at 480; pattern Q, on track
+    // 3 at 300, bends to 1. D enters P with its state (the bend at 0.5) at 480, and the note at 600
+    // plays at 0.5. Split A at 480: D keeps that entry state (its left neighbour is a seam Split
+    // made, not a clip's end), and the song sounds the same
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, Lane, Note, Track};
+    use rawdawg_types::units::Tick;
+    // (without D too: the right half itself carries on, and restores no state at the seam)
+    for with_d in [true, false] {
+        let mut h = Harness::new(None);
+        let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..rawdawg_synthesizer::Patch::default().amp_env };
+        h.app.project.channels[0].instrument.state = serde_json::to_value(rawdawg_synthesizer::Patch { amp_env: short, ..Default::default() }).unwrap();
+        let channel = h.app.project.channels[0].id;
+        let bend = |tick: i64, value: f32| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind: ControllerKind::PitchBend { value } };
+        let p_id = h.app.project.patterns[0].id;
+        h.app.project.patterns[0].length_ticks = Tick(960);
+        h.app.project.patterns[0].lanes = vec![Lane {
+            channel_id: channel,
+            notes: vec![Note {
+                unlatch_keeps: false,
+                unlatch_spares_steps: false,
+                unlatch: None,
+                order: None,
+                choke: None,
+                id: rawdawg_types::NoteId::new(),
+                tick: Tick(600),
+                duration_ticks: Tick(200),
+                pitch: 60,
+                velocity: 0.8,
+                channel: 0,
+            }],
+            controllers: vec![bend(100, 0.5)],
+        }];
+        let mut q = h.app.project.patterns[0].clone();
+        q.id = rawdawg_types::PatternId::new();
+        q.lanes = vec![Lane { channel_id: channel, notes: vec![], controllers: vec![bend(0, 1.0)] }];
+        let q_id = q.id;
+        h.app.project.patterns.push(q);
+        let track = |name: &str| Track { id: rawdawg_types::TrackId::new(), name: name.into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
+        let (t1, t2, t3) = (track("1"), track("2"), track("3"));
+        let clip = |track_id, pattern_id, start: i64, length: i64, offset: i64| Clip {
+            split_from: None,
+            id: rawdawg_types::ClipId::new(),
+            track_id,
+            start_tick: Tick(start),
+            length_ticks: Tick(length),
+            muted: false,
+            content: ClipContent::Pattern { pattern_id, source_offset_ticks: Tick(offset), looped: false },
+        };
+        let a = clip(t1.id, p_id, 0, 960, 0);
+        h.app.project.clips = vec![a.clone(), clip(t2.id, p_id, 480, 480, 480), clip(t3.id, q_id, 300, 100, 0)];
+        if !with_d {
+            h.app.project.clips.remove(1);
+        }
+        h.app.project.tracks = vec![t1, t2, t3];
+        rawdawg_project::validate(&h.app.project).unwrap();
+        let render = |h: &Harness| {
+            let opts =
+                rawdawg_audio_engine::offline::OfflineOptions { mode: rawdawg_audio_engine::commands::TransportMode::Song, end_tick: Some(Tick(1000)), ..Default::default() };
+            rawdawg_audio_engine::offline::render_project(&h.app.project, &opts).unwrap().0
+        };
+        let before = render(&h);
+        let mut cmds = Vec::new();
+        super::playlist::split_clips_at(&mut h.app, &mut cmds, &[a], 480);
+        for cmd in cmds {
+            h.app.apply(cmd);
+        }
+        assert_eq!(h.app.project.clips.len(), if with_d { 4 } else { 3 }, "split");
+        let after = render(&h);
+        let diff = before.iter().zip(&after).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(diff < 1e-6, "with D {with_d}: the same sound: {diff}");
+    }
+}
+
+#[test]
+fn a_song_take_keeps_an_all_notes_off_after_its_notes_end_and_plays_it() {
+    // review 6417011446's adversarial pass: as below, with the latched arpeggio stopped by its
+    // sender's All Notes Off (the pedal up) where the choke was: the take reaches it
+    // review 6406164792 (1): a latched arpeggio recorded in Song mode, C4's key-up at tick 100 and
+    // its choke at tick 5000, past the first bar: the take's pattern and clip reach the choke, and
+    // the song stops there
+    use rawdawg_audio_engine::commands::RecordedEvent;
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    let mut h = Harness::new(None);
+    let arp = rawdawg_synthesizer::arp::ArpSettings { on: true, latch: true, ..Default::default() };
+    let short = rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, release_s: 0.001, ..rawdawg_synthesizer::Patch::default().amp_env };
+    h.app.project.channels[0].instrument.state = serde_json::to_value(rawdawg_synthesizer::Patch { amp_env: short, arp, ..Default::default() }).unwrap();
+    let cid = h.app.project.channels[0].id;
+    let tempo = h.app.project.tempo_map().unwrap();
+    let sr = h.app.project.sample_rate_hz;
+    let pid = rawdawg_types::PatternId::new();
+    let mut take = rawdawg_audio_engine::record::Take::new(pid, cid, i64::MAX / 4, 0, false, tempo, sr, 0.0);
+    let dev = EventSource::MidiDevice(0);
+    // 25 frames a tick (120 BPM, 48 kHz)
+    for (frame, event) in [
+        (0, TimedEvent::note_on(0, dev, 0, 1, 60, 0.8)),
+        (2500, TimedEvent::note_off(0, dev, 0, 1, 60)),
+        (125_000, TimedEvent::new(0, dev, 0, EventKind::Control { cc: 123, value: 0.0 })),
+    ] {
+        take.push(RecordedEvent { frame, clock: frame, event });
+        // (as the engine tells it: the All Notes Off took the latched C4 from the arpeggiator)
+        if frame == 125_000 {
+            take.arp_release(frame, rawdawg_dsp::processor::PressId { source: dev, channel: 0, note_id: 1, key: 60 }, false, true, true, false);
+        }
+    }
+    h.app.record.take = Some(take);
+    h.app.record.song_pattern = Some((pid, "Take".into()));
+    h.app.finish_take(200_000);
+    let pattern = h.app.project.pattern(pid).expect("the take's pattern");
+    let clip = h.app.project.clips.iter().find(|c| matches!(c.content, rawdawg_project::ClipContent::Pattern { pattern_id, .. } if pattern_id == pid)).expect("its clip");
+    assert!(pattern.length_ticks.0 >= 5000 && clip.length_ticks.0 >= 5000, "the take reaches its All Notes Off: {} {}", pattern.length_ticks.0, clip.length_ticks.0);
+    let opts = rawdawg_audio_engine::offline::OfflineOptions {
+        mode: rawdawg_audio_engine::commands::TransportMode::Song,
+        end_tick: Some(rawdawg_types::units::Tick(12 * 960)),
+        ..Default::default()
+    };
+    let (l, _, _) = rawdawg_audio_engine::offline::render_project(&h.app.project, &opts).unwrap();
+    let last = l.iter().rposition(|v| v.abs() > 1e-4).unwrap_or(0);
+    // (a step every 6000 frames, sounding half of it: the one at 120 000 plays, the one at
+    // 126 000, after the choke at 125 000, does not)
+    assert!((120_000..126_000).contains(&last), "the song stops at the All Notes Off: {last}");
+}
+
+#[test]
+fn a_panic_extends_a_song_take_only_when_its_arpeggiator_kept_the_notes() {
+    // the adversarial pass on review 6418077480, reviews 6418551113 to 6420564261: a note from
+    // tick 0 to 100 in Song mode, then a panic at tick 5000. Where the engine tells the take the
+    // panic took the press from the arpeggiator (Latch kept it) the take reaches the panic (it
+    // stopped the latched arpeggio there); told nothing (the arpeggiator off, or on without
+    // Latch, the step over), nothing was kept: a one-bar take, as before
+    use rawdawg_audio_engine::commands::RecordedEvent;
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    let dev = EventSource::MidiDevice(0);
+    for told in [true, false] {
+        let mut h = Harness::new(None);
+        h.app.selected_channel = Some(h.app.project.channels[0].id);
+        let sr = h.app.project.sample_rate_hz;
+        h.app.start_take(0, sr, rawdawg_audio_engine::commands::TransportMode::Song, 0);
+        let take = h.app.record.take.as_mut().expect("a take");
+        take.push(RecordedEvent { frame: 0, clock: 0, event: TimedEvent::note_on(0, dev, 0, 1, 60, 0.8) });
+        take.push(RecordedEvent { frame: 2500, clock: 2500, event: TimedEvent::note_off(0, dev, 0, 1, 60) });
+        take.push(RecordedEvent { frame: 125_000, clock: 125_000, event: TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None }) });
+        if told {
+            take.arp_release(125_000, rawdawg_dsp::processor::PressId { source: dev, channel: 0, note_id: 1, key: 60 }, false, true, true, false);
+        }
+        let pid = h.app.record.song_pattern.as_ref().expect("a song take").0;
+        h.app.finish_take(200_000);
+        let length = h.app.project.pattern(pid).expect("the take's pattern").length_ticks.0;
+        if told {
+            assert!(length >= 5000, "told: the take reaches the panic: {length}");
+        } else {
+            assert_eq!(length, 3840, "told nothing: one bar");
+        }
+    }
+}
+
+/// The velocities (of 127) of the note-ons the UI has seen from MIDI devices, oldest first.
+fn midi_velocities(h: &Harness) -> Vec<f32> {
+    use rawdawg_types::events::{EventKind, EventSource};
+    let velocity = |e: &rawdawg_types::events::TimedEvent| match (e.source, e.kind) {
+        (EventSource::MidiDevice(_), EventKind::NoteOn { velocity, .. }) => Some((velocity * 127.0 * 100.0).round() / 100.0),
+        _ => None,
+    };
+    h.app.live_log.iter().filter_map(velocity).collect()
+}
+
+/// A key of `device` pressed at `velocity` and let go; what the UI saw of it.
+fn tap_key(h: &mut Harness, device: &mut rawdawg_midi::TestDevice, velocity: u8) -> f32 {
+    device.send(1_000, &[0x90, 60, velocity, 0x80, 60, 0]);
+    h.frame(vec![]);
+    *midi_velocities(h).last().expect("the note")
+}
+
+#[test]
+fn a_saved_velocity_setting_is_applied_when_the_app_starts() {
+    let kept = rawdawg_midi::SavedVelocity { name: "Soft keys".into(), port: Some("20:0".into()), adjust: rawdawg_midi::VelocityAdjust::new(2.0, None) };
+    let prefs = Preferences { midi_velocity: vec![kept.into()], ..Preferences::default() };
+    let ctx = egui::Context::default();
+    let opts = GuiOptions {
+        open: None,
+        safe_mode: false,
+        device: None,
+        buffer: None,
+        no_audio: true,
+        screenshot: None,
+        ui_preset: None,
+        catalog: None,
+        recovery_dir: Some(std::env::temp_dir().join(format!("rawdawg-test-velocity-{}", std::process::id()))),
+        presets_dir: None,
+    };
+    let mut app = App::build(&ctx, opts, prefs, false);
+    let mut keys = app.midi.add_test_device("20:0", "Soft keys");
+    keys.send(1_000, &[0x90, 60, 40]);
+    let played: Vec<_> = app.midi.poll().into_iter().map(|m| m.event.kind).collect();
+    assert!(matches!(played[..], [rawdawg_types::events::EventKind::NoteOn { velocity, .. }] if velocity == 80.0 / 127.0), "{played:?}");
+}
+
+#[test]
+fn settings_adjusts_the_velocity_of_each_midi_device_and_saves_it_once_a_drag_ends() {
+    use egui::PointerButton::Primary;
+    let mut h = Harness::new(None);
+    let mut soft = h.app.midi.add_test_device("20:0", "Soft");
+    let mut hard = h.app.midi.add_test_device("24:0", "Hard");
+    h.app.midi.add_test_device("28:0", "Off");
+    h.app.midi.disable("28:0");
+    h.app.show_settings = true;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    // a row for each enabled device, none for the other
+    assert!(h.node("Off").is_some(), "listed");
+    assert!(h.node("Velocity multiplier, Hard").is_some());
+    assert!(h.node("Velocity multiplier, Off").is_none());
+    let monitors: std::collections::BTreeSet<i32> = h.drawn_nodes().iter().filter(|(t, _)| t == "Last note —").map(|(_, r)| r.center().y as i32).collect();
+    assert_eq!(monitors.len(), 2, "one a row, nothing played yet");
+    let slider = h.node("Velocity multiplier, Soft").expect("the slider");
+    let row = h.node("Reset velocity, Soft").expect("Reset");
+    assert!((slider.center().y - row.center().y).abs() < 4.0, "one line: {slider:?} {row:?}");
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, h.size);
+    assert!(screen.contains_rect(slider) && screen.contains_rect(row), "in reach: {slider:?} {row:?}");
+    assert_eq!(tap_key(&mut h, &mut soft, 40), 40.0, "1.00× leaves the velocity as it is");
+    let setting = |h: &Harness, name: &str| {
+        let live = h.app.midi.velocity(if name == "Soft" { "20:0" } else { "24:0" });
+        let kept = h.app.prefs.midi_velocity.iter().find(|v| v.name == name).map(|v| rawdawg_midi::SavedVelocity::from(v).adjust);
+        assert_eq!(kept.unwrap_or_default(), live, "what is kept is what plays");
+        (live.multiplier(), live.fixed())
+    };
+    // drag to the right end, 4.00×: heard while dragging, saved once, when the button comes up
+    let saves = h.app.prefs_saves.get();
+    let press = |pos, pressed| egui::Event::PointerButton { pos, button: Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.move_to(slider.center());
+    h.frame(vec![press(slider.center(), true)]);
+    for x in [0.6, 0.8, 1.2] {
+        h.move_to(egui::pos2(slider.left() + slider.width() * x, slider.center().y));
+    }
+    assert_eq!(setting(&h, "Soft"), (4.0, None));
+    assert_eq!(tap_key(&mut h, &mut soft, 10), 40.0, "the next note, with the button still down");
+    assert_eq!(h.app.prefs_saves.get(), saves, "not saved on every frame of the drag");
+    h.frame(vec![press(egui::pos2(slider.left() + slider.width() * 1.2, slider.center().y), false)]);
+    h.frame(vec![]);
+    assert_eq!(h.app.prefs_saves.get(), saves + 1);
+    assert!(h.drawn_texts().iter().any(|t| t == "Last note 10 → 40"), "{:?}", h.drawn_texts());
+    // the other device is untouched
+    assert_eq!(tap_key(&mut h, &mut hard, 10), 10.0);
+    assert_eq!(setting(&h, "Hard"), (1.0, None));
+    // Fixed replaces the multiplier, whose slider then does nothing
+    let fixed = h.node("Fixed velocity, Soft").expect("Fixed");
+    h.click_at(fixed.center(), Primary);
+    h.frame(vec![]);
+    assert_eq!(setting(&h, "Soft"), (4.0, Some(100)));
+    assert_eq!(h.app.prefs_saves.get(), saves + 2);
+    assert_eq!((tap_key(&mut h, &mut soft, 3), tap_key(&mut h, &mut soft, 127)), (100.0, 100.0));
+    h.drag(slider.center(), slider.left_center(), Primary);
+    assert_eq!(setting(&h, "Soft"), (4.0, Some(100)), "the slider is off while Fixed is on");
+    let value = h.node("Fixed velocity value, Soft").expect("the fixed velocity");
+    h.drag(value.center(), value.center() - egui::vec2(300.0, 0.0), Primary);
+    let (_, now) = setting(&h, "Soft");
+    assert!(now.is_some_and(|v| (1..100).contains(&v)), "dragged down: {now:?}");
+    assert_eq!(tap_key(&mut h, &mut soft, 127), f32::from(now.unwrap()));
+    // Reset: the default, nothing kept, and nothing left to reset
+    let saves = h.app.prefs_saves.get();
+    let reset = h.node("Reset velocity, Soft").expect("Reset");
+    h.click_at(reset.center(), Primary);
+    h.frame(vec![]);
+    assert_eq!(setting(&h, "Soft"), (1.0, None));
+    assert!(h.app.prefs.midi_velocity.is_empty());
+    assert_eq!(h.app.prefs_saves.get(), saves + 1);
+    assert_eq!(tap_key(&mut h, &mut soft, 40), 40.0);
+    h.click_at(reset.center(), Primary);
+    h.frame(vec![]);
+    assert_eq!(h.app.prefs_saves.get(), saves + 1, "Reset is off at the default");
+}
+
+#[test]
+fn everything_in_settings_stays_in_reach_on_a_small_window_with_several_midi_devices() {
+    // each enabled MIDI device adds a row; on the smallest supported window (1024×720) they
+    // pushed the plugin folders off the screen, with no way to scroll to them
+    let mut h = Harness::new(None);
+    h.size = egui::vec2(1024.0, 720.0);
+    let _devices: Vec<_> = ["A", "B", "C", "D"].map(|n| h.app.midi.add_test_device(n, n)).into();
+    h.app.show_settings = true;
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let window = h.ctx.memory(|m| m.area_rect(egui::Id::unique("Settings"))).expect("Settings is open");
+    assert!(window.bottom() <= 720.0, "the window fits: {window:?}");
+    let slider = h.node("Velocity multiplier, A").expect("the first device's row");
+    assert!(window.contains_rect(slider), "{slider:?} in {window:?}");
+    for _ in 0..30 {
+        h.scroll(egui::pos2(window.center().x, window.bottom() - 40.0), -90.0);
+    }
+    let add = h.node("Add folder").expect("the plugin folders");
+    assert!(window.contains_rect(add), "scrolled into view: {add:?} in {window:?}");
+    h.app.settings.plugin_path_input = "/nowhere/plugins".into();
+    h.click_at(add.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert!(h.app.plugin_host.last_error.as_deref().is_some_and(|e| e.contains("is not a folder")), "and it takes the click");
+}
+
+#[test]
+fn two_midi_devices_of_one_name_have_their_own_velocity_and_are_told_apart_by_the_user() {
+    // review 6471695056 of PR #99: two units of a model shared one setting and one monitor
+    use egui::PointerButton::Primary;
+    let times = |m| rawdawg_midi::VelocityAdjust::new(m, None);
+    let click = |h: &mut Harness, name: &str| {
+        let at = h.node(name).unwrap_or_else(|| panic!("no {name}")).center();
+        h.click_at(at, Primary);
+        h.frame(vec![]);
+    };
+    let (one, two) = ("Keys 24:0", "Keys 28:0");
+    let mut h = Harness::new(None);
+    h.app.midi.set_stable_port_ids(false); // ALSA addresses, on any system
+    let mut first = h.app.midi.add_test_device("24:0", one);
+    let mut second = h.app.midi.add_test_device("28:0", two);
+    h.app.midi_devices_changed();
+    h.app.show_settings = true;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let fixed = h.node(&format!("Fixed velocity, {one}")).expect("Fixed");
+    h.click_at(fixed.center(), Primary);
+    assert_eq!((tap_key(&mut h, &mut first, 40), tap_key(&mut h, &mut second, 40)), (100.0, 40.0));
+    h.frame(vec![]);
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t == "Last note 40 → 100") && texts.iter().any(|t| t == "Last note 40 → 40"), "each its own monitor: {texts:?}");
+    let kept = h.app.prefs.midi_velocity.clone();
+    assert_eq!(kept.len(), 2, "both kept: the other one is not to be taken for it");
+
+    // the next session: which is which cannot be told, so nothing is guessed and the user is asked
+    let mut h = Harness::new(None);
+    h.app.midi.set_stable_port_ids(false);
+    h.app.midi.load_velocities(kept.iter().map(Into::into).collect());
+    let mut first = h.app.midi.add_test_device("24:0", one);
+    let mut second = h.app.midi.add_test_device("28:0", two);
+    h.app.midi_devices_changed();
+    assert!(h.app.status_line.contains("Settings › MIDI input"), "said: {}", h.app.status_line);
+    h.app.status_line.clear();
+    h.app.midi_devices_changed();
+    assert!(h.app.status_line.is_empty(), "once");
+    h.app.show_settings = true;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert_eq!((tap_key(&mut h, &mut first, 40), tap_key(&mut h, &mut second, 40)), (40.0, 40.0));
+    assert!(h.node(&format!("Velocity multiplier, {one}")).is_none(), "the question is in its place");
+    assert!(h.node(&format!("Velocity setting 1.00×, {two}")).is_some());
+    let saves = h.app.prefs_saves.get();
+    click(&mut h, &format!("Velocity setting Fixed 100 (1.00×), {two}"));
+    assert_eq!((tap_key(&mut h, &mut first, 40), tap_key(&mut h, &mut second, 40)), (40.0, 100.0), "one answer settles both");
+    h.frame(vec![]);
+    assert!(h.node(&format!("Velocity multiplier, {one}")).is_some() && h.node(&format!("Fixed velocity, {two}")).is_some());
+    assert_eq!(h.app.prefs.midi_velocity, kept, "the same two settings");
+    assert_eq!(h.app.prefs_saves.get(), saves, "so nothing to save");
+
+    // one of them is gone for good: forgotten, the other needs no question any more
+    h.app.midi.set_velocity("24:0", times(2.0));
+    h.app.midi.unplug_test_device("28:0");
+    h.app.midi.rescan();
+    h.app.midi_devices_changed();
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert!(h.node(&format!("Fixed velocity, {two}")).is_none(), "no controls for a device that is not here");
+    click(&mut h, "Forget velocity Fixed 100 (1.00×), Keys");
+    assert_eq!(h.app.prefs.midi_velocity.len(), 1);
+    assert_eq!(rawdawg_midi::SavedVelocity::from(&h.app.prefs.midi_velocity[0]).adjust, times(2.0));
+    assert!(h.node("Forget velocity Fixed 100 (1.00×), Keys").is_none());
+}
+
+#[test]
+fn another_midi_device_at_a_reused_address_is_connected_once_the_one_before_it_is_ended() {
+    // review 6475065674 of PR #99: the scan compared addresses only, so the old device's dead
+    // connection stayed and its held notes were never ended
+    let mut h = Harness::with_engine();
+    h.audio_held = true;
+    let mut keys = h.app.midi.add_test_device("24:0", "Keys 24:0");
+    let sounding = |h: &mut Harness, blocks: usize| h.play_blocks(blocks).iter().fold(0.0f32, |p, v| p.max(v.abs())) > 0.001;
+    // a note is placed by the clock, which goes on while the engine here waits for the test: on
+    // a busy machine it is further on in the stream
+    let heard = |h: &mut Harness| (0..100).any(|_| sounding(h, 60));
+    h.frame(vec![]);
+    keys.send(1_000, &[0x90, 60, 100]);
+    h.frame(vec![]);
+    assert!(heard(&mut h));
+    assert_eq!(h.app.held_notes.pitches(), [60]);
+    h.app.midi.unplug_test_device("24:0");
+    h.app.midi.plug_test_devices(&[("24:0", "Other 24:0")]);
+    h.app.midi.rescan();
+    assert!(h.app.midi.opened_test_device("24:0").is_none(), "not before the end of the one before it");
+    h.frame(vec![]);
+    assert!(h.app.held_notes.pitches().is_empty());
+    let mut other = h.app.midi.opened_test_device("24:0").expect("connected in the frame that ended the old one");
+    let d = &h.app.midi.devices()[0];
+    assert_eq!((d.name.as_str(), d.connected), ("Other 24:0", true));
+    sounding(&mut h, 800);
+    assert!(!sounding(&mut h, 60), "the note held on the old device ended");
+    // a note of the new one, whose source is the same, is not cut by that end
+    other.send(1_000, &[0x90, 64, 100]);
+    h.frame(vec![]);
+    assert!(heard(&mut h));
+    assert_eq!(h.app.held_notes.pitches(), [64]);
+}
+
+/// Settings with MIDI devices in it: `plugged` present and not enabled, and `kept` velocity
+/// multipliers by device name.
+fn settings_with_midi(plugged: &[(&str, &str)], kept: &[(&str, f32)]) -> Harness {
+    let mut h = Harness::new(None);
+    h.app.midi.set_stable_port_ids(false); // ALSA addresses, on any system
+    let saved = |(name, m): &(&str, f32)| rawdawg_midi::SavedVelocity { name: (*name).into(), port: None, adjust: rawdawg_midi::VelocityAdjust::new(*m, None) };
+    h.app.midi.load_velocities(kept.iter().map(saved).collect());
+    h.app.midi.plug_test_devices(plugged);
+    h.app.midi.rescan();
+    h.app.midi_devices_changed();
+    h.app.show_settings = true;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h
+}
+
+/// Press at the widget `name`, and let go in the frame whose scan finds the device at `address`
+/// replaced by `by`: the widget under the pointer may then be another one's.
+fn click_while_a_device_is_replaced(h: &mut Harness, name: &str, address: &str, by: &str) {
+    let pos = h.node(name).unwrap_or_else(|| panic!("no {name}")).center();
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.move_to(pos);
+    h.frame(vec![button(true)]);
+    h.app.midi.unplug_test_device(address);
+    h.app.midi.plug_test_devices(&[(address, by)]);
+    h.app.midi_rescan_counter = 59; // the automatic scan, in the next frame
+    h.frame(vec![button(false)]);
+    assert!(h.app.midi.devices().iter().any(|d| d.name == by), "found by that scan");
+    h.frame(vec![]);
+}
+
+#[test]
+fn forget_pressed_on_a_kept_velocity_that_comes_into_use_forgets_no_other() {
+    let mut h = settings_with_midi(&[("20:0", "X")], &[("A", 2.0), ("B", 3.0)]);
+    click_while_a_device_is_replaced(&mut h, "Forget velocity 2.00×, A", "20:0", "A");
+    let kept: Vec<_> = h.app.prefs.midi_velocity.iter().map(|v| (v.name.as_str(), v.multiplier)).collect();
+    assert_eq!(kept, [("A", 2.0), ("B", 3.0)], "review 6475447260 of PR #99: B's was deleted");
+}
+
+#[test]
+fn a_click_on_a_midi_device_that_is_replaced_reaches_no_other_device() {
+    // the tick of a device that is not enabled
+    let mut h = settings_with_midi(&[("20:0", "X")], &[]);
+    click_while_a_device_is_replaced(&mut h, "X", "20:0", "A");
+    assert!(h.app.midi.enabled_ids().is_empty() && h.app.prefs.midi_enabled.is_empty());
+    // Reset and Fixed of an enabled one, whose address (and place in the list) another gets
+    for button in ["Reset velocity, A 20:0", "Fixed velocity, A 20:0"] {
+        let mut h = settings_with_midi(&[("20:0", "A 20:0")], &[("A", 2.0), ("B", 3.0)]);
+        h.app.midi.enable("20:0").unwrap();
+        h.frame(vec![]);
+        h.frame(vec![]);
+        click_while_a_device_is_replaced(&mut h, button, "20:0", "B 20:0");
+        assert!(h.node("Reset velocity, B 20:0").is_some(), "its row is where the other one's was");
+        let kept: Vec<_> = h.app.prefs.midi_velocity.iter().map(|v| (v.name.as_str(), v.multiplier, v.fixed)).collect();
+        assert_eq!(kept, [("A", 2.0, None), ("B", 3.0, None)], "{button}");
+    }
+    // the answer about one device is not another's
+    let mut h = settings_with_midi(&[("20:0", "A 20:0")], &[("A", 2.0), ("A", 0.5), ("B", 2.0), ("B", 0.5)]);
+    h.app.midi.enable("20:0").unwrap();
+    h.frame(vec![]);
+    h.frame(vec![]);
+    click_while_a_device_is_replaced(&mut h, "Velocity setting 2.00×, A 20:0", "20:0", "B 20:0");
+    assert!(h.node("Velocity setting 2.00×, B 20:0").is_some(), "still asked");
+    // and an undisturbed click still arrives
+    let at = h.node("Velocity setting 2.00×, B 20:0").unwrap().center();
+    h.click_at(at, egui::PointerButton::Primary);
+    assert_eq!(h.app.midi.velocity("20:0").multiplier(), 2.0);
+}
+
+#[test]
+fn an_answer_pressed_on_a_velocity_setting_that_comes_into_use_gives_no_other() {
+    // review 6476304316 of PR #99: two settings of one fixed velocity, a different multiplier
+    // under each, read alike and shared an id
+    let mut h = Harness::new(None);
+    h.app.midi.set_stable_port_ids(true);
+    let saved = |port: &str, m| rawdawg_midi::SavedVelocity { name: "Keys".into(), port: Some(port.into()), adjust: rawdawg_midi::VelocityAdjust::new(m, Some(100)) };
+    let kept = vec![saved("usb#a", 2.0), saved("usb#b", 0.5)];
+    h.app.midi.load_velocities(kept.clone());
+    let _keys = h.app.midi.add_test_device("usb#c", "Keys");
+    h.app.midi_devices_changed();
+    h.app.show_settings = true;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let pos = h.node("Velocity setting Fixed 100 (2.00×), Keys").expect("the first one's setting").center();
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.move_to(pos);
+    h.frame(vec![button(true)]);
+    h.app.midi.plug_test_devices(&[("usb#a", "Keys")]);
+    h.app.midi_rescan_counter = 59; // the automatic scan, in the next frame
+    h.frame(vec![button(false)]);
+    assert_eq!(h.app.midi.velocity("usb#a"), kept[0].adjust, "the first one is back");
+    h.frame(vec![]);
+    assert!(h.app.midi.velocity("usb#c").is_default(), "{:?}", h.app.midi.velocity("usb#c"));
+    assert_eq!(h.app.midi.saved_velocities(), kept);
+    // the other one is still offered, and is what its button says
+    let pos = h.node("Velocity setting Fixed 100 (0.50×), Keys").expect("still a question").center();
+    h.click_at(pos, egui::PointerButton::Primary);
+    assert_eq!(h.app.midi.velocity("usb#c"), kept[1].adjust);
+}
+
+#[test]
+fn ticking_a_midi_device_that_was_replaced_since_the_last_scan_enables_no_other() {
+    // review 6476304316 of PR #99: the row was still the old device's, but the port was opened
+    // by its address alone
+    let mut h = settings_with_midi(&[("20:0", "X 20:0")], &[]);
+    let pos = h.node("X 20:0").expect("listed").center();
+    h.app.midi.unplug_test_device("20:0");
+    h.app.midi.plug_test_devices(&[("20:0", "Y 20:0")]);
+    h.app.midi_rescan_counter = 0;
+    h.click_at(pos, egui::PointerButton::Primary);
+    assert!(h.app.midi.opened_test_device("20:0").is_none(), "never opened");
+    assert!(h.app.midi.enabled_ids().is_empty() && h.app.prefs.midi_enabled.is_empty());
+    assert!(h.app.status_line.contains("X 20:0"), "said: {}", h.app.status_line);
+    // the list shows what is there now, and that can be ticked
+    h.frame(vec![]);
+    let pos = h.node("Y 20:0").expect("found").center();
+    h.click_at(pos, egui::PointerButton::Primary);
+    assert!(h.app.midi.opened_test_device("20:0").is_some());
+    assert_eq!(h.app.prefs.midi_enabled, ["20:0"]);
+}
+
+#[test]
+fn ticking_a_midi_device_that_is_replaced_while_its_port_is_opened_enables_and_plays_no_other() {
+    // review 6476643712 of PR #99: the name was checked, then the address subscribed to
+    let mut h = settings_with_midi(&[("20:0", "X 20:0")], &[]);
+    let pos = h.node("X 20:0").expect("listed").center();
+    h.app.midi.swap_test_device_at_subscription("20:0", "Y 20:0", &[0x90, 60, 100]);
+    h.app.midi_rescan_counter = 0;
+    h.click_at(pos, egui::PointerButton::Primary);
+    assert!(h.app.midi.opened_test_device("20:0").is_none(), "closed again");
+    assert!(h.app.midi.enabled_ids().is_empty() && h.app.prefs.midi_enabled.is_empty());
+    assert!(h.app.status_line.contains("X 20:0"), "said: {}", h.app.status_line);
+    assert!(h.app.midi.last_velocity("20:0").is_none(), "its note was not let in");
+    h.frame(vec![]);
+    assert!(h.node("Y 20:0").is_some() && h.node("X 20:0").is_none(), "the list shows what is there now");
+}
+
+#[test]
+fn what_follows_the_midi_devices_in_settings_keeps_its_click_when_the_list_grows() {
+    // its id moved on with the list: the click was lost, or went to a neighbour
+    let mut h = settings_with_midi(&[], &[]);
+    let window = h.ctx.memory(|m| m.area_rect(egui::Id::unique("Settings"))).expect("Settings is open");
+    for _ in 0..30 {
+        h.scroll(egui::pos2(window.center().x, window.bottom() - 40.0), -90.0);
+    }
+    h.app.settings.plugin_path_input = "/nowhere/plugins".into();
+    h.app.midi.plug_test_devices(&[("20:0", "X"), ("24:0", "Y")]);
+    let pos = h.node("Add folder").expect("the plugin folders").center();
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.move_to(pos);
+    h.frame(vec![button(true)]);
+    h.app.midi_rescan_counter = 59; // the automatic scan, in the next frame
+    h.frame(vec![button(false)]);
+    assert_eq!(h.app.midi.devices().len(), 2, "found by that scan");
+    assert!(h.app.plugin_host.last_error.as_deref().is_some_and(|e| e.contains("is not a folder")), "{:?}", h.app.plugin_host.last_error);
+}
+
+#[test]
+fn a_velocity_drag_goes_on_when_the_list_moves_and_is_saved_when_its_device_goes() {
+    let mut h = settings_with_midi(&[("24:0", "M 24:0")], &[]);
+    h.app.midi.enable("24:0").unwrap();
+    h.frame(vec![]);
+    let slider = h.node("Velocity multiplier, M 24:0").expect("the slider");
+    let button =
+        |x: f32, pressed| egui::Event::PointerButton { pos: egui::pos2(x, slider.center().y), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let at = |part: f32| egui::pos2(slider.left() + slider.width() * part, slider.center().y);
+    let now = |h: &Harness| h.app.midi.velocity("24:0").multiplier();
+    h.move_to(slider.center());
+    h.frame(vec![button(slider.center().x, true)]);
+    h.move_to(at(0.4));
+    // a device that is listed before it: the slider is a row further down now
+    h.app.midi.plug_test_devices(&[("20:0", "A")]);
+    h.app.midi_rescan_counter = 59;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(h.node("Velocity multiplier, M 24:0").unwrap().top() > slider.top() + 5.0, "moved");
+    let before = now(&h);
+    h.move_to(at(0.5));
+    h.frame(vec![]);
+    assert!(now(&h) > before, "the drag goes on: {} after {before}", now(&h));
+    // its device goes before the button comes up
+    let (saves, last) = (h.app.prefs_saves.get(), now(&h));
+    h.app.midi.unplug_test_device("24:0");
+    h.app.midi_rescan_counter = 59;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(h.node("Velocity multiplier, M 24:0").is_none());
+    assert_eq!(h.app.prefs_saves.get(), saves, "not while the pointer is down");
+    h.frame(vec![button(at(0.5).x, false)]);
+    h.frame(vec![]);
+    assert_eq!(h.app.prefs_saves.get(), saves + 1);
+    assert_eq!(h.app.prefs.midi_velocity.iter().map(|v| v.multiplier).collect::<Vec<_>>(), [last]);
+}
+
+#[test]
+fn changing_the_velocity_of_a_device_known_by_its_name_alone_asks_whether_it_is_the_same() {
+    // review 6475447260 of PR #99: Reset on a new keyboard deleted what was kept for its twin
+    use egui::PointerButton::Primary;
+    let start = || {
+        let mut h = settings_with_midi(&[("20:0", "Keys 20:0")], &[("Keys", 2.0)]);
+        h.app.midi.enable("20:0").unwrap();
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert!(h.node("Same device as 2.00×, Keys 20:0").is_none(), "nothing changed, nothing asked");
+        h
+    };
+    let click = |h: &mut Harness, name: &str| {
+        let at = h.node(name).unwrap_or_else(|| panic!("no {name}")).center();
+        h.click_at(at, Primary);
+        h.frame(vec![]);
+    };
+    let kept = |h: &Harness| h.app.prefs.midi_velocity.iter().map(|v| v.multiplier).collect::<Vec<_>>();
+    let mut h = start();
+    click(&mut h, "Reset velocity, Keys 20:0");
+    assert_eq!((h.app.midi.velocity("20:0").multiplier(), kept(&h)), (1.0, vec![2.0, 1.0]));
+    assert!(h.node("Forget velocity 2.00×, Keys").is_none(), "asked once, at the device");
+    click(&mut h, "Another device than 2.00×, Keys 20:0");
+    assert_eq!(kept(&h), [2.0, 1.0]);
+    assert!(h.node("Same device as 2.00×, Keys 20:0").is_none() && h.node("Forget velocity 2.00×, Keys").is_some());
+    let mut h = start();
+    click(&mut h, "Reset velocity, Keys 20:0");
+    let saves = h.app.prefs_saves.get();
+    click(&mut h, "Same device as 2.00×, Keys 20:0");
+    assert!(kept(&h).is_empty() && h.node("Same device as 2.00×, Keys 20:0").is_none());
+    assert_eq!(h.app.prefs_saves.get(), saves + 1);
+}
+
+#[test]
+fn a_take_holds_the_adjusted_velocity_and_replays_it_unscaled() {
+    // issue #94, the whole way: the device's bytes, the route, the engine, the take, its replay
+    // with the setting still on. At the lowest velocity too, which a take used to raise to 0.01
+    // (review 6471695056 of PR #99)
+    use rawdawg_midi::VelocityAdjust;
+    let velocity_heard = |adjust: VelocityAdjust, want: f32| {
+        let mut h = Harness::with_engine();
+        h.audio_held = true; // rendered here, to hear it
+        let mut keys = h.app.midi.add_test_device("20:0", "Soft");
+        h.app.midi.set_velocity("20:0", adjust);
+        let peak = |h: &mut Harness, frames: usize| {
+            let mut peak = 0.0f32;
+            for _ in 0..frames {
+                h.frame(vec![]);
+                peak = h.play_blocks(BLOCKS_PER_FRAME).iter().fold(peak, |p, v| p.max(v.abs()));
+            }
+            peak
+        };
+        h.app.prefs.count_in_bars = 0;
+        h.app.set_record_armed(true);
+        h.app.play_pressed();
+        peak(&mut h, 2);
+        keys.send(1_000, &[0x90, 60, 40]);
+        let live = peak(&mut h, 60);
+        keys.send(900_000, &[0x90, 60, 0]);
+        peak(&mut h, 30);
+        h.app.set_record_armed(false);
+        peak(&mut h, 2);
+        let notes: Vec<_> = h.app.project.patterns[0].lanes.iter().flat_map(|l| &l.notes).map(|n| (n.pitch, n.velocity)).collect();
+        assert_eq!(notes, [(60, want)], "the take holds the note as adjusted");
+        assert!(live > 0.001, "heard live: {live}");
+        h.app.send(EngineCommand::Stop);
+        peak(&mut h, 200);
+        h.app.play_pressed();
+        let replay = peak(&mut h, 60);
+        assert!((replay / live - 1.0).abs() < 0.02, "replayed as it was played: {replay} for {live}");
+        live
+    };
+    let normal = velocity_heard(VelocityAdjust::new(2.0, None), 80.0 / 127.0);
+    let lowest = velocity_heard(VelocityAdjust::new(1.0, Some(1)), 1.0 / 127.0);
+    assert!(lowest < normal, "{lowest} under {normal}");
 }

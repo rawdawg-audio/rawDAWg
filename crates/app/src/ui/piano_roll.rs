@@ -15,9 +15,22 @@ use std::collections::HashSet;
 const KEYS_W: f32 = 52.0;
 const RULER_H: f32 = 20.0;
 const VEL_H: f32 = 72.0;
+/// Width kept in the header for the count of notes and of selected ones, and the least of it that
+/// is worth staying on a row for (the text is cut short there, whole on hover).
+const COUNT_W: f32 = 150.0;
+const COUNT_MIN_W: f32 = 60.0;
 const EXPR_H: f32 = 56.0;
 const MIN_ROW_H: f32 = 6.0;
 const MAX_ROW_H: f32 = 28.0;
+/// Points at a note's right end that grab its length, and the narrowest note that has them.
+const EDGE_GRAB: f32 = 7.0;
+const MIN_EDGE_NOTE_W: f32 = 10.0;
+
+/// Whether a press at `p` on the note drawn at `note` stretches it (else it moves it): one test
+/// for the press and for the pointer that announces it.
+fn on_resize_edge(note: Rect, p: Pos2) -> bool {
+    p.x > note.max.x - EDGE_GRAB && note.width() > MIN_EDGE_NOTE_W
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Snap {
@@ -214,23 +227,68 @@ enum Gesture {
         anchor_tick: i64,
         anchor_pitch: i32,
         moved: bool,
+        /// The pattern's size when the gesture began (it grows while notes pass its end, and
+        /// shrinks back to this when they come back).
+        start: Option<PatternSize>,
     },
-    /// Resize selected notes from their right edge.
+    /// Resize selected notes from their right edge; `stretched` once the pointer moved far enough
+    /// to change a length (a click, however long it is held, changes none). `drawn`: the note (a
+    /// chord's root) the press drew, there only once the gesture is committed.
     Resize {
         orig: Vec<Note>,
+        drawn: Option<NoteId>,
         anchor_tick: i64,
+        stretched: bool,
+        start: Option<PatternSize>,
     },
     Box {
         start: Pos2,
         additive: bool,
     },
-    Erase,
+    /// Right-button press: deletes the notes it passes over; `removed` once it deleted one (its
+    /// release then opens no menu).
+    Erase {
+        removed: bool,
+    },
     /// Velocity lane draw/ramp: (tick, velocity) of the press.
     Velocity {
         orig: Vec<Note>,
         start_tick: i64,
         start_vel: f32,
     },
+}
+
+impl Gesture {
+    /// The button that started the gesture: it alone drags and ends it (a second button pressed
+    /// or let go meanwhile does neither).
+    fn button(&self) -> egui::PointerButton {
+        match self {
+            Gesture::Erase { .. } => egui::PointerButton::Secondary,
+            _ => egui::PointerButton::Primary,
+        }
+    }
+}
+
+/// What the next note drawn copies: the note last touched in the roll (pressed, or drawn), with
+/// what the roll's own drags changed of it since.
+#[derive(Clone, Copy, Debug)]
+struct NoteTemplate {
+    /// That note; its values below stay when it is deleted.
+    source: Option<NoteId>,
+    length: i64,
+    velocity: f32,
+}
+
+impl Default for NoteTemplate {
+    fn default() -> Self {
+        Self { source: None, length: PPQ / 4, velocity: 0.8 }
+    }
+}
+
+impl NoteTemplate {
+    fn of(n: &Note) -> Self {
+        Self { source: Some(n.id), length: n.duration_ticks.0.max(1), velocity: n.velocity }
+    }
 }
 
 pub(crate) struct QuantizeDialog {
@@ -241,12 +299,219 @@ pub(crate) struct QuantizeDialog {
     /// The strength and grid last previewed: a frame that changes neither previews nothing
     /// again (no preview step, no recompile), however long the preview stays open.
     previewed: Option<(f32, i64)>,
+    /// What the notes captured for the preview are (`clipboard_preview`).
+    preview_target: Option<QuantizeTarget>,
+    /// What the dialog last drawn said it acts on: a click on Apply confirms that, and nothing
+    /// else.
+    shown: Option<QuantizeTarget>,
+}
+
+/// What a quantize acts on, always taken together: the lane the roll shows and the very notes of
+/// it (the selected ones, or all with none selected), whichever way they were chosen: a note an
+/// Undo brings into the lane is not one of "all" the dialog showed before (review 6470233535).
+struct QuantizeTarget {
+    pattern: PatternId,
+    channel: ChannelId,
+    notes: HashSet<NoteId>,
+}
+
+impl QuantizeTarget {
+    /// The lane shown and its notes a quantize acts on now, in the lane's order.
+    fn scope(app: &App) -> Option<(PatternId, ChannelId, impl Iterator<Item = &Note>)> {
+        let (pattern, channel) = target_ids(app)?;
+        let selection = &app.piano_roll.selection;
+        Some((pattern, channel, shown_lane(app).iter().filter(|n| selection.is_empty() || selection.contains(&n.id))))
+    }
+
+    fn now(app: &App) -> Option<Self> {
+        #[cfg(test)]
+        TARGETS_TAKEN.set(TARGETS_TAKEN.get() + 1);
+        let (pattern, channel, notes) = Self::scope(app)?;
+        Some(Self { pattern, channel, notes: notes.map(|n| n.id).collect() })
+    }
+
+    /// Whether a quantize would act on these notes now. In any order (a preview may reorder the
+    /// lane), and with nothing copied: the open dialog asks in every frame.
+    fn is_now(&self, app: &App) -> bool {
+        let Some((pattern, channel, notes)) = Self::scope(app) else { return false };
+        let mut found = 0;
+        (pattern, channel) == (self.pattern, self.channel) && notes.inspect(|_| found += 1).all(|n| self.notes.contains(&n.id)) && found == self.notes.len()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often a quantize target was taken (its notes' ids copied) in this test.
+    pub(crate) static TARGETS_TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The piano roll's note drags and its quantize preview each own the history's gesture under a
 /// name of their own (`super::gesture_owner`): neither resolves the other's, nor a control's.
 const OWNER: rawdawg_project::GestureOwner = super::gesture_owner::PIANO_ROLL;
 const QUANTIZE: rawdawg_project::GestureOwner = super::gesture_owner::QUANTIZE;
+
+/// Where the grid's notes are on screen: one mapping for drawing them, finding the note under the
+/// pointer and telling whether a pasted note can be reached (review 6446538227).
+#[derive(Clone, Copy, Debug)]
+struct Geometry {
+    /// The grid as laid out (where its coordinates start).
+    grid: Rect,
+    /// The part of it on screen: the editor's scroll area may clip a roll taller than it
+    /// (review 6448874705).
+    visible: Rect,
+    scroll_tick: f32,
+    ppt: f32,
+    view_top: f32,
+    row_h: f32,
+}
+
+impl Geometry {
+    fn x_of(&self, tick: i64) -> f32 {
+        self.grid.min.x + (tick as f32 - self.scroll_tick) * self.ppt
+    }
+    fn y_of(&self, pitch_edge: f32) -> f32 {
+        self.grid.min.y + (self.view_top - pitch_edge) * self.row_h
+    }
+    /// A note's rectangle (at least 3 points wide), as drawn and hit.
+    fn note_rect(&self, n: &Note) -> Rect {
+        Rect::from_min_max(
+            pos2(self.x_of(n.tick.0), self.y_of(f32::from(n.pitch) + 1.0)),
+            pos2(self.x_of(n.end_tick().0).max(self.x_of(n.tick.0) + 3.0), self.y_of(f32::from(n.pitch))),
+        )
+    }
+    /// Whether some of `n` is on screen (where it is drawn and can be pressed).
+    fn shows(&self, n: &Note) -> bool {
+        self.note_rect(n).intersects(self.visible)
+    }
+}
+
+/// The topmost note under `p`, as drawn: a selected one before any other.
+fn topmost_at<'a>(notes: &'a [Note], selection: &HashSet<NoteId>, geo: &Geometry, p: Pos2) -> Option<&'a Note> {
+    let under = |sel: bool| notes.iter().rev().find(|n| selection.contains(&n.id) == sel && geo.note_rect(n).contains(p));
+    under(true).or_else(|| under(false))
+}
+
+/// What a left press on a note starts, which the pointer shows before the press and keeps
+/// until the release.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NoteGrab {
+    Resize,
+    Move,
+}
+
+impl NoteGrab {
+    fn cursor(self) -> egui::CursorIcon {
+        match self {
+            NoteGrab::Resize => egui::CursorIcon::ResizeHorizontal,
+            NoteGrab::Move => egui::CursorIcon::Move,
+        }
+    }
+}
+
+/// Whether the history lets the roll's note drags edit: not held (a save), and no other edit's
+/// gesture open (the quantize preview's, a control's), which would refuse every step of the drag.
+fn history_admits_drag(app: &App) -> bool {
+    !app.history.is_held() && app.history.gesture_owner().is_none_or(|o| o == OWNER)
+}
+
+/// The selection a left press on note `n` leaves: Shift toggles `n`, a press on an unselected
+/// note selects it alone, a press on a selected one keeps the selection.
+fn select_on_press(selection: &mut HashSet<NoteId>, n: &Note, shift: bool) {
+    if shift {
+        if !selection.remove(&n.id) {
+            selection.insert(n.id);
+        }
+    } else if !selection.contains(&n.id) {
+        selection.clear();
+        selection.insert(n.id);
+    }
+}
+
+/// Keeps selected only the notes of the lane the roll shows (none when there is no such lane):
+/// the roll's edits act on the selected notes, or on all with none selected. Run by every edit,
+/// Undo and Redo as it is made, whether or not the roll is drawn (`App::try_apply`, `App::undo`,
+/// `App::redo`), so a note that went is not selected when a later step brings it back (review
+/// 6469814251); and by the roll's frame, for what changes without one (a cancelled drawing,
+/// another channel). One lookup a note while something is selected, and nothing more while the
+/// selection is in the lane.
+pub(crate) fn reconcile_selection(app: &mut App) {
+    if app.piano_roll.selection.is_empty() {
+        return;
+    }
+    let (notes, selection) = (shown_lane(app), &app.piano_roll.selection);
+    if notes.iter().filter(|n| selection.contains(&n.id)).count() != selection.len() {
+        let kept = notes.iter().map(|n| n.id).filter(|id| selection.contains(id)).collect();
+        app.piano_roll.selection = kept;
+    }
+}
+
+/// Whether a left press at `p` on note `n` of `notes` starts a drag, and which: none when the
+/// history refuses the roll's edits, or when the press leaves no note selected to drag (by
+/// `select_on_press`, only Shift on the last selected note does). One decision for the press and
+/// for the pointer that announces it; it copies nothing, as the hover asks it every frame (the
+/// lane is walked only for Shift on a selected note).
+fn press_drags(app: &App, notes: &[Note], n: &Note, p: Pos2, geo: &Geometry, shift: bool) -> Option<NoteGrab> {
+    if !history_admits_drag(app) {
+        return None;
+    }
+    let selection = &app.piano_roll.selection;
+    let leaves_notes = !(shift && selection.contains(&n.id)) || notes.iter().any(|x| x.id != n.id && selection.contains(&x.id));
+    leaves_notes.then(|| if on_resize_edge(geo.note_rect(n), p) { NoteGrab::Resize } else { NoteGrab::Move })
+}
+
+/// The pointer over the grid with no button held: what a left press at `pointer` would start,
+/// read from the roll as this frame left it (the next press acts on that). `over` is the press's
+/// own condition (the roll's surface holds the pointer: no menu or window in front). While a
+/// button is held there is no hover: a drag shows its own pointer (`drag_cursor`), and a press
+/// that started none (a Shift press that only deselected) shows the normal arrow until its release.
+fn hover_grab(app: &App, over: bool, pointer: Option<Pos2>, mods: egui::Modifiers, button_down: bool) -> Option<NoteGrab> {
+    if button_down || app.piano_roll.gesture.is_some() {
+        return None;
+    }
+    // Ctrl+press on a note box-selects
+    let p = pointer.filter(|p| over && !mods.command && app.piano_roll.grid_rect.contains(*p))?;
+    let (pid, cid) = target_ids(app)?;
+    let lane = app.project.pattern(pid)?.lanes.iter().find(|l| l.channel_id == cid)?;
+    let geo = app.piano_roll.geometry();
+    let n = topmost_at(&lane.notes, &app.piano_roll.selection, &geo, p)?;
+    press_drags(app, &lane.notes, n, p, &geo, mods.shift)
+}
+
+/// A gesture of the roll's that the roll did not see this frame (it is hidden: F6, F8, F9 or a
+/// tab switched the editor view mid-drag) ends here alone, as it would in the roll and in the
+/// roll's order: the release of the button that started it ends it as a release does
+/// (`end_unseen_gesture`), whatever other button is held; only a drag that goes on is cancelled
+/// by Escape (keeping the selection). Run at the frame's end.
+pub(crate) fn follow_unseen_gesture(app: &mut App, ctx: &egui::Context) {
+    let Some(button) = app.piano_roll.gesture.as_ref().map(Gesture::button) else { return };
+    if app.piano_roll.drawn_pass == ctx.cumulative_pass_nr() {
+        return;
+    }
+    // the release first, as the roll handles the pointer before its keys (review 6452635929);
+    // its release event counts also when the button is pressed again in the same frame, and the
+    // new press starts nothing of it (review 6452532137)
+    if ctx.input(|i| i.pointer.button_released(button) || !i.pointer.button_down(button)) {
+        end_unseen_gesture(app);
+        return;
+    }
+    // (read before the input lock: egui's memory and input share the context lock) Escape as the
+    // roll takes it: not from an open menu or a focused text field
+    let keys = !egui::Popup::is_any_open(ctx) && ctx.memory(|m| m.focused().is_none()) && app.main_window_takes_keys(ctx);
+    if keys && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        cancel_gesture(app);
+    }
+}
+
+/// The pointer of the roll's stretch or move under way. The frame shows it whether or not the
+/// roll is drawn: a drag goes on until the release also when the roll was hidden mid-drag (F6),
+/// and `follow_unseen_gesture` ends it then.
+pub(crate) fn drag_cursor(app: &App) -> Option<egui::CursorIcon> {
+    match app.piano_roll.gesture {
+        Some(Gesture::Resize { .. }) => Some(NoteGrab::Resize.cursor()),
+        Some(Gesture::Move { .. }) => Some(NoteGrab::Move.cursor()),
+        _ => None,
+    }
+}
 
 /// Screen position of (tick, pitch) inside the grid for the current view (tests).
 #[cfg_attr(not(test), allow(dead_code))]
@@ -269,18 +534,37 @@ pub(crate) struct PianoRollState {
     pub(crate) scroll_tick: f32,
     px_per_tick: f32,
     pub(crate) row_h: f32,
+    /// The note grid as last laid out, and the part of it on screen (what a paste scrolls its
+    /// notes into).
+    grid_rect: Rect,
+    grid_visible: Rect,
+    /// The visible part of the roll as last drawn, and the layer it was drawn on: whether the
+    /// pointer is over it (and not over a window in front of it) before it is drawn again.
+    surface: Rect,
+    surface_layer: Option<egui::LayerId>,
+    /// The roll takes this frame's editing keys (`takes_keys`, decided by the main window's
+    /// shortcuts before they read any): Undo and Redo are then left to it, run in order with its
+    /// own commands, or at the frame's end if it did not take them.
+    pub(crate) takes_keys: bool,
+    /// The egui pass the roll's interaction last ran in: a gesture the roll did not see in this
+    /// pass is followed by the frame (`follow_unseen_gesture`).
+    drawn_pass: u64,
     pub selection: HashSet<NoteId>,
     gesture: Option<Gesture>,
     /// Pattern/channel the gesture belongs to.
     gesture_target: Option<(PatternId, ChannelId)>,
-    last_len: i64,
-    /// Note sounding from the mouse (live note id, pitch).
-    audition: Vec<(u32, u8)>,
+    /// What the next note drawn copies.
+    template: NoteTemplate,
+    /// Notes sounding from the mouse: the channel each was sent to, its live note id, its pitch.
+    audition: Vec<(ChannelId, u32, u8)>,
     next_live_id: u32,
     pub clipboard: Vec<Note>,
     /// Notes captured when a quantize preview starts (restored through the gesture).
     clipboard_preview: Vec<Note>,
     pub quantize: Option<QuantizeDialog>,
+    /// The right-click menu is open: the lane it was opened on, and the grid line at or before
+    /// the point.
+    menu_at: Option<(PatternId, ChannelId, i64)>,
     /// Hovered-note tooltip text.
     hover_text: String,
     /// Channel shown when the selected channel is not a pattern lane target.
@@ -301,15 +585,22 @@ impl Default for PianoRollState {
             scroll_tick: 0.0,
             px_per_tick: 80.0 / PPQ as f32,
             row_h: 14.0,
+            grid_rect: Rect::NOTHING,
+            grid_visible: Rect::NOTHING,
+            drawn_pass: u64::MAX,
+            surface: Rect::NOTHING,
+            surface_layer: None,
+            takes_keys: false,
             selection: HashSet::new(),
             gesture: None,
             gesture_target: None,
-            last_len: PPQ / 4,
+            template: NoteTemplate::default(),
             audition: Vec::new(),
             next_live_id: 0x4D00_0000,
             clipboard: Vec::new(),
             clipboard_preview: Vec::new(),
             quantize: None,
+            menu_at: None,
             hover_text: String::new(),
             channel: None,
         }
@@ -319,6 +610,70 @@ impl Default for PianoRollState {
 impl PianoRollState {
     pub fn gesture_active(&self) -> bool {
         self.gesture.is_some()
+    }
+
+    /// The grid's mapping for the view as it is now (in the grid as last drawn).
+    fn geometry(&self) -> Geometry {
+        Geometry { grid: self.grid_rect, visible: self.grid_visible, scroll_tick: self.scroll_tick, ppt: self.px_per_tick, view_top: self.view_top, row_h: self.row_h }
+    }
+
+    /// Whether some of `n` shows in the grid as last drawn (where it can be pressed).
+    #[cfg(test)]
+    pub(crate) fn note_in_view(&self, n: &Note) -> bool {
+        self.geometry().shows(n)
+    }
+
+    /// Whether some of row `pitch` is on screen in the grid as last drawn.
+    #[cfg(test)]
+    pub(crate) fn pitch_in_view(&self, pitch: u8) -> bool {
+        let geo = self.geometry();
+        let (top, bottom) = (geo.y_of(f32::from(pitch) + 1.0), geo.y_of(f32::from(pitch)));
+        bottom > self.grid_visible.min.y && top < self.grid_visible.max.y
+    }
+
+    /// The grid as laid out and the part of it on screen, as last drawn (tests).
+    #[cfg(test)]
+    pub(crate) fn grid_rects(&self) -> (Rect, Rect) {
+        (self.grid_rect, self.grid_visible)
+    }
+
+    /// The range of `view_top` that keeps the grid's on-screen part within pitches 0–128: no
+    /// empty rows above the top one, nor below pitch 0 while there is room above.
+    fn view_top_range(&self) -> (f32, f32) {
+        let above = (self.grid_visible.min.y - self.grid_rect.min.y) / self.row_h;
+        let below = (self.grid_visible.max.y - self.grid_rect.min.y) / self.row_h;
+        let hi = 128.0 + above.max(0.0);
+        (below.min(hi), hi)
+    }
+
+    fn clamp_view_top(&mut self) {
+        let (lo, hi) = self.view_top_range();
+        if lo.is_finite() && hi.is_finite() {
+            self.view_top = self.view_top.clamp(lo, hi);
+        }
+    }
+
+    /// Scrolls, unless one of `notes` is on screen, so the one nearest to the middle of the
+    /// grid's on-screen part is: its row in that middle, and in time too if it is out of view
+    /// there.
+    fn reveal_notes(&mut self, notes: &[Note]) {
+        let geo = self.geometry();
+        let vis = self.grid_visible;
+        if !(vis.is_positive() && self.row_h > 0.0 && self.px_per_tick > 0.0) || notes.iter().any(|n| geo.shows(n)) {
+            return;
+        }
+        let middle = vis.center();
+        let Some(n) = notes.iter().min_by(|a, b| geo.note_rect(a).center().distance(middle).total_cmp(&geo.note_rect(b).center().distance(middle))) else {
+            return;
+        };
+        let r = geo.note_rect(n);
+        if r.max.y <= vis.min.y || r.min.y >= vis.max.y {
+            self.view_top = f32::from(n.pitch) + 0.5 + (middle.y - self.grid_rect.min.y) / self.row_h;
+            self.clamp_view_top();
+        }
+        if r.max.x <= vis.min.x || r.min.x >= vis.max.x {
+            self.scroll_tick = ((n.tick.0 + n.duration_ticks.0 / 2) as f32 - (middle.x - self.grid_rect.min.x) / self.px_per_tick).max(0.0);
+        }
     }
 
     /// Notes sounding while the pointer draws or moves them.
@@ -342,49 +697,83 @@ fn snap_round(tick: i64, grid: Option<i64>) -> i64 {
     }
 }
 
+/// `n` with its end moved by `dt` ticks, onto `grid` and at most to `limit`. It keeps its length,
+/// on the grid or not, until the pointer has moved half a grid step; its shortest length is one
+/// step, or its own when that is shorter.
+fn stretched_note(n: &Note, dt: i64, grid: Option<i64>, limit: i64) -> Note {
+    if snap_round(dt, grid) == 0 {
+        return *n;
+    }
+    let shortest = grid.unwrap_or(PPQ / 32).max(1).min(n.duration_ticks.0);
+    let end = snap_round(n.end_tick().0 + dt, grid).max(n.tick.0 + shortest);
+    // stretching past the end grows the pattern (see preview_update)
+    let end = end.min(limit).max(n.tick.0 + 1);
+    Note { duration_ticks: Tick(end - n.tick.0), ..*n }
+}
+
 fn velocity_color(v: f32) -> Color32 {
     let t = v.clamp(0.0, 1.0);
     let base = theme::ACCENT;
     Color32::from_rgb((base.r() as f32 * (0.45 + 0.55 * t)) as u8, (base.g() as f32 * (0.45 + 0.55 * t)) as u8, (base.b() as f32 * (0.45 + 0.55 * t)) as u8)
 }
 
-/// Pattern + channel the roll edits, with the lane's notes (empty when no lane yet).
-fn target(app: &App) -> Option<(PatternId, ChannelId, Vec<Note>, Tick)> {
+/// Pattern + channel the roll edits.
+fn target_ids(app: &App) -> Option<(PatternId, ChannelId)> {
     let pid = app.project.selected_pattern.or_else(|| app.project.patterns.first().map(|p| p.id))?;
     let cid = app.piano_roll.channel.filter(|c| app.project.channel(*c).is_some()).or(app.selected_channel).or_else(|| app.project.channels.first().map(|c| c.id))?;
+    Some((pid, cid))
+}
+
+/// The notes of the lane the roll shows (none when there is no such lane).
+fn shown_lane(app: &App) -> &[Note] {
+    let lane = target_ids(app).and_then(|(pid, cid)| app.project.pattern(pid)?.lanes.iter().find(|l| l.channel_id == cid));
+    lane.map_or(&[], |l| &l.notes)
+}
+
+/// Pattern + channel the roll edits, with the lane's notes (empty when no lane yet).
+fn target(app: &App) -> Option<(PatternId, ChannelId, Vec<Note>, Tick)> {
+    let (pid, cid) = target_ids(app)?;
     let pat = app.project.pattern(pid)?;
     let notes = pat.lanes.iter().find(|l| l.channel_id == cid).map(|l| l.notes.clone()).unwrap_or_default();
     Some((pid, cid, notes, pat.length_ticks))
 }
 
-fn audition_on(app: &mut App, pitch: u8, velocity: f32) {
+/// Sounds `pitch` on `channel`, the one the roll edits (`target_ids`: the channel chosen in the
+/// roll may be gone with its project), until `audition_off`, at `velocity` as given: a note's own,
+/// as its playback has it, however quiet (a note's velocity is always above 0, which would be a
+/// note-off).
+fn audition_on(app: &mut App, channel: ChannelId, pitch: u8, velocity: f32) {
     let id = app.piano_roll.next_live_id;
     app.piano_roll.next_live_id = app.piano_roll.next_live_id.wrapping_add(1);
-    if let Some(ch) = app.piano_roll.channel.or(app.selected_channel) {
-        app.send(EngineCommand::Live { channel: ch, event: TimedEvent::note_on(0, EventSource::Mouse, 0, id, pitch, velocity.clamp(0.05, 1.0)) });
-        app.piano_roll.audition.push((id, pitch));
+    app.send(EngineCommand::Live { channel, event: TimedEvent::note_on(0, EventSource::Mouse, 0, id, pitch, velocity) });
+    app.piano_roll.audition.push((channel, id, pitch));
+}
+
+/// Lets go of the notes `audition_on` sounds, each on the channel it was sent to, whichever the
+/// roll shows by now.
+pub(crate) fn audition_off(app: &mut App) {
+    for (channel, id, pitch) in std::mem::take(&mut app.piano_roll.audition) {
+        // (`send` also lets the key go in `held_notes`, even when its channel went away meanwhile)
+        app.send(EngineCommand::Live { channel, event: TimedEvent::note_off(0, EventSource::Mouse, 0, id, pitch) });
     }
 }
 
-pub(crate) fn audition_off(app: &mut App) {
-    let notes = std::mem::take(&mut app.piano_roll.audition);
-    let channel = app.piano_roll.channel.or(app.selected_channel);
-    for (id, pitch) in notes {
-        let off = TimedEvent::note_off(0, EventSource::Mouse, 0, id, pitch);
-        // the key is let go even when its channel went away meanwhile
-        app.held_notes.track(&off);
-        if let Some(ch) = channel {
-            app.send(EngineCommand::Live { channel: ch, event: off });
-        }
+/// The roll's part of the frame's sweep once no button is down: notes still sounding from the
+/// mouse stop. Its gesture is not ended here: a gesture the roll did not see ends in
+/// `follow_unseen_gesture` alone, by its own button, whatever other button is held (review
+/// 6452635929).
+pub(crate) fn finish_abandoned(app: &mut App) {
+    if app.piano_roll.gesture.is_none() && !app.piano_roll.audition.is_empty() {
+        audition_off(app);
     }
 }
 
 /// A gesture whose release the roll did not see (it was hidden mid-drag: F6, F8, F9 or a tab
-/// switched the editor view with the button still down) ends once no button is down, as its
-/// release would have: a drawn, moved or resized note is one undo step, a click on a note
-/// changes nothing, a box selection is dropped (there is no pointer over the roll to judge it),
-/// and the auditioned notes stop. The quantize preview is not a gesture: its dialog ends it.
-pub(crate) fn finish_abandoned(app: &mut App) {
+/// switched the editor view with the button still down) ends as its release would have: a
+/// drawn, moved or resized note is one undo step, a click on a note changes nothing, a box
+/// selection is dropped (there is no pointer over the roll to judge it), and the auditioned notes
+/// stop. The quantize preview is not a gesture: its dialog ends it.
+fn end_unseen_gesture(app: &mut App) {
     match app.piano_roll.gesture.take() {
         Some(Gesture::Box { .. }) => {}
         Some(Gesture::Move { moved: false, .. }) => {
@@ -392,7 +781,7 @@ pub(crate) fn finish_abandoned(app: &mut App) {
                 let _ = app.history.cancel_gesture(OWNER, &mut app.project);
             }
         }
-        Some(_) => commit_gesture(app),
+        Some(g) => commit_gesture(app, &g),
         None => {}
     }
     if !app.piano_roll.audition.is_empty() {
@@ -434,21 +823,80 @@ pub(crate) fn cancel_gesture(app: &mut App) {
     }
 }
 
-fn preview_update(app: &mut App, pid: PatternId, cid: ChannelId, notes: Vec<Note>) {
+/// A pattern's length, step count and step size (`Command::SetPatternLength`'s fields).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PatternSize {
+    length: Tick,
+    steps: u16,
+    step_ticks: Tick,
+}
+
+fn pattern_size(project: &rawdawg_project::Project, pid: PatternId) -> Option<PatternSize> {
+    project.pattern(pid).map(|p| PatternSize { length: p.length_ticks, steps: p.steps, step_ticks: p.step_ticks })
+}
+
+/// The size a pattern that was `start` at a gesture's beginning has while its notes end at
+/// `end`: `start` itself while they end inside it, else grown to the bar they end in (steps kept
+/// at their size, as `grown_length`); `None` past `MAX_GROWN_BARS`.
+fn size_for(project: &rawdawg_project::Project, start: PatternSize, end: i64) -> Option<PatternSize> {
+    if end <= start.length.0 {
+        return Some(start);
+    }
+    let bar = bar_ticks(project);
+    let bars = (end + bar - 1) / bar;
+    if bars > MAX_GROWN_BARS {
+        return None;
+    }
+    let length = Tick(bars * bar);
+    Some(PatternSize { length, steps: (length.0 / start.step_ticks.0.max(1)).clamp(1, 1024) as u16, step_ticks: start.step_ticks })
+}
+
+/// One step of a note gesture: `notes` replace theirs, and with `start` (a move or a resize)
+/// the pattern takes the size `size_for` gives, growing before the notes move past its end and
+/// shrinking after they came back (a length that notes cross is refused), all in the gesture.
+fn preview_update(app: &mut App, pid: PatternId, cid: ChannelId, notes: Vec<Note>, start: Option<PatternSize>) {
     // (refused while another edit's gesture is open: the previews below are then refused too)
     if !app.history.owns_gesture(OWNER) {
         let _ = app.history.begin_gesture(OWNER);
     }
-    // notes stretched past the end grow the pattern, in the same gesture (one undo step)
     let end = notes.iter().map(|n| n.end_tick().0).max().unwrap_or(0);
-    if let Some(grow) = grown_length(&app.project, pid, end)
-        && let Err(e) = app.history.preview(OWNER, &mut app.project, grow)
-    {
-        app.status_line = format!("Edit rejected: {e}");
+    let current = pattern_size(&app.project, pid);
+    let resize = start.and_then(|s| size_for(&app.project, s, end)).filter(|t| Some(*t) != current);
+    let grows = resize.zip(current).is_some_and(|(t, c)| t.length > c.length);
+    let set = resize.map(|t| Command::SetPatternLength { id: pid, length_ticks: t.length, steps: t.steps, step_ticks: t.step_ticks });
+    let mut steps = vec![Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes }];
+    if let Some(set) = set {
+        if grows { steps.insert(0, set) } else { steps.push(set) }
     }
-    if let Err(e) = app.history.preview(OWNER, &mut app.project, Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes }) {
-        app.status_line = format!("Edit rejected: {e}");
+    for cmd in steps {
+        if let Err(e) = app.history.preview(OWNER, &mut app.project, cmd) {
+            app.status_line = format!("Edit rejected: {e}");
+        }
     }
+}
+
+/// `orig` moved by `dt` ticks and `dp` semitones as one block: the offsets are limited for the
+/// whole group (its earliest start not before 0 nor its latest end past `max_end`, its pitches
+/// inside 0–127), so the distances between its notes never change. With `scale`, each moved
+/// pitch then lands on the scale.
+fn move_group(orig: &[Note], dt: i64, dp: i32, max_end: i64, scale: Option<(u8, ScaleMode)>) -> Vec<Note> {
+    let first = orig.iter().map(|n| n.tick.0).min().unwrap_or(0);
+    let last = orig.iter().map(|n| n.end_tick().0).max().unwrap_or(0);
+    let lo = orig.iter().map(|n| i32::from(n.pitch)).min().unwrap_or(0);
+    let hi = orig.iter().map(|n| i32::from(n.pitch)).max().unwrap_or(127);
+    let dt = dt.min(max_end - last).max(-first);
+    let dp = dp.clamp(-lo, 127 - hi);
+    orig.iter()
+        .map(|n| {
+            let mut pitch = i32::from(n.pitch) + dp;
+            if let Some((root, mode)) = scale
+                && dp != 0
+            {
+                pitch = snap_to_scale(pitch, root, mode);
+            }
+            Note { tick: Tick(n.tick.0 + dt), pitch: pitch.clamp(0, 127) as u8, ..*n }
+        })
+        .collect()
 }
 
 /// Patterns grow by themselves up to this many bars.
@@ -471,10 +919,35 @@ pub(crate) fn grown_length(project: &rawdawg_project::Project, pid: PatternId, e
     Some(Command::SetPatternLength { id: pid, length_ticks: length, steps, step_ticks: pat.step_ticks })
 }
 
-fn commit_gesture(app: &mut App) {
-    if app.history.owns_gesture(OWNER) {
-        let _ = app.history.commit_gesture(OWNER);
-        app.recompile();
+/// Ends the roll's drag `gesture` (already taken from the roll) as one undo step. What it changed
+/// of the note last touched, its length or its velocity, the next note drawn copies; a drag of
+/// other notes, one that changed nothing or one the history refused leaves that as it was, also
+/// where the note itself is no longer so (after an Undo; review 6466122136). A note it drew is the
+/// one last touched from here on, not before: a cancelled drawing touches none (review 6466416294).
+fn commit_gesture(app: &mut App, gesture: &Gesture) {
+    if !app.history.owns_gesture(OWNER) {
+        return;
+    }
+    let committed = app.history.commit_gesture(OWNER).is_ok();
+    app.recompile();
+    let (Gesture::Move { orig, .. } | Gesture::Resize { orig, .. } | Gesture::Velocity { orig, .. }) = gesture else { return };
+    let st = &mut app.piano_roll;
+    if committed && let Gesture::Resize { drawn: Some(root), .. } = gesture {
+        // (drawn with the template's length and velocity: only a drag of its length is left to copy)
+        st.template.source = Some(*root);
+    }
+    if committed
+        && let Some(before) = orig.iter().find(|n| Some(n.id) == st.template.source)
+        && let Some((pid, cid)) = st.gesture_target
+        && let Some(lane) = app.project.pattern(pid).and_then(|p| p.lanes.iter().find(|l| l.channel_id == cid))
+        && let Some(after) = lane.notes.iter().find(|n| n.id == before.id)
+    {
+        if after.duration_ticks != before.duration_ticks {
+            st.template.length = after.duration_ticks.0;
+        }
+        if after.velocity != before.velocity {
+            st.template.velocity = after.velocity;
+        }
     }
 }
 
@@ -489,15 +962,340 @@ fn quantize_notes(notes: &[Note], grid: i64, strength: f32) -> Vec<Note> {
         .collect()
 }
 
+/// One editing command the roll takes from the keyboard. Ctrl+C, Ctrl+X and Ctrl+V reach the
+/// app as `Event::Copy`, `Event::Cut` and `Event::Paste`, never as keys: `egui-winit` turns them
+/// into those (also the Copy/Cut/Paste keys and, on Windows, Ctrl+Insert, Shift+Delete and
+/// Shift+Insert). ADR 0022.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyAction {
+    Copy,
+    Cut,
+    Paste,
+    Delete,
+    Duplicate,
+    SelectAll,
+    /// By `steps` grid steps and `semitones`.
+    Nudge {
+        steps: i64,
+        semitones: i32,
+    },
+    Escape,
+    Undo,
+    Redo,
+    Save,
+}
+
+/// The main window's shortcuts the roll takes in order with its edits, as the main window
+/// matches them: Save (Ctrl+S), Undo (Ctrl+Z), Redo (Ctrl+Shift+Z, Ctrl+Y). For Undo and Redo a
+/// Ctrl+Alt chord is AltGr typing on Windows, not a shortcut.
+fn history_key(e: &egui::Event) -> Option<KeyAction> {
+    let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { return None };
+    if !modifiers.matches_logically(egui::Modifiers::CTRL) {
+        return None;
+    }
+    if *key == egui::Key::S {
+        return Some(KeyAction::Save);
+    }
+    if modifiers.alt {
+        return None;
+    }
+    match key {
+        egui::Key::Z if modifiers.shift => Some(KeyAction::Redo),
+        egui::Key::Z => Some(KeyAction::Undo),
+        egui::Key::Y => Some(KeyAction::Redo),
+        _ => None,
+    }
+}
+
+/// Whether the roll takes this frame's editing keys, Undo and Redo included (so a Paste then a
+/// Ctrl+Z in one frame undoes the paste, reviews 6446538227 and 6446893811): it is the editor the
+/// frame shows (after its F-keys), and the pointer is over it (where it was last drawn) or it is
+/// the key target. One decision, made before either reader takes a key.
+pub(crate) fn takes_keys(app: &App, ctx: &egui::Context) -> bool {
+    // as egui judges a hover: inside the roll's visible part, and its layer the top one there
+    // (a window in front of the roll, such as the user guide, keeps the keys from it; review
+    // 6447185166)
+    let over = app.piano_roll.surface_layer.is_some_and(|layer| ctx.rect_contains_pointer(layer, app.piano_roll.surface));
+    app.editor_view == super::EditorView::PianoRoll && (over || app.key_target == super::KeyTarget::PianoRoll)
+}
+
+/// The end of a frame whose Save, Undo and Redo keys were left to the roll: the ones it did not
+/// take (it was not drawn) run here, so none is lost.
+pub(crate) fn run_left_history_keys(app: &mut App, ctx: &egui::Context) {
+    if !std::mem::take(&mut app.piano_roll.takes_keys) || !app.main_window_takes_keys(ctx) || ctx.memory(|m| m.focused().is_some()) {
+        return;
+    }
+    let mut left = Vec::new();
+    ctx.input_mut(|i| {
+        i.events.retain(|e| match history_key(e) {
+            Some(a) => {
+                left.push(a);
+                false
+            }
+            None => true,
+        })
+    });
+    for a in left {
+        // (a Save that opens Save As holds the main window: the rest wait for it)
+        if !app.main_window_takes_keys(ctx) {
+            break;
+        }
+        match a {
+            KeyAction::Undo => app.undo(),
+            KeyAction::Redo => app.redo(),
+            _ => {
+                app.save_project_checked();
+            }
+        }
+    }
+}
+
+/// Takes the roll's commands out of the frame's input, in the order they came: each acts on
+/// the lane and the selection the ones before it left (a Paste then a Cut cuts what was pasted).
+/// A paste's text (or image) is not read: the roll pastes the notes it copied last. Keys match
+/// as `consume_key` matches them (extra Shift and Alt ignored), repeats included.
+/// While a menu or list is open (`popup_open`), its dismissal and navigation keys (Escape, the
+/// arrows) are left to it.
+fn take_key_actions(i: &mut egui::InputState, popup_open: bool) -> Vec<KeyAction> {
+    let mut actions = Vec::new();
+    i.events.retain(|e| {
+        let action = key_action(e, popup_open);
+        actions.extend(action);
+        action.is_none()
+    });
+    actions
+}
+
+/// The roll's command an input event is, if it is one.
+fn key_action(e: &egui::Event, popup_open: bool) -> Option<KeyAction> {
+    use egui::{Key, Modifiers};
+    match e {
+        egui::Event::Copy => Some(KeyAction::Copy),
+        egui::Event::Cut => Some(KeyAction::Cut),
+        egui::Event::Paste(_) | egui::Event::PasteImage(_) => Some(KeyAction::Paste),
+        egui::Event::Key { .. } if history_key(e).is_some() => history_key(e),
+        egui::Event::Key { key, pressed: true, modifiers, .. } => {
+            let plain = modifiers.matches_logically(Modifiers::NONE);
+            let navigation = matches!(key, Key::Escape | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown);
+            let ctrl = modifiers.matches_logically(Modifiers::CTRL);
+            let octave = if modifiers.shift { 12 } else { 1 };
+            match key {
+                _ if navigation && popup_open => None,
+                Key::Delete | Key::Backspace if plain => Some(KeyAction::Delete),
+                Key::D if ctrl => Some(KeyAction::Duplicate),
+                Key::A if ctrl => Some(KeyAction::SelectAll),
+                Key::ArrowLeft if plain => Some(KeyAction::Nudge { steps: -1, semitones: 0 }),
+                Key::ArrowRight if plain => Some(KeyAction::Nudge { steps: 1, semitones: 0 }),
+                Key::ArrowUp if plain => Some(KeyAction::Nudge { steps: 0, semitones: octave }),
+                Key::ArrowDown if plain => Some(KeyAction::Nudge { steps: 0, semitones: -octave }),
+                Key::Escape if plain => Some(KeyAction::Escape),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The Ctrl+S presses of this frame that come before any of the roll's edits (Copy and Select
+/// all may come before them: they change nothing a save writes), taken out of the input to run
+/// where the main window reads Ctrl+S, before the frame draws anything: a Ctrl+S in the frame
+/// File › Open… is clicked still saves, then Open opens (ADR 0013). A Ctrl+S after one of the
+/// roll's edits stays in order with them. Returns how many were taken, and the Copy and Select
+/// all before the first of them, which stay in the input: they run with the roll, after the
+/// frame's pointer edits, as without the Save (review 6448277943); only if that Save does open
+/// Save As, whose input fence then keeps the rest of the frame from the roll, does the main
+/// window run them at once (`run_leading_action`; review 6448002854). Whether it opens is read
+/// after the Save, never predicted (review 6448706220).
+pub(crate) fn take_leading_saves(i: &mut egui::InputState, popup_open: bool) -> (usize, Vec<KeyAction>) {
+    let mut saves = Vec::new();
+    let mut before = Vec::new();
+    for (at, e) in i.events.iter().enumerate() {
+        match key_action(e, popup_open) {
+            None => {}
+            Some(KeyAction::Save) => saves.push(at),
+            Some(a @ (KeyAction::Copy | KeyAction::SelectAll)) => {
+                if saves.is_empty() {
+                    before.push(a);
+                }
+            }
+            Some(_) => break,
+        }
+    }
+    if saves.is_empty() {
+        before.clear();
+    }
+    for at in saves.iter().rev() {
+        i.events.remove(*at);
+    }
+    (saves.len(), before)
+}
+
+/// Runs a Copy or Select all `take_leading_saves` found before a Save that opened Save As, on
+/// the lane the roll shows (and takes it out of the input, which the window's fence would drop).
+pub(crate) fn run_leading_action(app: &mut App, ctx: &egui::Context, action: KeyAction) {
+    let popup_open = egui::Popup::is_any_open(ctx);
+    ctx.input_mut(|i| {
+        if let Some(at) = i.events.iter().position(|e| key_action(e, popup_open) == Some(action)) {
+            i.events.remove(at);
+        }
+    });
+    match action {
+        KeyAction::Copy | KeyAction::SelectAll => {
+            let Some((pid, cid, _, _)) = target(app) else { return };
+            let lane = lane_notes(app, pid, cid);
+            if action == KeyAction::Copy {
+                let selected: Vec<Note> = lane.iter().filter(|n| app.piano_roll.selection.contains(&n.id)).copied().collect();
+                copy_selection(app, ctx, &selected);
+            } else {
+                app.piano_roll.selection = lane.iter().map(|n| n.id).collect();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Where the roll draws the playhead in a pattern `length` ticks long, and where Ctrl+V pastes
+/// when that is in view: in Pattern mode the position inside the looping pattern, in Song mode
+/// the song position itself (review 6446538227: one conversion for both).
+fn roll_playhead(app: &App, length: i64) -> Option<i64> {
+    let tick = app.playhead_tick()?;
+    Some(if length > 0 && app.transport_mode == rawdawg_audio_engine::TransportMode::Pattern { tick.rem_euclid(length) } else { tick })
+}
+
+/// The snap grid (`None`: off), the bar and the beat in ticks, from the project's meter as it is
+/// now (an Undo may have changed it; review 6448002854).
+fn snap_grid(app: &App) -> (Option<i64>, i64, i64) {
+    let bar = bar_ticks(&app.project);
+    (app.piano_roll.snap.ticks(bar, PPQ), bar, PPQ)
+}
+
+/// The lane's notes as they are now.
+fn lane_notes(app: &App, pid: PatternId, cid: ChannelId) -> Vec<Note> {
+    app.project.pattern(pid).and_then(|p| p.lanes.iter().find(|l| l.channel_id == cid)).map(|l| l.notes.clone()).unwrap_or_default()
+}
+
+/// How far a move may take notes in a pattern `length` ticks long: up to the longest pattern
+/// drawing grows to, or the pattern's own end when it is longer (an imported MIDI file's).
+fn move_limit(length: i64, bar: i64) -> i64 {
+    length.max(MAX_GROWN_BARS * bar)
+}
+
+fn count_notes(n: usize) -> String {
+    if n == 1 { "1 note".to_owned() } else { format!("{n} notes") }
+}
+
+/// What copy and cut put on the system clipboard: a description, not the notes. Some text must
+/// be there for the next Ctrl+V to arrive as a paste at all (`egui-winit` sends no event for an
+/// empty clipboard).
+pub(crate) fn clipboard_text(n: usize) -> String {
+    format!("{} from rawDAWg", count_notes(n))
+}
+
+/// The roll's clipboard: `selected`, their starts relative to the earliest of them.
+fn fill_clipboard(app: &mut App, ctx: &egui::Context, selected: &[Note]) {
+    let first = selected.iter().map(|n| n.tick.0).min().unwrap_or(0);
+    app.piano_roll.clipboard = selected.iter().map(|n| Note { tick: Tick(n.tick.0 - first), ..*n }).collect();
+    ctx.copy_text(clipboard_text(selected.len()));
+}
+
+/// Copy (Ctrl+C): the selected notes into the clipboard; the project is not touched. With
+/// nothing selected the clipboard keeps what it had.
+fn copy_selection(app: &mut App, ctx: &egui::Context, selected: &[Note]) {
+    if selected.is_empty() {
+        app.status_line = "Nothing to copy: select notes first".into();
+        return;
+    }
+    fill_clipboard(app, ctx, selected);
+    app.status_line = format!("{} copied", count_notes(selected.len()));
+}
+
+/// Cut (Ctrl+X): removes the selected notes in one undo step and puts them in the clipboard. A
+/// refused removal (another edit holds the history) changes nothing, the clipboard included.
+fn cut_selection(app: &mut App, ctx: &egui::Context, pid: PatternId, cid: ChannelId, selected: &[Note]) {
+    if selected.is_empty() {
+        app.status_line = "Nothing to cut: select notes first".into();
+        return;
+    }
+    if app.try_apply(Command::RemoveNotes { pattern_id: pid, channel_id: cid, note_ids: selected.iter().map(|n| n.id).collect() }) {
+        fill_clipboard(app, ctx, selected);
+        app.piano_roll.selection.clear();
+        app.status_line = format!("{} cut", count_notes(selected.len()));
+    }
+}
+
+/// Delete: removes the selected notes in one undo step.
+fn delete_selection(app: &mut App, pid: PatternId, cid: ChannelId, selected: &[Note]) {
+    if !selected.is_empty() && app.try_apply(Command::RemoveNotes { pattern_id: pid, channel_id: cid, note_ids: selected.iter().map(|n| n.id).collect() }) {
+        app.piano_roll.selection.clear();
+    }
+}
+
+/// Paste (Ctrl+V): the clipboard's notes under new ids, the earliest at `at`, the others at
+/// their distances from it, every one at its own length, pitch and velocity. The group goes in
+/// whole or not at all: past the pattern's end the pattern grows to the bar it ends in, in the
+/// same undo step, as drawing there does; past `MAX_GROWN_BARS` nothing is pasted. The pasted
+/// notes become the selection (and the roll the key target), scrolled into view if none shows.
+fn paste_at(app: &mut App, pid: PatternId, cid: ChannelId, at: i64, length: i64) {
+    if app.piano_roll.clipboard.is_empty() {
+        app.status_line = "Nothing to paste: copy notes in the piano roll first".into();
+        return;
+    }
+    let pasted: Vec<Note> = app.piano_roll.clipboard.iter().map(|n| Note { id: NoteId::new(), tick: Tick(at + n.tick.0), ..*n }).collect();
+    // a lane the project could not save is refused before anything changes (`AddNotes` does not
+    // count the notes; saving does)
+    let limit = rawdawg_project::validate::Limits::default().max_notes_per_lane;
+    let count = lane_notes(app, pid, cid).len();
+    if count + pasted.len() > limit {
+        app.status_line = format!("Not pasted: a lane holds at most {limit} notes ({count} here)");
+        return;
+    }
+    let end = pasted.iter().map(|n| n.end_tick().0).max().unwrap_or(at);
+    let grow = if end > length {
+        match grown_length(&app.project, pid, end) {
+            Some(g) => Some(g),
+            None => {
+                app.status_line = format!("Not pasted: the notes would reach past {MAX_GROWN_BARS} bars; paste them earlier or shorten them");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let grew_to = match &grow {
+        Some(Command::SetPatternLength { length_ticks, .. }) => Some(length_ticks.0),
+        _ => None,
+    };
+    let ids: HashSet<NoteId> = pasted.iter().map(|n| n.id).collect();
+    let n = pasted.len();
+    let shown = pasted.clone();
+    let add = Command::AddNotes { pattern_id: pid, channel_id: cid, notes: pasted };
+    let cmd = match grow {
+        Some(g) => Command::Batch { commands: vec![g, add] },
+        None => add,
+    };
+    if app.try_apply(cmd) {
+        let bar = bar_ticks(&app.project);
+        let st = &mut app.piano_roll;
+        st.selection = ids;
+        st.reveal_notes(&shown);
+        app.key_target = super::KeyTarget::PianoRoll;
+        let grew = grew_to.map(|t| format!("; the pattern grew to {} bars", t / bar)).unwrap_or_default();
+        app.status_line = format!("Pasted {} at {}{grew}. Drag them where you want", count_notes(n), fmt_pos(at, bar, PPQ));
+    }
+}
+
+/// The length of a bar at the song's start (as `grown_length` measures patterns).
+fn bar_ticks(project: &rawdawg_project::Project) -> i64 {
+    project.meter_map().ok().map(|m| m.bar_start_tick(1).0).filter(|t| *t > 0).unwrap_or(PPQ * 4)
+}
+
 pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
+    reconcile_selection(app);
     let Some((pid, cid, notes, _)) = target(app) else {
         ui.label("Add a channel and a pattern first.");
         return;
     };
-    let meter = app.project.meter_map().ok();
-    let beat_ticks = meter.as_ref().map(|m| m.position(Tick::ZERO)).map(|_| PPQ).unwrap_or(PPQ);
-    let bar_ticks = meter.as_ref().map(|m| m.bar_start_tick(1).0).filter(|t| *t > 0).unwrap_or(PPQ * 4);
-    let grid = app.piano_roll.snap.ticks(bar_ticks, beat_ticks);
+    let (grid, bar_ticks, beat_ticks) = snap_grid(app);
 
     // header
     let mut cmds: Vec<Command> = Vec::new();
@@ -524,7 +1322,8 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         });
         ui.selectable_value(&mut app.piano_roll.tool, Tool::Draw, "Draw")
             .on_hover_text("Click: add note · drag: move · right edge: resize · right-click: delete · right-drag: erase");
-        ui.selectable_value(&mut app.piano_roll.tool, Tool::Select, "Select").on_hover_text("Drag a box to select (Shift adds). Ctrl+drag does this in Draw mode too");
+        ui.selectable_value(&mut app.piano_roll.tool, Tool::Select, "Select")
+            .on_hover_text("Drag a box on empty grid to select (Shift adds); drag a note to move the selection. Ctrl+drag boxes in Draw mode too");
         ui.separator();
         ui.label("Chord");
         egui::ComboBox::from_id_salt("pr-chord").selected_text(app.piano_roll.chord.label()).show_ui(ui, |ui| {
@@ -549,10 +1348,18 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         ui.separator();
         if ui.button("Quantize…").on_hover_text("Move the selected notes (or all) toward the snap grid with a strength").clicked() && app.piano_roll.quantize.is_none() {
-            app.piano_roll.quantize = Some(QuantizeDialog { strength: 1.0, preview: false, previewing: false, previewed: None });
+            app.piano_roll.quantize = Some(QuantizeDialog { strength: 1.0, preview: false, previewing: false, previewed: None, preview_target: None, shown: None });
         }
         let sel = app.piano_roll.selection.len();
-        ui.label(egui::RichText::new(if sel == 0 { format!("{} notes", notes.len()) } else { format!("{sel} of {} selected", notes.len()) }).color(theme::TEXT_SECONDARY));
+        // (as wide as its row has room for, whatever it says: a header that wrapped for a longer
+        // text would move the grid under a press that selects or draws a note, and drag the note)
+        let count = if sel == 0 { format!("{} notes", notes.len()) } else { format!("{sel} of {} selected", notes.len()) };
+        let room = ui.available_size_before_wrap().x;
+        let width = if room < COUNT_MIN_W { COUNT_W } else { room.min(COUNT_W) };
+        ui.allocate_ui_with_layout(vec2(width, ui.spacing().interact_size.y), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_width(width);
+            ui.add(egui::Label::new(egui::RichText::new(count).color(theme::TEXT_SECONDARY)).truncate());
+        });
         let ctrl_count = app.project.pattern(pid).and_then(|p| p.lanes.iter().find(|l| l.channel_id == cid)).map(|l| l.controllers.len()).unwrap_or(0);
         if ctrl_count > 0
             && ui.small_button(format!("Clear {ctrl_count} controller events")).on_hover_text("Remove recorded pitch bend / CC / pressure from this lane (undoable)").clicked()
@@ -568,6 +1375,8 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     // the pattern may have changed through the selector
     let Some((pid2, cid2, notes, length)) = target(app).filter(|t| t.0 == pid && t.1 == cid).or_else(|| target(app)) else { return };
     let (pid, cid) = (pid2, cid2);
+    // the pattern's size before any gesture this frame starts
+    let size = pattern_size(&app.project, pid);
     if app.piano_roll.gesture_target.is_some_and(|t| t != (pid, cid)) {
         cancel_gesture(app);
     }
@@ -576,6 +1385,8 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     let avail = ui.available_size();
     let total_h = avail.y.max(220.0);
     let (full, _) = ui.allocate_exact_size(vec2(avail.x.max(300.0), total_h), Sense::hover());
+    app.piano_roll.surface = full.intersect(ui.clip_rect());
+    app.piano_roll.surface_layer = Some(ui.layer_id());
     let resp = ui.interact(full, egui::Id::unique("piano-roll-surface"), Sense::click_and_drag());
     let painter = ui.painter_at(full);
     painter.rect_filled(full, 3.0, theme::BACKGROUND);
@@ -583,6 +1394,8 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         app.project.pattern(pid).and_then(|p| p.lanes.iter().find(|l| l.channel_id == cid)).map(|l| l.controllers.clone()).unwrap_or_default();
     let expr_h = if controllers.is_empty() { 0.0 } else { EXPR_H };
     let grid_rect = Rect::from_min_max(pos2(full.min.x + KEYS_W, full.min.y + RULER_H), pos2(full.max.x, full.max.y - VEL_H - expr_h));
+    app.piano_roll.grid_rect = grid_rect;
+    app.piano_roll.grid_visible = grid_rect.intersect(ui.clip_rect());
     let keys_rect = Rect::from_min_max(pos2(full.min.x, grid_rect.min.y), pos2(grid_rect.min.x, grid_rect.max.y));
     let ruler_rect = Rect::from_min_max(pos2(grid_rect.min.x, full.min.y), pos2(full.max.x, grid_rect.min.y));
     let vel_rect = Rect::from_min_max(pos2(grid_rect.min.x, grid_rect.max.y), pos2(full.max.x, full.max.y - expr_h));
@@ -612,18 +1425,18 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                 st.view_top += scroll.y / st.row_h;
             }
         }
-        let rows = grid_rect.height() / st.row_h;
-        st.view_top = st.view_top.clamp(rows.min(128.0), 128.0);
+        st.clamp_view_top();
     }
     let (view_top, scroll_tick, ppt, row_h) = {
         let st = &app.piano_roll;
         (st.view_top, st.scroll_tick, st.px_per_tick, st.row_h)
     };
-    let x_of = |tick: i64| grid_rect.min.x + (tick as f32 - scroll_tick) * ppt;
-    let y_of = |pitch_edge: f32| grid_rect.min.y + (view_top - pitch_edge) * row_h;
+    let geo = Geometry { grid: grid_rect, visible: app.piano_roll.grid_visible, scroll_tick, ppt, view_top, row_h };
+    let x_of = |tick: i64| geo.x_of(tick);
+    let y_of = |pitch_edge: f32| geo.y_of(pitch_edge);
     let tick_at = |x: f32| (scroll_tick + (x - grid_rect.min.x) / ppt).floor() as i64;
     let pitch_at = |y: f32| (view_top - (y - grid_rect.min.y) / row_h).floor() as i32;
-    let note_rect = |n: &Note| Rect::from_min_max(pos2(x_of(n.tick.0), y_of(n.pitch as f32 + 1.0)), pos2(x_of(n.end_tick().0).max(x_of(n.tick.0) + 3.0), y_of(n.pitch as f32)));
+    let note_rect = |n: &Note| geo.note_rect(n);
 
     // rows + scale highlight
     let bottom_pitch = (view_top - grid_rect.height() / row_h).floor().max(0.0) as i32;
@@ -704,9 +1517,10 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         bar += 1;
     }
-    // notes
+    // notes: the selected ones last, on top (a paste onto the notes it was copied from shows the
+    // pasted ones, and a press takes them: `hit`)
     let selection = app.piano_roll.selection.clone();
-    for n in &notes {
+    for n in notes.iter().filter(|n| !selection.contains(&n.id)).chain(notes.iter().filter(|n| selection.contains(&n.id))) {
         let r = note_rect(n);
         if !r.intersects(grid_rect) {
             continue;
@@ -792,8 +1606,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     // playhead
-    if let Some(tick) = app.playhead_tick() {
-        let local = if length.0 > 0 && app.transport_mode == rawdawg_audio_engine::TransportMode::Pattern { tick.rem_euclid(length.0) } else { tick };
+    if let Some(local) = roll_playhead(app, length.0) {
         let x = x_of(local);
         if x >= grid_rect.min.x && x <= grid_rect.max.x {
             painter.line_segment([pos2(x, ruler_rect.min.y), pos2(x, full.max.y)], Stroke::new(1.5, theme::WARNING));
@@ -801,12 +1614,16 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     // --- interaction ---
+    app.piano_roll.drawn_pass = ui.ctx().cumulative_pass_nr();
     let mods = ui.input(|i| i.modifiers);
+    // (a press while a menu or list is open only closes it: egui reports no widget under the
+    // pointer outside the open popup, so `over` is false and no gesture starts)
     let ptr = PointerState::read(ui);
     let over = resp.contains_pointer();
     let pointer = ptr.pos;
     let effective_grid = if mods.alt { None } else { grid };
-    let hit = |p: Pos2| notes.iter().rev().find(|n| note_rect(n).contains(p)).cloned();
+    // the topmost note under `p`, as drawn: a selected one before any other
+    let hit = |p: Pos2| topmost_at(&notes, &selection, &geo, p).copied();
     app.piano_roll.hover_text.clear();
     if let Some(p) = resp.hover_pos()
         && grid_rect.contains(p)
@@ -823,38 +1640,39 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         && keys_rect.contains(p)
     {
         let pitch = pitch_at(p.y).clamp(0, 127) as u8;
-        audition_on(app, pitch, 0.8);
+        audition_on(app, cid, pitch, 0.8);
     }
 
-    // primary press in the grid
+    // primary press in the grid (a press starts nothing while a gesture runs: a second button
+    // neither replaces nor ends it)
     if ptr.primary_pressed
+        && app.piano_roll.gesture.is_none()
         && over
         && let Some(p) = pointer
         && grid_rect.contains(p)
     {
         app.key_target = super::KeyTarget::PianoRoll;
         let st = &mut app.piano_roll;
+        // a press on a note selects and moves (or resizes) it in both tools; the tools differ
+        // only on empty grid (Draw inserts, Select boxes), and Ctrl boxes from anywhere
         let box_mode = st.tool == Tool::Select || mods.command;
         match hit(p) {
-            Some(n) if !box_mode => {
-                if mods.shift {
-                    if !st.selection.remove(&n.id) {
-                        st.selection.insert(n.id);
-                    }
-                } else if !st.selection.contains(&n.id) {
-                    st.selection.clear();
-                    st.selection.insert(n.id);
+            Some(n) if !mods.command => {
+                // (no drag when the press only deselects, or the history refuses the edit)
+                let grab = press_drags(app, &notes, &n, p, &geo, mods.shift);
+                let st = &mut app.piano_roll;
+                select_on_press(&mut st.selection, &n, mods.shift);
+                st.template = NoteTemplate::of(&n);
+                if let Some(grab) = grab {
+                    let orig: Vec<Note> = notes.iter().filter(|x| st.selection.contains(&x.id)).copied().collect();
+                    st.gesture_target = Some((pid, cid));
+                    st.gesture = Some(match grab {
+                        NoteGrab::Resize => Gesture::Resize { orig, drawn: None, anchor_tick: tick_at(p.x), stretched: false, start: size },
+                        NoteGrab::Move => Gesture::Move { orig, anchor_tick: tick_at(p.x), anchor_pitch: pitch_at(p.y), moved: false, start: size },
+                    });
                 }
-                let sel: Vec<Note> = notes.iter().filter(|x| st.selection.contains(&x.id)).cloned().collect();
-                let on_edge = p.x > note_rect(&n).max.x - 7.0 && note_rect(&n).width() > 10.0;
-                st.gesture_target = Some((pid, cid));
-                st.gesture = Some(if on_edge {
-                    Gesture::Resize { orig: sel, anchor_tick: tick_at(p.x) }
-                } else {
-                    Gesture::Move { orig: sel, anchor_tick: tick_at(p.x), anchor_pitch: pitch_at(p.y), moved: false }
-                });
                 let (pitch, vel) = (n.pitch, n.velocity);
-                audition_on(app, pitch, vel);
+                audition_on(app, cid, pitch, vel);
             }
             Some(_) | None if box_mode => {
                 app.piano_roll.gesture = Some(Gesture::Box { start: p, additive: mods.shift });
@@ -868,7 +1686,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                     root = snap_to_scale(root, st.scale_root, st.scale_mode);
                 }
                 // past the end (or across it): the pattern grows to the bar the note ends in
-                let len = st.last_len.max(1);
+                let NoteTemplate { length: len, velocity, .. } = st.template;
                 let grow = grown_length(&app.project, pid, tick + len);
                 let fits = tick + len <= length.0 || grow.is_some();
                 if !fits {
@@ -879,10 +1697,22 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                     for iv in st.chord.intervals() {
                         let pitch = root + iv;
                         if (0..=127).contains(&pitch) {
-                            new_notes.push(Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(len), pitch: pitch as u8, velocity: 0.8, channel: 0 });
+                            new_notes.push(Note {
+                                unlatch_keeps: false,
+                                unlatch_spares_steps: false,
+                                unlatch: None,
+                                order: None,
+                                choke: None,
+                                id: NoteId::new(),
+                                tick: Tick(tick),
+                                duration_ticks: Tick(len),
+                                pitch: pitch as u8,
+                                velocity,
+                                channel: 0,
+                            });
                         }
                     }
-                    st.selection = new_notes.iter().map(|n| n.id).collect();
+                    let ids: HashSet<NoteId> = new_notes.iter().map(|n| n.id).collect();
                     let pitches: Vec<u8> = new_notes.iter().map(|n| n.pitch).collect();
                     let add = Command::AddNotes { pattern_id: pid, channel_id: cid, notes: new_notes.clone() };
                     let insert = match grow {
@@ -900,14 +1730,28 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                     if !app.history.owns_gesture(OWNER) {
                         let _ = app.history.begin_gesture(OWNER);
                     }
-                    if let Err(e) = app.history.preview(OWNER, &mut app.project, insert) {
-                        app.status_line = format!("Edit rejected: {e}");
-                    }
-                    // dragging right after insertion resizes the new notes
-                    app.piano_roll.gesture_target = Some((pid, cid));
-                    app.piano_roll.gesture = Some(Gesture::Resize { orig: new_notes, anchor_tick: tick });
-                    for pitch in pitches {
-                        audition_on(app, pitch, 0.8);
+                    // (refused while another edit's gesture is open or the history is held: then
+                    // nothing is drawn, and no length drag starts on notes that are not there)
+                    match app.history.preview(OWNER, &mut app.project, insert) {
+                        Err(e) => {
+                            app.status_line = format!("Edit rejected: {e}");
+                            if app.history.owns_gesture(OWNER) {
+                                let _ = app.history.cancel_gesture(OWNER, &mut app.project);
+                            }
+                        }
+                        Ok(()) => {
+                            app.piano_roll.selection = ids;
+                            // dragging right after insertion resizes the new notes, by how far
+                            // the pointer moves from the press
+                            app.piano_roll.gesture_target = Some((pid, cid));
+                            // (from the size before the insertion: a note drawn past the end and
+                            // dragged back inside gives the growth back)
+                            app.piano_roll.gesture =
+                                Some(Gesture::Resize { drawn: new_notes.first().map(|n| n.id), orig: new_notes, anchor_tick: tick_at(p.x), stretched: false, start: size });
+                            for pitch in pitches {
+                                audition_on(app, cid, pitch, velocity);
+                            }
+                        }
                     }
                 }
             }
@@ -915,19 +1759,23 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     // secondary press: delete / erase
     if ptr.secondary_pressed
+        && app.piano_roll.gesture.is_none()
         && over
         && let Some(p) = pointer
         && grid_rect.contains(p)
     {
-        app.piano_roll.gesture = Some(Gesture::Erase);
+        app.key_target = super::KeyTarget::PianoRoll;
+        let under = hit(p);
+        app.piano_roll.gesture = Some(Gesture::Erase { removed: under.is_some() });
         app.piano_roll.gesture_target = Some((pid, cid));
-        if let Some(n) = hit(p) {
+        if let Some(n) = under {
             app.piano_roll.selection.remove(&n.id);
             cmds.push(Command::RemoveNotes { pattern_id: pid, channel_id: cid, note_ids: vec![n.id] });
         }
     }
     // velocity lane press
     if ptr.primary_pressed
+        && app.piano_roll.gesture.is_none()
         && over
         && let Some(p) = pointer
         && vel_rect.contains(p)
@@ -939,16 +1787,15 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         app.piano_roll.gesture_target = Some((pid, cid));
     }
 
-    // drag updates (while a button is held)
-    if ptr.any_down()
-        && !ptr.primary_pressed
-        && !ptr.secondary_pressed
-        && app.piano_roll.gesture.is_some()
+    // drag updates (while the gesture's own button is held)
+    if let Some(button) = app.piano_roll.gesture.as_ref().map(Gesture::button)
+        && ptr.down(button)
+        && !ptr.pressed(button)
         && let Some(p) = pointer
     {
         let st = &mut app.piano_roll;
         match st.gesture.as_mut() {
-            Some(Gesture::Move { orig, anchor_tick, anchor_pitch, moved }) => {
+            Some(Gesture::Move { orig, anchor_tick, anchor_pitch, moved, start }) => {
                 let dt_raw = tick_at(p.x) - *anchor_tick;
                 let dp = pitch_at(p.y) - *anchor_pitch;
                 if dt_raw != 0 || dp != 0 {
@@ -957,51 +1804,39 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                 if *moved {
                     let first = orig.iter().map(|n| n.tick.0).min().unwrap_or(0);
                     let dt = snap_tick(first + dt_raw, effective_grid) - first;
-                    let (ssnap, root, mode) = (st.scale_snap, st.scale_root, st.scale_mode);
-                    let updated: Vec<Note> = orig
-                        .iter()
-                        .map(|n| {
-                            let mut pitch = (n.pitch as i32 + dp).clamp(0, 127);
-                            if ssnap && dp != 0 {
-                                pitch = snap_to_scale(pitch, root, mode);
-                            }
-                            let tick = (n.tick.0 + dt).clamp(0, (length.0 - n.duration_ticks.0).max(0));
-                            Note { tick: Tick(tick), pitch: pitch as u8, ..*n }
-                        })
-                        .collect();
-                    let changed_pitch = updated.first().map(|n| n.pitch) != st.audition.first().map(|a| a.1);
+                    let scale = st.scale_snap.then_some((st.scale_root, st.scale_mode));
+                    // past the end the pattern grows (preview_update), up to the longest one
+                    let limit = move_limit(start.map_or(length.0, |s| s.length.0), bar_ticks);
+                    let updated = move_group(orig, dt, dp, limit, scale);
+                    let start = *start;
+                    let changed_pitch = updated.first().map(|n| n.pitch) != st.audition.first().map(|a| a.2);
                     if changed_pitch && let Some(n) = updated.first() {
                         let (pitch, vel) = (n.pitch, n.velocity);
                         audition_off(app);
-                        audition_on(app, pitch, vel);
+                        audition_on(app, cid, pitch, vel);
                     }
-                    preview_update(app, pid, cid, updated);
+                    preview_update(app, pid, cid, updated, start);
                 }
             }
-            Some(Gesture::Resize { orig, anchor_tick }) => {
+            Some(Gesture::Resize { orig, anchor_tick, stretched, start, .. }) => {
                 let dt = tick_at(p.x) - *anchor_tick;
-                let updated: Vec<Note> = orig
-                    .iter()
-                    .map(|n| {
-                        let end = snap_round(n.end_tick().0 + dt, effective_grid).max(n.tick.0 + effective_grid.unwrap_or(PPQ / 32).max(1));
-                        // stretching past the end grows the pattern (see preview_update)
-                        let end = end.min(MAX_GROWN_BARS * PPQ * 4).max(n.tick.0 + 1);
-                        Note { duration_ticks: Tick(end - n.tick.0), ..*n }
-                    })
-                    .collect();
-                if let Some(n) = updated.first() {
-                    app.piano_roll.last_len = n.duration_ticks.0;
+                *stretched |= snap_round(dt, effective_grid) != 0;
+                if *stretched {
+                    let start = *start;
+                    let limit = move_limit(start.map_or(length.0, |s| s.length.0), bar_ticks);
+                    let updated: Vec<Note> = orig.iter().map(|n| stretched_note(n, dt, effective_grid, limit)).collect();
+                    preview_update(app, pid, cid, updated, start);
                 }
-                preview_update(app, pid, cid, updated);
             }
             Some(Gesture::Box { start, .. }) => {
                 let r = Rect::from_two_pos(*start, p);
                 painter.rect(r, 0.0, theme::ACCENT.linear_multiply(0.15), Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
             }
-            Some(Gesture::Erase) => {
+            Some(Gesture::Erase { removed }) => {
                 if grid_rect.contains(p)
                     && let Some(n) = hit(p)
                 {
+                    *removed = true;
                     st.selection.remove(&n.id);
                     cmds.push(Command::RemoveNotes { pattern_id: pid, channel_id: cid, note_ids: vec![n.id] });
                 }
@@ -1025,14 +1860,19 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                         }
                     })
                     .collect();
-                preview_update(app, pid, cid, updated);
+                preview_update(app, pid, cid, updated, None);
             }
             None => {}
         }
     }
-    // release
-    if app.piano_roll.gesture.is_some() && (ptr.any_released() || !ptr.any_down()) {
+    // release (of the gesture's own button: another one let go ends nothing)
+    // a right press the roll took (its erase gesture) ended this frame: whether it deleted a note
+    let mut right_press_ended: Option<bool> = None;
+    if let Some(button) = app.piano_roll.gesture.as_ref().map(Gesture::button)
+        && (ptr.released(button) || !ptr.down(button))
+    {
         match app.piano_roll.gesture.take() {
+            Some(Gesture::Erase { removed }) => right_press_ended = Some(removed),
             Some(Gesture::Box { start, additive }) => {
                 if let Some(p) = pointer {
                     let r = Rect::from_two_pos(start, p);
@@ -1053,7 +1893,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                     let _ = app.history.cancel_gesture(OWNER, &mut app.project);
                 }
             }
-            Some(_) => commit_gesture(app),
+            Some(g) => commit_gesture(app, &g),
             None => {}
         }
         audition_off(app);
@@ -1065,110 +1905,170 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     // keys (when the roll is hovered or focused)
     let text_focused = ui.memory(|m| m.focused().is_some());
     // (none while a file window holds the main window: `main_window_takes_keys`)
-    if (hovered || app.key_target == super::KeyTarget::PianoRoll) && !text_focused && app.main_window_takes_keys(ui.ctx()) {
-        let (del, dup, copy, cut, paste, all, left, right, up, down, esc) = ui.input_mut(|i| {
-            (
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Delete) || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace),
-                i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::D)),
-                i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::C)),
-                i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::X)),
-                i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::V)),
-                i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::A)),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) || i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowUp),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) || i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowDown),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-            )
-        });
-        let shift = mods.shift;
-        let selected: Vec<Note> = notes.iter().filter(|n| app.piano_roll.selection.contains(&n.id)).cloned().collect();
-        if esc {
-            cancel_gesture(app);
-            app.piano_roll.selection.clear();
-        }
-        if all {
-            app.piano_roll.selection = notes.iter().map(|n| n.id).collect();
-        }
-        if del && !selected.is_empty() {
-            cmds.push(Command::RemoveNotes { pattern_id: pid, channel_id: cid, note_ids: selected.iter().map(|n| n.id).collect() });
-            app.piano_roll.selection.clear();
-        }
-        if (copy || cut) && !selected.is_empty() {
-            let first = selected.iter().map(|n| n.tick.0).min().unwrap_or(0);
-            app.piano_roll.clipboard = selected.iter().map(|n| Note { tick: Tick(n.tick.0 - first), ..*n }).collect();
-            if cut {
-                cmds.push(Command::RemoveNotes { pattern_id: pid, channel_id: cid, note_ids: selected.iter().map(|n| n.id).collect() });
-                app.piano_roll.selection.clear();
+    // (the pointer's edits of this frame come first: the keys act on what they left)
+    for c in std::mem::take(&mut cmds) {
+        app.apply(c);
+    }
+    // (whether it takes them was decided with the frame's shortcuts: `takes_keys`)
+    let popup_open = egui::Popup::is_any_open(ui.ctx());
+    if app.piano_roll.takes_keys && !text_focused && app.main_window_takes_keys(ui.ctx()) {
+        let actions = ui.input_mut(|i| take_key_actions(i, popup_open));
+        for action in actions {
+            // a Save that opened Save As holds the main window: the commands after it are not
+            // taken, as the window's input fence would not have let them through
+            if !app.main_window_takes_keys(ui.ctx()) {
+                break;
             }
-            app.status_line = format!("{} note(s) copied", app.piano_roll.clipboard.len());
-        }
-        if paste && !app.piano_roll.clipboard.is_empty() {
-            // at the playhead (snapped) when it is in view, else at the view start
-            let visible = (scroll_tick as i64)..=((scroll_tick + grid_rect.width() / ppt.max(1e-6)) as i64);
-            let at = app.playhead_tick().map(|t| if length.0 > 0 { t.rem_euclid(length.0) } else { t }).filter(|t| visible.contains(t)).unwrap_or(scroll_tick as i64);
-            let at = snap_tick(at, grid).max(0);
-            let pasted: Vec<Note> = app
-                .piano_roll
-                .clipboard
-                .iter()
-                .filter(|n| at + n.tick.0 < length.0)
-                .map(|n| Note { id: NoteId::new(), tick: Tick(at + n.tick.0), duration_ticks: Tick(n.duration_ticks.0.min(length.0 - at - n.tick.0)), ..*n })
-                .collect();
-            app.piano_roll.selection = pasted.iter().map(|n| n.id).collect();
-            if !pasted.is_empty() {
-                cmds.push(Command::AddNotes { pattern_id: pid, channel_id: cid, notes: pasted });
+            // the project's own commands need no lane: an Undo may leave the roll without one,
+            // and a Redo or Save after it still runs (review 6448277943)
+            match action {
+                KeyAction::Undo => {
+                    app.undo();
+                    continue;
+                }
+                KeyAction::Redo => {
+                    app.redo();
+                    continue;
+                }
+                KeyAction::Save => {
+                    app.save_project_checked();
+                    continue;
+                }
+                _ => {}
             }
-        }
-        if dup && !selected.is_empty() {
-            // duplicate after the selection, by its length rounded up to the grid
-            let first = selected.iter().map(|n| n.tick.0).min().unwrap_or(0);
-            let last = selected.iter().map(|n| n.end_tick().0).max().unwrap_or(0);
-            let span = match grid {
-                Some(g) => ((last - first + g - 1) / g).max(1) * g,
-                None => last - first,
-            };
-            let dupes: Vec<Note> = selected
-                .iter()
-                .filter(|n| n.tick.0 + span < length.0)
-                .map(|n| Note { id: NoteId::new(), tick: Tick(n.tick.0 + span), duration_ticks: Tick(n.duration_ticks.0.min(length.0 - n.tick.0 - span)), ..*n })
-                .collect();
-            if dupes.is_empty() {
-                app.status_line = "Nothing fits after the selection; lengthen the pattern".into();
-            } else {
-                app.piano_roll.selection = dupes.iter().map(|n| n.id).collect();
-                cmds.push(Command::AddNotes { pattern_id: pid, channel_id: cid, notes: dupes });
+            // each command acts on the pattern, lane and selection as the ones before it left
+            // them: an Undo may have selected another pattern (review 6447610521)
+            let Some((pid, cid, _, _)) = target(app) else { continue };
+            let (grid, bar_ticks, _) = snap_grid(app);
+            let lane = lane_notes(app, pid, cid);
+            let selected: Vec<Note> = lane.iter().filter(|n| app.piano_roll.selection.contains(&n.id)).copied().collect();
+            let length = app.project.pattern(pid).map_or(length.0, |p| p.length_ticks.0);
+            match action {
+                KeyAction::Escape => {
+                    cancel_gesture(app);
+                    app.piano_roll.selection.clear();
+                }
+                KeyAction::SelectAll => app.piano_roll.selection = lane.iter().map(|n| n.id).collect(),
+                KeyAction::Delete => delete_selection(app, pid, cid, &selected),
+                KeyAction::Copy => copy_selection(app, ui.ctx(), &selected),
+                KeyAction::Cut => cut_selection(app, ui.ctx(), pid, cid, &selected),
+                KeyAction::Paste => {
+                    // at the playhead (snapped) when it is in view, else at the view start
+                    let visible = (scroll_tick as i64)..=((scroll_tick + grid_rect.width() / ppt.max(1e-6)) as i64);
+                    let at = roll_playhead(app, length).filter(|t| visible.contains(t)).unwrap_or(scroll_tick as i64);
+                    paste_at(app, pid, cid, snap_tick(at, grid).max(0), length);
+                }
+                KeyAction::Duplicate if !selected.is_empty() => {
+                    // duplicate after the selection, by its length rounded up to the grid
+                    let first = selected.iter().map(|n| n.tick.0).min().unwrap_or(0);
+                    let last = selected.iter().map(|n| n.end_tick().0).max().unwrap_or(0);
+                    let span = match grid {
+                        Some(g) => ((last - first + g - 1) / g).max(1) * g,
+                        None => last - first,
+                    };
+                    let dupes: Vec<Note> = selected
+                        .iter()
+                        .filter(|n| n.tick.0 + span < length)
+                        .map(|n| Note { id: NoteId::new(), tick: Tick(n.tick.0 + span), duration_ticks: Tick(n.duration_ticks.0.min(length - n.tick.0 - span)), ..*n })
+                        .collect();
+                    let ids: HashSet<NoteId> = dupes.iter().map(|n| n.id).collect();
+                    if dupes.is_empty() {
+                        app.status_line = "Nothing fits after the selection; lengthen the pattern".into();
+                    } else if app.try_apply(Command::AddNotes { pattern_id: pid, channel_id: cid, notes: dupes }) {
+                        app.piano_roll.selection = ids;
+                    }
+                }
+                KeyAction::Duplicate => {}
+                KeyAction::Undo | KeyAction::Redo | KeyAction::Save => {}
+                KeyAction::Nudge { steps, semitones } => {
+                    // the selection as one block, as a drag moves it; past the end the pattern
+                    // grows (up to the longest pattern drawing makes, or its own end if longer)
+                    let moved = move_group(&selected, steps * grid.unwrap_or(PPQ / 4), semitones, move_limit(length, bar_ticks), None);
+                    if moved != selected {
+                        let end = moved.iter().map(|n| n.end_tick().0).max().unwrap_or(0);
+                        let update = Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: moved };
+                        app.apply(match grown_length(&app.project, pid, end) {
+                            Some(grow) => Command::Batch { commands: vec![grow, update] },
+                            None => update,
+                        });
+                    }
+                }
             }
-        }
-        if (left || right || up || down) && !selected.is_empty() {
-            let dt = if left {
-                -grid.unwrap_or(PPQ / 4)
-            } else if right {
-                grid.unwrap_or(PPQ / 4)
-            } else {
-                0
-            };
-            let dp = if up {
-                if shift { 12 } else { 1 }
-            } else if down {
-                if shift { -12 } else { -1 }
-            } else {
-                0
-            };
-            let moved: Vec<Note> = selected
-                .iter()
-                .map(|n| Note { tick: Tick((n.tick.0 + dt).clamp(0, (length.0 - n.duration_ticks.0).max(0))), pitch: (n.pitch as i32 + dp).clamp(0, 127) as u8, ..*n })
-                .collect();
-            cmds.push(Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: moved });
         }
     }
-    for c in cmds {
-        app.apply(c);
+    // the right-click menu: a right-click on empty grid that deleted nothing opens it (on a note
+    // a right-click deletes it, and opens nothing; owner decision 2026-12-21)
+    // (only from a right press the roll took: egui may report a right-click during a left drag it
+    // has not recognised yet, a press the roll refused while its drag runs; review 6452532137)
+    if resp.secondary_clicked() && right_press_ended == Some(false) {
+        app.piano_roll.menu_at = resp.interact_pointer_pos().filter(|p| grid_rect.contains(*p) && hit(*p).is_none()).map(|p| (pid, cid, snap_tick(tick_at(p.x), grid).max(0)));
+    }
+    if let Some((menu_pid, menu_cid, at)) = app.piano_roll.menu_at {
+        if target_ids(app) == Some((menu_pid, menu_cid)) {
+            grid_menu(app, &resp, menu_pid, menu_cid, at);
+        } else {
+            // an Undo or a Redo with the menu open left its pattern: it closes (egui forgets a
+            // popup that is not drawn), and a click on it in the same frame chooses nothing
+            app.piano_roll.menu_at = None;
+        }
     }
     if !app.piano_roll.hover_text.is_empty() {
         resp.clone().on_hover_text_at_pointer(app.piano_roll.hover_text.clone());
     }
-    quantize_dialog(app, ui, pid, cid, grid.unwrap_or(PPQ / 4));
+    // ↔ where a press would stretch a note, ✥ where it would move notes (after the keys: an
+    // Escape that cancelled a drag, or a Delete that removed the note, leaves no stale pointer;
+    // a drag's own pointer is the frame's, `drag_cursor`)
+    if let Some(grab) = hover_grab(app, over, pointer, mods, ptr.any_down()) {
+        ui.ctx().set_cursor_icon(grab.cursor());
+    }
+    quantize_dialog(app, ui);
+}
+
+#[derive(Clone, Copy)]
+enum MenuChoice {
+    Cut,
+    Copy,
+    Paste,
+    Delete,
+    SelectAll,
+}
+
+/// The grid's right-click menu, open for the grid line `at`; what is chosen in it acts as its key.
+fn grid_menu(app: &mut App, resp: &egui::Response, pid: PatternId, cid: ChannelId, at: i64) {
+    let lane: Vec<Note> = app.project.pattern(pid).and_then(|p| p.lanes.iter().find(|l| l.channel_id == cid)).map(|l| l.notes.clone()).unwrap_or_default();
+    let selected: Vec<Note> = lane.iter().filter(|n| app.piano_roll.selection.contains(&n.id)).copied().collect();
+    let can_paste = !app.piano_roll.clipboard.is_empty();
+    let mut choice = None;
+    let shown = resp.context_menu(|ui| {
+        let items = [
+            (MenuChoice::Cut, "Cut", "Ctrl+X", !selected.is_empty()),
+            (MenuChoice::Copy, "Copy", "Ctrl+C", !selected.is_empty()),
+            (MenuChoice::Paste, "Paste here", "Ctrl+V", can_paste),
+            (MenuChoice::Delete, "Delete", "Del", !selected.is_empty()),
+            (MenuChoice::SelectAll, "Select all", "Ctrl+A", !lane.is_empty()),
+        ];
+        for (item, text, keys, enabled) in items {
+            if ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(keys)).clicked() {
+                choice = Some(item);
+                ui.close();
+            }
+        }
+    });
+    if shown.is_none() {
+        app.piano_roll.menu_at = None;
+    }
+    let length = app.project.pattern(pid).map(|p| p.length_ticks.0).unwrap_or(0);
+    match choice {
+        Some(MenuChoice::Cut) => cut_selection(app, &resp.ctx, pid, cid, &selected),
+        Some(MenuChoice::Copy) => copy_selection(app, &resp.ctx, &selected),
+        Some(MenuChoice::Paste) => paste_at(app, pid, cid, at, length),
+        Some(MenuChoice::Delete) => delete_selection(app, pid, cid, &selected),
+        Some(MenuChoice::SelectAll) => app.piano_roll.selection = lane.iter().map(|n| n.id).collect(),
+        None => {}
+    }
+    if choice.is_some() {
+        app.piano_roll.menu_at = None;
+    }
 }
 
 fn fmt_pos(tick: i64, bar_ticks: i64, beat_ticks: i64) -> String {
@@ -1182,8 +2082,22 @@ fn fmt_len(ticks: i64) -> String {
     if ticks % (PPQ / 4) == 0 { format!("{}/16", ticks / (PPQ / 4)) } else { format!("{ticks}t") }
 }
 
-fn quantize_dialog(app: &mut App, ui: &mut egui::Ui, pid: PatternId, cid: ChannelId, grid: i64) {
+/// The notes a quantize acts on now, as they are.
+fn quantize_base(app: &App) -> Vec<Note> {
+    QuantizeTarget::scope(app).map(|(_, _, notes)| notes.copied().collect()).unwrap_or_default()
+}
+
+/// The quantize dialog. It acts on what the roll shows and has selected once the frame's keys and
+/// edits are done (`QuantizeTarget`), the preview and Apply alike, and says so; an Apply clicked in
+/// the frame that changed this from what the dialog said (an Undo's) is not carried out.
+fn quantize_dialog(app: &mut App, ui: &mut egui::Ui) {
+    // (closed, as nearly always, it costs nothing; without a lane to act on it waits, open)
+    if app.piano_roll.quantize.is_none() {
+        return;
+    }
+    let Some((pid, cid)) = target_ids(app) else { return };
     let Some(mut q) = app.piano_roll.quantize.take() else { return };
+    let grid = snap_grid(app).0.unwrap_or(PPQ / 4);
     let mut open = true;
     let mut apply = false;
     let mut cancel = false;
@@ -1206,17 +2120,18 @@ fn quantize_dialog(app: &mut App, ui: &mut egui::Ui, pid: PatternId, cid: Channe
             q.previewing = false;
         }
     });
-    let target_notes = |app: &App| -> Vec<Note> {
-        let notes = app.project.pattern(pid).and_then(|p| p.lanes.iter().find(|l| l.channel_id == cid)).map(|l| l.notes.clone()).unwrap_or_default();
-        if app.piano_roll.selection.is_empty() { notes } else { notes.into_iter().filter(|n| app.piano_roll.selection.contains(&n.id)).collect() }
-    };
     if q.previewing {
         // preview through the history gesture so the raw notes come back on cancel
+        // (of the notes Apply would change: when others are selected, those of the last one go
+        // back first)
+        if app.history.owns_gesture(QUANTIZE) && !q.preview_target.as_ref().is_some_and(|t| t.is_now(app)) {
+            let _ = app.history.cancel_gesture(QUANTIZE, &mut app.project);
+        }
         // its own gesture: refused while another edit's is open (it then previews nothing, and
         // takes the next frame's chance)
         if !app.history.owns_gesture(QUANTIZE) && app.history.begin_gesture(QUANTIZE).is_ok() {
-            let base = target_notes(app);
-            app.piano_roll.clipboard_preview = base;
+            app.piano_roll.clipboard_preview = quantize_base(app);
+            q.preview_target = QuantizeTarget::now(app);
             q.previewed = None;
         }
         if app.history.owns_gesture(QUANTIZE) && q.previewed != Some((q.strength, grid)) {
@@ -1230,11 +2145,15 @@ fn quantize_dialog(app: &mut App, ui: &mut egui::Ui, pid: PatternId, cid: Channe
         let _ = app.history.cancel_gesture(QUANTIZE, &mut app.project);
         app.recompile();
     }
+    if apply && !q.shown.as_ref().is_some_and(|t| t.is_now(app)) {
+        app.status_line = "Not quantized: the notes it would change are others now. Check the Quantize dialog, then click Apply again".into();
+        apply = false;
+    }
     if apply {
         if app.history.owns_gesture(QUANTIZE) {
             let _ = app.history.cancel_gesture(QUANTIZE, &mut app.project);
         }
-        let base = target_notes(app);
+        let base = quantize_base(app);
         let quantized = quantize_notes(&base, grid, q.strength);
         app.apply(Command::UpdateNotes { pattern_id: pid, channel_id: cid, notes: quantized });
         app.status_line = format!("Quantized {} note(s) at {:.0} %", base.len(), q.strength * 100.0);
@@ -1244,6 +2163,9 @@ fn quantize_dialog(app: &mut App, ui: &mut egui::Ui, pid: PatternId, cid: Channe
             app.recompile();
         }
     } else {
+        if !q.shown.as_ref().is_some_and(|t| t.is_now(app)) {
+            q.shown = QuantizeTarget::now(app);
+        }
         app.piano_roll.quantize = Some(q);
     }
 }
@@ -1267,7 +2189,19 @@ mod tests {
 
     #[test]
     fn quantize_strength_moves_proportionally_and_keeps_order() {
-        let n = |tick: i64| Note { id: NoteId::new(), tick: Tick(tick), duration_ticks: Tick(100), pitch: 60, velocity: 0.8, channel: 0 };
+        let n = |tick: i64| Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(tick),
+            duration_ticks: Tick(100),
+            pitch: 60,
+            velocity: 0.8,
+            channel: 0,
+        };
         let notes = vec![n(250), n(470), n(1000)];
         let full = quantize_notes(&notes, 240, 1.0);
         assert_eq!(full.iter().map(|x| x.tick.0).collect::<Vec<_>>(), vec![240, 480, 960]);
@@ -1276,6 +2210,30 @@ mod tests {
         let none = quantize_notes(&notes, 240, 0.0);
         assert_eq!(none.iter().map(|x| x.tick.0).collect::<Vec<_>>(), vec![250, 470, 1000]);
         assert_eq!(full[0].id, notes[0].id, "ids survive quantization (undo exact)");
+    }
+
+    #[test]
+    fn a_group_moves_as_one_block() {
+        let n = |tick: i64, pitch: u8| Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(tick),
+            duration_ticks: Tick(240),
+            pitch,
+            velocity: 0.8,
+            channel: 0,
+        };
+        let group = vec![n(480, 60), n(960, 67)];
+        let shape = |v: &[Note]| v.iter().map(|x| (x.tick.0, x.pitch)).collect::<Vec<_>>();
+        assert_eq!(shape(&move_group(&group, 240, 2, 10_000, None)), vec![(720, 62), (1200, 69)], "inside the limits: as asked");
+        assert_eq!(shape(&move_group(&group, -5000, -100, 10_000, None)), vec![(0, 0), (480, 7)], "stopped at 0 and pitch 0 together");
+        assert_eq!(shape(&move_group(&group, 5000, 100, 1920, None)), vec![(1200, 120), (1680, 127)], "stopped at the end limit and pitch 127");
+        // the scale snaps each moved pitch
+        assert_eq!(shape(&move_group(&group, 0, 1, 10_000, Some((0, ScaleMode::Major)))), vec![(480, 60), (960, 67)]);
     }
 
     #[test]

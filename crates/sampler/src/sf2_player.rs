@@ -159,6 +159,9 @@ fn region_for(sf: &SoundFont, preset: &crate::sf2::Preset, key: u8, vel: u8) -> 
 #[derive(Clone, Debug)]
 struct Voice {
     key: Option<NoteKey>,
+    /// Who played it, exactly: its key keeps only a voice slot, which two MIDI devices may share
+    /// (review 6426295402: a release or a choke of one left the other's note).
+    sender: EventSource,
     age: u64,
     released: bool,
     sustained: bool,
@@ -178,6 +181,8 @@ pub struct Sf2Player {
     font: Option<Arc<SoundFont>>,
     voices: Vec<Voice>,
     sustain: SustainTable,
+    /// The sender of the event being handled ([`Self::handle_event`]).
+    sender: EventSource,
     bend: [f32; 16],
     age: u64,
     sample_rate: f64,
@@ -195,6 +200,7 @@ impl Sf2Player {
             font,
             voices: Vec::new(),
             sustain: SustainTable::new(),
+            sender: EventSource::Transport,
             bend: [0.0; 16],
             age: 0,
             sample_rate: 48_000.0,
@@ -228,6 +234,7 @@ impl Sf2Player {
         self.voices = (0..self.patch.max_voices as usize + 4)
             .map(|_| Voice {
                 key: None,
+                sender: EventSource::Transport,
                 age: 0,
                 released: false,
                 sustained: false,
@@ -300,6 +307,7 @@ impl Sf2Player {
             let inc = self.increment(&r, key.pitch, bend);
             let v = &mut self.voices[i];
             v.key = Some(key);
+            v.sender = self.sender;
             v.age = self.age;
             v.released = false;
             v.sustained = false;
@@ -322,10 +330,19 @@ impl Sf2Player {
         }
     }
 
-    fn note_off(&mut self, key: NoteKey) {
-        let pedal = self.sustain.is_down(key.channel);
+    /// The note `key` is released; `choke` (a choke): whether the pedal is down or not.
+    fn note_off(&mut self, key: NoteKey, choke: bool) {
+        let pedal = !choke && self.sustain.is_down(key.channel);
         for v in &mut self.voices {
-            if v.key == Some(key) && !v.released {
+            // a choke stops the note at once, with no release, held or in its release already
+            // (`EventKind::NoteChoke`, review 6426295402)
+            if choke && v.key.is_some_and(|k| k.ended_by(&key)) && v.sender == self.sender {
+                v.released = true;
+                v.sustained = false;
+                v.env.fade_out();
+                continue;
+            }
+            if v.key.is_some_and(|k| k.ended_by(&key)) && v.sender == self.sender && !v.released {
                 if pedal {
                     v.sustained = true;
                 } else {
@@ -337,7 +354,7 @@ impl Sf2Player {
     }
 
     /// The engine's cancellation of `source` (every source when `None`).
-    fn all_notes_off(&mut self, source: Option<u8>) {
+    fn all_notes_off(&mut self, source: Option<EventSource>) {
         // it lifts the pedals the source pressed (a pedal left down would hold the next notes;
         // reviews 6163823108, 6164028285)
         let lifted = self.sustain.cancel(source);
@@ -358,9 +375,9 @@ impl Sf2Player {
                     }
                 }
             }
-            Some(s) if s == source_slot(EventSource::Transport) => {
+            Some(EventSource::Transport) => {
                 for v in &mut self.voices {
-                    if v.key.is_some_and(|k| k.source == s) {
+                    if v.key.is_some() && v.sender == EventSource::Transport {
                         v.released = true;
                         v.env.note_off();
                     }
@@ -372,7 +389,7 @@ impl Sf2Player {
             Some(s) => {
                 for v in &mut self.voices {
                     if let Some(k) = v.key
-                        && k.source == s
+                        && v.sender == s
                         && !v.released
                     {
                         if self.sustain.is_down(k.channel) {
@@ -404,10 +421,10 @@ impl Sf2Player {
     /// All Notes Off (CC 123) on MIDI `channel`: a note off for every note `source` plays on
     /// that channel; the other channels' play on. As with a note off, the sustain pedal holds
     /// them until it lifts (MIDI 1.0, All Notes Off under the Hold pedal).
-    fn notes_off_channel(&mut self, source: u8, channel: u8) {
+    fn notes_off_channel(&mut self, sender: EventSource, channel: u8) {
         let pedal = self.sustain.is_down(channel);
         for v in &mut self.voices {
-            if v.key.is_some_and(|k| k.source == source && k.channel == channel) && !v.released {
+            if v.key.is_some_and(|k| k.channel == channel) && v.sender == sender && !v.released {
                 if pedal {
                     v.sustained = true;
                 } else {
@@ -431,18 +448,20 @@ impl Sf2Player {
 
     fn handle_event(&mut self, ev: &TimedEvent) {
         let source = source_slot(ev.source);
+        self.sender = ev.source;
         match ev.kind {
             EventKind::NoteOn { note_id, pitch, velocity } => self.note_on(NoteKey { source, channel: ev.channel, note_id, pitch }, velocity),
-            EventKind::NoteOff { note_id, pitch } => self.note_off(NoteKey { source, channel: ev.channel, note_id, pitch }),
+            EventKind::NoteOff { note_id, pitch } => self.note_off(NoteKey { source, channel: ev.channel, note_id, pitch }, false),
+            EventKind::NoteChoke { note_id, pitch } => self.note_off(NoteKey { source, channel: ev.channel, note_id, pitch }, true),
             EventKind::Control { cc: 64, value } => {
                 let down = value >= 0.5;
-                self.sustain.set(source, ev.channel, down);
+                self.sustain.set(ev.source, ev.channel, down);
                 if !down {
                     self.release_sustained(ev.channel);
                 }
             }
             // a MIDI channel message: the notes of this source on this channel
-            EventKind::Control { cc: 123, .. } => self.notes_off_channel(source, ev.channel),
+            EventKind::Control { cc: 123, .. } => self.notes_off_channel(ev.source, ev.channel),
             // all sound off (CC 120) silences the voices; the controllers stay (MIDI)
             EventKind::Control { cc: 120, .. } => self.sound_off(ev.channel),
             // reset all controllers (CC 121): bend centre, pedal up
@@ -468,7 +487,7 @@ impl Sf2Player {
                     }
                 }
             }
-            EventKind::AllNotesOff { source: s } => self.all_notes_off(s.map(source_slot)),
+            EventKind::AllNotesOff { source: s } => self.all_notes_off(s),
             EventKind::Param { id, value } => {
                 self.apply_param(id, value);
             }
@@ -595,6 +614,22 @@ impl Processor for Sf2Player {
     }
     fn tail(&self) -> Tail {
         Tail::Unknown
+    }
+    /// CC 123 releases the sender's notes on its MIDI channel together (`notes_off_channel`).
+    fn takes_sender_all_notes_off(&self) -> bool {
+        true
+    }
+    /// A note is its sender's and note id's, whatever its key.
+    fn addresses_notes_by_id(&self) -> bool {
+        true
+    }
+    /// A release of every note on a key ends its sender's there (`NoteKey::ended_by`).
+    fn takes_note_wildcards(&self) -> bool {
+        true
+    }
+    /// All Sound Off and a reset silence its notes, latched ones too.
+    fn silences_at_hard_releases(&self) -> bool {
+        true
     }
     fn active_voices(&self) -> u32 {
         self.active_voice_count() as u32

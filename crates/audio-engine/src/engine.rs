@@ -2,12 +2,13 @@
 //! at block boundaries; publishes status through atomics.
 
 use crate::commands::{EngineCommand, LiveInput, PanicEpoch, ParamReport, Recorded, RecordedEvent, TransportMode};
+use crate::note_stage::NoteStage;
 use crate::plan::Plan;
-use crate::schedule::{Schedule, ScheduledNote};
+use crate::schedule::{Owes, Schedule, ScheduledNote};
 use rawdawg_dsp::AudioBlock;
 use rawdawg_dsp::AudioBuffer;
 use rawdawg_dsp::math::sanitize;
-use rawdawg_dsp::processor::{ProcessContext, TransportView};
+use rawdawg_dsp::processor::{ProcessContext, TransportSegment, TransportView};
 use rawdawg_rt::handoff::{Handoff, HandoffConsumer, HandoffProducer};
 use rawdawg_rt::queue::{ControlQueue, QueueConsumer, QueueProducer};
 use rawdawg_rt::shared::{AtomicF32, AtomicF64, Counter};
@@ -291,7 +292,7 @@ impl EngineHandle {
         loop {
             match self.record.pop()? {
                 Recorded::Event(ev) => return Some(ev),
-                Recorded::Start { .. } | Recorded::End { .. } => {}
+                Recorded::Start { .. } | Recorded::End { .. } | Recorded::ArpRelease { .. } => {}
             }
         }
     }
@@ -508,18 +509,127 @@ fn sort_echo(echo: &mut [(usize, TimedEvent)], scratch: &mut Vec<(usize, TimedEv
 /// more (every source's on its channel: review 6187303019). One the cancellation covers goes,
 /// or it would end notes played after it (review 6194723090: kept through a panic of every
 /// source, a held all-notes-off cut a note started after the panic).
+///
+/// All Sound Off (CC 120) ends every source's notes on its MIDI channel, so it is kept as an
+/// all-notes-off of every source is: a cancellation of one source (its own sender's included)
+/// ends fewer notes, and it stays (review 6366759220: a sender's CC 120 purged when the sender
+/// went away left the other senders' notes there sounding); a cancellation of every source
+/// covers it.
 fn survives_cancel(ev: &TimedEvent, source: Option<EventSource>) -> bool {
     if let EventKind::AllNotesOff { source: ends } = ev.kind {
         return source.is_some() && ends != source;
     }
+    if ends_every_sources_notes(&ev.kind) {
+        return source.is_some();
+    }
     source.is_some_and(|s| ev.source != s)
-        || matches!(ev.kind, EventKind::NoteOff { .. } | EventKind::Param { .. })
-        || matches!(ev.kind, EventKind::Control { cc: 64, value } if value < 0.5)
+        || matches!(ev.kind, EventKind::NoteOff { .. } | EventKind::NoteChoke { .. } | EventKind::Param { .. })
+        || crate::note_stage::lifts_hold_pedal(&ev.kind)
+}
+
+/// Whether an event ends notes or lets go of them: a note-off, a choke, an all-notes-off, All
+/// Sound Off or All Notes Off, Reset All Controllers or a hold pedal's lift.
+fn ends_notes(kind: &EventKind) -> bool {
+    matches!(kind, EventKind::NoteOff { .. } | EventKind::NoteChoke { .. } | EventKind::AllNotesOff { .. } | EventKind::Control { cc: 120 | 121 | 123, .. })
+        || crate::note_stage::lifts_hold_pedal(kind)
+}
+
+/// Whether an event ends the notes of every source on its rack: an all-notes-off of every
+/// source, or All Sound Off (CC 120, on its MIDI channel there). The input a cancellation of a
+/// source keeps one of waits for it ([`Engine::fence_held_releases`]), and one owed to a rack
+/// holds every source's input there ([`Engine::owes_release`]).
+fn ends_every_sources_notes(kind: &EventKind) -> bool {
+    matches!(kind, EventKind::AllNotesOff { source: None } | EventKind::Control { cc: 120, .. })
+}
+
+/// Entries of a rack's release table: 17 for every release, 17 for the hard ones
+/// ([`EventStage::cut`]).
+const CUTS: usize = 34;
+
+/// Whether a release silences what it reaches in a native instrument, voices and an
+/// arpeggiator's keys, release tails included: All Sound Off and a reset. A panic or a
+/// cancellation releases the voices (their tails ring, a recorded choke still cuts them), and
+/// All Notes Off leaves an arpeggiator's key to the pedal (adversarial pass on review
+/// 6415820971).
+fn silencing(ev: &TimedEvent) -> bool {
+    matches!(ev.kind, EventKind::Control { cc: 120, .. } | EventKind::Reset)
+}
+
+/// A release table's code for `released` staged as `ev` ([`transport_cut`]'s column, with 0x80
+/// when it silences, [`silencing`]).
+fn cut_code(released: crate::note_stage::Released, ev: &TimedEvent) -> Option<u8> {
+    transport_cut(released).map(|c| if silencing(ev) { c | 0x80 } else { c })
+}
+
+/// Note a release of code `code` ([`cut_code`]) at `frame` in a rack's release table.
+fn mark_cut(table: &mut [Option<u32>; CUTS], code: u8, frame: u32) {
+    let c = usize::from(code & 0x7F);
+    table[c] = table[c].max(Some(frame));
+    if code & 0x80 != 0 {
+        table[17 + c] = table[17 + c].max(Some(frame));
+    }
+}
+
+/// Where a release of all of some keys ends the transport's notes on its rack: every MIDI channel
+/// (16), or one; `None` when it ends none of them. The release table's column
+/// ([`Engine::retire_panicked`]).
+fn transport_cut(released: crate::note_stage::Released) -> Option<u8> {
+    match released.midi_channel() {
+        None => released.contains(EventSource::Transport, 0).then_some(16),
+        Some(m) => released.contains(EventSource::Transport, m).then_some(m),
+    }
+}
+
+/// The event a panic of the whole graph stages on every rack ([`Engine::release`] of `None`).
+fn graph_panic() -> TimedEvent {
+    TimedEvent::new(0, EventSource::Transport, 0, EventKind::AllNotesOff { source: None })
+}
+
+/// Whether `ev` is the event of a panic of the whole graph ([`graph_panic`]). A rack's own
+/// all-notes-off at the block's first frame from the transport would look the same and act the
+/// same.
+fn is_graph_panic(ev: &TimedEvent) -> bool {
+    *ev == graph_panic()
+}
+
+/// Places a rack channel's stage keeps beyond its capacity, for a panic of the whole graph
+/// alone ([`EventStage::push_panic`]): whatever filled the stage (the schedule's releases, the
+/// parameter changes and releases a cancellation keeps), the panic reaches every rack in its own
+/// block (review 6365889652). With [`OWED_RELEASE_RESERVE`], an input of a channel's note stage
+/// is therefore at most `max_scheduled_events_per_block + STAGE_RESERVE` events.
+pub const GLOBAL_PANIC_RESERVE: usize = 1;
+
+/// Places a rack channel's stage keeps beyond its capacity for the releases of sources owed from
+/// the last block ([`Engine::release`]), one per release that can be owed: whatever fills the
+/// stage first (the schedule's releases owed too, parameter changes), an owed cancellation
+/// reaches every rack in the next block, all of them at once (review 6421030421). Kept apart
+/// from the channel's own events until it plays, they take none of the room its budget gives
+/// every other source (review 6421210740). One more is the transport's cancellation's
+/// ([`TRANSPORT_RELEASE_RESERVE`]).
+pub const OWED_RELEASE_RESERVE: usize = OWED_RELEASES + TRANSPORT_RELEASE_RESERVE;
+
+/// The place every rack's stage keeps for the transport's cancellation after a block's commands
+/// (Stop, Pause, a seek, a mode change: [`Engine::release`]), beside those of the releases owed:
+/// it is staged in its own block, never owed, whatever filled the stage or the owed releases
+/// (review 6426295402: owed while playing, it reached the racks a block later and cut the notes
+/// and the pedal of the new position).
+pub const TRANSPORT_RELEASE_RESERVE: usize = 1;
+
+/// Every place a rack channel's stage keeps beyond its capacity.
+pub const STAGE_RESERVE: usize = GLOBAL_PANIC_RESERVE + OWED_RELEASE_RESERVE;
+
+/// The most events one processor gets in a block from an engine with `limits`: a channel's note
+/// stage's delivery bound for its stage and the panic's place (an insert gets its stage's events,
+/// fewer). What a plan prepares its processors for (`PrepareSpec::max_events`), so a hosted
+/// plugin's adapter takes every event a configured budget lets through (review 6384937060).
+pub fn delivery_bound(limits: &EngineLimits) -> usize {
+    NoteStage::delivery_bound(limits.max_scheduled_events_per_block as usize + STAGE_RESERVE)
 }
 
 /// Bounded per-channel event staging.
 struct EventStage {
-    events: Vec<Vec<TimedEvent>>, // one preallocated Vec per channel (capacity fixed)
+    events: Vec<Vec<TimedEvent>>, // one preallocated Vec per channel (its capacity, the panic's place, and room for its sources' releases when it plays)
+    /// The events a channel takes in a block, a panic of the whole graph aside.
     capacity: usize,
     /// Recorded controllers staged this block per channel, restored and played: each kind has a
     /// quarter of the channel's room, so a restore never takes the room of the controllers due
@@ -528,32 +638,88 @@ struct EventStage {
     played: Vec<usize>,
     /// Merge space for sorting one channel's events without allocating (capacity fixed).
     scratch: Vec<TimedEvent>,
+    /// Per channel, whether a panic of the whole graph is staged there this block
+    /// ([`Self::push_panic`]): a rack's own all-notes-off later in the block keeps it
+    /// ([`Self::purge_channel`]; review 6366759220).
+    panicked: Vec<bool>,
+    /// Per channel, whether a release of the transport's notes on the whole rack, or All Sound
+    /// Off, was staged there this block; such channels are listed in `released` once each. Kept for
+    /// every channel the stage holds (review 6381333743: a list of 64 left the 65th rack's notes
+    /// holding their places in the schedule until their ends).
+    noted: Vec<bool>,
+    /// The channels `noted`, in the order noted (capacity: every channel).
+    released: Vec<u16>,
+    /// Per channel, the latest frame a release of the transport's notes there was staged at, for
+    /// each MIDI channel and (16) the whole rack: the schedule's release table
+    /// ([`Engine::retire_panicked`]), filled for the channels noted. Entries 17 to 33 the same for
+    /// the releases that silence what they reach ([`silencing`]): a native instrument has nothing
+    /// left of a note they reach.
+    cut: Vec<[Option<u32>; CUTS]>,
+    /// Per channel, the releases of sources staged on every channel ([`Engine::release`]: a
+    /// cancellation), apart from the channel's events, with whether each counts in the channel's
+    /// own room: one owed from the last block (or taking the place of one, [`Engine::cancel`])
+    /// does not, at most [`OWED_RELEASE_RESERVE`] of them, so other sources' events keep that
+    /// room (review 6421210740); one staged at once does, so what follows it waits when the
+    /// room is full (at most [`OWED_RELEASE_RESERVE`] of those too: past that it is owed). A channel's own all-notes-off later in the block leaves them at their frame
+    /// on that channel, as on every other and in the take (review 6421349038). They join the
+    /// channel's events when it plays ([`Self::merge_cancels`]). Preallocated; empty at a
+    /// block's start, so the releases owed from the last block, staged first, always fit.
+    cancels: Vec<Vec<(TimedEvent, bool)>>,
 }
 
 impl EventStage {
     fn new(channels: usize, capacity: usize) -> Self {
         Self {
-            events: (0..channels).map(|_| Vec::with_capacity(capacity)).collect(),
+            events: (0..channels).map(|_| Vec::with_capacity(capacity + STAGE_RESERVE)).collect(),
             capacity,
             restored: vec![0; channels],
             played: vec![0; channels],
-            scratch: Vec::with_capacity(capacity),
+            scratch: Vec::with_capacity(capacity + STAGE_RESERVE),
+            panicked: vec![false; channels],
+            noted: vec![false; channels],
+            released: Vec::with_capacity(channels),
+            cut: vec![[None; CUTS]; channels],
+            cancels: (0..channels).map(|_| Vec::with_capacity(2 * OWED_RELEASE_RESERVE)).collect(),
         }
     }
     fn ensure_channels(&mut self, channels: usize) {
         // Called off-RT (on plan compile); RT path only uses existing Vecs.
         while self.events.len() < channels {
-            self.events.push(Vec::with_capacity(self.capacity));
+            self.events.push(Vec::with_capacity(self.capacity + STAGE_RESERVE));
         }
         self.restored.resize(self.events.len(), 0);
         self.played.resize(self.events.len(), 0);
+        self.panicked.resize(self.events.len(), false);
+        self.noted.resize(self.events.len(), false);
+        self.cut.resize(self.events.len(), [None; CUTS]);
+        self.released.reserve(self.events.len().saturating_sub(self.released.len()));
+        while self.cancels.len() < self.events.len() {
+            self.cancels.push(Vec::with_capacity(2 * OWED_RELEASE_RESERVE));
+        }
     }
     fn clear(&mut self) {
         for e in &mut self.events {
             e.clear();
         }
+        for e in &mut self.cancels {
+            e.clear();
+        }
         self.restored.fill(0);
         self.played.fill(0);
+        self.panicked.fill(false);
+        self.noted.fill(false);
+        self.released.clear();
+    }
+    /// Note that a release of the transport's notes on the whole rack, or All Sound Off, was
+    /// staged on channel `ci` (each channel once). No allocation: `released` holds every channel.
+    fn note_release(&mut self, ci: usize) {
+        if let Some(noted) = self.noted.get_mut(ci)
+            && !*noted
+            && self.released.len() < self.released.capacity()
+        {
+            *noted = true;
+            self.released.push(ci as u16);
+        }
     }
     /// Drop the staged events of `source` (all when `None`) on every channel, its note-offs
     /// excepted ([`survives_cancel`]). In place.
@@ -561,28 +727,116 @@ impl EventStage {
         for e in &mut self.events {
             e.retain(|ev| survives_cancel(ev, source));
         }
-    }
-    /// [`Self::purge`] on one channel.
-    fn purge_channel(&mut self, channel: usize, source: Option<EventSource>) {
-        if let Some(e) = self.events.get_mut(channel) {
-            e.retain(|ev| survives_cancel(ev, source));
+        for e in &mut self.cancels {
+            e.retain(|(ev, _)| survives_cancel(ev, source));
         }
+        // (a cancellation of every source takes the panic of the whole graph staged before
+        // with the rest: the one it stages next replaces it)
+        if source.is_none() {
+            self.panicked.fill(false);
+        }
+    }
+    /// [`Self::purge`] on one channel, for a channel's own all-notes-off later in the block: a
+    /// panic of the whole graph staged there stays (review 6366759220: taken away, the rack
+    /// played on to the channel's later release, the latch of a hosted plugin included, while
+    /// the schedule had let go of its notes on the strength of the panic), and so do the
+    /// cancellations staged on every channel (`cancels`, review 6421349038).
+    fn purge_channel(&mut self, channel: usize, source: Option<EventSource>) {
+        let panicked = self.panicked.get(channel).copied().unwrap_or(false);
+        if let Some(e) = self.events.get_mut(channel) {
+            e.retain(|ev| survives_cancel(ev, source) || (panicked && is_graph_panic(ev)));
+        }
+    }
+    /// The cancellations staged on `channel` that count in its own room.
+    fn counted_cancels(&self, channel: usize) -> usize {
+        self.cancels.get(channel).map_or(0, |v| v.iter().filter(|(_, counts)| *counts).count())
+    }
+    /// The events of `channel`'s own room: those staged, the panic of the whole graph in its own
+    /// place aside (it takes none of the room either, the adversarial pass on review
+    /// 6421210740).
+    fn own_len(&self, channel: usize) -> usize {
+        let panic = self.panicked.get(channel).copied().unwrap_or(false);
+        self.events.get(channel).map_or(0, |v| v.len().saturating_sub(usize::from(panic))) + self.counted_cancels(channel)
     }
     /// Whether `channel`'s stage has room for one more event.
     fn has_room(&self, channel: usize) -> bool {
-        self.events.get(channel).is_some_and(|v| v.len() < v.capacity())
+        channel < self.events.len() && self.own_len(channel) < self.capacity
+    }
+    /// How many more events `channel`'s stage takes this block.
+    fn free(&self, channel: usize) -> usize {
+        if channel < self.events.len() { self.capacity.saturating_sub(self.own_len(channel)) } else { 0 }
     }
     /// Whether `channel`'s stage has room for one more event once [`Self::purge_channel`] of
     /// `source` dropped what it drops (bounded by the stage's capacity).
     fn has_room_after_purge(&self, channel: usize, source: Option<EventSource>) -> bool {
-        self.events.get(channel).is_some_and(|v| v.iter().filter(|ev| survives_cancel(ev, source)).count() < v.capacity())
+        self.events.get(channel).is_some_and(|v| v.iter().filter(|ev| survives_cancel(ev, source) && !is_graph_panic(ev)).count() + self.counted_cancels(channel) < self.capacity)
+    }
+    /// Whether `channel`'s stage takes a release of a source ([`Self::push_cancel`]; `owed`, one
+    /// owed from the last block) or, `panic`, of the whole graph ([`Self::push_panic`]).
+    fn takes_release(&self, channel: usize, panic: bool, owed: bool) -> bool {
+        if panic {
+            return self.events.get(channel).is_some_and(|v| v.len() < self.capacity + GLOBAL_PANIC_RESERVE);
+        }
+        if owed {
+            return self.cancels.get(channel).is_some_and(|v| v.len() - self.counted_cancels(channel) < OWED_RELEASE_RESERVE);
+        }
+        // (at most as many staged at once as can be owed: past that, owed too; a few sources'
+        // cancellations a block in practice, and the list stays small, the adversarial pass on
+        // review 6421392492)
+        self.has_room(channel) && self.counted_cancels(channel) < OWED_RELEASE_RESERVE
+    }
+    /// Push a release of a source staged on every channel (`cancels`): one `owed` from the last
+    /// block in the places kept for those ([`OWED_RELEASE_RESERVE`]), taking none of the
+    /// channel's own room; another in that room.
+    fn push_cancel(&mut self, channel: usize, ev: TimedEvent, owed: bool) -> bool {
+        if !self.takes_release(channel, false, owed) {
+            return false;
+        }
+        self.cancels[channel].push((ev, !owed));
+        true
+    }
+    /// Whether a release of `source` (every source's when `None`) owed from the last block is
+    /// staged in the places kept for those, on any channel.
+    fn holds_cancel_of(&self, source: Option<EventSource>) -> bool {
+        self.cancels.iter().flatten().any(|(ev, counts)| !counts && matches!(ev.kind, EventKind::AllNotesOff { source: s } if s == source))
+    }
+    /// The events staged on `channel`, its sources' cancellations (`cancels`) after its own: how
+    /// many, and the `i`th.
+    fn staged_len(&self, channel: usize) -> usize {
+        self.events.get(channel).map_or(0, Vec::len) + self.cancels.get(channel).map_or(0, Vec::len)
+    }
+    fn staged_at(&self, channel: usize, i: usize) -> TimedEvent {
+        let own = self.events[channel].len();
+        if i < own { self.events[channel][i] } else { self.cancels[channel][i - own].0 }
+    }
+    /// The channel plays: its sources' releases join its events (room for them is kept: no
+    /// allocation).
+    fn merge_cancels(&mut self, channel: usize) {
+        if let (Some(v), Some(cancels)) = (self.events.get_mut(channel), self.cancels.get_mut(channel)) {
+            debug_assert!(v.len() + cancels.len() <= v.capacity());
+            v.extend(cancels.drain(..).map(|(ev, _)| ev));
+        }
     }
     /// Push without growing; returns false when full.
     #[inline]
     fn push(&mut self, channel: usize, ev: TimedEvent) -> bool {
-        match self.events.get_mut(channel) {
-            Some(v) if v.len() < v.capacity() => {
+        if !self.has_room(channel) {
+            return false;
+        }
+        self.events[channel].push(ev);
+        true
+    }
+    /// Push a panic of the whole graph: it may take the place kept for it
+    /// ([`GLOBAL_PANIC_RESERVE`]), which nothing else takes, and takes none of the channel's own
+    /// room ([`Self::own_len`]). A cancellation of every source purges an earlier one first, so
+    /// the place is free for it.
+    fn push_panic(&mut self, channel: usize, ev: TimedEvent) -> bool {
+        debug_assert!(is_graph_panic(&ev));
+        let room = self.capacity + GLOBAL_PANIC_RESERVE;
+        match (self.events.get_mut(channel), self.panicked.get_mut(channel)) {
+            (Some(v), Some(panicked)) if v.len() < room => {
                 v.push(ev);
+                *panicked = true;
                 true
             }
             _ => false,
@@ -594,9 +848,10 @@ impl EventStage {
     /// together leave half of it to notes.
     fn push_controller(&mut self, channel: usize, ev: TimedEvent, restored: bool) -> bool {
         let quarter = (self.capacity / 4).max(1);
+        let room = self.has_room(channel);
         let count = if restored { self.restored.get_mut(channel) } else { self.played.get_mut(channel) };
         match (self.events.get_mut(channel), count) {
-            (Some(v), Some(n)) if *n < quarter && v.len() < v.capacity() => {
+            (Some(v), Some(n)) if *n < quarter && room => {
                 v.push(ev);
                 *n += 1;
                 true
@@ -606,7 +861,17 @@ impl EventStage {
     }
 }
 
+/// The scheduler's pool of sounding notes, every channel's: an attack that would need a place
+/// there with none left is refused (counted).
 const MAX_ACTIVE_SCHEDULED: usize = 2048;
+/// Block frames of the releases a block remembers for the schedule's admission of a later attack
+/// in it ([`Engine::retire_panicked_through`]); the releases beyond them free their notes' places
+/// at the end of the block ([`Engine::retire_panicked`] looks at every channel noted).
+const BLOCK_RELEASE_FRAMES: usize = 64;
+/// Releases of the transport's notes a block indexes for the schedule's admission
+/// ([`Engine::retire_panicked_through`]); those beyond free their notes' places at the end of the
+/// block.
+const BLOCK_RELEASE_CUTS: usize = 1024;
 
 /// The real-time engine. Lives on the audio thread (or the offline render loop).
 /// Timed live events an engine holds for later blocks (MIDI arrives a little ahead of when it
@@ -665,6 +930,39 @@ const ECHO_CAPACITY: usize = 2 * MAX_INPUTS_PER_BLOCK + MAX_PENDING_LIVE + OWED_
 
 /// The channel of an echoed release staged on every channel.
 const ECHO_ALL_CHANNELS: usize = usize::MAX;
+
+/// A source whose notes a take records: a live performer's.
+fn live_performer(source: EventSource) -> bool {
+    matches!(source, EventSource::MidiDevice(_) | EventSource::TypingKeyboard)
+}
+
+/// Send the recorder what the arpeggiators of `channels` did to live performers' presses at the
+/// frames `frames` of the block that began at transport clock `block_clock` (each rack's in
+/// order; a press is one rack's), counting in `lost` what does not fit. No allocation.
+/// The live performers' entries of every arpeggiator's release log of the block, in `into`
+/// (cleared first) in frame order, each frame's in log order, rack by rack: one pass over the
+/// racks and one in-place sort, whatever the block's input (review 6426295402: no rescan per
+/// echo frame). What `into` has no room for is counted in `lost` (it could not be pushed to the
+/// record queue either: `into` holds as many as the queue).
+fn collect_releases(channels: &[crate::plan::ChannelNode], block_clock: i64, into: &mut Vec<(u32, u32, Recorded)>, lost: &Counter) {
+    into.clear();
+    for c in channels {
+        c.processor.arpeggiator_releases(&mut |r| {
+            let rawdawg_dsp::processor::ArpRelease { frame, press, key_up, steps, took, kept, .. } = r;
+            if !live_performer(press.source) {
+                return;
+            }
+            if into.len() < into.capacity() {
+                let seq = into.len() as u32;
+                into.push((frame, seq, Recorded::ArpRelease { clock: block_clock + i64::from(frame), press, key_up, steps, took, kept }));
+            } else {
+                lost.incr();
+            }
+        });
+    }
+    // (in place: no allocation)
+    into.sort_unstable_by_key(|&(frame, seq, _)| (frame, seq));
+}
 
 /// Panic boundaries an engine keeps at once ([`Engine::release_fences`]). When full, they merge
 /// per channel and, if that frees nothing (as many distinct channels as entries: held releases
@@ -759,6 +1057,9 @@ pub struct Engine {
     /// Scratch for sorting the echo into the order the processors apply it (frame, then kind)
     /// without allocating. Preallocated ([`ECHO_CAPACITY`]).
     echo_scratch: Vec<(usize, TimedEvent)>,
+    /// The block's arpeggiator release entries to record, merged with the echo by frame
+    /// ([`collect_releases`]). Preallocated: as many as the record queue holds.
+    releases_scratch: Vec<(u32, u32, Recorded)>,
     /// Per source, the last offset a live event got in this block: a source's events take
     /// strictly increasing offsets, so a release never sorts before its note (events of one
     /// frame are ordered by kind, releases first). Reset each block; bounded.
@@ -776,6 +1077,17 @@ pub struct Engine {
     /// Scheduled notes whose release did not fit in its block's stage: staged first in the
     /// next block, before anything else can take the room. Preallocated, bounded.
     releasing: Vec<ScheduledNote>,
+    /// Notes in `active` that owe a choke after their key-up (`Owes::ReleaseThenChoke`): each
+    /// can need two places at its end, its key-up and its choke, so admission counts it twice
+    /// (the adversarial pass on review 6406164792). Kept as `active` changes; recounted after
+    /// every walk of it.
+    later_chokes: usize,
+    /// Attacks made so far, modulo 2^24: the next attack's id ([`Self::attack_id`]).
+    attack_serial: u32,
+    /// What a channel's note stage gives its instrument: one for every channel (they render one
+    /// after another), with room for the stage's delivery bound
+    /// ([`crate::note_stage::NoteStage::delivery_bound`]). Preallocated.
+    note_out: Vec<TimedEvent>,
     cursor: usize,
     param_cursor: usize,
     /// Next recorded controller of the schedule to play.
@@ -835,6 +1147,23 @@ pub struct Engine {
     /// arrival number (cleared with the stage). Bounded ([`ECHO_CAPACITY`], the live events a
     /// block can place).
     staged_releases: Vec<(rawdawg_types::ChannelId, Sent, u64)>,
+    /// The block frames the panics of one channel (an all-notes-off of every source or of the
+    /// transport, All Sound Off) were staged at in this block, each once, at most
+    /// [`BLOCK_RELEASE_FRAMES`]: the schedule's admission frees the places of the notes they end
+    /// before an attack at or after them in the same block ([`Self::retire_panicked_through`]).
+    /// A panic at a frame beyond them frees its places at the end of the block. (The channels
+    /// they were staged on are noted in the stage, every one of them:
+    /// [`EventStage::note_release`].)
+    release_frames: Vec<u32>,
+    /// The block frame the schedule's admission has retired the panicked notes through.
+    retired_through: Option<u32>,
+    /// The block's releases of the transport's notes (rack, MIDI channel or 16 for the whole rack,
+    /// frame), indexed once the schedule's admission needs them ([`Self::retire_panicked_through`]);
+    /// at most [`BLOCK_RELEASE_CUTS`].
+    cuts: Vec<(u16, u8, u32)>,
+    /// Whether `cuts` holds the block's releases staged so far (those staged after are added as
+    /// they are).
+    cuts_indexed: bool,
     /// Arrival number of the next live event.
     live_seq: u64,
     sample_rate: SampleRate,
@@ -866,6 +1195,9 @@ pub struct Engine {
     /// at most `MAX_SPANS`): the first span (project start frame, length), then, when the block
     /// wrapped the loop, passes of the loop (start frame, length; 0: no wrap) one after another.
     block_map: BlockMap,
+    /// `block_map` on the tempo map, for the processors ([`TransportView::segments`]).
+    /// Preallocated: a segment is at least a frame long.
+    segments: Vec<TransportSegment>,
     /// Post-fader copies of every mixer channel's block (offline stem export only; `None` live).
     stems: Option<Vec<AudioBuffer>>,
     /// Live input monitoring: the capture stream's monitor queue and a bounded ring that
@@ -994,11 +1326,15 @@ impl Engine {
             echo: Vec::with_capacity(ECHO_CAPACITY),
             echo_lost: 0,
             echo_scratch: Vec::with_capacity(ECHO_CAPACITY),
+            releases_scratch: Vec::with_capacity(limits.max_control_messages_per_queue as usize),
             plans: plan_c,
             status: status.clone(),
             stage: EventStage::new(limits.max_mixer_channels as usize, limits.max_scheduled_events_per_block as usize),
             active: Vec::with_capacity(MAX_ACTIVE_SCHEDULED),
             releasing: Vec::with_capacity(2 * MAX_ACTIVE_SCHEDULED),
+            later_chokes: 0,
+            attack_serial: 0,
+            note_out: Vec::with_capacity(delivery_bound(limits)),
             cursor: 0,
             param_cursor: 0,
             ctrl_cursor: 0,
@@ -1022,6 +1358,10 @@ impl Engine {
             pending_live: Vec::with_capacity(MAX_PENDING_LIVE),
             release_fences: Vec::with_capacity(MAX_RELEASE_FENCES),
             staged_releases: Vec::with_capacity(ECHO_CAPACITY),
+            release_frames: Vec::with_capacity(BLOCK_RELEASE_FRAMES),
+            retired_through: None,
+            cuts: Vec::with_capacity(BLOCK_RELEASE_CUTS),
+            cuts_indexed: false,
             live_seq: 0,
             live_order: [(EventSource::Transport, 0); LIVE_ORDER_SOURCES],
             live_order_len: 0,
@@ -1043,6 +1383,7 @@ impl Engine {
             spans: [(0, 0, 0); MAX_SPANS],
             span_count: 0,
             block_map: BlockMap::default(),
+            segments: Vec::with_capacity(max_frames),
             stems: None,
             monitor: None,
             monitor_target: None,
@@ -1090,6 +1431,8 @@ impl Engine {
         // (review 6199423390: it replaced this one at the next block)
         self.deferred_plan = None;
         plan.migrate_from(&mut self.plan);
+        move_scheduled(&self.plan, &mut self.active, &mut self.releasing, &mut self.owed_pedal_lifts);
+        self.recount_later_chokes();
         let old = std::mem::replace(&mut self.plan, plan);
         self.on_plan_changed();
         old
@@ -1100,9 +1443,10 @@ impl Engine {
         self.status.plan_revision.store(self.plan.revision, Ordering::Release);
         self.status.output_latency.store(self.plan.output_latency, Ordering::Relaxed);
         self.publish_tempo();
-        // Keep playing and keep the list of sounding scheduled notes: carried-over
-        // processors still hold those voices and need their note-offs. Channels that
-        // were rebuilt start silent and simply ignore the eventual note-off.
+        // Keep playing and keep the list of sounding scheduled notes (moved to their channel's
+        // new index by `move_scheduled`): carried-over processors still hold those voices and
+        // need their note-offs. A rebuilt or replaced instrument starts silent, with an empty
+        // note stage: its channel's notes were retired with the instrument that played them.
         // a restore a Play, seek or loop wrap left pending goes on writing the pedal; otherwise
         // this swap's restore leaves it
         let musical_pending = self.ctrl_chase && self.chase_keep_pedal.iter().all(|w| *w == 0);
@@ -1207,13 +1551,13 @@ impl Engine {
         // channel and source)
         for i in 0..self.pending_live.len() {
             let (channel, ev, ..) = self.pending_live[i];
-            if matches!(ev.kind, EventKind::AllNotesOff { source: None }) {
+            if ends_every_sources_notes(&ev.kind) {
                 self.add_fence(channel, source, after_cmd, after_arrival);
             }
         }
         for i in 0..self.fenced.len() {
             let channel = match &self.fenced[i].0 {
-                EngineCommand::Live { channel, event } | EngineCommand::LiveAt { channel, event, .. } if matches!(event.kind, EventKind::AllNotesOff { source: None }) => *channel,
+                EngineCommand::Live { channel, event } | EngineCommand::LiveAt { channel, event, .. } if ends_every_sources_notes(&event.kind) => *channel,
                 _ => continue,
             };
             self.add_fence(channel, source, after_cmd, after_arrival);
@@ -1322,7 +1666,7 @@ impl Engine {
             }
         }
         for h in &self.pending_live {
-            if counts(h.0) && matches!(h.1.kind, EventKind::AllNotesOff { source: None }) && f.older(h.4, h.3) {
+            if counts(h.0) && ends_every_sources_notes(&h.1.kind) && f.older(h.4, h.3) {
                 due = due.max(Some(h.2));
             }
         }
@@ -1332,7 +1676,7 @@ impl Engine {
                 EngineCommand::LiveAt { channel, event, stream_frame } => (*channel, *event, *stream_frame),
                 _ => continue,
             };
-            if counts(channel) && matches!(event.kind, EventKind::AllNotesOff { source: None }) && sent.seq < f.older_cmd {
+            if counts(channel) && ends_every_sources_notes(&event.kind) && sent.seq < f.older_cmd {
                 due = due.max(Some(frame));
             }
         }
@@ -1391,6 +1735,48 @@ impl Engine {
         }
     }
 
+    /// Drop the attacks waiting for their plan that `release` (an all-notes-off or All Sound Off
+    /// for `channel`, command `seq`, owed for that plan and playing at the start of this block)
+    /// ends: the note-ons of its scope on that rack (and MIDI channel, for All Sound Off) sent
+    /// before it and due by now, which would otherwise start after it. One timed for later in
+    /// this block or after is not ended by it: it stays (review 6381624428: dropped by its place
+    /// in the queue alone, a note due after the release never played). Everything else stays, in
+    /// order: the controllers (a Reset All Controllers queued for the plan lifts a pedal the
+    /// release leaves down, review 6379441534), the releases, the parameter changes. Call when the
+    /// plan is installed, before the commands that waited for it are taken.
+    fn purge_fenced_ended_by(&mut self, channel: rawdawg_types::ChannelId, release: &TimedEvent, seq: u64) {
+        let Some(released) = crate::note_stage::Released::by(release) else { return };
+        let now = self.rendered;
+        let mut i = 0;
+        while i < self.fenced.len() {
+            let (cmd, sent) = &self.fenced[i];
+            let ended = sent.seq < seq
+                && match cmd {
+                    EngineCommand::Live { channel: c, event } => *c == channel && matches!(event.kind, EventKind::NoteOn { .. }) && released.contains(event.source, event.channel),
+                    EngineCommand::LiveAt { channel: c, event, stream_frame } => {
+                        *c == channel && *stream_frame <= now && matches!(event.kind, EventKind::NoteOn { .. }) && released.contains(event.source, event.channel)
+                    }
+                    _ => false,
+                };
+            if ended {
+                self.fenced.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Drop the timed attacks held for later that `release` (an all-notes-off or All Sound Off
+    /// for `channel`, arrival `seq`, due at stream frame `due`) would have ended, when it is owed
+    /// to the start of the next block instead of played at `due` (a full hold): those of its
+    /// scope on that rack (and MIDI channel) that came before it and are due by `due`, which would
+    /// otherwise start after it and sound on. Those due after `due` stay, as they would have.
+    fn purge_pending_ended_by(&mut self, channel: rawdawg_types::ChannelId, release: &TimedEvent, seq: u64, due: u64) {
+        let Some(released) = crate::note_stage::Released::by(release) else { return };
+        self.pending_live
+            .retain(|(c, e, at, s, _)| !(*c == channel && *s < seq && *at <= due && matches!(e.kind, EventKind::NoteOn { .. }) && released.contains(e.source, e.channel)));
+    }
+
     /// Whether the command numbered `seq` was sent after a plan that is not installed yet.
     fn waits_for_plan(&self, seq: u64) -> bool {
         self.plans.peek_pending().is_some_and(|p| seq >= p.commands_before)
@@ -1407,17 +1793,36 @@ impl Engine {
                 self.fenced.push_back((cmd, sent));
                 return;
             }
-            // no room: dropped (counted), and a live event's source cancelled here, as a full
-            // hold does: a release dropped here must not leave its note sounding (review
-            // 6185093348), and its keys still waiting must not start after it. The release
-            // reaches the processors playing now, which a carried-over plan takes along
-            self.status.dropped_events.incr();
             match cmd {
+                // no room for a release of more than its sender's notes on its rack (an
+                // all-notes-off, All Sound Off): owed to that rack instead, for the plan it was
+                // sent for (it waits for it), and the keys waiting for that plan that it ends
+                // never start (review 6378680775: a cancellation of its sender ended that
+                // sender's notes only; which ones is decided when it plays,
+                // `deliver_owed_pedal_lifts`). Not dropped, so its sender is not cancelled: what it sent
+                // before waits for the plan as it was, its controllers (a Reset All Controllers
+                // lifting a pedal the release leaves down) and releases included (review
+                // 6381333743: the cancellation dropped its sender's reset)
+                EngineCommand::Live { channel, event } | EngineCommand::LiveAt { channel, event, .. }
+                    if matches!(event.kind, EventKind::AllNotesOff { .. } | EventKind::Control { cc: 120, .. }) =>
+                {
+                    let mut owed = event;
+                    owed.frame = 0;
+                    self.owe_pedal_lift(channel, owed, sent.seq);
+                }
+                // no room: dropped (counted), and a live event's source cancelled here, as a full
+                // hold does: a release dropped here must not leave its note sounding (review
+                // 6185093348), and its keys still waiting must not start after it. The release
+                // reaches the processors playing now, which a carried-over plan takes along
                 EngineCommand::Live { event, .. } | EngineCommand::LiveAt { event, .. } if !matches!(event.kind, EventKind::Param { .. }) => {
+                    self.status.dropped_events.incr();
                     self.purge_fenced(Some(event.source));
                     self.cancel(Some(event.source));
                 }
-                _ => self.report(sent.receipt.then_some(sent.seq), false),
+                _ => {
+                    self.status.dropped_events.incr();
+                    self.report(sent.receipt.then_some(sent.seq), false);
+                }
             }
             return;
         }
@@ -1449,6 +1854,10 @@ impl Engine {
         if let Some(s) = source {
             self.fence_held_releases(s);
         }
+        // a release of this source owed from the last block and staged here already (the
+        // adversarial pass on review 6421210740): the purge drops it, and this one takes its
+        // places, not the racks' own room, so it is never put off again
+        let reowed = source.is_some() && self.stage.holds_cancel_of(source);
         self.stage.purge(source);
         // a pedal lift owed from an earlier block stays, as a release does (a Reset All
         // Controllers of the cancelled source as the pedal-up it owes, not a reset of the other
@@ -1460,35 +1869,67 @@ impl Engine {
         }
         self.owed_pedal_lifts.retain(|(_, e, _)| survives_cancel(e, source));
         self.echo.retain(|(_, e)| survives_cancel(e, source));
-        if source.is_none() {
+        // a panic of the whole graph first, in its own place on every rack (review 6365889652:
+        // the schedule's releases could fill a stage before it, putting it off a block)
+        if self.release(source, reowed) && source.is_none() {
+            // the schedule lets go of every note it plays: each rack's note stage gives each
+            // attack it passed its own release at the panic (N2, review 6355865288), and a
+            // note-off of the schedule's after it would find no key there (N3)
             self.active.clear();
             self.releasing.clear();
+            self.later_chokes = 0;
+        } else if source.is_none() {
+            // (not staged on every rack: the notes keep their own releases)
+            self.release_all_scheduled();
         }
-        self.release(source);
     }
 
     /// Stage the release of `source`'s notes (all when `None`) at the start of this block on
     /// every channel, and echo it to the recorder. When a channel's stage is full the release
-    /// is owed instead: staged first in the next block (whose stage is still empty then), with
-    /// the source's later events waiting in the hold behind it (`place_live`). Never dropped.
-    fn release(&mut self, source: Option<EventSource>) {
-        let ev = TimedEvent::new(0, source.unwrap_or(EventSource::Transport), 0, EventKind::AllNotesOff { source });
-        let mut staged = true;
+    /// is owed instead, on every channel: staged in the next block (`owed`) in the places every
+    /// stage keeps for it ([`OWED_RELEASE_RESERVE`]: whatever else fills the stage first, review
+    /// 6421030421), with the source's later events waiting in the hold behind it
+    /// (`place_live`). Never dropped, and never split across blocks: every rack takes it in the
+    /// block it is echoed in, so a take keeps it where every rack played it (the adversarial
+    /// pass on review 6420913777: one rack taking it a block before another let go of keys and
+    /// lifted pedals there while the take heard it a block later). A panic of every source takes
+    /// its own place ([`EventStage::push_panic`]). Returns whether it was staged.
+    fn release(&mut self, source: Option<EventSource>, owed: bool) -> bool {
+        let ev = match source {
+            None => graph_panic(),
+            Some(s) => TimedEvent::new(0, s, 0, EventKind::AllNotesOff { source }),
+        };
         // the channels the stage has room for: one beyond it is staged nothing at all (counted
         // where its events are refused; issue #60), this release included, and counting it as
         // "full" owed the release again every block, for good, cutting every other channel's
         // notes each block (independent review of 6180048666; more racks than the stage)
-        for ci in 0..self.plan.channels.len().min(self.stage.events.len()) {
-            staged &= self.stage.push(ci, ev);
+        let racks = self.plan.channels.len().min(self.stage.events.len());
+        // (the transport's, once a block, takes a place kept for it: [`TRANSPORT_RELEASE_RESERVE`])
+        let reserved = owed || source == Some(EventSource::Transport);
+        if !(0..racks).all(|ci| self.stage.takes_release(ci, source.is_none(), reserved)) {
+            debug_assert!(!reserved, "an owed release, and the transport's, has its places on every rack");
+            self.owe_release(source);
+            return false;
         }
-        if !staged {
-            return self.owe_release(source);
+        for ci in 0..racks {
+            let on_rack = if source.is_none() { self.stage.push_panic(ci, ev) } else { self.stage.push_cancel(ci, ev, reserved) };
+            debug_assert!(on_rack, "the stage had room for the release");
+            // (the transport's release, a command's or one owed, ends the schedule's notes on
+            // that rack: they leave the pool with it, review 6382386841)
+            if on_rack {
+                self.note_staged_release(ci, &ev);
+            }
         }
         match source {
             None => self.owed_releases.clear(),
             Some(_) => self.owed_releases.retain(|o| *o != source),
         }
-        self.echo_event(ECHO_ALL_CHANNELS, ev);
+        // (the transport's own is no live input: not recorded, as its owed pedal lifts are not;
+        // a seek while recording sends it, review 6426295402)
+        if source != Some(EventSource::Transport) {
+            self.echo_event(ECHO_ALL_CHANNELS, ev);
+        }
+        true
     }
 
     /// Owe the release of `source` (every source when `None`). Never more than
@@ -1517,20 +1958,19 @@ impl Engine {
 
     /// Whether the engine can take another command in this block: not while the list of owed
     /// releases is full (it could owe one more). Only commands fill the last
-    /// [`COMMAND_OWED_RESERVE`] entries, and every block begins by staging owed releases into
-    /// an empty stage, so MIDI traffic cannot keep the commands waiting.
+    /// [`COMMAND_OWED_RESERVE`] entries, and every block begins by staging owed releases in the
+    /// places every stage keeps for them, so MIDI traffic cannot keep the commands waiting.
     fn takes_command(&self) -> bool {
         self.owed_releases.len() < OWED_RELEASES
     }
 
     /// Whether an event of `source` for `channel` waits for a release owed before it: its
-    /// source's, or an all-notes-off owed to its channel that ends its notes.
+    /// source's, or an all-notes-off or All Sound Off owed to its channel that ends its notes.
     fn owes_release(&self, source: EventSource, channel: rawdawg_types::ChannelId) -> bool {
         self.owed_releases.iter().any(|o| o.is_none_or(|s| s == source))
-            || self
-                .owed_pedal_lifts
-                .iter()
-                .any(|(c, e, _)| e.source == source || (*c == channel && matches!(e.kind, EventKind::AllNotesOff { source: s } if s.is_none_or(|s| s == source))))
+            || self.owed_pedal_lifts.iter().any(|(c, e, _)| {
+                e.source == source || (*c == channel && (ends_every_sources_notes(&e.kind) || matches!(e.kind, EventKind::AllNotesOff { source: Some(s) } if s == source)))
+            })
     }
 
     /// Owe a pedal lift (a sustain pedal-up or a Reset All Controllers), or a channel's
@@ -1544,6 +1984,9 @@ impl Engine {
             self.owed_pedal_lifts.push((channel, ev, seq));
         } else if let EventKind::AllNotesOff { source } = ev.kind {
             self.owe_release(source);
+        } else if ends_every_sources_notes(&ev.kind) {
+            // (All Sound Off ends every source's notes: a panic of the whole graph ends them)
+            self.owe_release(None);
         } else {
             self.owe_release(Some(ev.source));
         }
@@ -1560,9 +2003,29 @@ impl Engine {
         for i in 0..self.owed_pedal_lifts.len() {
             let (channel, mut ev, seq) = self.owed_pedal_lifts[i];
             ev.frame = 0;
+            // (a command's sent after a plan still to come waits for it: it ends the notes of the
+            // graph that was current when it was sent, review 6378680775. Direct live input has no
+            // place among the commands, and the schedule's is for the plan that plays)
+            if ev.source != EventSource::Transport && seq != Sent::DIRECT.seq && self.waits_for_plan(seq) {
+                self.owed_pedal_lifts[keep] = (channel, ev, seq);
+                keep += 1;
+                continue;
+            }
+            // (its plan is in: the attacks queued for it before the release that it ends, due by
+            // the start of this block, never start; each block until it plays, as later ones
+            // become due)
+            if seq != Sent::DIRECT.seq && matches!(ev.kind, EventKind::AllNotesOff { .. } | EventKind::Control { cc: 120, .. }) {
+                self.purge_fenced_ended_by(channel, &ev, seq);
+            }
             match self.plan.channel_index(channel) {
-                Some(ci) if seq < self.plan.built_at(ci) => {}
-                Some(ci) if self.stage.push(ci, ev) => self.echo_event(ci, ev),
+                Some(ci) if seq < self.plan.releases_from(ci) => {}
+                Some(ci) if self.stage.push(ci, ev) => {
+                    // (the schedule's own is no live input: not recorded)
+                    if ev.source != EventSource::Transport {
+                        self.echo_event(ci, ev);
+                    }
+                    self.note_staged_release(ci, &ev);
+                }
                 Some(_) => {
                     self.owed_pedal_lifts[keep] = (channel, ev, seq);
                     keep += 1;
@@ -1573,7 +2036,9 @@ impl Engine {
         self.owed_pedal_lifts.truncate(keep);
     }
 
-    /// Stage the releases owed from the last block. Call first in a block: its stage is empty.
+    /// Stage the releases owed from the last block, in the places every stage keeps for them
+    /// ([`OWED_RELEASE_RESERVE`]): early in a block, before any input (only the schedule's owed
+    /// note-offs go first, within the stage's capacity).
     fn deliver_owed_releases(&mut self) {
         let n = self.owed_releases.len();
         if n == 0 {
@@ -1583,7 +2048,13 @@ impl Engine {
         owed[..n].copy_from_slice(&self.owed_releases);
         self.owed_releases.clear();
         for source in owed.into_iter().take(n) {
-            self.release(source);
+            // (a panic of every source staged here leaves the schedule's notes to the note
+            // stages, as at the command)
+            if self.release(source, true) && source.is_none() {
+                self.active.clear();
+                self.releasing.clear();
+                self.later_chokes = 0;
+            }
         }
     }
 
@@ -1605,7 +2076,9 @@ impl Engine {
     /// [`Self::schedule_block`] scheduled the block's `frames`: an event's offset is mapped to a
     /// project frame through where the block's transport went (`block_map`, every loop wrap of
     /// the block included), so an event after a wrap lands inside the loop, not past its end;
-    /// its clock is the block's first clock frame plus the offset.
+    /// its clock is the block's first clock frame plus the offset. Called once the channels
+    /// played the block: then what the arpeggiators' release messages did follows the events
+    /// ([`Recorded::ArpRelease`]).
     fn send_echo(&mut self, frames: usize) {
         self.flush_record_end();
         // in the order the processors apply them, not the order they were staged in (review
@@ -1625,8 +2098,30 @@ impl Engine {
             }
             if self.recording_open {
                 self.status.record_overflows.add(self.echo_lost as u64);
-                for i in 0..self.echo.len() {
-                    let ev = self.echo[i].1;
+                // (what an arpeggiator's release log had no room for is lost to the take too)
+                for c in &self.plan.channels {
+                    self.status.record_overflows.add(c.processor.arpeggiator_releases_lost());
+                }
+                // with the events, in time order, what each arpeggiator's All Notes Off,
+                // cancellations and panics did in this block, press by press, at its own frame:
+                // published where it happened, whatever the message's echo (a cancellation one
+                // rack took while another was full is echoed only when all took it; reviews
+                // 6420769437, 6420913777). An entry goes after the events of its frame (its
+                // message's echo first). A take keeps only live performers' notes. One merge of
+                // the two, each in frame order (review 6426295402)
+                collect_releases(&self.plan.channels, block_clock, &mut self.releases_scratch, &self.status.record_overflows);
+                let mut next = 0usize;
+                for i in 0..=self.echo.len() {
+                    let before = self.echo.get(i).map_or(u32::MAX, |e| e.1.frame);
+                    while let Some(&(frame, _, entry)) = self.releases_scratch.get(next)
+                        && frame < before
+                    {
+                        if self.record.push(entry).is_err() {
+                            self.status.record_overflows.incr();
+                        }
+                        next += 1;
+                    }
+                    let Some(&(_, ev)) = self.echo.get(i) else { break };
                     let at = ev.frame as usize;
                     let frame = self.block_map.frame_at(at);
                     if self.record.push(Recorded::Event(RecordedEvent { frame, clock: block_clock + at as i64, event: ev })).is_err() {
@@ -1634,8 +2129,14 @@ impl Engine {
                     }
                 }
             } else {
-                // no room for the start (or an end still waits): the block is not recorded
+                // no room for the start (or an end still waits): the block is not recorded, nor what
+                // its release messages did in the arpeggiators
                 self.status.record_overflows.add((self.echo.len() + self.echo_lost) as u64);
+                for c in &self.plan.channels {
+                    let mut live = 0u64;
+                    c.processor.arpeggiator_releases(&mut |r| live += u64::from(live_performer(r.press.source)));
+                    self.status.record_overflows.add(live + c.processor.arpeggiator_releases_lost());
+                }
             }
         }
         self.echo.clear();
@@ -1702,6 +2203,14 @@ impl Engine {
         if self.pending_live.len() < MAX_PENDING_LIVE {
             let at = self.pending_live.partition_point(|h| h.3 < seq);
             self.pending_live.insert(at, (channel, event, stream_frame, seq, sent));
+        } else if matches!(event.kind, EventKind::AllNotesOff { .. } | EventKind::Control { cc: 120, .. }) {
+            // a release of more than its sender's notes on its rack (an all-notes-off, All Sound
+            // Off) is owed to that rack and MIDI channel instead, first in the next block: not
+            // dropped, so its sender is not cancelled, which would end its notes on every rack
+            // (review 6381624428; review 6366759220: All Sound Off was dropped). The attacks held
+            // before it that it would have ended at its frame never start
+            self.purge_pending_ended_by(channel, &event, seq, stream_frame);
+            self.owe_pedal_lift(channel, event, sent.seq);
         } else {
             self.status.late_events.incr();
             self.status.dropped_events.incr();
@@ -1750,7 +2259,12 @@ impl Engine {
         // was current when it was sent or nothing (review 6185093348). The new processor has
         // the parameter's state, a key would start an old note on it, and a release or pedal
         // lift has no voice there to end (the old processor took its voices when it was retired)
-        if sent.seq < self.plan.built_at(ci) {
+        // (a release by the boundary of the releases the instrument takes: a synth that took its
+        // predecessor's held keys takes their releases and pedal lifts queued before it, review
+        // 6404702383. An attack queued for the old preset never reaches the new one, review
+        // 6404863106)
+        let boundary = if ends_notes(&event.kind) { self.plan.releases_from(ci) } else { self.plan.built_at(ci) };
+        if sent.seq < boundary {
             self.report(sent.report_for(&event), false);
             return;
         }
@@ -1798,8 +2312,9 @@ impl Engine {
         self.report(sent.report_for(&event), staged);
         if staged {
             self.echo_event(ci, ev);
+            self.note_staged_release(ci, &ev);
             // (kept for this block: a cancellation in it, and the fences, look it up)
-            if matches!(ev.kind, EventKind::AllNotesOff { source: None }) {
+            if ends_every_sources_notes(&ev.kind) {
                 if self.staged_releases.len() < self.staged_releases.capacity() {
                     self.staged_releases.push((channel, sent, seq));
                 } else {
@@ -1813,13 +2328,16 @@ impl Engine {
         // is owed to the next block instead (all of its notes end there). All Notes Off
         // (CC 123) is a release too, a note off for each note of its channel (MIDI 1.0)
         match ev.kind {
-            EventKind::NoteOff { .. } | EventKind::Control { cc: 123, .. } => self.owe_release(Some(ev.source)),
-            // a pedal lift that does not fit must not leave the pedal holding its notes: owed to
-            // its channel, first in the next block (review 6163823108)
-            EventKind::Control { cc: 64, value } if value < 0.5 => self.owe_pedal_lift(channel, ev, sent.seq),
+            EventKind::NoteOff { .. } | EventKind::NoteChoke { .. } | EventKind::Control { cc: 123, .. } => self.owe_release(Some(ev.source)),
+            // a hold pedal's lift (sustain, sostenuto, hold 2: the note stage's `HOLD_PEDALS`)
+            // that does not fit must not leave the pedal holding its notes: owed to its channel,
+            // first in the next block (reviews 6163823108, 6365889652)
+            kind if crate::note_stage::lifts_hold_pedal(&kind) => self.owe_pedal_lift(channel, ev, sent.seq),
             EventKind::Control { cc: 121, .. } => self.owe_pedal_lift(channel, ev, sent.seq),
-            // an all-notes-off ends its channel's notes: owed to that channel (review 6186630301)
-            EventKind::AllNotesOff { .. } => self.owe_pedal_lift(channel, ev, sent.seq),
+            // an all-notes-off ends its channel's notes: owed to that channel (review
+            // 6186630301); All Sound Off too, every source's on its MIDI channel there (review
+            // 6366759220: it was dropped)
+            EventKind::AllNotesOff { .. } | EventKind::Control { cc: 120, .. } => self.owe_pedal_lift(channel, ev, sent.seq),
             _ => {}
         }
     }
@@ -1993,21 +2511,275 @@ impl Engine {
         }
     }
 
+    /// The id of the next scheduled attack. It comes back only after 2^24 later attacks, the room
+    /// a source's notes have in a hosted plugin's note ids (`host_note_id`).
+    fn attack_id(&mut self) -> u32 {
+        let id = self.attack_serial;
+        self.attack_serial = (self.attack_serial + 1) & 0x00FF_FFFF;
+        id
+    }
+
+    /// Stage a recorded release action at `at` (All Sound Off, CC 120: every source's notes on
+    /// its MIDI channel; All Notes Off, CC 123: the transport's there), so not a controller a
+    /// restore brings back nor one the recorded controllers' quarter of the stage may refuse. It
+    /// takes any room in its rack's stage, and with none it is owed to the rack, first in the next
+    /// block, never dropped (review 6378680775: refused for the quarter, the restore had nothing
+    /// to restore, and every key on its MIDI channel sounded on; review 6381624428: the same for
+    /// CC 123). An owed one goes with the instrument it was for: a plan that replaces it drops
+    /// the debt (`move_scheduled`).
+    fn stage_scheduled_release(&mut self, c: crate::schedule::ScheduledController, at: u32) {
+        let ci = usize::from(c.channel_index);
+        let ev = c.event(at);
+        if self.stage.push(ci, ev) {
+            self.note_staged_release(ci, &ev);
+            return;
+        }
+        self.status.dropped_events.incr();
+        let Some(channel) = self.plan.channels.get(ci).map(|ch| ch.id) else { return };
+        let mut owed = ev;
+        owed.frame = 0;
+        // one owed for a rack and MIDI channel is enough (each ends the same notes, at the same
+        // place); as a command applied now, so a plan rebuilding the rack drops it with the notes
+        if !self.owed_pedal_lifts.iter().any(|(c, e, _)| *c == channel && *e == owed) {
+            self.owe_pedal_lift(channel, owed, self.commands_applied);
+        }
+    }
+
+    /// The recorded release actions (CC 120, CC 123) in `controllers[from..to]` that a block
+    /// skips past its controller budget, staged at their frames all the same
+    /// ([`Self::stage_scheduled_release`]): at most [`OWED_PEDAL_LIFTS`] of them; past it a panic
+    /// of the whole graph is owed (it ends what they end, and more). Bounded by that, not by the
+    /// skipped span.
+    fn stage_skipped_releases(&mut self, from: usize, to: usize, start: i64, end: i64, block_offset: usize) {
+        let lo = self.schedule().release_actions.partition_point(|&i| (i as usize) < from);
+        let hi = self.schedule().release_actions.partition_point(|&i| (i as usize) < to);
+        for (n, j) in (lo..hi).enumerate() {
+            if n >= OWED_PEDAL_LIFTS {
+                self.owe_release(None);
+                return;
+            }
+            let c = self.schedule().controllers[self.schedule().release_actions[j] as usize];
+            if c.frame < start || c.frame >= end {
+                continue;
+            }
+            self.stage_scheduled_release(c, (c.frame - start) as u32 + block_offset as u32);
+        }
+    }
+
+    /// A release of several keys was staged on channel `ci`: an all-notes-off ([`Self::note_panic`])
+    /// or All Sound Off (CC 120), which ends every source's notes on its MIDI channel there, the
+    /// transport's included (review 6378680775: the schedule kept the notes it ended, their places
+    /// taken until their own ends).
+    fn note_staged_release(&mut self, ci: usize, ev: &TimedEvent) {
+        if let Some(released) = crate::note_stage::Released::by(ev) {
+            self.note_panic(ci, released, ev);
+        }
+    }
+
+    /// A release of all of some keys (`released`, [`crate::note_stage::Released`]) was staged on
+    /// channel `ci`: when it ends some of the transport's notes, the channel is looked at once the
+    /// block's events are final ([`Self::retire_panicked`]). A later purge may still take it
+    /// away, so nothing is decided here (review 6360404367).
+    fn note_panic(&mut self, ci: usize, released: crate::note_stage::Released, ev: &TimedEvent) {
+        let frame = ev.frame;
+        let Some(cut) = cut_code(released, ev) else { return };
+        self.stage.note_release(ci);
+        if !self.release_frames.contains(&frame) && self.release_frames.len() < self.release_frames.capacity() {
+            self.release_frames.push(frame);
+        }
+        // (staged while the schedule plays, once its admission has indexed the block's releases:
+        // final, as nothing purges the stage then)
+        if self.cuts_indexed && self.cuts.len() < self.cuts.capacity() {
+            self.cuts.push((ci as u16, cut, frame));
+        }
+    }
+
+    /// Once the block's events are final (after the schedule): on each channel that a panic of
+    /// the transport's notes was staged on and still is, the channel's note stage gives every
+    /// scheduled note attacked before the latest such panic its release there (N2), so the
+    /// schedule lets go of those notes now, not at their ends: their places in the pool (and in
+    /// `releasing`) are free for other notes from the next block on (review 6359260330). A note
+    /// released before the panic got its own release where it was due (it is no longer kept), a
+    /// note-off staged after it finds no key (N3), and a note attacked at or after it plays on,
+    /// its release kept (review 6360404367). Bounded: the channels noted, each stage's events
+    /// once.
+    ///
+    /// All Sound Off (CC 120) counts as such a panic for its MIDI channel only: the note stage
+    /// gives up every key of that MIDI channel at it, the schedule's included, and the notes of the
+    /// rack's other MIDI channels keep their releases (review 6378680775). So does the transport's
+    /// own All Notes Off (CC 123, recorded in a take), for the transport's keys on its MIDI
+    /// channel (review 6381624428): each release ends what [`crate::note_stage::Released`] says,
+    /// here as in the note stage.
+    fn retire_panicked(&mut self) {
+        // (from the stage itself: every release still staged, past the admission's index too)
+        self.clear_cuts();
+        for i in 0..self.stage.released.len() {
+            let ci = usize::from(self.stage.released[i]);
+            for j in 0..self.stage.staged_len(ci) {
+                let e = self.stage.staged_at(ci, j);
+                if let Some(cut) = crate::note_stage::Released::by(&e).and_then(|r| cut_code(r, &e)) {
+                    mark_cut(&mut self.stage.cut[ci], cut, e.frame);
+                }
+            }
+        }
+        self.retire_cut();
+    }
+
+    /// [`Self::retire_panicked`] for the panics staged at block frames up to `limit`, for the
+    /// schedule's admission of an attack at `limit` (review 6379441534: a panic earlier in the
+    /// block freed its notes' places only from the next block on, so an attack later in it found
+    /// the pool full and was refused). A panic after `limit` frees nothing yet: the notes it ends
+    /// still sound at `limit`. Bounded (review 6381624428: each call scanned every noted rack's
+    /// stage and walked the pool once per rack): the block's releases are indexed once, when the
+    /// schedule first needs them (nothing purges the stage while it plays), at most
+    /// [`BLOCK_RELEASE_CUTS`]; a call reads that index into the per-rack table and walks the pool
+    /// once. A release past the index frees its places at the end of the block.
+    fn retire_panicked_through(&mut self, limit: u32) {
+        if !self.cuts_indexed {
+            self.cuts_indexed = true;
+            'racks: for i in 0..self.stage.released.len() {
+                let ci = usize::from(self.stage.released[i]);
+                for j in 0..self.stage.staged_len(ci) {
+                    let e = self.stage.staged_at(ci, j);
+                    if let Some(cut) = crate::note_stage::Released::by(&e).and_then(|r| cut_code(r, &e)) {
+                        if self.cuts.len() == self.cuts.capacity() {
+                            break 'racks;
+                        }
+                        self.cuts.push((ci as u16, cut, e.frame));
+                    }
+                }
+            }
+        }
+        self.clear_cuts();
+        for &(ci, cut, frame) in &self.cuts {
+            if frame <= limit {
+                mark_cut(&mut self.stage.cut[usize::from(ci)], cut, frame);
+            }
+        }
+        self.retire_cut();
+    }
+
+    /// Empty the release table of every rack noted in the block.
+    fn clear_cuts(&mut self) {
+        for i in 0..self.stage.released.len() {
+            let ci = usize::from(self.stage.released[i]);
+            self.stage.cut[ci] = [None; CUTS];
+        }
+    }
+
+    /// Let go of every scheduled note attacked before the latest release of the transport's
+    /// notes on its rack (whole rack, or its MIDI channel) in the release table: one walk of the
+    /// pool, each note looked up in its rack's entry. A note that owes a choke (a recorded one)
+    /// keeps it, to its time: the release ended its key as a key-up does, and an arpeggiator may
+    /// keep the key (under the pedal after All Notes Off, review 6406164792), or the instrument
+    /// never got the release (a hosted plugin is told no source's cancellation, and one that
+    /// takes CLAP notes no All Sound Off, review 6415184228), or a release tail still sounds
+    /// (a panic, a cancellation). Only the choke stops it then. All Sound Off or a reset reaching
+    /// a native instrument, which silences every note it reaches itself, lets go of the note,
+    /// choke and all: its place is free (review 6415820971).
+    fn retire_cut(&mut self) {
+        let (rendered, stage, channels) = (self.rendered, &self.stage, &self.plan.channels);
+        let keep = |n: &mut ScheduledNote| {
+            let ci = usize::from(n.channel_index);
+            if !stage.noted.get(ci).copied().unwrap_or(false) {
+                return true;
+            }
+            let cut = &stage.cut[ci];
+            let m = usize::from(n.midi_channel & 15);
+            let before = |at: Option<u32>| at.is_some_and(|at| n.attacked < rendered + u64::from(at));
+            if !before(cut[16].max(cut[m])) {
+                return true;
+            }
+            // a release that silences every note it reaches in the rack's instrument: nothing is
+            // owed
+            if before(cut[17 + 16].max(cut[17 + m])) && channels.get(ci).is_some_and(|c| c.processor.silences_at_hard_releases()) {
+                return false;
+            }
+            // its key has had its release there: only a choke is still owed
+            let after = match n.owes {
+                Owes::Choke | Owes::Unlatch => Some((n.off_frame, n.owes)),
+                other => other.later(),
+            };
+            match after {
+                Some((at, owes)) => {
+                    *n = ScheduledNote { off_frame: at, owes, ..*n };
+                    true
+                }
+                None => false,
+            }
+        };
+        self.active.retain_mut(keep);
+        self.releasing.retain_mut(keep);
+        self.recount_later_chokes();
+    }
+
+    /// Let go of the scheduled notes whose attack a rack's ledger refused (it was full: their
+    /// release goes nowhere, N3), before the releases put off are retried and before the
+    /// schedule's admission looks for places (a refused note's release, retried, took a stage
+    /// place a later attack needed: review 6382623717). Call after the plan migration: one walk of
+    /// the pool, only after a block with such a refusal (review 6382386841: the refused notes kept
+    /// their places to their ends, so a rack past its 512 keys left the whole pool full, and
+    /// other racks' notes were refused). A note whose refusal is past what a stage remembers
+    /// ([`crate::note_stage::REFUSED_TRANSPORT_IDS`] a block) keeps its place to its end.
+    fn retire_refused(&mut self) {
+        let mut any = false;
+        for ch in self.plan.channels.iter_mut() {
+            any |= ch.notes.sort_refused_transport();
+        }
+        if !any {
+            return;
+        }
+        let channels = &self.plan.channels;
+        let kept = |n: &ScheduledNote| !channels.get(usize::from(n.channel_index)).is_some_and(|c| c.notes.refused_transport_attack(n.id));
+        self.active.retain(kept);
+        self.releasing.retain(kept);
+        self.recount_later_chokes();
+        for ch in self.plan.channels.iter_mut() {
+            ch.notes.forget_refused_transport();
+        }
+    }
+
     fn release_all_scheduled(&mut self) {
         // note-offs for every active scheduled note at frame 0
         while let Some(n) = self.active.pop() {
             self.release_scheduled(n, 0);
         }
+        self.later_chokes = 0;
     }
 
-    /// Stage a scheduled note's release at `at`. When its channel's stage is full the note is
-    /// kept (`releasing`) and its release staged first in the next block, where the stage is
-    /// still empty: a transport note is never left sounding for lack of room.
-    fn release_scheduled(&mut self, n: ScheduledNote, at: u32) {
-        let ev = TimedEvent::note_off(at, EventSource::Transport, n.midi_channel, n.id, n.pitch);
-        if self.stage.push(n.channel_index as usize, ev) {
-            return;
+    /// Count the notes in `active` that owe a later choke ([`Self::later_chokes`]).
+    fn recount_later_chokes(&mut self) {
+        self.later_chokes = self.active.iter().filter(|n| n.owes.later().is_some()).count();
+    }
+
+    /// A scheduled note reached its end at `at`, in the span of project frames `span` that starts
+    /// at block offset `offset`: it gets what it owes there ([`Owes`]), and one choked after its
+    /// end gets its choke in this span when it falls there, or is kept to it (review 6405732212).
+    fn end_scheduled(&mut self, n: ScheduledNote, at: u32, span: std::ops::Range<i64>, offset: usize) {
+        let later = n.owes.later();
+        self.release_scheduled(ScheduledNote { owes: if later.is_some() { Owes::Release } else { n.owes }, ..n }, at);
+        if let Some((choke, then)) = later {
+            if choke < span.end {
+                let choke_at = ((choke - span.start).max(0) as u32 + offset as u32).max(at);
+                self.release_scheduled(ScheduledNote { owes: then, ..n }, choke_at);
+            } else if self.active.len() < self.active.capacity() {
+                self.active.push(ScheduledNote { off_frame: choke, owes: then, ..n });
+            } else {
+                // (no place to keep it: the choke is lost, counted)
+                self.status.dropped_events.incr();
+            }
         }
+    }
+
+    /// Stage what a scheduled note owes at `at`: its release, or its choke, or both when the
+    /// schedule ends it early (a stop, a seek, the loop's end) before its key-up and a choke
+    /// that was to come after it: the choke comes with the key-up then, or a hosted plugin's
+    /// arpeggio, told no stop, would play on (review 6415184228's adversarial pass). When its
+    /// channel's stage is full the note is kept (`releasing`) with what it still owes, staged
+    /// first in the next block, where the stage is still empty: a transport note is never left
+    /// sounding for lack of room.
+    fn release_scheduled(&mut self, n: ScheduledNote, at: u32) {
+        let Some(n) = self.stage_owed(n, at) else { return };
         if self.releasing.len() < self.releasing.capacity() {
             self.releasing.push(n);
         } else {
@@ -2019,14 +2791,27 @@ impl Engine {
     fn retry_scheduled_releases(&mut self) {
         let mut keep = 0;
         for i in 0..self.releasing.len() {
-            let n = self.releasing[i];
-            let ev = TimedEvent::note_off(0, EventSource::Transport, n.midi_channel, n.id, n.pitch);
-            if !self.stage.push(n.channel_index as usize, ev) {
+            if let Some(n) = self.stage_owed(self.releasing[i], 0) {
                 self.releasing[keep] = n;
                 keep += 1;
             }
         }
         self.releasing.truncate(keep);
+    }
+
+    /// Stage every end `n` owes at `at` ([`Self::release_scheduled`]); what the stage had no
+    /// room for, if any.
+    fn stage_owed(&mut self, n: ScheduledNote, at: u32) -> Option<ScheduledNote> {
+        let ci = n.channel_index as usize;
+        let n = if let Some((_, then)) = n.owes.later() {
+            if !self.stage.push(ci, ScheduledNote { owes: Owes::Release, ..n }.end_event(at)) {
+                return Some(n);
+            }
+            ScheduledNote { owes: then, ..n }
+        } else {
+            n
+        };
+        (!self.stage.push(ci, n.end_event(at))).then_some(n)
     }
 
     /// Schedule transport note events for `[self.position, self.position + frames)`.
@@ -2057,8 +2842,11 @@ impl Engine {
                 let n = self.active[i];
                 if n.off_frame < end {
                     let off_at = (n.off_frame - start).max(0) as u32 + block_offset as u32;
-                    self.release_scheduled(n, off_at);
                     self.active.swap_remove(i);
+                    if n.owes.later().is_some() {
+                        self.later_chokes -= 1;
+                    }
+                    self.end_scheduled(n, off_at, start..end, block_offset);
                 } else {
                     i += 1;
                 }
@@ -2209,6 +2997,7 @@ impl Engine {
                 }
                 if self.ctrl_budget == 0 {
                     let skipped = self.schedule().controllers[self.ctrl_cursor..].partition_point(|c| c.frame < end);
+                    self.stage_skipped_releases(self.ctrl_cursor, self.ctrl_cursor + skipped, start, end, block_offset);
                     self.ctrl_cursor += skipped;
                     self.status.dropped_events.add(skipped as u64);
                     self.restore_all_controllers();
@@ -2220,7 +3009,9 @@ impl Engine {
                 }
                 self.ctrl_budget -= 1;
                 let at = (c.frame - start) as u32 + block_offset as u32;
-                if !self.stage.push_controller(c.channel_index as usize, c.event(at), false) {
+                if c.is_release_action() {
+                    self.stage_scheduled_release(c, at);
+                } else if !self.stage.push_controller(c.channel_index as usize, c.event(at), false) {
                     // no room for it: counted, and its controller restored at the next block
                     // (whatever a restore under way has already passed)
                     self.status.dropped_events.incr();
@@ -2237,19 +3028,51 @@ impl Engine {
                     continue; // behind the playhead (after a seek): skip, no retroactive attack
                 }
                 let on_at = (n.on_frame - start) as u32 + block_offset as u32;
+                // a note is attacked only with its release owned (review 6317198777): staged in
+                // this span beside it, or kept to be released later (`active`, `releasing`,
+                // which together never hold more than `releasing` can take, so every release
+                // kept finds room there when its block's stage is full). Otherwise the attack
+                // is refused and counted, never sent without a release
+                let ends_here = n.off_frame < end;
+                // every end it owes is owned too: a choke after its key-up (a recorded one) is a
+                // second, staged in this span with the key-up, or kept in `active` to its time,
+                // each of them kept in `releasing` when the stage is full (review 6406164792: a
+                // choke the pool had no place for was dropped, and Latch played on)
+                let (ends, choke_later) = match n.owes {
+                    Owes::ReleaseThenChoke(c) | Owes::ReleaseThenUnlatch(c) => (2, c >= end),
+                    _ => (1, false),
+                };
+                let owned = |e: &Self| {
+                    // (a note kept to a later choke counts twice: its key-up and its choke)
+                    let owed = e.active.len() + e.later_chokes + e.releasing.len();
+                    let kept = owed + ends <= e.releasing.capacity();
+                    if ends_here && !choke_later { e.stage.free(n.channel_index as usize) > ends || kept } else { e.active.len() < e.active.capacity() && kept }
+                };
+                // no place: the panics staged in this block up to the attack free the places of
+                // the notes they end first (each panic's frame once a block: bounded)
+                let mut owned_now = owned(self);
+                if !owned_now && self.release_frames.iter().any(|&f| f <= on_at && self.retired_through.is_none_or(|r| f > r)) {
+                    self.retire_panicked_through(on_at);
+                    self.retired_through = Some(on_at);
+                    owned_now = owned(self);
+                }
+                let owned = owned_now;
+                // the attack's own id, kept with its release whatever the schedule becomes: a
+                // schedule's ids are its notes' places, which an edit gives to other notes
+                // (review 6318754212)
+                let n = ScheduledNote { id: self.attack_id(), attacked: self.rendered + u64::from(on_at), ..n };
                 let ev = TimedEvent::note_on(on_at, EventSource::Transport, n.midi_channel, n.id, n.pitch, n.velocity);
-                if !self.stage.push(n.channel_index as usize, ev) {
+                if !owned || !self.stage.push(n.channel_index as usize, ev) {
                     self.status.dropped_events.incr();
                     continue;
                 }
-                if n.off_frame < end {
+                if ends_here {
                     // note ends within this span as well
                     let off_at = (n.off_frame - start) as u32 + block_offset as u32;
-                    self.release_scheduled(n, off_at.max(on_at));
-                } else if self.active.len() < self.active.capacity() {
-                    self.active.push(n);
+                    self.end_scheduled(n, off_at.max(on_at), start..end, block_offset);
                 } else {
-                    self.status.dropped_events.incr();
+                    self.later_chokes += usize::from(n.owes.later().is_some());
+                    self.active.push(n);
                 }
             }
             if block_offset == 0 {
@@ -2272,6 +3095,7 @@ impl Engine {
                 while let Some(n) = self.active.pop() {
                     self.release_scheduled(n, at.saturating_sub(1));
                 }
+                self.later_chokes = 0;
                 self.position = self.schedule().loop_start_frame;
                 // every later span of the block is a pass of the loop from its start
                 self.block_map.loop_start = self.position;
@@ -2625,20 +3449,35 @@ impl Engine {
         // 0. a plan installed directly while the last block was prepared (see `install_plan`)
         if let Some(mut plan) = self.deferred_plan.take() {
             plan.migrate_from(&mut self.plan);
+            move_scheduled(&self.plan, &mut self.active, &mut self.releasing, &mut self.owed_pedal_lifts);
+            self.recount_later_chokes();
             self.replaced_plan = Some(std::mem::replace(&mut self.plan, plan));
             self.on_plan_changed();
         }
         // 1. plan swap at block boundary (refused when retirement is full)
-        if self.plans.try_swap_with(&mut self.plan, |new, old| new.migrate_from(old)) {
+        let (active, releasing, owed) = (&mut self.active, &mut self.releasing, &mut self.owed_pedal_lifts);
+        if self.plans.try_swap_with(&mut self.plan, |new, old| {
+            new.migrate_from(old);
+            move_scheduled(old, active, releasing, owed);
+        }) {
+            self.recount_later_chokes();
             self.on_plan_changed();
         }
         let refused = self.plans.refused_swaps();
         if refused > self.status.refused_swaps.get() {
             self.status.refused_swaps.add(refused - self.status.refused_swaps.get());
         }
-        // 2. commands (timed live events due in this block first)
+        // 2. commands (timed live events due in this block first). The scheduled notes the racks
+        // refused last block go first, in the plan just installed: their releases, put off when
+        // the stage was full, would take places in this block's stage before any input
+        // (review 6382623717)
+        self.retire_refused();
         self.stage.clear();
         self.staged_releases.clear();
+        self.release_frames.clear();
+        self.retired_through = None;
+        self.cuts.clear();
+        self.cuts_indexed = false;
         self.block_frames = frames;
         // the stamp timed input is placed with: odd sequence while its three fields change
         self.status.stamp_seq.fetch_add(1, Ordering::AcqRel);
@@ -2730,12 +3569,18 @@ impl Engine {
         if self.pending_stop_release {
             self.pending_stop_release = false;
             self.release_all_scheduled();
-            // stopped: the pedal the pattern pressed is lifted too, or it would hold the notes
-            // played live after (one pedal per MIDI channel, ADR 0012); Play restores it with
-            // the other controllers
-            if !self.playing {
-                self.release(Some(EventSource::Transport));
-            }
+            // stopped, sought or switched to the other mode: what the schedule left in the
+            // instruments goes too, with the transport's cancellation: the presses an
+            // arpeggiator keeps after their notes left the pool (latched), and the pedal the
+            // pattern pressed, or it would hold the notes played live after (one pedal per MIDI
+            // channel, ADR 0012). Live notes stay. Playing on, the controllers restored at the
+            // new position follow it on the block's first frame, as Play restores them (review
+            // 6426295402: a seek kept the old position's latched arpeggio stepping). It has a
+            // place of its own on every rack ([`TRANSPORT_RELEASE_RESERVE`]): never owed, it
+            // never reaches the racks after the new position's notes. A seek is a stop and a
+            // start: the pattern's pedal is lifted and pressed again there, and live notes it
+            // held go, as at Stop (accepted limitation, ADR 0020)
+            self.release(Some(EventSource::Transport), false);
         }
         self.prepared = Some(frames);
     }
@@ -2759,9 +3604,10 @@ impl Engine {
         self.prepared = None;
         // 3. transport schedule
         self.schedule_block(frames);
-        // the recorder gets the live events this block plays, now that no input can drop them,
-        // placed on the transport spans the schedule played
-        self.send_echo(frames);
+        debug_assert_eq!(self.later_chokes, self.active.iter().filter(|n| n.owes.later().is_some()).count(), "the notes kept to a later choke, counted");
+        // the block's events are final: a panic of one channel still staged lets the schedule go
+        // of the notes it ends
+        self.retire_panicked();
         // 4. channels → mixer buffers
         for m in &mut self.plan.mixer {
             m.buffer.clear(frames);
@@ -2782,8 +3628,25 @@ impl Engine {
         let start_ticks = tempo.frame_to_tick_f64(block_start, self.sample_rate);
         let bpm = tempo.tempo_at(rawdawg_types::units::Tick(start_ticks.floor() as i64)).bpm().0;
         self.status.tempo_bpm.store(bpm);
+        // where the transport went in this block, on the tempo map its mode plays
+        self.segments.clear();
+        let (map, segments) = (self.block_map, &mut self.segments);
+        let (mut offset, mut span_start, mut len) = (0usize, map.first_start, map.first_len.min(frames));
+        loop {
+            tempo.for_each_segment(span_start, len as u32, offset as u32, self.sample_rate, |offset, position_quarters, tempo_bpm| {
+                if segments.len() < segments.capacity() {
+                    segments.push(TransportSegment::moving(offset, position_quarters, tempo_bpm));
+                }
+            });
+            offset += len;
+            if offset >= frames || map.loop_len == 0 {
+                break;
+            }
+            (span_start, len) = (map.loop_start, map.loop_len.min(frames - offset));
+        }
         let plan = &mut self.plan;
         let transport = TransportView {
+            segments: &self.segments,
             playing: self.playing,
             block_start_frame: block_start,
             tempo_bpm: bpm,
@@ -2793,15 +3656,33 @@ impl Engine {
             sample_rate: plan.sample_rate.as_f64(),
         };
         let mut voices = 0u64;
+        let note_out = &mut self.note_out;
         for (ci, ch) in plan.channels.iter_mut().enumerate() {
             let stage = &mut self.stage;
-            let events = stage.events.get_mut(ci).map(|v| v.as_mut_slice()).unwrap_or(&mut []);
-            sort_events_with(events, &mut stage.scratch);
+            // (its sources' releases join the rack's events now, from their own room)
+            stage.merge_cancels(ci);
+            if let Some(v) = stage.events.get_mut(ci) {
+                sort_events_with(v, &mut stage.scratch);
+            }
+            let input: &[TimedEvent] = stage.events.get(ci).map_or(&[], |v| v.as_slice());
             let (sl, sr) = plan.scratch.stereo_mut(frames);
             {
+                // the instrument gets its events from the channel's note stage, which owns every
+                // release (an instrument that takes a sender's All Notes Off is passed it: it
+                // releases those notes together; another gets their note-offs, review 6359260330)
+                ch.notes.set_receiver_keeps_note_ids(ch.processor.addresses_notes_by_id());
+                ch.notes.set_receiver_takes_wildcards(ch.processor.takes_note_wildcards());
+                ch.notes.run_into(input, ch.processor.takes_sender_all_notes_off(), note_out);
+                let events: &[TimedEvent] = note_out;
                 let mut outs: [&mut [f32]; 2] = [sl, sr];
                 let mut ctx = ProcessContext { audio: AudioBlock::output_only(frames, &mut outs), events, transport: &transport };
+                // (what its arpeggiator's release messages do, this block's only)
+                ch.processor.clear_arpeggiator_releases();
                 ch.processor.process(&mut ctx);
+            }
+            let refused = ch.notes.take_refused();
+            if refused > 0 {
+                self.status.dropped_events.add(refused);
             }
             let (sl, sr) = plan.scratch.stereo_mut(frames);
             let bad = sanitize(sl) + sanitize(sr);
@@ -2980,6 +3861,10 @@ impl Engine {
             out_l[..frames].copy_from_slice(ml);
             out_r[..frames].copy_from_slice(mr);
         }
+        // the recorder gets the live events this block played, now that no input can drop them,
+        // placed on the transport spans the schedule played, and what its release messages did
+        // in the arpeggiators that played them
+        self.send_echo(frames);
         self.count_in_block(&mut out_l[..frames], &mut out_r[..frames]);
         self.metronome_block(&mut out_l[..frames], &mut out_r[..frames]);
         self.preview_block(&mut out_l[..frames], &mut out_r[..frames]);
@@ -3045,6 +3930,29 @@ impl Engine {
     }
 }
 
+/// RT-safe, bounded, no allocation: at a plan swap (after `new.migrate_from(old)`), point the
+/// sounding scheduled notes and the releases kept for the next block at their channel's index in
+/// `new`. A reorder moves a channel to another row: its note-offs (a panic's included) must reach
+/// that channel's note stage and instrument, which carry over by channel and instance id, not
+/// whatever now has the old row (review 6317460712). A note whose instrument does not go on in
+/// `new` (its channel removed, its instrument rebuilt or replaced) is retired with it, active and
+/// deferred release alike: the instrument that got its attack is gone, and its release would
+/// reach one that never got it (review 6365105478).
+fn move_scheduled(old: &Plan, active: &mut Vec<ScheduledNote>, releasing: &mut Vec<ScheduledNote>, owed: &mut Vec<(rawdawg_types::ChannelId, TimedEvent, u64)>) {
+    let to = |ci: u16| old.channels.get(ci as usize).map_or(u16::MAX, |c| c.moved_to);
+    for list in [active, releasing] {
+        list.retain_mut(|n| {
+            n.channel_index = to(n.channel_index);
+            n.channel_index != u16::MAX
+        });
+    }
+    // the schedule's own debt (a recorded release or pedal lift a full stage refused) is the
+    // instrument's that got its notes: it goes on only with that instrument (review 6381624428:
+    // a replacement built at the same command count took the old instrument's CC 120, as the
+    // command stamp said nothing of it). Keyed by the rack's id, which a carried instrument keeps
+    owed.retain(|(channel, ev, _)| ev.source != EventSource::Transport || old.channel_index(*channel).is_some_and(|ci| old.channels[ci].moved_to != u16::MAX));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3059,6 +3967,40 @@ mod tests {
             peak = l.iter().chain(&r).fold(peak, |m, s| m.max(s.abs()));
         }
         peak
+    }
+
+    /// Review 6382386841 (1): a release of the transport's notes that a full stage put off (owed,
+    /// as a recorded All Notes Off falls back to when the owed channel releases are full) ends the
+    /// schedule's notes when it is staged, in the next block: the schedule lets go of them there
+    /// (it kept them, their places taken to their ends).
+    #[test]
+    fn an_owed_release_of_the_transports_notes_lets_the_schedule_go_of_them() {
+        let mut p = rawdawg_project::Project::new_default("t", serde_json::json!({}));
+        p.patterns[0].lanes[0].notes = (0..3u8)
+            .map(|k| rawdawg_project::Note {
+                unlatch_keeps: false,
+                unlatch_spares_steps: false,
+                unlatch: None,
+                order: None,
+                choke: None,
+                id: rawdawg_types::NoteId::new(),
+                tick: rawdawg_types::units::Tick(0),
+                duration_ticks: rawdawg_types::units::Tick(3000),
+                pitch: 60 + k,
+                velocity: 0.8,
+                channel: 0,
+            })
+            .collect();
+        let limits = EngineLimits::DEFAULT;
+        let plan = crate::plan::compile(&p, 1, 256, &limits, &Default::default(), &crate::NoAssets).unwrap().plan;
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(plan);
+        handle.send(EngineCommand::Play).unwrap();
+        peak(&mut engine, 4);
+        assert_eq!(engine.active.len(), 3, "the three notes sound");
+        engine.owe_release(Some(EventSource::Transport));
+        peak(&mut engine, 1);
+        assert!(engine.active.is_empty(), "the owed release ended them: {} kept", engine.active.len());
     }
 
     #[test]

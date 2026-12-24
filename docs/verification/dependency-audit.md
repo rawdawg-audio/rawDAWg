@@ -5,6 +5,12 @@ Policy: `deny.toml`. CI runs the same check on every push (`.github/workflows/ci
 license list (`THIRD-PARTY-LICENSES.txt`) and a CycloneDX SBOM (`sbom.cdx.json`), both generated
 from `Cargo.lock` by `cargo xtask package`.
 
+## Run of 2026-12-23 (PR #99, branch `feat/midi-input-velocity`, ADR 0023)
+
+`cargo deny --all-features check licenses advisories bans sources` exited 0. `alsa` 0.11.0
+(Apache-2.0/MIT) became a direct dependency of `rawdawg-midi`, on Linux only. `midir` and `cpal`
+already used that version, so no crate was added to `Cargo.lock`.
+
 ## Run of 2026-12-08 (PR #53, branch `feat/open-window`)
 
 CI's "Dependency audit" failed on `b1212cd` (run 48194171525): `serde`, `serde_core` and

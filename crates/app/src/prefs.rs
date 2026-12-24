@@ -1,6 +1,8 @@
 //! Per-user preferences (OS config dir). Never required to open a project.
 
-use serde::{Deserialize, Serialize};
+use rawdawg_midi::{SavedVelocity, VelocityAdjust};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -10,6 +12,10 @@ pub struct Preferences {
     pub buffer_frames: Option<u32>,
     #[serde(default)]
     pub midi_enabled: Vec<String>,
+    /// The velocity settings of the MIDI input devices (ADR 0023,
+    /// `MidiInputManager::saved_velocities`).
+    #[serde(default, deserialize_with = "readable_velocities")]
+    pub midi_velocity: Vec<MidiVelocityPref>,
     #[serde(default)]
     pub typing_octave: i32,
     #[serde(default = "default_velocity")]
@@ -39,6 +45,54 @@ pub struct Preferences {
     pub last_save_folder: Option<PathBuf>,
 }
 
+/// A device's velocity setting as the file holds it. Whatever numbers it holds,
+/// [`SavedVelocity::from`] makes a valid setting of them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MidiVelocityPref {
+    pub name: String,
+    /// The port, where it identifies the device (`SavedVelocity::port`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<String>,
+    #[serde(default = "default_multiplier")]
+    pub multiplier: f32,
+    #[serde(default, deserialize_with = "any_velocity")]
+    pub fixed: Option<u8>,
+}
+
+impl From<&MidiVelocityPref> for SavedVelocity {
+    fn from(p: &MidiVelocityPref) -> Self {
+        Self { name: p.name.clone(), port: p.port.clone(), adjust: VelocityAdjust::new(p.multiplier, p.fixed) }
+    }
+}
+
+impl From<SavedVelocity> for MidiVelocityPref {
+    fn from(s: SavedVelocity) -> Self {
+        Self { name: s.name, port: s.port, multiplier: s.adjust.multiplier(), fixed: s.adjust.fixed() }
+    }
+}
+
+/// A fixed velocity out of any number, however far out of range.
+fn any_velocity<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+    // (a float `as` an integer saturates)
+    Ok(Option::<f64>::deserialize(d)?.map(|v| (v.round() as u8).min(127)))
+}
+
+/// The entries that can be read; the others are left out. Each is taken from the file as text
+/// first, so nothing in one, not even a number no type holds, costs the other preferences.
+fn readable_velocities<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<MidiVelocityPref>, D::Error> {
+    let entries = Box::<RawValue>::deserialize(d)?;
+    let entries: Vec<Box<RawValue>> = serde_json::from_str(entries.get()).unwrap_or_else(|e| {
+        log::warn!("MIDI velocity settings unreadable ({e}); left out");
+        Vec::new()
+    });
+    let read = |entry: &RawValue| serde_json::from_str(entry.get()).map_err(|e| log::warn!("a MIDI velocity setting is unreadable ({e}); left out")).ok();
+    Ok(entries.iter().filter_map(|e| read(e)).collect())
+}
+
+fn default_multiplier() -> f32 {
+    1.0
+}
+
 fn default_count_in() -> u32 {
     1
 }
@@ -54,6 +108,7 @@ impl Default for Preferences {
             sample_rate_hz: None,
             buffer_frames: None,
             midi_enabled: vec![],
+            midi_velocity: vec![],
             typing_octave: 0,
             typing_velocity: default_velocity(),
             recent_projects: vec![],
@@ -77,14 +132,18 @@ impl Preferences {
     pub fn load() -> Self {
         let Some(p) = Self::path() else { return Self::default() };
         let mut prefs: Self = match std::fs::read(&p) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                log::warn!("preferences unreadable ({e}); using defaults");
-                Self::default()
-            }),
+            Ok(bytes) => Self::read(&bytes),
             Err(_) => Self::default(),
         };
         prefs.normalize_recent();
         prefs
+    }
+
+    fn read(bytes: &[u8]) -> Self {
+        serde_json::from_slice(bytes).unwrap_or_else(|e| {
+            log::warn!("preferences unreadable ({e}); using defaults");
+            Self::default()
+        })
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -148,4 +207,71 @@ pub fn absolute(path: &std::path::Path) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved(prefs: &Preferences) -> Vec<SavedVelocity> {
+        prefs.midi_velocity.iter().map(SavedVelocity::from).collect()
+    }
+
+    #[test]
+    fn velocity_settings_round_trip_and_older_preferences_load() {
+        let kept = vec![
+            SavedVelocity { name: "Keys".into(), port: None, adjust: VelocityAdjust::new(1.85, None) },
+            SavedVelocity { name: "Keys".into(), port: Some(r"\\?\usb#vid_1".into()), adjust: VelocityAdjust::new(2.0, Some(100)) },
+            SavedVelocity { name: "Keys".into(), port: None, adjust: VelocityAdjust::default() },
+        ];
+        let prefs = Preferences { typing_octave: 2, midi_velocity: kept.iter().cloned().map(Into::into).collect(), ..Preferences::default() };
+        let json = serde_json::to_vec_pretty(&prefs).unwrap();
+        let back = Preferences::read(&json);
+        assert_eq!(back, prefs);
+        assert_eq!(saved(&back), kept, "in order, those of one name each on its own");
+        // a file from before the setting existed
+        let mut old: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        old.as_object_mut().unwrap().remove("midi_velocity").expect("written");
+        let old = Preferences::read(&serde_json::to_vec(&old).unwrap());
+        assert!(old.midi_velocity.is_empty());
+        assert_eq!(old.typing_octave, 2);
+    }
+
+    /// A whole preferences file with `velocities` in it, as the app reads it.
+    fn read_with(velocities: &str) -> Preferences {
+        let mut json = serde_json::to_value(Preferences { typing_octave: 2, midi_enabled: vec!["24:0".into()], input_enabled: true, ..Preferences::default() }).unwrap();
+        json["midi_velocity"] = "HERE".into();
+        let prefs = Preferences::read(json.to_string().replace("\"HERE\"", velocities).as_bytes());
+        assert_eq!((prefs.typing_octave, &prefs.midi_enabled[..], prefs.input_enabled), (2, &["24:0".to_owned()][..], true), "the other preferences, with {velocities}");
+        prefs
+    }
+
+    #[test]
+    fn velocity_settings_out_of_range_are_made_valid_and_cost_no_other_preference() {
+        // review 6471695056 of PR #99: 2⁶³ fitted no integer type of the entry, and every
+        // preference was lost with it
+        for (numbers, want) in [
+            (r#""multiplier": 90, "fixed": 300"#, (4.0, Some(127))),
+            (r#""multiplier": -1, "fixed": -5"#, (0.25, None)),
+            (r#""fixed": 9223372036854775808"#, (1.0, Some(127))),
+            (r#""fixed": -9223372036854775809"#, (1.0, None)),
+            (r#""fixed": 1e300"#, (1.0, Some(127))),
+            (r#""fixed": null"#, (1.0, None)),
+        ] {
+            let prefs = read_with(&format!(r#"[{{ "name": "Keys", {numbers} }}]"#));
+            let got: Vec<_> = saved(&prefs).iter().map(|s| (s.adjust.multiplier(), s.adjust.fixed())).collect();
+            assert_eq!(got, [want], "{numbers}");
+        }
+    }
+
+    #[test]
+    fn a_velocity_setting_that_cannot_be_read_costs_only_itself() {
+        for bad in [r#"{ "name": "Bad", "fixed": 1e999 }"#, r#"{ "name": "Bad", "multiplier": "loud" }"#, r#"{ "multiplier": 2 }"#, "7", "null"] {
+            let prefs = read_with(&format!(r#"[{bad}, {{ "name": "Good", "multiplier": 2 }}]"#));
+            assert_eq!(saved(&prefs), [SavedVelocity { name: "Good".into(), port: None, adjust: VelocityAdjust::new(2.0, None) }], "beside {bad}");
+        }
+        for none in ["null", "3", r#"{ "Keys": { "multiplier": 2 } }"#] {
+            assert!(read_with(none).midi_velocity.is_empty(), "{none}");
+        }
+    }
 }

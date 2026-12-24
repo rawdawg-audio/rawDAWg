@@ -184,6 +184,28 @@ impl PointerState {
     pub fn any_released(&self) -> bool {
         self.primary_released || self.secondary_released
     }
+    /// `button` held (primary or secondary; others count as never held).
+    pub fn down(&self, button: egui::PointerButton) -> bool {
+        match button {
+            egui::PointerButton::Primary => self.primary_down,
+            egui::PointerButton::Secondary => self.secondary_down,
+            _ => false,
+        }
+    }
+    pub fn pressed(&self, button: egui::PointerButton) -> bool {
+        match button {
+            egui::PointerButton::Primary => self.primary_pressed,
+            egui::PointerButton::Secondary => self.secondary_pressed,
+            _ => false,
+        }
+    }
+    pub fn released(&self, button: egui::PointerButton) -> bool {
+        match button {
+            egui::PointerButton::Primary => self.primary_released,
+            egui::PointerButton::Secondary => self.secondary_released,
+            _ => false,
+        }
+    }
 }
 
 /// Which custom editor receives editing keys when the pointer is not over one.
@@ -314,7 +336,14 @@ pub(crate) struct App {
     pub slots: HashMap<rawdawg_types::InstanceId, usize>,
     pub midi_learn: Option<rawdawg_project::AutomationTarget>,
     pub midi_dirty: HashMap<rawdawg_types::InstanceId, std::time::Instant>,
+    /// Enabled MIDI devices whose velocity setting waits for the user's choice, by id.
+    midi_unsettled: Vec<String>,
+    /// A velocity setting was changed and the preferences are not saved yet (the pointer is down).
+    velocity_unsaved: bool,
     persist_prefs: bool,
+    /// How many times the preferences were to be saved (tests never write the user's file).
+    #[cfg(test)]
+    pub(crate) prefs_saves: std::cell::Cell<usize>,
     pub devices: DeviceSnapshot,
     pub audio: AudioState,
     pub limits: EngineLimits,
@@ -511,6 +540,7 @@ impl App {
         };
         let live_route = crate::live_route::LiveRoute::new();
         let mut midi = MidiInputManager::with_tap(live_route.tap_factory());
+        midi.load_velocities(prefs.midi_velocity.iter().map(Into::into).collect());
         for id in prefs.midi_enabled.clone() {
             if let Err(e) = midi.enable(&id) {
                 log::info!("MIDI device {id} not enabled: {e}");
@@ -613,11 +643,16 @@ impl App {
             slots: HashMap::new(),
             midi_learn: None,
             midi_dirty: HashMap::new(),
+            midi_unsettled: Vec::new(),
+            velocity_unsaved: false,
             persist_prefs,
+            #[cfg(test)]
+            prefs_saves: Default::default(),
         };
         app.synth_panel.presets.dir = opts.presets_dir.clone().or_else(presets::user_preset_dir);
         app.rebuild_mirrors();
         app.recompile();
+        app.midi_devices_changed();
         if let Some(path) = &preset_to_import {
             app.import_preset_file(path);
         }
@@ -956,6 +991,8 @@ impl App {
 
     /// Persist preferences unless this is a headless test instance.
     pub(crate) fn save_prefs(&self) {
+        #[cfg(test)]
+        self.prefs_saves.set(self.prefs_saves.get() + 1);
         if self.persist_prefs
             && let Err(e) = self.prefs.save()
         {
@@ -1121,6 +1158,7 @@ impl App {
         }
         match self.history.apply(&mut self.project, cmd) {
             Ok(()) => {
+                piano_roll::reconcile_selection(self);
                 self.rebuild_mirrors_if_needed();
                 self.recompile();
                 if !matches!(self.audio, AudioState::Running(_)) {
@@ -1261,6 +1299,7 @@ impl App {
         commands.push(Command::AddTrack { track, index: None });
         commands.push(Command::AddClip {
             clip: rawdawg_project::Clip {
+                split_from: None,
                 id: rawdawg_types::ClipId::new(),
                 track_id: tid,
                 start_tick: rawdawg_types::units::Tick::ZERO,
@@ -1276,8 +1315,12 @@ impl App {
             commands.push(Command::SetMeterMap { meter: imp.meter.clone() });
             took_maps = true;
         }
-        self.apply(Command::Batch { commands });
-        self.project.selected_pattern = Some(pid);
+        // (shown as part of the import: its Undo shows the pattern before it again, and the roll's
+        // selection follows both switches; review 6470233535)
+        commands.push(Command::SelectPattern { id: Some(pid) });
+        if !self.try_apply(Command::Batch { commands }) {
+            return;
+        }
         let mut msg = format!("Imported {} MIDI track(s) from {} as pattern “{name}” on a new playlist track", imp.tracks.len(), path.display());
         if took_maps {
             msg.push_str("; tempo and meter maps taken from the file");
@@ -1462,6 +1505,7 @@ impl App {
         let controls = self.mirrored_states();
         if let Ok(label) = self.history.undo(&mut self.project) {
             self.drop_superseded(before);
+            piano_roll::reconcile_selection(self);
             self.status_line = format!("Undid: {label}");
             // the document changed under any preview: its level match no longer applies
             self.synth_panel.evolve.preview_trim_db = None;
@@ -1479,6 +1523,7 @@ impl App {
         let controls = self.mirrored_states();
         if let Ok(label) = self.history.redo(&mut self.project) {
             self.drop_superseded(before);
+            piano_roll::reconcile_selection(self);
             self.status_line = format!("Redid: {label}");
             // the document changed under any preview: its level match no longer applies
             self.synth_panel.evolve.preview_trim_db = None;
@@ -1643,7 +1688,9 @@ impl App {
     /// button still down: F6 to F9, a view tab), as its release would have; called at the end of
     /// a frame in which no pointer button is down. Each editor ends its own (its undo gesture,
     /// auditioned notes and working copy with it). Controls' gestures are ended by
-    /// `end_control_gestures_left_open`, every frame.
+    /// `end_control_gestures_left_open`, every frame. The piano roll's drag is the exception: it
+    /// follows its own button, so `piano_roll::follow_unseen_gesture` ends it, every frame, also
+    /// while another button is held; here the roll only stops its auditioned notes.
     fn finish_abandoned_gestures(&mut self) {
         synth_panel::finish_abandoned(self);
         waveform::finish_abandoned(self);
@@ -1703,6 +1750,40 @@ impl App {
     /// window holding the main window takes none, also when that window closed earlier in the
     /// frame (a Save As that finished, its answer taken before this): only Escape counts, as
     /// that window's Cancel.
+    /// The frame's F-keys choose the editor shown, then one decision says whether the piano roll
+    /// takes the frame's keys (`piano_roll::takes_keys`), made before any reader takes a key: the
+    /// roll then runs Ctrl+S, Undo and Redo in the order they came with its own edits (reviews
+    /// 6446538227, 6446893811, 6447185166: a Paste then a Ctrl+S saves the paste; an F7, a Paste
+    /// and a Ctrl+Z undo the paste). No key is taken while a file window holds the main window
+    /// or a text field has the focus.
+    fn decide_editor_keys(&mut self, ctx: &egui::Context) {
+        self.piano_roll.takes_keys = false;
+        if !self.main_window_takes_keys(ctx) || ctx.memory(|m| m.focused().is_some()) {
+            return;
+        }
+        let (f6, f7, f8, f9) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::F6),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::F7),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::F8),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::F9),
+            )
+        });
+        if f6 {
+            self.editor_view = EditorView::Rack;
+        }
+        if f7 {
+            self.editor_view = EditorView::PianoRoll;
+        }
+        if f8 {
+            self.editor_view = EditorView::Synth;
+        }
+        if f9 {
+            self.editor_view = EditorView::Mixer;
+        }
+        self.piano_roll.takes_keys = piano_roll::takes_keys(self, ctx);
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         // Escape (a fresh press: holding it does not close one dialog after the other) cancels,
         // in this order: an editor gesture (the editor takes it), an open menu or list (egui
@@ -1736,23 +1817,27 @@ impl App {
         let alt = ctx.input(|i| i.modifiers.alt);
         // read before the input lock below (egui's memory and input share the context lock)
         let popup_open = egui::Popup::is_any_open(ctx);
-        let (redo, undo, space, f6, f7, f8, f9, esc) = ctx.input_mut(|i| {
+        let (space, esc) = ctx.input_mut(|i| {
             (
-                // redo first: egui matches Ctrl+Z "logically", so it also takes Ctrl+Shift+Z
-                !alt && (i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Z))
-                    || i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Y))),
-                !alt && i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Z)),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Space),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::F6),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::F7),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::F8),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::F9),
                 // Escape cancels a piano-roll gesture first; otherwise it is the panic key
                 if self.piano_roll.gesture_active() || self.playlist.gesture_active() || self.automation.gesture_active() || popup_open {
                     false
                 } else {
                     i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
                 },
+            )
+        });
+        // the piano roll, when it takes this frame's keys (`decide_editor_keys`), runs Undo and
+        // Redo in order with its own edits
+        let roll = self.piano_roll.takes_keys;
+        let (redo, undo) = ctx.input_mut(|i| {
+            let alt = alt || roll;
+            (
+                // redo first: egui matches Ctrl+Z "logically", so it also takes Ctrl+Shift+Z
+                !alt && (i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Z))
+                    || i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Y))),
+                !alt && i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Z)),
             )
         });
         if redo {
@@ -1767,27 +1852,39 @@ impl App {
                 self.play_pressed();
             }
         }
-        if f6 {
-            self.editor_view = EditorView::Rack;
-        }
-        if f7 {
-            self.editor_view = EditorView::PianoRoll;
-        }
-        if f8 {
-            self.editor_view = EditorView::Synth;
-        }
-        if f9 {
-            self.editor_view = EditorView::Mixer;
-        }
         if esc {
             self.send(EngineCommand::Panic { source: None });
         }
+    }
+
+    /// The velocity settings to keep, from the devices as they are now. Whether that is news.
+    pub(crate) fn keep_midi_velocities(&mut self) -> bool {
+        let now: Vec<_> = self.midi.saved_velocities().into_iter().map(Into::into).collect();
+        let changed = self.prefs.midi_velocity != now;
+        self.prefs.midi_velocity = now;
+        changed
+    }
+
+    /// After MIDI devices may have come, gone or been enabled: keep what is new about their
+    /// velocity settings (a second device of one name), and say when one plays without its
+    /// setting because rawDAWg cannot tell which of several it is.
+    pub(crate) fn midi_devices_changed(&mut self) {
+        if self.keep_midi_velocities() {
+            self.save_prefs();
+        }
+        let unsettled = |d: &rawdawg_midi::MidiDeviceInfo| d.enabled && d.connected && !self.midi.velocity_choices(&d.id).is_empty();
+        let now: Vec<String> = self.midi.devices().into_iter().filter(unsettled).map(|d| d.id).collect();
+        if now.iter().any(|id| !self.midi_unsettled.contains(id)) {
+            self.status_line = "Several velocity settings fit a MIDI device: choose its own in Settings › MIDI input".into();
+        }
+        self.midi_unsettled = now;
     }
 
     fn poll_midi(&mut self) {
         self.midi_rescan_counter += 1;
         if self.midi_rescan_counter.is_multiple_of(60) {
             self.midi.rescan();
+            self.midi_devices_changed();
         }
         self.sync_live_route();
         // cancellations still owed (a stopped device's, a full queue's) go out as soon as
@@ -1800,8 +1897,15 @@ impl App {
         if !events.is_empty() {
             self.midi_activity = self.midi_activity.wrapping_add(events.len() as u64);
         }
+        let ended = events.iter().any(|e| e.time.is_untimed());
         for input in events {
             self.midi_event(input);
+        }
+        // a device ended, and its source is cancelled now: another one that took its address is
+        // connected at once, not at the next scan
+        if ended {
+            self.midi.rescan();
+            self.midi_devices_changed();
         }
     }
 
@@ -2250,7 +2354,8 @@ impl App {
             if ui.button("+").on_hover_text("Octave up").clicked() {
                 self.prefs.typing_octave = (self.prefs.typing_octave + 1).min(4);
             }
-            ui.add(rawdawg_ui::params::slider(ui, &mut self.prefs.typing_velocity, 0.05..=1.0).text("Vel").fixed_decimals(2));
+            ui.add(rawdawg_ui::params::slider(ui, &mut self.prefs.typing_velocity, 0.05..=1.0).text("Vel").fixed_decimals(2))
+                .on_hover_text("Velocity of the typing keys and the on-screen piano. A MIDI keyboard has its own in Settings › MIDI input");
             // the keys being played, by name (C4 is middle C), and the chord they form; a fixed
             // width so the toolbar does not move while playing
             let text = held::describe(&self.held_notes.pitches());
@@ -2599,6 +2704,15 @@ impl App {
                     other => other,
                 };
                 ui.label(egui::RichText::new(kind).color(theme::TEXT_SECONDARY));
+                if synth_panel::arp_on(self, ch.instrument.id)
+                    && ui
+                        .small_button(egui::RichText::new("ARP").strong().color(theme::ACCENT))
+                        .on_hover_text("This synth's arpeggiator is on: click to open its controls")
+                        .clicked()
+                {
+                    select = Some(ch.id);
+                    self.editor_view = EditorView::Synth;
+                }
                 let mixer_name = self.project.mixer_channel(ch.mixer_id).map(|m| m.name.clone()).unwrap_or_else(|| "?".into());
                 egui::ComboBox::from_id_salt(("ch-mixer", ch.id)).selected_text(format!("→ {mixer_name}")).width(90.0).show_ui(ui, |ui| {
                     for m in &self.project.mixer.channels {
@@ -3149,6 +3263,9 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        if self.velocity_unsaved {
+            self.save_prefs();
+        }
         // clean shutdown: the next start must not offer safe mode because of us
         self.plugin_host.clear_marker();
         // nor recovery of work that closed without unsaved changes (a never-saved project's
@@ -3195,7 +3312,28 @@ impl App {
         // a save around a mixer rename's Enter is a save like Ctrl+S: under the same rule
         self.deferred_save = self.main_window_takes_keys(ctx) && mixer::split_save_around_rename_enter(self, ctx);
         let waiting_for = if self.files.dialog == Some(project_files::FileDialog::Open) { "the Open window" } else { "Save As" };
-        if self.main_window_takes_keys(ctx) && !self.deferred_save && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S))) {
+        // which editor takes this frame's keys, before any of them is read: the piano roll, when
+        // it takes them, runs Ctrl+S, Undo and Redo in order with its own edits
+        self.decide_editor_keys(ctx);
+        if self.main_window_takes_keys(ctx) && !self.deferred_save && self.piano_roll.takes_keys {
+            // a Ctrl+S before any of the roll's edits, with the Copy and Select all before it, in
+            // their order; a later one stays in order with the roll's edits
+            let popup_open = egui::Popup::is_any_open(ctx);
+            let (saves, before) = ctx.input_mut(|i| piano_roll::take_leading_saves(i, popup_open));
+            if saves > 0 {
+                self.save_project_checked();
+                // the Save opened Save As (read, not predicted): its fence keeps the rest of the
+                // frame from the roll, so the Copy and Select all that came before it run now
+                if !self.main_window_takes_keys(ctx) {
+                    for action in before {
+                        piano_roll::run_leading_action(self, ctx, action);
+                    }
+                }
+            }
+        } else if self.main_window_takes_keys(ctx)
+            && !self.deferred_save
+            && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::S)))
+        {
             self.save_project_checked();
         }
         if waiting && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
@@ -3330,6 +3468,11 @@ impl App {
         if self.show_settings {
             settings::show(self, ui.ctx());
         }
+        // (here and not in the row that changed it, which may be gone before the pointer is up)
+        if self.velocity_unsaved && !ui.ctx().input(|i| i.pointer.any_down()) {
+            self.velocity_unsaved = false;
+            self.save_prefs();
+        }
         export::poll(self);
         if self.export.open {
             export::show(self, ui.ctx());
@@ -3370,6 +3513,13 @@ impl App {
         if !ui.ctx().input(|i| i.pointer.any_down()) {
             self.finish_abandoned_gestures();
         }
+        // a piano-roll drag hidden mid-drag still ends on its own button's release or Escape
+        piano_roll::follow_unseen_gesture(self, ui.ctx());
+        // a piano-roll stretch or move shows its pointer until its release, also with the roll
+        // hidden mid-drag
+        if let Some(icon) = piano_roll::drag_cursor(self) {
+            ui.ctx().set_cursor_icon(icon);
+        }
         self.end_control_gestures_left_open(ui.ctx());
         // Record which window layer owns keyboard focus at the end of the pass (before Escape
         // clears focus in the next frame's begin_pass).
@@ -3381,6 +3531,8 @@ impl App {
             ui.ctx().options_mut(|o| o.input_options.surrender_focus_on = prev);
             layer
         });
+        // Undo or Redo left to a piano roll that did not take them this frame
+        piano_roll::run_left_history_keys(self, ui.ctx());
         // after this frame's input: a Save pressed in this frame started its write after `step`
         // answered the close request, so hold the close for it too; then a finished preset save
         // closes the window only if the close still stands

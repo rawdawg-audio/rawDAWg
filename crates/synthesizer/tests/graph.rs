@@ -18,7 +18,7 @@ struct Harness {
     synth: Synth,
     l: Vec<f32>,
     r: Vec<f32>,
-    transport: TransportView,
+    transport: TransportView<'static>,
 }
 
 impl Harness {
@@ -531,4 +531,17 @@ fn mutation_keeps_graph_topology_and_morph_requires_it() {
     assert!(c > 2000.0 && c < 8000.0, "log-interpolated cutoff {c}");
     let plain = sine_patch();
     assert!(rawdawg_synthesizer::morph::morph(&[&p, &plain, &p, &p], 0.5, 0.5).is_none());
+}
+
+#[test]
+fn a_global_delay_makes_the_tail_unbounded() {
+    // the adversarial pass on review 6421392492: the tail is the amp release, unless the global
+    // graph holds a delay, which may feed back and ring past every voice: unknown then (a host
+    // told a finite tail would cut it)
+    use rawdawg_dsp::processor::Tail;
+    let plain = Synth::new(Patch::default());
+    assert!(matches!(plain.tail(), Tail::Frames(_)), "the release");
+    let mut p = Patch::default();
+    p.graph.global.add_node(NodeKind::Delay, 0.0, 0.0);
+    assert_eq!(Synth::new(p).tail(), Tail::Unknown, "a global delay");
 }

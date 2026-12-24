@@ -7,7 +7,6 @@
 
 use rawdawg_dsp::analysis::dominant_frequency;
 use rawdawg_dsp::math::{peak, rms};
-use rawdawg_rt::alloc_guard::{GuardAllocator, measure_rt};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use vst3::Steinberg::Vst::*;
@@ -15,12 +14,7 @@ use vst3::Steinberg::*;
 use vst3::{Class, ComPtr, ComWrapper, Interface};
 
 #[global_allocator]
-static GLOBAL: GuardAllocator = GuardAllocator;
-
-thread_local! {
-    /// Allocations made inside the plugin's `process` calls by [`run`] on this thread.
-    static PROCESS_ALLOCS: Cell<u64> = const { Cell::new(0) };
-}
+static GLOBAL: rawdawg_rt::alloc_guard::GuardAllocator = rawdawg_rt::alloc_guard::GuardAllocator;
 
 fn built_module_path() -> std::path::PathBuf {
     let status = std::process::Command::new(env!("CARGO")).args(["build", "-q", "-p", "rawdawg-plugin-vst3"]).status().expect("cargo build");
@@ -244,9 +238,11 @@ unsafe fn run(
         data.inputParameterChanges = if b == 0 { changes_ptr.as_ptr() } else { empty_ptr.as_ptr() };
         data.inputEvents = if b == 0 { events_ptr.as_ptr() } else { no_events_ptr.as_ptr() };
         data.processContext = &mut ctx;
-        let (result, allocs) = measure_rt(|| unsafe { processor.process(&mut data) });
-        assert_eq!(result, kResultOk);
-        PROCESS_ALLOCS.with(|c| c.set(c.get() + allocs));
+        // the plugin (in process here) allocates nothing on the audio thread, dense blocks
+        // included (review 6323958831: their sort)
+        let (status, allocs) = rawdawg_rt::alloc_guard::measure_rt(|| unsafe { processor.process(&mut data) });
+        assert_eq!(status, kResultOk);
+        assert_eq!(allocs, 0, "the plugin's processing allocates nothing");
         out.extend_from_slice(&ol);
         out_r.extend_from_slice(&or);
     }
@@ -454,8 +450,157 @@ fn exercise(factory: ComPtr<IPluginFactory>) {
         let f = dominant_frequency(sounding, SR);
         assert!((f - 440.0).abs() < 0.5, "{f}");
         let mut r = Vec::new();
-        let out = run(&processor, &[], None, vec![], vec![note_event(0, 69, false)], 60, false, &mut r);
+        // a host sending more than rawDAWg's does in one block (review 6318754212): past what the
+        // synth takes it keeps the release, so the note still ends
+        let mut flood: Vec<Event> = (0..rawdawg_types::limits::MAX_BLOCK_EVENTS + 100)
+            .map(|_| {
+                let mut e: Event = std::mem::zeroed();
+                e.r#type = Event_::EventTypes_::kPolyPressureEvent as uint16;
+                e.__field0.polyPressure = PolyPressureEvent { channel: 0, pitch: 69, pressure: 0.0, noteId: 7 };
+                e
+            })
+            .collect();
+        flood.push(note_event(0, 69, false));
+        let out = run(&processor, &[], None, vec![], flood, 60, false, &mut r);
         assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "note released after note-off");
+        // review 6322210675 (4): a key held, then a list longer than the synth looks at with no
+        // release in it: the block ends every note instead
+        let mut r = Vec::new();
+        let out = run(&processor, &[], None, vec![], vec![note_event(0, 69, true)], 20, false, &mut r);
+        assert!(rms(&out[4096..]) > 0.02, "the key sounds");
+        let flood: Vec<Event> = (0..rawdawg_types::limits::MAX_INSPECTED_EVENTS + 10)
+            .map(|_| {
+                let mut e: Event = std::mem::zeroed();
+                e.r#type = Event_::EventTypes_::kPolyPressureEvent as uint16;
+                e.__field0.polyPressure = PolyPressureEvent { channel: 0, pitch: 69, pressure: 0.0, noteId: 7 };
+                e
+            })
+            .collect();
+        let mut r = Vec::new();
+        let out = run(&processor, &[], None, vec![], flood, 60, false, &mut r);
+        assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "a list longer than the synth reads ends every note");
+        let pressure = |offset: i32| {
+            let mut e: Event = std::mem::zeroed();
+            e.sampleOffset = offset;
+            e.r#type = Event_::EventTypes_::kPolyPressureEvent as uint16;
+            e.__field0.polyPressure = PolyPressureEvent { channel: 0, pitch: 69, pressure: 0.0, noteId: 7 };
+            e
+        };
+        // review 6323692355 (2): a key held, then a full block, note-offs of keys not sounding
+        // that fill the releases' allowance, and the key's own: the block could not take that
+        // release, so it ends every note
+        let mut r = Vec::new();
+        run(&processor, &[], None, vec![], vec![note_event(0, 69, true)], 20, false, &mut r);
+        let mut full: Vec<Event> = (0..rawdawg_types::limits::MAX_BLOCK_EVENTS).map(|_| pressure(0)).collect();
+        full.extend((0..rawdawg_types::limits::RELEASE_ALLOWANCE).map(|k| {
+            let mut e = note_event(0, (k % 60) as i16, false);
+            e.__field0.noteOff.noteId = 1000 + k as i32;
+            e
+        }));
+        full.push(note_event(0, 69, false));
+        let mut r = Vec::new();
+        let out = run(&processor, &[], None, vec![], full, 60, false, &mut r);
+        assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "a release the reserve had no room for ends every note");
+        // review 6323692355 (3): a key on the last sample of an oversized block: the block's
+        // ending of every note comes after it
+        let mut last: Vec<Event> = vec![note_event(BLOCK as i32 - 1, 69, true)];
+        last.extend((0..rawdawg_types::limits::MAX_INSPECTED_EVENTS + 10).map(|_| pressure(BLOCK as i32 - 1)));
+        let mut r = Vec::new();
+        let out = run(&processor, &[], None, vec![], last, 60, false, &mut r);
+        assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "the key on the last sample ends with the block's recovery");
+        // review 6386162187: a note-on of velocity 0 is an attack (VST3 defines it so: it went in
+        // as a note-off); review 6386547410: a silent one (Steinberg), whose voice a volume
+        // expression raises. A4 is silent until its volume expression (it sounded at once), then
+        // sounds, and its note-off ends it
+        let mut zero = note_event(0, 69, true);
+        zero.__field0.noteOn.velocity = 0.0;
+        zero.__field0.noteOn.noteId = 12;
+        let mut r = Vec::new();
+        let out = run(&processor, &[], None, vec![], vec![zero], 20, false, &mut r);
+        assert_eq!(peak(&out), 0.0, "a note-on of velocity 0 is silent");
+        let mut volume: Event = std::mem::zeroed();
+        volume.r#type = Event_::EventTypes_::kNoteExpressionValueEvent as uint16;
+        volume.__field0.noteExpressionValue = NoteExpressionValueEvent { typeId: NoteExpressionTypeIDs_::kVolumeTypeID, noteId: 12, value: 0.25 };
+        let mut r = Vec::new();
+        let out = run(&processor, &[], None, vec![], vec![volume], 20, false, &mut r);
+        assert!(rms(&out[4096..]) > 0.005, "its volume expression raises it");
+        let mut off = note_event(0, 69, false);
+        off.__field0.noteOff.noteId = 12;
+        let mut r = Vec::new();
+        let out = run(&processor, &[], None, vec![], vec![off], 60, false, &mut r);
+        assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "and its note-off ends it");
+        // review 6386807115: a silent attack and `MAX_BLOCK_EVENTS - 1` points of the master gain
+        // in one block, the last at 1: what the host may send. The attack takes one place, so the
+        // last point gets through: once a volume raises the note it plays at gain 1, as after the
+        // attack and that point alone (its volume took a place too, and the last point was
+        // dropped: the note played at the default gain, 22 dB lower)
+        let gain = rawdawg_synthesizer::params::MASTER_GAIN;
+        let default_gain = f64::from(50.0f32 / 72.0);
+        let level = |id: i32, points: Vec<(i32, f64)>| {
+            let mut attack = note_event(0, 69, true);
+            attack.__field0.noteOn.velocity = 0.0;
+            attack.__field0.noteOn.noteId = id;
+            let mut r = Vec::new();
+            run(&processor, &[], None, vec![(gain, points)], vec![attack], 4, false, &mut r);
+            let mut volume: Event = std::mem::zeroed();
+            volume.r#type = Event_::EventTypes_::kNoteExpressionValueEvent as uint16;
+            volume.__field0.noteExpressionValue = NoteExpressionValueEvent { typeId: NoteExpressionTypeIDs_::kVolumeTypeID, noteId: id, value: 0.25 };
+            let out = run(&processor, &[], None, vec![], vec![volume], 20, false, &mut r);
+            let level = rms(&out[4096..]);
+            let mut off = note_event(0, 69, false);
+            off.__field0.noteOff.noteId = id;
+            run(&processor, &[], None, vec![(gain, vec![(0, default_gain)])], vec![off], 60, false, &mut r);
+            level
+        };
+        let dense: Vec<(i32, f64)> =
+            (0..rawdawg_types::limits::MAX_BLOCK_EVENTS - 1).map(|k| (0, if k + 2 == rawdawg_types::limits::MAX_BLOCK_EVENTS { 1.0 } else { default_gain })).collect();
+        let full = level(20, dense);
+        let alone = level(21, vec![(0, 1.0)]);
+        assert!(alone > 0.01, "the note sounds at gain 1: {alone}");
+        assert!((full - alone).abs() <= 0.01 * alone, "the last of the host's points gets through: {full} vs {alone}");
+        // review 6403223557: A4 held with id 17, then a silent A4 without a host id (-1) on the
+        // same channel: the silent note's volume of 0 reaches it alone, and A4 (17) plays on at
+        // its level (it went out under the plain pitch id and muted A4); the note-off without an
+        // id ends the silent note, A4's own ends A4
+        let mut held = note_event(0, 69, true);
+        held.__field0.noteOn.noteId = 17;
+        let mut r = Vec::new();
+        let before = run(&processor, &[], None, vec![], vec![held], 20, false, &mut r);
+        let before = rms(&before[BLOCK * 10..]);
+        assert!(before > 0.02, "A4 (17) sounds");
+        let mut unnamed = note_event(0, 69, true);
+        unnamed.__field0.noteOn.velocity = 0.0;
+        unnamed.__field0.noteOn.noteId = -1;
+        let after = run(&processor, &[], None, vec![], vec![unnamed], 20, false, &mut r);
+        let after = rms(&after[BLOCK * 10..]);
+        assert!((after - before).abs() <= 0.05 * before, "A4 (17) plays on at its level: {after} vs {before}");
+        let mut off = note_event(0, 69, false);
+        off.__field0.noteOff.noteId = -1;
+        let mut off_17 = note_event(0, 69, false);
+        off_17.__field0.noteOff.noteId = 17;
+        let out = run(&processor, &[], None, vec![], vec![off, off_17], 60, false, &mut r);
+        assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "both notes end");
+        // review 6403857368: a silent A4 without an id held from an earlier block, then three A4
+        // events without an id listed `off@64, on@32 (audible), off@0`: in time the held note ends
+        // at 0 and the new one plays from 32 and ends at 64 (resolved in list order, the release
+        // at 0 took the new note's id before its attack, and A4 sounded on)
+        let mut held = note_event(0, 69, true);
+        held.__field0.noteOn.velocity = 0.0;
+        held.__field0.noteOn.noteId = -1;
+        let mut r = Vec::new();
+        run(&processor, &[], None, vec![], vec![held], 4, false, &mut r);
+        let unnamed = |offset: i32, on: bool| {
+            let mut e = note_event(offset, 69, on);
+            if on {
+                e.__field0.noteOn.noteId = -1;
+            } else {
+                e.__field0.noteOff.noteId = -1;
+            }
+            e
+        };
+        let out = run(&processor, &[], None, vec![], vec![unnamed(64, false), unnamed(32, true), unnamed(0, false)], 60, false, &mut r);
+        assert!(peak(&out[..BLOCK]) > 0.0, "the new A4 sounds from 32");
+        assert_eq!(peak(&out[BLOCK * 50..]), 0.0, "and ends at its release at 64");
         let stream = MemStream::new(vec![]);
         let stream_ptr: ComPtr<IBStream> = stream.to_com_ptr().unwrap();
         assert_eq!(component.getState(stream_ptr.as_ptr()), kResultOk);
@@ -484,7 +629,7 @@ fn exercise(factory: ComPtr<IPluginFactory>) {
 #[test]
 fn a_block_of_thousands_of_events_is_sorted_and_played_without_allocating() {
     // parameter queues come per parameter, so their points reach the plugin out of time order
-    // and are merged with the notes by a sort on the audio thread
+    // and are merged with the notes by a sort on the audio thread (`run` fails on an allocation)
     use rawdawg_synthesizer::params::{FILTER_RESONANCE, PORTAMENTO};
     let factory = unsafe { ComPtr::from_raw(rawdawg_vst3::create_factory()) }.unwrap();
     let synth = rawdawg_vst3::exported_plugins().iter().find(|p| p.is_synth()).unwrap();
@@ -495,11 +640,8 @@ fn a_block_of_thousands_of_events_is_sorted_and_played_without_allocating() {
         let processor: ComPtr<IAudioProcessor> = component.cast().expect("IAudioProcessor");
         assert_eq!(component.initialize(std::ptr::null_mut()), kResultOk);
         activate(&component, &processor, 0);
-        PROCESS_ALLOCS.with(|c| c.set(0));
         let mut out_r = Vec::new();
         let out = run(&processor, &[], None, vec![(FILTER_RESONANCE, points(1000)), (PORTAMENTO, points(1000))], vec![note_event(0, 69, true)], 1, false, &mut out_r);
-        let allocs = PROCESS_ALLOCS.with(|c| c.get());
-        assert_eq!(allocs, 0, "the audio thread allocated or freed {allocs} times");
         assert!(out.iter().all(|s| s.is_finite()) && out.iter().any(|s| s.abs() > 1e-4), "the note plays");
         assert_eq!(processor.setProcessing(0), kResultOk);
         assert_eq!(component.setActive(0), kResultOk);

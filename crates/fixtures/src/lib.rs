@@ -7,12 +7,25 @@
 
 use anyhow::Context;
 use rawdawg_project::{ControllerEvent, ControllerKind, Lane, Note, Pattern, Project};
+use rawdawg_synthesizer::arp::{ArpSettings, Mode, Rate};
 use rawdawg_types::units::Tick;
 use rawdawg_types::{ChannelId, NoteId, PatternId};
 use std::path::Path;
 
 fn fixed_note(seed: u128, tick: i64, dur: i64, pitch: u8, vel: f32) -> Note {
-    Note { id: NoteId::from_u128(seed), tick: Tick(tick), duration_ticks: Tick(dur), pitch, velocity: vel, channel: 0 }
+    Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: NoteId::from_u128(seed),
+        tick: Tick(tick),
+        duration_ticks: Tick(dur),
+        pitch,
+        velocity: vel,
+        channel: 0,
+    }
 }
 
 /// The demo project: one bar, a simple motif on the default synth. Stable IDs
@@ -106,6 +119,7 @@ pub fn demo_song_project(dir: &Path) -> anyhow::Result<Project> {
     p.tracks.push(Track { id: t1, name: "Lead".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     p.tracks.push(Track { id: t2, name: "Bass".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     p.clips.push(Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::from_u128(0xC11_0001),
         track_id: t1,
         start_tick: Tick(0),
@@ -114,6 +128,7 @@ pub fn demo_song_project(dir: &Path) -> anyhow::Result<Project> {
         content: ClipContent::Pattern { pattern_id: motif, source_offset_ticks: Tick::ZERO, looped: false },
     });
     p.clips.push(Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::from_u128(0xC11_0002),
         track_id: t1,
         start_tick: Tick(7680),
@@ -122,6 +137,7 @@ pub fn demo_song_project(dir: &Path) -> anyhow::Result<Project> {
         content: ClipContent::Pattern { pattern_id: motif, source_offset_ticks: Tick::ZERO, looped: true },
     });
     p.clips.push(Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::from_u128(0xC11_0003),
         track_id: t2,
         start_tick: Tick(3840),
@@ -148,6 +164,7 @@ pub fn demo_song_project(dir: &Path) -> anyhow::Result<Project> {
     let t3 = rawdawg_types::TrackId::from_u128(0x7A00_0003);
     p.tracks.push(Track { id: t3, name: "Automation".into(), color: Some([0xE6, 0xC9, 0x6E]), mute: false, solo: false, height: None, mixer_id: None });
     p.clips.push(Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::from_u128(0xC11_0004),
         track_id: t3,
         start_tick: Tick(7680),
@@ -225,6 +242,7 @@ pub fn demo_song_project(dir: &Path) -> anyhow::Result<Project> {
     let t4 = rawdawg_types::TrackId::from_u128(0x7A00_0004);
     p.tracks.push(Track { id: t4, name: "Audio".into(), color: Some([0x6E, 0xB5, 0xE6]), mute: false, solo: false, height: None, mixer_id: None });
     p.clips.push(Clip {
+        split_from: None,
         id: rawdawg_types::ClipId::from_u128(0xC11_0009),
         track_id: t4,
         start_tick: Tick(0),
@@ -342,6 +360,22 @@ fn write_wav(path: &Path, samples: impl Iterator<Item = f32>, rate: u32) -> anyh
     }
     w.finalize()?;
     Ok(())
+}
+
+/// The arpeggiator demo (SYN-11): two held chords, C major then A minor, half a bar each,
+/// arpeggiated Up-down over two octaves in eighths with a 50 % gate. Stable IDs.
+pub fn arp_demo_project() -> Project {
+    let mut p = demo_project();
+    p.name = "rawDAWg Arpeggiator Demo".into();
+    p.project_id = rawdawg_types::ProjectId::from_u128(0xDA00_0005);
+    let chord = |seed: u128, tick: i64, pitches: [u8; 3]| pitches.into_iter().enumerate().map(move |(i, k)| fixed_note(seed + i as u128, tick, 1920, k, 0.8));
+    let lane = &mut p.patterns[0].lanes[0];
+    lane.notes = chord(0xA4_0001, 0, [60, 64, 67]).chain(chord(0xA4_0011, 1920, [57, 60, 64])).collect();
+    lane.controllers.clear();
+    let mut patch: rawdawg_synthesizer::Patch = serde_json::from_value(p.channels[0].instrument.state.clone()).expect("the demo's patch");
+    patch.arp = ArpSettings { on: true, mode: Mode::UpDown, rate: Rate::Eighth, octaves: 2, gate: 0.5, latch: false };
+    p.channels[0].instrument.state = serde_json::to_value(patch).expect("the patch serializes");
+    p
 }
 
 /// Minimal SoundFont fixture (two zones, looped sines) written next to the demo.
@@ -490,6 +524,7 @@ pub fn generate(dir: &Path) -> anyhow::Result<()> {
     let sp = sampler_demo_project(&sampler_dir)?;
     rawdawg_project::save_project_dir(&sampler_dir, &sp).context("writing sampler demo project")?;
     rawdawg_project::save_project_dir(&dir.join("demo-graph.rawdawg"), &graph_demo_project()).context("writing graph demo project")?;
+    rawdawg_project::save_project_dir(&dir.join("demo-arp.rawdawg"), &arp_demo_project()).context("writing arpeggiator demo project")?;
     let song_dir = dir.join("demo-song.rawdawg");
     let song = demo_song_project(&song_dir)?;
     rawdawg_project::save_project_dir(&song_dir, &song).context("writing song demo project")?;
@@ -499,7 +534,7 @@ pub fn generate(dir: &Path) -> anyhow::Result<()> {
     rawdawg_audio_engine::offline::write_flac(&sine, &sine, rate, 24, &dir.join("sine_440_48k.flac")).context("writing the FLAC fixture")?;
     std::fs::write(
         dir.join("README.md"),
-        "# Fixtures\n\nGenerated by `cargo xtask fixtures`; deterministic and license-free (synthesized).\n\n- `demo.rawdawg/` — demo project (one bar motif on the default synth)\n- `demo-sampler.rawdawg/` — sampler + SoundFont channels with imported assets\n- `demo-graph.rawdawg/` — the demo motif on a synth with voice/global modular graphs (delayed feedback, expression node)\n- `demo-song.rawdawg/` — the motif and a bass pattern arranged on two tracks with a looped clip, a tempo change, a cutoff automation clip and an audio clip of the sine (bar 1)\n- `fixture.sf2` — minimal generated SoundFont (two looped sine zones)\n- `sine_440_48k.wav`, `impulse_48k.wav`, `sweep_20_20k_48k.wav`, `noise_48k.wav` — mono 32-bit float test signals\n- `sine_440_48k.flac` — the sine as 24-bit FLAC (import test)\n- `motif.mid` — the song demo arrangement as a type 1 Standard MIDI File (import test)\n",
+        "# Fixtures\n\nGenerated by `cargo xtask fixtures`; deterministic and license-free (synthesized).\n\n- `demo.rawdawg/` — demo project (one bar motif on the default synth)\n- `demo-sampler.rawdawg/` — sampler + SoundFont channels with imported assets\n- `demo-graph.rawdawg/` — the demo motif on a synth with voice/global modular graphs (delayed feedback, expression node)\n- `demo-arp.rawdawg/` — two held chords arpeggiated Up-down over two octaves in eighths (the synth's arpeggiator)\n- `demo-song.rawdawg/` — the motif and a bass pattern arranged on two tracks with a looped clip, a tempo change, a cutoff automation clip and an audio clip of the sine (bar 1)\n- `fixture.sf2` — minimal generated SoundFont (two looped sine zones)\n- `sine_440_48k.wav`, `impulse_48k.wav`, `sweep_20_20k_48k.wav`, `noise_48k.wav` — mono 32-bit float test signals\n- `sine_440_48k.flac` — the sine as 24-bit FLAC (import test)\n- `motif.mid` — the song demo arrangement as a type 1 Standard MIDI File (import test)\n",
     )?;
     println!("fixtures written to {}", dir.display());
     Ok(())

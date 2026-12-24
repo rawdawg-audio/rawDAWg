@@ -1,6 +1,7 @@
 //! Compile a project into a prepared render plan (off the RT thread).
 
 use crate::assets::AssetResolver;
+use crate::note_stage::NoteStage;
 use crate::schedule::Schedule;
 use rawdawg_dsp::delayline::DelayLine;
 use rawdawg_dsp::limiter::PeakLimiter;
@@ -45,6 +46,13 @@ pub struct ChannelNode {
     /// ([`crate::engine::EngineHandle::publish_plan`]) and kept from the previous plan when the
     /// processor carries over ([`Plan::migrate_from`]).
     pub built_at: u64,
+    /// Where in the command stream the releases this instrument takes begin (note-offs, chokes,
+    /// all-notes-off, All Sound Off, hold pedal lifts): those sent before it end notes of an
+    /// instrument that is gone. `built_at`, except for a synth rebuilt from silence that took its
+    /// predecessor's held keys ([`Processor::keep_playing_from`]): their releases, queued before
+    /// the rebuild, are its own (review 6404702383). Attacks and everything else sent before
+    /// `built_at` stay the old instrument's (review 6404863106).
+    pub releases_from: u64,
     pub gain: Smoother,
     pub pan_l: f32,
     pub pan_r: f32,
@@ -55,6 +63,15 @@ pub struct ChannelNode {
     pub latency: u32,
     pub comp_frames: usize,
     pub comp: [DelayLine; 2],
+    /// The note stage between the channel's events and its instrument (CORE-09). Its ledger is
+    /// the running instrument's: a plan swap carries it with the instrument that got the attacks
+    /// (same channel, same instance, carried over), and a rebuilt or replaced instrument starts
+    /// with an empty one (review 6365105478).
+    pub notes: NoteStage,
+    /// Scratch of a plan swap: this channel's index in the plan replacing this one, when its
+    /// running instrument (and note stage) goes on there; `u16::MAX` otherwise (no such channel,
+    /// or its instrument rebuilt or replaced). Written by [`Plan::migrate_from`].
+    pub moved_to: u16,
 }
 
 /// What a processor slot refers to (slots: channels first, then inserts in mixer order).
@@ -523,7 +540,7 @@ pub fn compile_with(
     }
     let rate = project.sample_rate_hz;
     let sr = rate.as_f64();
-    let spec = PrepareSpec::new(sr, max_frames, BusLayout::Stereo);
+    let spec = PrepareSpec::new(sr, max_frames, BusLayout::Stereo).with_max_events(crate::engine::delivery_bound(limits));
 
     let n_channels = project.channels.len();
     let mut fingerprints = HashMap::new();
@@ -681,6 +698,7 @@ pub fn compile_with(
             fingerprint,
             carry_over,
             built_at: 0,
+            releases_from: 0,
             gain: Smoother::new(c.gain_db.to_linear() as f32, 0.01, sr as f32),
             pan_l: pl,
             pan_r: pr,
@@ -690,6 +708,8 @@ pub fn compile_with(
             latency: 0,
             comp_frames: 0,
             comp: [DelayLine::new(0), DelayLine::new(0)],
+            notes: NoteStage::new(),
+            moved_to: u16::MAX,
         });
     }
     for ch in channels.iter_mut() {
@@ -894,6 +914,7 @@ impl Plan {
         self.commands_before = commands_before;
         for c in &mut self.channels {
             c.built_at = commands_before;
+            c.releases_from = commands_before;
         }
         for i in self.mixer.iter_mut().flat_map(|m| m.inserts.iter_mut()) {
             i.built_at = commands_before;
@@ -906,6 +927,15 @@ impl Plan {
             Some(Slot::Channel(ci)) => self.channels.get(*ci).map_or(0, |c| c.built_at),
             Some(Slot::Insert { mixer, insert }) => self.mixer.get(*mixer).and_then(|m| m.inserts.get(*insert)).map_or(0, |i| i.built_at),
             None => 0,
+        }
+    }
+
+    /// Command-stream boundary of the releases a slot's processor takes ([`ChannelNode::releases_from`];
+    /// an insert's is its `built_at`).
+    pub fn releases_from(&self, slot: usize) -> u64 {
+        match self.slots.get(slot) {
+            Some(Slot::Channel(ci)) => self.channels.get(*ci).map_or(0, |c| c.releases_from),
+            _ => self.built_at(slot),
         }
     }
 
@@ -940,18 +970,41 @@ impl Plan {
     ///   this plan was compiled with: an edited volume glides to the new value, an unchanged
     ///   one stays where it is.
     /// - The master limiter keeps its envelope and lookahead.
+    /// - A channel's note stage goes on with the instrument that got its attacks: only when the
+    ///   instrument carries over on the same channel. In `old`, [`ChannelNode::moved_to`] then
+    ///   names the channel's index here (`u16::MAX` for every other), so the engine keeps the
+    ///   scheduled releases of that instrument only (review 6365105478).
     ///
     /// Only pointer swaps and smoother hand-overs; `old` ends up holding the fresh state and is
     /// retired off the audio thread.
     pub fn migrate_from(&mut self, old: &mut Plan) {
+        for prev in old.channels.iter_mut() {
+            prev.moved_to = u16::MAX;
+        }
         if old.sample_rate != self.sample_rate || old.max_frames != self.max_frames {
             return;
         }
-        for node in self.channels.iter_mut() {
+        for (ni, node) in self.channels.iter_mut().enumerate() {
             let Some(prev) = old.channels.iter_mut().find(|o| o.instance_id == node.instance_id) else { continue };
             if node.carry_over {
                 carry_processor(&mut node.processor, &mut prev.processor);
                 node.built_at = prev.built_at;
+                node.releases_from = prev.releases_from;
+                // the ledger is the instrument's that got the attacks: it goes on with it. A
+                // rebuilt or replaced instrument starts with an empty one, so no release of a
+                // note it never got reaches it (a plugin that takes only MIDI would end its own
+                // note on that key and channel)
+                if prev.id == node.id {
+                    node.notes.migrate_from(&mut prev.notes);
+                    prev.moved_to = ni as u16;
+                }
+            } else if node.processor.keep_playing_from(prev.processor.as_mut()) && prev.id == node.id {
+                // a rebuilt synth that took its predecessor's held keys (its arpeggiator's) goes
+                // on with the attacks: their releases must reach it, or the arpeggio never ends,
+                // those sent before the rebuild included (its parameters keep the new boundary)
+                node.notes.migrate_from(&mut prev.notes);
+                node.releases_from = prev.releases_from;
+                prev.moved_to = ni as u16;
             }
             node.gain.continue_from(&prev.gain);
             if node.comp_frames == prev.comp_frames {

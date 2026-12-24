@@ -90,7 +90,19 @@ fn project_with_notes(notes: &[(i64, i64, u8)]) -> Project {
     let mut p = Project::new_default("t", serde_json::json!({}));
     let lane = &mut p.patterns[0].lanes[0];
     for (tick, dur, pitch) in notes {
-        lane.notes.push(Note { id: NoteId::new(), tick: Tick(*tick), duration_ticks: Tick(*dur), pitch: *pitch, velocity: 0.9, channel: 0 });
+        lane.notes.push(Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(*tick),
+            duration_ticks: Tick(*dur),
+            pitch: *pitch,
+            velocity: 0.9,
+            channel: 0,
+        });
     }
     p
 }
@@ -295,6 +307,46 @@ fn hosted_instrument_plays_the_sequencer_notes() {
     assert_eq!(peak(&a[48_000 + 12_000..]), 0.0, "note released");
     assert_eq!(host.instances[&ext_id].problem_count(), 0);
     let _ = Format::Vst3;
+}
+
+#[test]
+fn a_hosted_instrument_moved_to_another_row_while_it_sounds_takes_the_panics_note_off() {
+    // review 6317460712 (1): a VST3 plugin takes no all-notes-off, so only the note's own
+    // note-off ends it. Its rack moves below another while the note sounds; the plan swap
+    // carries the plugin over, and the panic's note-off must follow it to its new row
+    let mut fx = Fixture::new();
+    let limits = EngineLimits::DEFAULT;
+    let mut p = project_with_notes(&[(0, 3000, 69)]);
+    let desc = fx.description("rawDAWg Synth").clone();
+    let ext = Instance::external(PluginFormat::Vst3, &desc.plugin_id, &desc.name, &desc.vendor, &desc.version, None);
+    let ext_id = ext.id;
+    p.channels[0].instrument = ext;
+    let mut other = p.channels[0].clone();
+    other.id = rawdawg_types::ChannelId::new();
+    other.name = "Other".into();
+    other.instrument = Instance::native(rawdawg_types::ids::native_types::SYNTH, serde_json::json!({}));
+    p.channels.push(other);
+    let moved = p.channels[0].id;
+    let mut host = Host { instances: HashMap::new() };
+    host.instances.insert(ext_id, fx.instance("rawDAWg Synth"));
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), BLOCK, &limits);
+    let out = compile_with(&p, 1, BLOCK, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets, &mut host).unwrap();
+    assert!(out.missing_plugins.is_empty());
+    drop(engine.install_plan(out.plan));
+    handle.send(EngineCommand::Play).unwrap();
+    let before = render(&mut engine, 40);
+    assert!(rms(&before[4096..]) > 0.02, "the hosted synth sounds");
+    rawdawg_project::History::new().apply(&mut p, rawdawg_project::Command::MoveChannel { id: moved, to_index: 1 }).unwrap();
+    assert_eq!(p.channels[1].instrument.id, ext_id);
+    let out2 = compile_with(&p, 2, BLOCK, &limits, &out.fingerprints, &rawdawg_audio_engine::NoAssets, &mut host).unwrap();
+    let old = engine.install_plan(out2.plan);
+    let moving = render(&mut engine, 40);
+    drop(old);
+    assert!(rms(&moving[..]) > 0.02, "carried over: it sounds on in its new row");
+    handle.send(EngineCommand::Panic { source: None }).unwrap();
+    let after = render(&mut engine, 100);
+    assert_eq!(peak(&after[12_000..]), 0.0, "the panic's note-off reached the plugin in its new row");
+    assert_eq!(host.instances[&ext_id].problem_count(), 0);
 }
 
 /// Values at which every readout is compared (discrete and stepped parameters snap).

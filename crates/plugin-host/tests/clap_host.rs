@@ -73,7 +73,19 @@ fn project_with_notes(notes: &[(i64, i64, u8)]) -> Project {
     let mut p = Project::new_default("t", serde_json::json!({}));
     let lane = &mut p.patterns[0].lanes[0];
     for (tick, dur, pitch) in notes {
-        lane.notes.push(Note { id: NoteId::new(), tick: Tick(*tick), duration_ticks: Tick(*dur), pitch: *pitch, velocity: 0.9, channel: 0 });
+        lane.notes.push(Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(*tick),
+            duration_ticks: Tick(*dur),
+            pitch: *pitch,
+            velocity: 0.9,
+            channel: 0,
+        });
     }
     p
 }
@@ -229,6 +241,63 @@ fn hosted_instrument_plays_the_sequencer_notes() {
     // without a provider the same project compiles to a silent stand-in and reports it
     let out = compile(&p, 2, BLOCK, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap();
     assert_eq!(out.missing_plugins.len(), 1, "{:?}", out.missing_plugins);
+}
+
+#[test]
+fn a_hosted_instrument_gets_its_release_behind_a_larger_budgets_automation() {
+    // review 6384937060: an engine with an event budget above the default (16 384 a block, which
+    // `EngineLimits::is_valid` accepts), a hosted CLAP synth holding A4 to tick 100 (frame
+    // 2 500), and 12 000 step automation writes at tick 99 to a parameter it declares (12 001
+    // points: the first gives the value at the start), all in the note-off's block. The
+    // adapter's event list is sized for the plan's budget: the note-off after the automation
+    // reaches the plugin, and A4 ends (the list held the default's 8 754 events and 512 queued
+    // sets, the automation filled it, and the note-off was cut off: A4 sounded on)
+    use rawdawg_project::{AutomationCurve, AutomationPoint, AutomationTarget, Interpolation};
+    use rawdawg_types::{CurveId, PointId};
+    let mut fx = Fixture::new();
+    let limits = EngineLimits { max_scheduled_events_per_block: 16_384, ..EngineLimits::DEFAULT };
+    assert!(limits.is_valid());
+    let mut p = project_with_notes(&[(0, 100, 69)]);
+    let ext = Instance::external(PluginFormat::Clap, "rawdawg.synth", "rawDAWg Synth", "rawDAWg", "0.1.0", None);
+    let ext_id = ext.id;
+    p.channels[0].instrument = ext;
+    let synth = fx.instance("rawdawg.synth");
+    let gain = rawdawg_synthesizer::params::MASTER_GAIN;
+    let value = synth.param(rawdawg_types::ParamId(gain)).expect("the synth declares its master gain");
+    let point = || AutomationPoint { id: PointId::new(), tick: Tick(99), value, interpolation: Interpolation::Step };
+    p.automation.push(AutomationCurve {
+        id: CurveId::new(),
+        name: "gain".into(),
+        target: AutomationTarget { instance_id: ext_id, param_id: gain },
+        points: (0..12_001).map(|_| point()).collect(),
+        mode: rawdawg_project::AutomationMode::Read,
+        disabled: false,
+        pattern_id: Some(p.patterns[0].id),
+    });
+    rawdawg_project::validate(&p).unwrap();
+    let mut host = Host { instances: HashMap::new() };
+    host.instances.insert(ext_id, synth);
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), BLOCK, &limits);
+    let out = compile_with(&p, 1, BLOCK, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets, &mut host).unwrap();
+    assert!(out.missing_plugins.is_empty());
+    engine.install_plan(out.plan);
+    handle.send(EngineCommand::Play).unwrap();
+    let mut l = vec![0.0f32; BLOCK];
+    let mut r = vec![0.0f32; BLOCK];
+    let (mut offs, mut params, mut heard) = (Vec::new(), 0usize, Vec::new());
+    for block in 0..200u64 {
+        engine.render_block(&mut l, &mut r);
+        heard.extend_from_slice(&l);
+        let clap = engine.plan_mut().channels[0].processor.as_any_mut().downcast_mut::<rawdawg_plugin_host::clap::ClapProcessor>().expect("hosted CLAP");
+        offs.extend(clap.delivered_notes().into_iter().filter(|n| n.0 == "off").map(|n| (block, n.2)));
+        if block == 9 {
+            params = clap.delivered_params();
+        }
+    }
+    assert_eq!(offs, [(9, 69)], "A4's note-off reaches the plugin in its block, after the automation");
+    assert_eq!(params, 12_000, "the automation reaches the plugin in the note-off's block");
+    assert!(rms(&heard[256..2_048]) > 0.01, "A4 sounds");
+    assert_eq!(peak(&heard[2_500 + 24_000..]), 0.0, "A4 ends");
 }
 
 #[test]

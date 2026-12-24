@@ -1,5 +1,6 @@
 //! Offline audition rendering and candidate validation (non-RT).
 
+use crate::arp::ArpSettings;
 use crate::patch::Patch;
 use crate::synth::Synth;
 use rawdawg_dsp::analysis::features;
@@ -23,9 +24,10 @@ impl Default for AuditionSpec {
     }
 }
 
-/// Render a mono (L) audition of `patch` with one held note. Non-RT, allocates.
+/// Render a mono (L) audition of `patch` with one held note, sounding through: the arpeggiator is
+/// left out, so sounds are compared (and checked for silence) as sounds. Non-RT, allocates.
 pub fn render_patch(patch: &Patch, spec: &AuditionSpec) -> Result<Vec<f32>, String> {
-    let mut synth = Synth::new(patch.clone());
+    let mut synth = Synth::new(Patch { arp: ArpSettings { on: false, ..patch.arp }, ..patch.clone() });
     let block = 256usize;
     synth.prepare(&PrepareSpec::new(spec.sample_rate, block, BusLayout::Stereo)).map_err(|e| e.to_string())?;
     let hold = (spec.hold_seconds.max(0.01) * spec.sample_rate as f32) as usize;

@@ -20,7 +20,7 @@ struct Harness {
     synth: Synth,
     l: Vec<f32>,
     r: Vec<f32>,
-    transport: TransportView,
+    transport: TransportView<'static>,
 }
 
 impl Harness {
@@ -1104,4 +1104,127 @@ fn a_table_for_a_frame_the_layer_does_not_have_edits_no_other_frame() {
     assert_eq!(retired, 1, "the table goes back");
     let peak = (0..64).map(|i| e.read_table(0, i as f64 / 64.0, 1.0).abs()).fold(0.0f32, f32::max);
     assert!(peak < 1e-6, "the last frame is still silent: {peak}");
+}
+
+/// 64 voices, four layers of four unison voices: exactly the oscillator budget.
+fn patch_at_the_oscillator_budget() -> Patch {
+    let mut p = Patch { max_voices: 64, ..Patch::default() };
+    p.layers = (0..4).map(|_| Layer { unison: 4, ..Layer::basic(rawdawg_dsp::oscillator::BasicWave::Saw) }).collect();
+    p.validate().unwrap();
+    p
+}
+
+#[test]
+fn writes_that_cross_the_oscillator_budget_lower_the_voices_played_and_saved_in_any_order() {
+    let d = |id: u32| params::DESCRIPTORS.iter().find(|d| d.id.0 == id).unwrap();
+    let unison = params::layer_param(0, params::L_UNISON);
+    let enabled = params::layer_param(3, params::L_ENABLED);
+    let write = |s: &mut Synth, id: u32, phys: f64| assert!(s.set_param(ParamId(id), d(id).to_normalized(phys)));
+    let prepared = || {
+        let mut s = Synth::new(patch_at_the_oscillator_budget());
+        s.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+        s
+    };
+    // one more unison voice on layer 0: 17 oscillators a note, so 60 voices
+    let mut s = prepared();
+    let ((), allocs) = measure_rt(|| write(&mut s, unison, 4.0));
+    assert_eq!(allocs, 0);
+    assert_eq!(s.patch().max_voices, 60);
+    let saved = s.save_state();
+    assert!(Patch::from_json(&saved).is_ok(), "what is saved opens again");
+    let mut reopened = Synth::default();
+    reopened.load_state(&saved).unwrap();
+    reopened.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+    // back to four: the 64 asked for again
+    write(&mut s, unison, 3.0);
+    assert_eq!(s.patch().max_voices, 64);
+    // several writes that interact end the same in any order
+    let writes = [(params::MAX_VOICES, 63.0), (unison, 7.0), (enabled, 0.0)];
+    let mut ends = Vec::new();
+    for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2], [1, 2, 0]] {
+        let mut s = prepared();
+        for i in order {
+            write(&mut s, writes[i].0, writes[i].1);
+        }
+        s.patch().validate().unwrap();
+        ends.push(s.save_state());
+    }
+    assert!(ends.windows(2).all(|w| w[0] == w[1]), "the order of the writes does not matter");
+    assert_eq!(Patch::from_json(&ends[0]).unwrap().max_voices, 1024 / (8 + 4 + 4));
+}
+
+#[test]
+fn held_voices_beyond_what_the_oscillator_budget_leaves_stop_rendering_when_unison_goes_up() {
+    // review 6385591635: 64 notes held at the budget, then one more unison voice on a layer
+    let mut h = Harness::new(patch_at_the_oscillator_budget(), SR, 256);
+    let notes: Vec<TimedEvent> = (0..64u32).map(|i| on(i + 1, 24 + i as u8, 0.8)).collect();
+    h.block(256, &notes);
+    h.block(256, &[]);
+    assert_eq!(h.synth.rendering_voices(), (64, 0));
+    let unison = params::layer_param(0, params::L_UNISON);
+    let d = params::DESCRIPTORS.iter().find(|d| d.id.0 == unison).unwrap();
+    let write = TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(unison), value: d.to_normalized(4.0) });
+    let budget = |h: &Harness| {
+        let (playing, fading) = h.synth.rendering_voices();
+        let per_note = h.synth.patch().unison_voices() as usize;
+        assert!(playing <= h.synth.patch().max_voices as usize && fading <= rawdawg_synthesizer::synth::SPARE_VOICES, "{playing} playing, {fading} fading");
+        assert!(playing * per_note <= 1024, "{playing} voices × {per_note} oscillators");
+        (playing, fading)
+    };
+    let events = [write];
+    let Harness { synth, l, r, transport } = &mut h;
+    let mut outs: [&mut [f32]; 2] = [&mut l[..16], &mut r[..16]];
+    let mut ctx = ProcessContext { audio: AudioBlock::output_only(16, &mut outs), events: &events, transport };
+    let ((), allocs) = measure_rt(|| synth.process(&mut ctx));
+    assert_eq!(allocs, 0);
+    assert_eq!(budget(&h), (60, 4), "the 4 oldest fade out as stolen voices do");
+    // a note whose voice fades out, released and played again (the same note) before its fade
+    // ends: it retriggers that voice, and the count holds (reviews 6385876837, 6386166498)
+    h.block(16, &[off(1, 24), on(1, 24, 0.8)]);
+    budget(&h);
+    assert_eq!(h.synth.rendering_voices().0, 60);
+    // the fades end; 60 notes go on
+    for _ in 0..40 {
+        h.block(16, &[]);
+        budget(&h);
+    }
+    assert_eq!(h.synth.rendering_voices(), (60, 0));
+    // enabling no more layers but lowering the count: the same at once
+    let voices = params::DESCRIPTORS.iter().find(|d| d.id.0 == params::MAX_VOICES).unwrap();
+    h.block(16, &[TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(params::MAX_VOICES), value: voices.to_normalized(19.0) })]);
+    assert_eq!(budget(&h), (20, 8), "40 stolen: 8 fade, the older 32 end at once");
+    // a burst of new notes while those fade: each takes a voice within the count
+    let burst: Vec<TimedEvent> = (0..30u32).map(|i| on(100 + i, 30 + i as u8, 0.8)).collect();
+    h.block(16, &burst);
+    assert_eq!(budget(&h).0, 20, "20 play, and no more than 8 fade");
+    for _ in 0..40 {
+        h.block(16, &[]);
+        budget(&h);
+    }
+    assert_eq!(h.synth.rendering_voices(), (20, 0));
+}
+
+#[test]
+fn unison_writes_at_the_same_sample_that_end_within_the_budget_end_no_held_note() {
+    // review 6386542344: 64 notes held at the budget; layer 1 to three unison voices and layer 0
+    // to five, in the order a block's slots come (layer 0 first) or in two blocks
+    let d = |id: u32| params::DESCRIPTORS.iter().find(|d| d.id.0 == id).unwrap();
+    let write = |id: u32, phys: f64| TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(id), value: d(id).to_normalized(phys) });
+    let (zero, one) = (params::layer_param(0, params::L_UNISON), params::layer_param(1, params::L_UNISON));
+    let held = || {
+        let mut h = Harness::new(patch_at_the_oscillator_budget(), SR, 256);
+        let notes: Vec<TimedEvent> = (0..64u32).map(|i| on(i + 1, 24 + i as u8, 0.8)).collect();
+        h.block(256, &notes);
+        h.block(16, &[]);
+        h
+    };
+    let mut together = held();
+    together.block(16, &[write(zero, 4.0), write(one, 2.0)]);
+    let mut apart = held();
+    apart.block(16, &[write(one, 2.0)]);
+    apart.block(16, &[write(zero, 4.0)]);
+    for (name, h) in [("one block", &together), ("two blocks", &apart)] {
+        assert_eq!(h.synth.rendering_voices(), (64, 0), "{name}: every held note plays on");
+        assert_eq!(h.synth.stats().stolen_voices, 0, "{name}");
+    }
 }

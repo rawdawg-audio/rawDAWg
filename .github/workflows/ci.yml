@@ -104,11 +104,24 @@ jobs:
           if grep -qx 'ASIO' backends.txt; then echo "ASIO in a Linux build"; exit 1; fi
       - name: Fixtures
         run: cargo xtask fixtures
+      # real ALSA ports for MIDI-02: the runner's own kernel has no sequencer module and Ubuntu has
+      # no package with it, so the check runs its tests in a VM with Ubuntu's stock kernel. With
+      # RAWDAWG_ALSA_VM set it passes or fails, and is never BLOCKED
+      - name: Prepare a VM with the ALSA sequencer (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 cpio zstd
+          if [ -e /dev/kvm ]; then sudo chmod a+rw /dev/kvm; fi
+          xtask/alsa-vm.sh prepare "$RUNNER_TEMP/alsa-vm"
+          echo "RAWDAWG_ALSA_VM=$RUNNER_TEMP/alsa-vm" >> "$GITHUB_ENV"
       - name: Headless verification suite
         run: cargo xtask verify --suite headless
       - name: Plugin verification suite (Ubuntu, under Xvfb for the editor window checks)
         if: runner.os == 'Linux'
-        run: xvfb-run -a -s "-screen 0 1280x1024x24" cargo xtask verify --suite plugins
+        # -noreset: without it Xvfb resets when its last window closes, and an editor opened
+        # during the reset fails with "X11: Connection reset by peer"
+        run: xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" cargo xtask verify --suite plugins
       - name: Plugin verification suite
         if: runner.os == 'Windows'
         run: cargo xtask verify --suite plugins

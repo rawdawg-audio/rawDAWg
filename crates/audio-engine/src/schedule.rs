@@ -13,8 +13,82 @@ pub struct ScheduledNote {
     pub pitch: u8,
     pub velocity: f32,
     pub midi_channel: u8,
-    /// Deterministic unique id within the schedule (index).
+    /// Deterministic unique id within the schedule (index); the engine gives each attack its own.
     pub id: u32,
+    /// The engine's: the stream frame its attack was staged at, once attacked (0 in a
+    /// schedule). A panic of its channel staged after it ends it (`Engine::retire_panicked`).
+    pub attacked: u64,
+    /// What it owes its instrument at `off_frame` (a choke recorded with it, review 6405732212).
+    pub owes: Owes,
+    /// Its press order among the notes starting on its frame (`Note::order`; 0: none), before
+    /// pitch.
+    pub order: u32,
+    /// Its unlatch keeps the press (`Note::unlatch_keeps`).
+    pub unlatch_keeps: bool,
+    /// Its unlatch leaves the steps sounding (`Note::unlatch_spares_steps`).
+    pub unlatch_spares_steps: bool,
+}
+
+/// What a scheduled note owes its instrument next, at its `off_frame`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owes {
+    /// Its key-up.
+    Release,
+    /// Its key-up, then a choke at this project frame (a note choked after its end:
+    /// `Note::choke`). The schedule keeps the note until then.
+    ReleaseThenChoke(i64),
+    /// A choke: in place of its key-up (choked at or before its end), or after the key-up it
+    /// already got.
+    Choke,
+    /// Its key-up, then its press leaves an arpeggiator's latch at this project frame (a
+    /// recorded All Notes Off: `Note::unlatch`, review 6417011446).
+    ReleaseThenUnlatch(i64),
+    /// Its press leaves an arpeggiator's latch, after the key-up it already got.
+    Unlatch,
+}
+
+impl Owes {
+    /// What it owes after its key-up, and when (a choke or an unlatch), if anything.
+    pub fn later(self) -> Option<(i64, Owes)> {
+        match self {
+            Owes::ReleaseThenChoke(c) => Some((c, Owes::Choke)),
+            Owes::ReleaseThenUnlatch(u) => Some((u, Owes::Unlatch)),
+            _ => None,
+        }
+    }
+}
+
+impl ScheduledNote {
+    /// A note that sounds from `on` to `off`, choked at `choke` and its press unlatched at
+    /// `unlatch` (`None`: not): its end and what it owes there. A choke at or before its end
+    /// makes the end a choke (the note lasts to its end: lengthened, it is choked at its new
+    /// end), and nothing follows (the choke takes the press from the latch too); otherwise the
+    /// earlier of a later choke and the unlatch comes after the key-up (a choke on a tie), and
+    /// the other is not sent: either takes the press from the latch, but for an unlatch that
+    /// keeps it (`Note::unlatch_keeps`), whose later choke is lost (an accepted limitation of
+    /// ADR 0020: nothing in the app sends a choke after a key-up today).
+    pub fn ends(on: i64, off: i64, choke: Option<i64>, unlatch: Option<i64>) -> (i64, Owes) {
+        let off = off.max(on + 1);
+        match (choke, unlatch.map(|u| u.max(off))) {
+            (Some(c), _) if c <= off => (off, Owes::Choke),
+            (Some(c), Some(u)) if u < c => (off, Owes::ReleaseThenUnlatch(u)),
+            (Some(c), _) => (off, Owes::ReleaseThenChoke(c)),
+            (None, Some(u)) => (off, Owes::ReleaseThenUnlatch(u)),
+            (None, None) => (off, Owes::Release),
+        }
+    }
+
+    /// The event it owes at `at`: its release, its choke, or its unlatch.
+    pub fn end_event(&self, at: u32) -> rawdawg_types::events::TimedEvent {
+        use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+        let (note_id, pitch) = (self.id, self.pitch);
+        let kind = match self.owes {
+            Owes::Choke => EventKind::NoteChoke { note_id, pitch },
+            Owes::Unlatch => EventKind::NoteUnlatch { note_id, pitch, keep: self.unlatch_keeps, end_steps: !self.unlatch_spares_steps },
+            _ => EventKind::NoteOff { note_id, pitch },
+        };
+        TimedEvent::new(at, EventSource::Transport, self.midi_channel, kind)
+    }
 }
 
 /// A recorded controller (CC, pitch bend, channel pressure of a pattern's expression lane) to
@@ -70,6 +144,16 @@ impl ScheduledController {
             rawdawg_project::ControllerKind::Cc { cc, .. } => !matches!(cc, 6 | 38 | 64..=69 | 96..=101 | 120..=127),
             _ => true,
         }
+    }
+
+    /// An action that releases notes: All Sound Off (CC 120, every source's notes on its MIDI
+    /// channel) or All Notes Off (CC 123, the transport's own there). Staged whatever the
+    /// recorded controllers' room and the block's controller budget
+    /// (`Engine::stage_scheduled_release`), and never left to a restore, which brings back no
+    /// action (review 6381624428: a recorded CC 123 refused for room was lost, its notes
+    /// sounding to their ends).
+    pub fn is_release_action(&self) -> bool {
+        matches!(self.kind, rawdawg_project::ControllerKind::Cc { cc: 120 | 123, .. })
     }
 
     /// A reset of all controllers (CC 121).
@@ -144,6 +228,12 @@ fn sort_controllers(controllers: &mut Vec<ScheduledController>) {
 /// are left out.
 type ControllerIndex = (Vec<(u16, u8, u8)>, Vec<Vec<u32>>, usize);
 
+/// The indices of the release actions (CC 120, CC 123) in `controllers`
+/// ([`Schedule::release_actions`]).
+fn index_release_actions(controllers: &[ScheduledController]) -> Vec<u32> {
+    controllers.iter().enumerate().filter(|(_, c)| c.is_release_action()).map(|(i, _)| i as u32).collect()
+}
+
 fn index_controllers(controllers: &[ScheduledController]) -> ControllerIndex {
     let mut by_key: std::collections::BTreeMap<(u16, u8, u8), Vec<u32>> = std::collections::BTreeMap::new();
     for (i, c) in controllers.iter().enumerate().filter(|(_, c)| c.restorable()) {
@@ -188,6 +278,11 @@ pub struct Schedule {
     pub controller_chase_keys: Vec<(u16, u8, u8)>,
     /// Controller keys past [`MAX_CHASED_CONTROLLERS`]: played, not restored at a seek.
     pub unchased_controllers: usize,
+    /// The indices in `controllers` of the release actions (All Sound Off, CC 120; All Notes
+    /// Off, CC 123), ascending: a block that skips its controllers past its budget still plays
+    /// these (they end notes on their MIDI channel, and no restore brings an action back;
+    /// reviews 6378680775, 6381624428).
+    pub release_actions: Vec<u32>,
     /// Automation events sorted by frame (song automation clips; pattern automation in both modes).
     pub params: Vec<ScheduledParam>,
     /// Loop region in frames (pattern length in pattern mode; loop range or song end in song mode).
@@ -208,8 +303,24 @@ impl Schedule {
             let Some(ci) = project.channels.iter().position(|c| c.id == lane.channel_id) else { continue };
             for n in &lane.notes {
                 let on = constant.tick_to_frame(n.tick, rate);
-                let off = constant.tick_to_frame(n.end_tick(), rate).max(on + 1);
-                notes.push(ScheduledNote { on_frame: on, off_frame: off, channel_index: ci as u16, pitch: n.pitch, velocity: n.velocity, midi_channel: n.channel, id: 0 });
+                // (a choke past the pattern's end is never sent: the loop cuts the note there)
+                // (one past the pattern's end is never sent, as a choke there)
+                let at = |t: Option<Tick>| t.filter(|t| n.tick.0 + t.0 <= pat.length_ticks.0).map(|t| constant.tick_to_frame(Tick(n.tick.0 + t.0), rate));
+                let (off, owes) = ScheduledNote::ends(on, constant.tick_to_frame(n.end_tick(), rate), at(n.choke), at(n.unlatch));
+                notes.push(ScheduledNote {
+                    on_frame: on,
+                    off_frame: off,
+                    channel_index: ci as u16,
+                    pitch: n.pitch,
+                    velocity: n.velocity,
+                    midi_channel: n.channel,
+                    id: 0,
+                    attacked: 0,
+                    owes,
+                    order: n.order.unwrap_or(0),
+                    unlatch_keeps: n.unlatch_keeps,
+                    unlatch_spares_steps: n.unlatch_spares_steps,
+                });
             }
             // the lane's expression, inside the pattern (it loops with it)
             for c in lane.controllers.iter().filter(|c| (0..pat.length_ticks.0.max(1)).contains(&c.tick.0)) {
@@ -219,6 +330,7 @@ impl Schedule {
         finish(&mut notes);
         sort_controllers(&mut controllers);
         let (controller_chase_keys, controller_chase, unchased_controllers) = index_controllers(&controllers);
+        let release_actions = index_release_actions(&controllers);
         // the pattern's own automation, looping with it
         let mut params: Vec<ScheduledParam> = Vec::new();
         let slots = crate::plan::slot_layout(project);
@@ -235,6 +347,7 @@ impl Schedule {
             controller_chase,
             controller_chase_keys,
             unchased_controllers,
+            release_actions,
             params,
             loop_start_frame: 0,
             loop_end_frame: constant.tick_to_frame(pat.length_ticks, rate).max(1),
@@ -345,12 +458,38 @@ impl Schedule {
                         if local_on < 0 || local_on >= clip.length_ticks.0 {
                             continue;
                         }
-                        let local_off = (n.end_tick().0 + rep * plen - source_offset_ticks.0).min(clip.length_ticks.0);
+                        // (cut at the end of the source as the song plays it on: the clip's, or
+                        // that of the clips that carry it on, so a split changes nothing)
+                        let reach = index.reach[i];
+                        let local_off = (n.end_tick().0 + rep * plen - source_offset_ticks.0).min(reach);
                         let on_tick = Tick(clip.start_tick.0 + local_on);
                         let off_tick = Tick(clip.start_tick.0 + local_off);
                         let on = tempo.tick_to_frame(on_tick, rate);
-                        let off = tempo.tick_to_frame(off_tick, rate).max(on + 1);
-                        notes.push(ScheduledNote { on_frame: on, off_frame: off, channel_index: ci as u16, pitch: n.pitch, velocity: n.velocity, midi_channel: n.channel, id: 0 });
+                        // (a choke past its pattern's end is never sent, as in Pattern mode;
+                        // one past the end of the clip, and of the clips that carry it on, comes
+                        // there, which cuts the note and what still sounds of it: a latched
+                        // arpeggio stops with the clip)
+                        let at = |t: Option<Tick>| {
+                            t.filter(|t| n.tick.0 + t.0 <= plen)
+                                .map(|t| (n.tick.0 + t.0 + rep * plen - source_offset_ticks.0).min(reach))
+                                .map(|t| tempo.tick_to_frame(Tick(clip.start_tick.0 + t), rate))
+                        };
+                        // (an unlatch as a choke: past the pattern never, past the clip at its end)
+                        let (off, owes) = ScheduledNote::ends(on, tempo.tick_to_frame(off_tick, rate), at(n.choke), at(n.unlatch));
+                        notes.push(ScheduledNote {
+                            on_frame: on,
+                            off_frame: off,
+                            channel_index: ci as u16,
+                            pitch: n.pitch,
+                            velocity: n.velocity,
+                            midi_channel: n.channel,
+                            id: 0,
+                            attacked: 0,
+                            owes,
+                            order: n.order.unwrap_or(0),
+                            unlatch_keeps: n.unlatch_keeps,
+                            unlatch_spares_steps: n.unlatch_spares_steps,
+                        });
                     }
                     // the lane's expression, placed and repeated as its notes are
                     for c in &playable {
@@ -371,6 +510,7 @@ impl Schedule {
         let mut controllers: Vec<ScheduledController> = tagged.into_iter().map(|(_, c)| c).collect();
         sort_controllers(&mut controllers);
         let (controller_chase_keys, controller_chase, unchased_controllers) = index_controllers(&controllers);
+        let release_actions = index_release_actions(&controllers);
         // automation clips → parameter events (curves in Off mode are skipped)
         let mut params: Vec<ScheduledParam> = Vec::new();
         let slots = crate::plan::slot_layout(project);
@@ -414,6 +554,7 @@ impl Schedule {
             controller_chase,
             controller_chase_keys,
             unchased_controllers,
+            release_actions,
             params,
             loop_start_frame: ls,
             loop_end_frame: le.max(ls + 1),
@@ -497,6 +638,11 @@ pub struct SongClips {
     /// the source (what Split makes): its entry is a seam, not a new start, so it gets no entry
     /// state ([`entry_state`]) and the song's merged timeline holds across it.
     pub continues: Vec<bool>,
+    /// The ticks from each clip's start to the end of its source as the song plays it on: its
+    /// own length, and that of each playing clip that carries on where it stops (a split's right
+    /// half). A note of the clip, and its choke, are cut there, not at a seam (review 6415184228:
+    /// a split ended the left half's notes at the split, though the right half plays on).
+    pub reach: Vec<i64>,
     /// Which of two controllers at one frame (same instrument, channel and controller) wins: the
     /// higher. The clip's track's place in the playlist (lower tracks win), then its own place
     /// in the project's clip list (the later wins). Split keeps that place for both halves (the
@@ -507,15 +653,21 @@ pub struct SongClips {
 
 impl SongClips {
     pub fn of(project: &Project) -> Self {
-        let tracks: std::collections::HashMap<rawdawg_types::TrackId, (usize, bool)> = project.tracks.iter().enumerate().map(|(i, t)| (t.id, (i, t.mute))).collect();
+        let tracks: std::collections::HashMap<rawdawg_types::TrackId, usize> = project.tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
         let clips = &project.clips;
-        let plays: Vec<bool> = clips.iter().map(|c| !c.muted && !tracks.get(&c.track_id).is_some_and(|t| t.1)).collect();
-        // where each playing pattern clip stops: in the song, in its source, its pattern and loop
+        // which clips play and carry each other on, and how far their notes reach: one
+        // calculation for Song playback and MIDI export (review 6426295402)
+        let rawdawg_project::arrangement::SplitLinks { plays, next, reach } = rawdawg_project::arrangement::SplitLinks::of(project);
+        // where each playing pattern clip stops: in the song, in its source, its pattern and loop.
+        // Not a split's left half: its end is a seam Split made, not an end of a clip, and a clip
+        // of another track entering there keeps its entry state, as before the split (review
+        // 6417011446); the right half is a seam by its link
         let mut stops: std::collections::HashMap<(i64, i64, rawdawg_types::PatternId, bool), usize> = std::collections::HashMap::new();
         for (i, c) in clips.iter().enumerate() {
             if let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &c.content
                 && plays[i]
                 && c.length_ticks.0 > 0
+                && next[i].is_none()
             {
                 stops.entry((c.start_tick.0 + c.length_ticks.0, source_offset_ticks.0 + c.length_ticks.0, *pattern_id, *looped)).or_insert(i);
             }
@@ -530,8 +682,12 @@ impl SongClips {
                 _ => None,
             })
             .collect();
-        let precedence = clips.iter().enumerate().map(|(i, c)| (tracks.get(&c.track_id).map_or(usize::MAX, |t| t.0), i)).collect();
-        Self { plays, continues: before.iter().map(Option::is_some).collect(), precedence }
+        let precedence = clips.iter().enumerate().map(|(i, c)| (tracks.get(&c.track_id).copied().unwrap_or(usize::MAX), i)).collect();
+        let mut continues: Vec<bool> = before.iter().map(Option::is_some).collect();
+        for j in next.iter().flatten() {
+            continues[*j] = true;
+        }
+        Self { plays, continues, reach, precedence }
     }
 }
 
@@ -632,7 +788,10 @@ fn emit_curve(curve: &rawdawg_project::AutomationCurve, slot: u16, at: &Placemen
 }
 
 fn finish(notes: &mut [ScheduledNote]) {
-    notes.sort_by_key(|n| (n.on_frame, n.channel_index, n.pitch, n.midi_channel));
+    // (notes starting together in the order they were pressed, then by MIDI channel and pitch,
+    // as the transport's attacks of a frame always reached their instrument: the engine attacks
+    // them in this order, with increasing ids, reviews 6417011446 and 6418077480)
+    notes.sort_by_key(|n| (n.on_frame, n.channel_index, n.order, n.midi_channel, n.pitch));
     for (i, n) in notes.iter_mut().enumerate() {
         n.id = i as u32;
     }
@@ -649,8 +808,32 @@ mod tests {
         let mut p = Project::new_default("t", serde_json::json!({}));
         let pid = p.patterns[0].id;
         let lane = &mut p.patterns[0].lanes[0];
-        lane.notes.push(Note { id: NoteId::new(), tick: Tick(960), duration_ticks: Tick(480), pitch: 60, velocity: 0.5, channel: 0 });
-        lane.notes.push(Note { id: NoteId::new(), tick: Tick(0), duration_ticks: Tick(240), pitch: 64, velocity: 0.5, channel: 0 });
+        lane.notes.push(Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(960),
+            duration_ticks: Tick(480),
+            pitch: 60,
+            velocity: 0.5,
+            channel: 0,
+        });
+        lane.notes.push(Note {
+            unlatch_keeps: false,
+            unlatch_spares_steps: false,
+            unlatch: None,
+            order: None,
+            choke: None,
+            id: NoteId::new(),
+            tick: Tick(0),
+            duration_ticks: Tick(240),
+            pitch: 64,
+            velocity: 0.5,
+            channel: 0,
+        });
         let s = Schedule::for_pattern(&p, pid, &p.tempo_map().unwrap(), SampleRate(48_000));
         assert_eq!(s.notes.len(), 2);
         assert_eq!(s.notes[0].on_frame, 0);

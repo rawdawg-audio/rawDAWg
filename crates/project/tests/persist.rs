@@ -207,6 +207,7 @@ fn moved_project_folder_loads_identically_with_portable_paths() {
     let tid = TrackId::new();
     p.tracks.push(Track { id: tid, name: "A".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     p.clips.push(Clip {
+        split_from: None,
         id: ClipId::new(),
         track_id: tid,
         start_tick: Tick(0),
@@ -283,6 +284,7 @@ fn relink_with_different_content_rewrites_every_reference_and_undoes() {
     let tid = TrackId::new();
     p.tracks.push(Track { id: tid, name: "A".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
     p.clips.push(Clip {
+        split_from: None,
         id: ClipId::new(),
         track_id: tid,
         start_tick: Tick(0),

@@ -15,6 +15,8 @@ pub const MAX_TRANSPOSE: i32 = 11;
 pub const MAX_FRAMES: usize = 16;
 pub const MAX_LFOS: usize = 4;
 pub const MAX_MOD_ROUTES: usize = 16;
+/// The oscillators a patch may run at once: voices × the unison voices of its enabled layers.
+pub const MAX_OSCILLATORS: u32 = rawdawg_types::limits::EngineLimits::DEFAULT.max_voice_oscillators * 4;
 pub const MAX_PARTIALS: usize = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
@@ -684,6 +686,10 @@ pub struct Patch {
     /// Optional modular graph (SYN-07); empty = pass-through.
     #[serde(default)]
     pub graph: crate::graph::Graph,
+    /// The arpeggiator (SYN-11, ADR 0020). Stored only when it differs from the default, which is
+    /// off: a patch without it loads with the arpeggiator off and saves as before.
+    #[serde(default, skip_serializing_if = "crate::arp::ArpSettings::is_default")]
+    pub arp: crate::arp::ArpSettings,
 }
 
 /// Randomization bookkeeping stored in the patch (PROJECT_FORMAT.md §4).
@@ -780,6 +786,7 @@ impl Default for Patch {
             mod_routes: vec![],
             mutation: MutationInfo::default(),
             graph: crate::graph::Graph::default(),
+            arp: crate::arp::ArpSettings::default(),
         }
     }
 }
@@ -814,6 +821,7 @@ impl Patch {
             return Err("master gain out of range".into());
         }
         self.graph.validate().map_err(|e| format!("graph: {e}"))?;
+        self.arp.validate()?;
         if !self.velocity_sensitivity.is_finite() || !(0.0..=1.0).contains(&self.velocity_sensitivity) {
             return Err("velocity sensitivity out of range".into());
         }
@@ -831,11 +839,21 @@ impl Patch {
         if !self.mutation.chaos.is_finite() || !(0.0..=100.0).contains(&self.mutation.chaos) {
             return Err("chaos out of range".into());
         }
-        let osc_budget: u32 = self.layers.iter().filter(|l| l.enabled).map(|l| u32::from(l.unison)).sum::<u32>() * self.max_voices;
-        if osc_budget > rawdawg_types::limits::EngineLimits::DEFAULT.max_voice_oscillators * 4 {
+        let osc_budget: u32 = self.unison_voices() * self.max_voices;
+        if osc_budget > MAX_OSCILLATORS {
             return Err(format!("voice × unison budget exceeded ({osc_budget})"));
         }
         Ok(())
+    }
+
+    /// Oscillators per note: the unison voices of the enabled layers.
+    pub fn unison_voices(&self) -> u32 {
+        self.layers.iter().filter(|l| l.enabled).map(|l| u32::from(l.unison)).sum()
+    }
+
+    /// The most voices the oscillator budget leaves for this patch's layers (1..=64).
+    pub fn voice_limit(&self) -> u32 {
+        (MAX_OSCILLATORS / self.unison_voices().max(1)).clamp(1, 64)
     }
 
     pub fn to_json(&self) -> Vec<u8> {
