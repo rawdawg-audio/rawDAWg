@@ -7,7 +7,7 @@ use crate::plan::{CompileError, compile};
 use rawdawg_project::Project;
 use rawdawg_types::limits::EngineLimits;
 use rawdawg_types::units::{SampleRate, Tick};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct OfflineOptions {
@@ -53,8 +53,28 @@ pub struct RenderStats {
     pub dropped_events: u64,
     /// Streamed-clip frames that were still missing after waiting (should be 0 offline).
     pub stream_dropouts: u64,
+    /// What the file lacks, a line each: plugins the render had to do without, media files
+    /// that could not be loaded.
+    pub left_out: Vec<String>,
     pub render_seconds: f64,
     pub realtime_factor: f64,
+}
+
+impl RenderStats {
+    /// What the user has to know about the file, a line each; none when it holds everything.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut w = self.left_out.clone();
+        if self.stream_dropouts > 0 {
+            w.push(format!("{} frames of streamed audio files could not be read and are silent", self.stream_dropouts));
+        }
+        if self.nonfinite_blocks > 0 {
+            w.push(format!("{} blocks had invalid samples and were silenced", self.nonfinite_blocks));
+        }
+        if self.dropped_events > 0 {
+            w.push(format!("{} notes or controllers were dropped", self.dropped_events));
+        }
+        w
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -142,6 +162,9 @@ pub fn render_project_with(
     cache.sync(opts.project_dir.clone(), &project);
     let compiled = compile(&project, 1, block, &limits, &std::collections::HashMap::new(), &cache)?;
     let _stream_worker = compiled.stream_worker;
+    // hosted plugins do not run offline yet (issue #101): the file says so
+    let mut left_out: Vec<String> = compiled.missing_plugins.iter().map(|m| format!("plugin {}", m.split(" is not available").next().unwrap_or(m))).collect();
+    left_out.extend(cache.silent());
     let plan = compiled.plan;
     let sched = match opts.mode {
         TransportMode::Pattern => &plan.pattern_schedule,
@@ -151,7 +174,7 @@ pub fn render_project_with(
     let start_frame = tempo.tick_to_frame(opts.start_tick, rate);
     let end_frame = match opts.end_tick {
         Some(t) => tempo.tick_to_frame(t, rate),
-        None => sched.loop_end_frame,
+        None => sched.end_frame,
     };
     if end_frame <= start_frame {
         return Err(RenderError::EmptyRange);
@@ -225,6 +248,7 @@ pub fn render_project_with(
         nonfinite_blocks: st.nonfinite_blocks.get(),
         dropped_events: st.dropped_events.get(),
         stream_dropouts: st.stream_dropouts.get(),
+        left_out,
         render_seconds: elapsed,
         realtime_factor: if elapsed > 0.0 { seconds / elapsed } else { f64::INFINITY },
     };
@@ -272,10 +296,37 @@ pub fn export_stems(
 ) -> Result<(Vec<StemFile>, RenderStats), RenderError> {
     let mut stems: StemBuffers = Vec::new();
     let (_, _, stats) = render_project_with(project, opts, progress, Some(&mut stems))?;
-    std::fs::create_dir_all(dir).map_err(|e| RenderError::WriteOther { path: dir.display().to_string(), reason: e.to_string() })?;
+    let files = stem_files(project, &stems, format, dir);
+    let outputs: Vec<_> = files.iter().zip(&stems).map(|(f, (_, l, r))| (f.path.as_path(), l.as_slice(), r.as_slice())).collect();
+    write_together(&outputs, dir, &[], stats.sample_rate, format)?;
+    Ok((files, stats))
+}
+/// Render once and write the mix to `path` and its stems into `dir` (as [`export_stems`] does).
+/// `superseded` are the files of an earlier export that this one replaces. Everything is written
+/// beside them first: a render that is cancelled or fails leaves them all as they were.
+pub fn export_with_stems(
+    project: &Project,
+    opts: &OfflineOptions,
+    format: ExportFormat,
+    path: &Path,
+    dir: &Path,
+    superseded: &[PathBuf],
+    progress: &mut dyn FnMut(usize, usize) -> bool,
+) -> Result<(Vec<StemFile>, RenderStats), RenderError> {
+    let mut stems: StemBuffers = Vec::new();
+    let (l, r, stats) = render_project_with(project, opts, progress, Some(&mut stems))?;
+    let files = stem_files(project, &stems, format, dir);
+    let mut outputs: Vec<(&Path, &[f32], &[f32])> = vec![(path, &l, &r)];
+    outputs.extend(files.iter().zip(&stems).map(|(f, (_, l, r))| (f.path.as_path(), l.as_slice(), r.as_slice())));
+    write_together(&outputs, dir, superseded, stats.sample_rate, format)?;
+    Ok((files, stats))
+}
+
+/// The files the stems go to, in their order.
+fn stem_files(project: &Project, stems: &StemBuffers, format: ExportFormat, dir: &Path) -> Vec<StemFile> {
     let mut used = std::collections::HashSet::new();
     let mut files = Vec::with_capacity(stems.len());
-    for (i, (id, l, r)) in stems.iter().enumerate() {
+    for (i, (id, ..)) in stems.iter().enumerate() {
         let raw = project.mixer.channels.iter().find(|m| m.id == *id).map(|m| m.name.clone()).unwrap_or_else(|| "channel".into());
         let mut base: String = raw.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' }).collect::<String>().trim().to_owned();
         if base.is_empty() {
@@ -288,10 +339,45 @@ pub fn export_stems(
             k += 1;
         }
         let path = dir.join(format!("{name}.{}", format.extension()));
-        write_audio(l, r, stats.sample_rate, format, &path)?;
         files.push(StemFile { name, path, mixer_id: *id });
     }
-    Ok((files, stats))
+    files
+}
+
+/// Write every output under a temporary name, then remove what they supersede and give them
+/// their names. Until all of them are written, nothing that was there is touched.
+fn write_together(outputs: &[(&Path, &[f32], &[f32])], dir: &Path, superseded: &[PathBuf], sample_rate: u32, format: ExportFormat) -> Result<(), RenderError> {
+    let failed = |path: &Path, e: std::io::Error| RenderError::WriteOther { path: path.display().to_string(), reason: e.to_string() };
+    let made_dir = !dir.exists();
+    std::fs::create_dir_all(dir).map_err(|e| failed(dir, e))?;
+    let part = |path: &Path| {
+        let mut name = path.file_name().unwrap_or_default().to_owned();
+        name.push(format!(".{}.part", std::process::id()));
+        path.with_file_name(name)
+    };
+    for (i, (path, l, r)) in outputs.iter().enumerate() {
+        if let Err(e) = write_audio(l, r, sample_rate, format, &part(path)) {
+            for (p, ..) in &outputs[..=i] {
+                let _ = std::fs::remove_file(part(p));
+            }
+            if made_dir {
+                // (only when it is empty)
+                let _ = std::fs::remove_dir(dir);
+            }
+            return Err(e);
+        }
+    }
+    // the superseded go before the new ones get their names: on a file system that ignores
+    // case, one of them may be the same file under another spelling
+    for old in superseded {
+        let _ = std::fs::remove_file(old);
+    }
+    for (path, ..) in outputs {
+        // a link keeps pointing at the file it names
+        let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        std::fs::rename(part(path), &target).or_else(|_| std::fs::copy(part(path), &target).and_then(|_| std::fs::remove_file(part(path)))).map_err(|e| failed(path, e))?;
+    }
+    Ok(())
 }
 
 /// Write planar stereo in any export format.

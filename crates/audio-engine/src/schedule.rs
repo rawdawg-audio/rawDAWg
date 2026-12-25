@@ -289,6 +289,8 @@ pub struct Schedule {
     pub loop_start_frame: i64,
     pub loop_end_frame: i64,
     pub loop_enabled: bool,
+    /// Where the pattern or the song itself ends, whatever the loop.
+    pub end_frame: i64,
 }
 
 impl Schedule {
@@ -352,6 +354,7 @@ impl Schedule {
             loop_start_frame: 0,
             loop_end_frame: constant.tick_to_frame(pat.length_ticks, rate).max(1),
             loop_enabled: true,
+            end_frame: constant.tick_to_frame(pat.length_ticks, rate).max(1),
         }
     }
 
@@ -544,9 +547,10 @@ impl Schedule {
             }
         }
         params.sort_by_key(|p| (p.frame, p.slot, p.id.0));
+        let end_frame = tempo.tick_to_frame(end_tick, rate).max(1);
         let (ls, le, en) = match project.r#loop {
             Some(l) if l.enabled => (tempo.tick_to_frame(l.start_tick, rate), tempo.tick_to_frame(l.end_tick, rate), true),
-            _ => (0, tempo.tick_to_frame(end_tick, rate).max(1), false),
+            _ => (0, end_frame, false),
         };
         Ok(Self {
             notes,
@@ -559,6 +563,7 @@ impl Schedule {
             loop_start_frame: ls,
             loop_end_frame: le.max(ls + 1),
             loop_enabled: en,
+            end_frame,
         })
     }
 }
