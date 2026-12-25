@@ -5,7 +5,7 @@
 
 use super::{App, TransportMode};
 use crate::theme;
-use rawdawg_audio_engine::offline::{ExportFormat, OfflineOptions, RenderStats, StemFile, export_project, export_stems};
+use rawdawg_audio_engine::offline::{ExportFormat, OfflineOptions, RenderStats, StemFile, export_project, export_with_stems};
 use rawdawg_project::Project;
 use rawdawg_types::units::Tick;
 use std::path::PathBuf;
@@ -39,6 +39,8 @@ pub(crate) struct ExportState {
     confirm: Option<(Pending, Vec<PathBuf>)>,
     job: Option<Job>,
     pub last_result: Option<String>,
+    /// What the exported file lacks (shown under the result).
+    pub warnings: Vec<String>,
 }
 
 /// What waits for the overwrite confirmation.
@@ -77,6 +79,7 @@ impl Default for ExportState {
             confirm: None,
             job: None,
             last_result: None,
+            warnings: Vec::new(),
         }
     }
 }
@@ -284,16 +287,11 @@ pub(crate) fn start(app: &mut App) {
         return;
     }
     // a replaced stems folder loses the stems of the earlier export (strips may have gone or
-    // been renumbered); other files in it stay
-    if app.export.stems
-        && let Ok(entries) = std::fs::read_dir(stems_dir(&path))
-    {
-        for e in entries.flatten() {
-            if is_stem_file(&e.path()) {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
+    // been renumbered) once the new ones are written; other files in it stay
+    let superseded: Vec<PathBuf> = match std::fs::read_dir(stems_dir(&path)) {
+        Ok(entries) if app.export.stems => entries.flatten().map(|e| e.path()).filter(|p| is_stem_file(p)).collect(),
+        _ => Vec::new(),
+    };
     let project: Project = app.project.clone();
     let opts = options_for(app, &app.export);
     let format = app.export.format;
@@ -312,9 +310,7 @@ pub(crate) fn start(app: &mut App) {
                 !c2.load(Ordering::Relaxed)
             };
             let out = if stems {
-                let dir = stems_dir(&p2);
-                export_project(&project, &opts, format, &p2, &mut progress)
-                    .and_then(|stats| export_stems(&project, &opts, format, &dir, &mut |_, _| !c2.load(Ordering::Relaxed)).map(|(files, _)| (stats, files)))
+                export_with_stems(&project, &opts, format, &p2, &stems_dir(&p2), &superseded, &mut progress).map(|(files, stats)| (stats, files))
             } else {
                 export_project(&project, &opts, format, &p2, &mut progress).map(|stats| (stats, Vec::new()))
             };
@@ -323,6 +319,7 @@ pub(crate) fn start(app: &mut App) {
             }
         })
         .ok();
+    app.export.warnings.clear();
     app.export.job = Some(Job { done, total, cancel, result, path, handle });
     app.export.last_result = None;
 }
@@ -339,6 +336,7 @@ pub(crate) fn poll(app: &mut App) {
         let _ = h.join();
     }
     let outcome = job.result.lock().ok().and_then(|mut r| r.take());
+    app.export.warnings.clear();
     app.export.last_result = Some(match outcome {
         Some(Ok((stats, files))) => {
             let stems = if files.is_empty() {
@@ -346,6 +344,7 @@ pub(crate) fn poll(app: &mut App) {
             } else {
                 format!(", {} stems in {}", files.len(), files[0].path.parent().map(|p| p.display().to_string()).unwrap_or_default())
             };
+            app.export.warnings = stats.warnings();
             format!(
                 "Exported {} frames at {} Hz to {} (peak {:.3}, clipped samples {}{}){}",
                 stats.frames,
@@ -490,6 +489,12 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
             } else {
                 theme::TEXT_SECONDARY
             }));
+            if r.starts_with("Exported") && !app.export.warnings.is_empty() {
+                ui.colored_label(theme::WARNING, "The file is not complete:");
+                for w in &app.export.warnings {
+                    ui.colored_label(theme::WARNING, format!("• {w}"));
+                }
+            }
         }
     });
     app.export.open = open;

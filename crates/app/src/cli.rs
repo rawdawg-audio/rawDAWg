@@ -3,7 +3,7 @@
 use anyhow::{Context, bail};
 use clap::Parser;
 use rawdawg_audio_engine::commands::TransportMode;
-use rawdawg_audio_engine::offline::{ExportFormat, OfflineOptions, WavFormat, export_project, export_stems};
+use rawdawg_audio_engine::offline::{ExportFormat, OfflineOptions, WavFormat, export_project, export_with_stems};
 use rawdawg_types::units::Tick;
 use std::path::PathBuf;
 
@@ -204,13 +204,15 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
         {
             std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
-        let stats = export_project(&project, &opts, format, &output, &mut |_, _| true).context("render failed")?;
-        if let Some(dir) = &args.stems {
-            let (files, _) = export_stems(&project, &opts, format, dir, &mut |_, _| true).context("stem export failed")?;
+        let stats = if let Some(dir) = &args.stems {
+            let (files, stats) = export_with_stems(&project, &opts, format, &output, dir, &[], &mut |_, _| true).context("render failed")?;
             for f in &files {
                 println!("stem {} → {}", f.name, f.path.display());
             }
-        }
+            stats
+        } else {
+            export_project(&project, &opts, format, &output, &mut |_, _| true).context("render failed")?
+        };
         println!(
             "rendered {} frames at {} Hz to {} (peak {:.3}, clipped {}, nonfinite blocks {}, dropped events {}, {:.1}x realtime)",
             stats.frames,
@@ -222,8 +224,11 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
             stats.dropped_events,
             stats.realtime_factor
         );
-        if stats.nonfinite_blocks > 0 || stats.dropped_events > 0 {
-            eprintln!("warning: render reported engine health issues (see counts above)");
+        let warnings = stats.warnings();
+        for w in &warnings {
+            eprintln!("warning: {w}");
+        }
+        if !warnings.is_empty() {
             return Ok(3);
         }
         return Ok(0);

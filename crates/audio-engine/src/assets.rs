@@ -52,6 +52,8 @@ pub struct ProjectAssetCache {
     fonts: Mutex<HashMap<AssetId, Option<Arc<SoundFont>>>>,
     infos: Mutex<HashMap<AssetId, Option<rawdawg_sampler::stream::StreamInfo>>>,
     problems: Mutex<Vec<String>>,
+    /// The problems that leave a sound out.
+    silent: Mutex<Vec<String>>,
 }
 
 impl ProjectAssetCache {
@@ -64,6 +66,7 @@ impl ProjectAssetCache {
             fonts: Mutex::new(HashMap::new()),
             infos: Mutex::new(HashMap::new()),
             problems: Mutex::new(Vec::new()),
+            silent: Mutex::new(Vec::new()),
         }
     }
 
@@ -86,6 +89,7 @@ impl ProjectAssetCache {
             }
         }
         self.problems.lock().map(|mut p| p.clear()).ok();
+        self.silent.lock().map(|mut p| p.clear()).ok();
     }
 
     /// Register a decoded sample directly (e.g. right after import) to avoid a second decode.
@@ -97,6 +101,24 @@ impl ProjectAssetCache {
 
     pub fn project_dir(&self) -> Option<&PathBuf> {
         self.project_dir.as_ref()
+    }
+
+    /// The media files something in the project plays that could not be loaded: it is silent
+    /// without them. (`problems` also has remarks about files that do play.)
+    pub fn silent(&self) -> Vec<String> {
+        self.silent.lock().map(|p| p.clone()).unwrap_or_default()
+    }
+
+    /// Note a file that could not be loaded, by the name the user knows.
+    fn note_silent(&self, id: &AssetId, what: &str, path: &std::path::Path, why: &str) {
+        let name = self.names.get(id).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| path.display().to_string());
+        let msg = if path.exists() { format!("{what} {name} could not be loaded: {why}") } else { format!("{what} {name} is missing from the project folder (relink needed)") };
+        if let Ok(mut p) = self.silent.lock()
+            && !p.contains(&msg)
+        {
+            p.push(msg.clone());
+        }
+        self.note(msg);
     }
 
     fn note(&self, msg: String) {
@@ -135,7 +157,7 @@ impl AssetResolver for ProjectAssetCache {
                     _ => a,
                 }),
                 Err(e) => {
-                    self.note(format!("sample {} could not be decoded: {e}", path.display()));
+                    self.note_silent(id, "sample", path, &e.to_string());
                     None
                 }
             },
@@ -184,7 +206,7 @@ impl AssetResolver for ProjectAssetCache {
                     Some(Arc::new(f))
                 }
                 Err(e) => {
-                    self.note(format!("SoundFont {} could not be loaded: {e}", path.display()));
+                    self.note_silent(id, "SoundFont", path, &e);
                     None
                 }
             },

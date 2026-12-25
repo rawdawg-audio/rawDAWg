@@ -8,6 +8,16 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - **Environment used:** Ubuntu 22.04 (WSL2, WSLg), Rust 1.99.0, 16 cores. Audio output available through WSLg's PulseAudio bridge via ALSA (`Default Audio Device`), which is *not* a real Ubuntu desktop/hardware device. No Windows machine, no display screenshots captured, no MIDI hardware, no independent plugin hosts or validators installed.
 - **Build label:** pre-release (version 0.1.0 in `Cargo.toml`; releases are versioned by tag through `.github/workflows/release.yml`).
 
+### Exports hold the whole song and say what they lack (2026-12-25, IO-06, PLUG-02, issues #102, #106, #110, first step of #101, branch `fix/exports` from `main` at `9626518`)
+
+- Fixed (#102): a render without an end stopped at the loop's end. The schedule keeps the song's own end (`Schedule::end_frame`).
+- Fixed (#110): `RenderStats::warnings` names each media file that is missing or damaged, streamed frames that could not be read, and the engine's counters. The Export dialog lists them, the command line prints them and returns 3.
+- First step of #101, which stays open: hosted plugins still do not run in an export, but each one left out is named the same way. Running them needs a decision (ADR 0004 keeps one instance per project instance, on the UI thread).
+- Fixed (#106): the earlier stems were deleted when Replace was clicked. `export_with_stems` renders the mix and stems in one pass, writes them all under temporary names, and only then replaces the earlier files. The render runs once instead of twice.
+- Tests: `a_loop_does_not_shorten_a_render_of_the_whole_song`, `a_render_names_the_plugins_and_files_it_had_to_leave_out`, `an_export_that_does_not_finish_leaves_the_earlier_files_as_they_were`, `cancelling_a_replace_keeps_the_stems_and_an_incomplete_export_says_what_it_lacks`, and `a_render_that_left_sounds_out_says_which_and_exits_3` with the real binary; 13 mutations, all caught.
+- Commands (Ubuntu 22.04 on WSL2, all exit 0): `cargo fmt --all -- --check`; clippy for the workspace and for `x86_64-pc-windows-msvc`; `cargo test --workspace --locked` (1532 passed, 8 ignored); `cargo xtask verify --suite headless` (MIDI-02 `BLOCKED`: no ALSA sequencer) and `--suite plugins` (PL-03, PL-04 and PL-05 `BLOCKED`: validators and an independent host).
+- Not run: Windows, and an export with a real third-party plugin.
+
 ### Velocity of each MIDI input device (2026-12-22, IO-01, IO-03, issue #94, branch `feat/midi-input-velocity` from `main` at `92ee1c5`, ADR 0023, plan `docs/plans/midi-input-velocity.md`)
 
 - Done: in Settings › MIDI input each enabled device has a velocity multiplier (0.25×–4.00×), an optional fixed velocity, a monitor of its last note (`40 → 80`) and Reset. The device's thread adjusts a note-on once, after the parser and before the route and the display (`DeviceThread::receive`, `VelocityCell`: one atomic word, no reconnection), so native instruments, hosted plugins and takes get the same note. Kept in the preferences (`midi_velocity`) by the device's name without its ALSA address.

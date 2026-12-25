@@ -20926,3 +20926,81 @@ fn a_take_holds_the_adjusted_velocity_and_replays_it_unscaled() {
     let lowest = velocity_heard(VelocityAdjust::new(1.0, Some(1)), 1.0 / 127.0);
     assert!(lowest < normal, "{lowest} under {normal}");
 }
+
+/// Issues #106 and #110: Replace deleted the stems before the render, and an incomplete file was
+/// reported like any other.
+#[test]
+fn cancelling_a_replace_keeps_the_stems_and_an_incomplete_export_says_what_it_lacks() {
+    let (root, dir) = song_copy("export-replace");
+    let mut h = Harness::new(Some(dir.to_str().unwrap()));
+    h.app.export.open = true;
+    h.app.export.stems = true;
+    h.app.export.tail_seconds = 0.0;
+    h.app.export.path = root.join("mix.wav").display().to_string();
+    h.app.export.path_custom_for_tests();
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let finish = |h: &mut Harness| {
+        let started = std::time::Instant::now();
+        while h.app.export.running() && started.elapsed().as_secs() < 60 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frame(vec![]);
+        }
+        h.frame(vec![]);
+        h.app.export.last_result.clone().expect("a result")
+    };
+    let click = |h: &mut Harness, label: &str| {
+        let r = h.node(label).unwrap_or_else(|| panic!("no {label}"));
+        h.click_at(r.center(), egui::PointerButton::Primary);
+    };
+    let stems = || {
+        let mut v: Vec<_> = std::fs::read_dir(root.join("mix-stems")).unwrap().flatten().map(|e| (e.path(), std::fs::metadata(e.path()).unwrap().modified().unwrap())).collect();
+        v.sort();
+        v
+    };
+    super::export::request_audio(&mut h.app);
+    assert!(finish(&mut h).starts_with("Exported"));
+    assert!(!h.drawn_texts().iter().any(|t| t.contains("not complete")));
+    let before = stems();
+    assert_eq!(before.len(), h.app.project.mixer.channels.len());
+    // ten minutes, so that Cancel comes in time
+    h.app.export.tail_seconds = 600.0;
+    super::export::request_audio(&mut h.app);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    click(&mut h, "Replace");
+    assert!(h.app.export.running());
+    click(&mut h, "Cancel");
+    assert_eq!(finish(&mut h), "Export failed: export cancelled");
+    assert_eq!(stems(), before, "the stems of the earlier export stay");
+    // the song's audio file goes missing
+    h.app.export.tail_seconds = 0.0;
+    let audio = h.app.project.assets.iter().find(|a| a.kind == rawdawg_project::AssetKind::Audio).unwrap().clone();
+    std::fs::remove_file(rawdawg_project::assets::asset_path(&dir, &audio).unwrap()).unwrap();
+    super::export::start(&mut h.app);
+    assert!(finish(&mut h).starts_with("Exported"));
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t == "The file is not complete:"), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains(&audio.source_name) && t.contains("is missing")), "{texts:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A copy of the song fixture, in a folder of its own: the folder and the project in it.
+fn song_copy(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let root = std::env::temp_dir().join(format!("rawdawg-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("Song.rawdawg");
+    let mut todo = vec![(std::path::PathBuf::from("../../fixtures/demo-song.rawdawg"), dir.clone())];
+    while let Some((from, to)) = todo.pop() {
+        std::fs::create_dir_all(&to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            let to = to.join(e.file_name());
+            if e.path().is_dir() {
+                todo.push((e.path(), to));
+            } else {
+                std::fs::copy(e.path(), to).unwrap();
+            }
+        }
+    }
+    (root, dir)
+}
