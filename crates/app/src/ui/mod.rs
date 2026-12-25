@@ -2449,9 +2449,10 @@ impl App {
                         let mut inst = rawdawg_project::Instance::native(fx.type_id, serde_json::Value::Null);
                         inst.display_name = fx.name.to_owned();
                         let iid = inst.id;
-                        self.apply(Command::AddInsert { mixer_id: target, instance: inst, index: None });
-                        self.effect_editor = Some(iid);
-                        self.editor_view = EditorView::Effect;
+                        if self.try_apply(Command::AddInsert { mixer_id: target, instance: inst, index: None }) {
+                            self.effect_editor = Some(iid);
+                            self.editor_view = EditorView::Effect;
+                        }
                     }
                 });
             }
@@ -3657,9 +3658,10 @@ impl App {
             self.apply(Command::SetInstrument { channel_id, instance: inst });
             self.editor_view = EditorView::Synth;
         } else {
-            self.apply(Command::AddInsert { mixer_id: mixer_target, instance: inst, index: None });
-            self.effect_editor = Some(iid);
-            self.editor_view = EditorView::Effect;
+            if self.try_apply(Command::AddInsert { mixer_id: mixer_target, instance: inst, index: None }) {
+                self.effect_editor = Some(iid);
+                self.editor_view = EditorView::Effect;
+            }
         }
     }
 }

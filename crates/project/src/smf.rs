@@ -167,6 +167,7 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
     }
     let mut tracks = Vec::new();
     let mut end_tick = 0i64;
+    let last_event = split.iter().flat_map(|r| r.events.iter().map(|e| e.0)).max().unwrap_or(0);
     for raw in split {
         let mut notes: Vec<Note> = Vec::new();
         let mut controllers = Vec::new();
@@ -251,10 +252,14 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
                 _ => {}
             }
         }
-        // notes still open at the end close at the last event
+        // notes never let go end where their key is struck again, or at the file's last event
         for (slot, q) in open.iter_mut().enumerate() {
             while let Some((on, vel)) = q.pop_front() {
-                let dur = (end_tick - on).max(PPQ / 4);
+                let dur = match q.iter().map(|(next, _)| *next).find(|next| *next > on) {
+                    Some(next) => next - on,
+                    None => (last_event - on).max(PPQ / 4),
+                };
+                end_tick = end_tick.max(on + dur);
                 notes.push(Note {
                     unlatch_keeps: false,
                     unlatch_spares_steps: false,
@@ -268,7 +273,7 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
                     velocity: vel,
                     channel: (slot / 128) as u8,
                 });
-                warnings.push(format!("note {} without note-off closed at the end", slot % 128));
+                warnings.push(format!("note {} without note-off ended at its next hit or the end", slot % 128));
             }
         }
         if notes.is_empty() && controllers.is_empty() {

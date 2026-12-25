@@ -8,6 +8,15 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - **Environment used:** Ubuntu 22.04 (WSL2, WSLg), Rust 1.99.0, 16 cores. Audio output available through WSLg's PulseAudio bridge via ALSA (`Default Audio Device`), which is *not* a real Ubuntu desktop/hardware device. No Windows machine, no display screenshots captured, no MIDI hardware, no independent plugin hosts or validators installed.
 - **Build label:** pre-release (version 0.1.0 in `Cargo.toml`; releases are versioned by tag through `.github/workflows/release.yml`).
 
+### Ordinary actions no longer leave a project that can't be saved (2026-12-25, CORE-07, IO-05, CORE-05, issues #111, #112, #114, branch `fix/unsaveable-projects` from `main` at `9626518`)
+
+- Fixed (#111): relinking two missing sounds to the same file put its asset in the list twice, which every save refuses, and Undo gave one sound's clips to the other. `ReplaceAsset` joins the entry the project has, and its inverse puts back each clip and state it changed (`InsertAssetInternal`, `UpdateClip`, `SetInstanceState`).
+- Fixed (#112): a rack or an effect could go past the 32 inserts a mixer channel may hold. `AddInsert` refuses it (`CommandError::Full`, said in the status line), a rack as a whole.
+- Fixed (#114): notes without a note-off in a MIDI file were closed after the imported pattern's end. They end at the next hit of their key or the file's last event, and the pattern reaches that far. `AddPattern` refuses a note past the pattern's end, as the note edits do.
+- Tests: `relinking_to_a_sound_the_project_has_leaves_one_entry_and_undoes_exactly`, `a_mixer_channel_takes_no_more_effects_than_a_project_can_hold`, `notes_without_a_note_off_end_inside_the_imported_pattern`, `a_pattern_with_a_note_past_its_end_is_refused`, and in the app `a_rack_preset_too_many_and_a_midi_file_without_note_offs_leave_a_project_that_saves`; 8 mutations, all caught.
+- Commands (Ubuntu 22.04 on WSL2, all exit 0): `cargo fmt --all -- --check`; clippy for the workspace and for `x86_64-pc-windows-msvc`; `cargo test --workspace --locked` (1532 passed, 8 ignored); `cargo xtask verify --suite headless` (MIDI-02 `BLOCKED`: no ALSA sequencer) and `--suite plugins` (PL-03, PL-04 and PL-05 `BLOCKED`: validators and an independent host).
+- Not run: Windows, and a session on a real desktop.
+
 ### Velocity of each MIDI input device (2026-12-22, IO-01, IO-03, issue #94, branch `feat/midi-input-velocity` from `main` at `92ee1c5`, ADR 0023, plan `docs/plans/midi-input-velocity.md`)
 
 - Done: in Settings › MIDI input each enabled device has a velocity multiplier (0.25×–4.00×), an optional fixed velocity, a monitor of its last note (`40 → 80`) and Reset. The device's thread adjusts a note-on once, after the parser and before the route and the display (`DeviceThread::receive`, `VelocityCell`: one atomic word, no reconnection), so native instruments, hosted plugins and takes get the same note. Kept in the preferences (`midi_velocity`) by the device's name without its ALSA address.

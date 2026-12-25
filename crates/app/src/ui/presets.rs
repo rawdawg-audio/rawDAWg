@@ -1248,7 +1248,9 @@ impl App {
                 let mut inst = rawdawg_project::Instance::native(info.type_id, m.state.clone());
                 inst.display_name = info.name.to_owned();
                 let iid = inst.id;
-                self.apply(Command::AddInsert { mixer_id: target_mixer, instance: inst, index: None });
+                if !self.try_apply(Command::AddInsert { mixer_id: target_mixer, instance: inst, index: None }) {
+                    return;
+                }
                 self.effect_editor = Some(iid);
                 self.editor_view = EditorView::Effect;
                 self.status_line = format!("Added effect preset “{}”{asset_note}", m.name);
@@ -1260,7 +1262,10 @@ impl App {
                     return;
                 }
                 let n = inserts.len();
-                self.apply(Command::Batch { commands: inserts.into_iter().map(|instance| Command::AddInsert { mixer_id: target_mixer, instance, index: None }).collect() });
+                if !self.try_apply(Command::Batch { commands: inserts.into_iter().map(|instance| Command::AddInsert { mixer_id: target_mixer, instance, index: None }).collect() })
+                {
+                    return;
+                }
                 self.editor_view = EditorView::Mixer;
                 self.status_line = format!("Added rack preset “{}” ({n} effects){asset_note}", m.name);
             }

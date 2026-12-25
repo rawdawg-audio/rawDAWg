@@ -16,6 +16,9 @@ pub enum CommandError {
     Unknown { kind: &'static str, id: String },
     #[error("invalid value: {0}")]
     Invalid(String),
+    /// Something a project holds only so many of is full.
+    #[error("{0}")]
+    Full(String),
     #[error("would leave project invalid: {0}")]
     Validation(String),
     #[error("nothing to undo")]
@@ -292,11 +295,18 @@ pub enum Command {
         id: AssetId,
         idx: usize,
     },
+    /// Inverse of `RemoveAssetInternal` (not meant to be issued directly): the asset comes back at
+    /// its place in the list.
+    InsertAssetInternal {
+        asset: Asset,
+        idx: usize,
+    },
     SetMidiMappings {
         mappings: Vec<MidiMapping>,
     },
     /// Relink with different content: swap the asset entry and rewrite every reference
-    /// (audio clips, instrument and insert states) from `old` to `new.id`.
+    /// (audio clips, instrument and insert states) from `old` to `new.id`. When the project
+    /// holds `new` already, the references go to that entry and `old`'s goes.
     ReplaceAsset {
         old: AssetId,
         new: Asset,
@@ -502,6 +512,9 @@ impl Command {
                 }
                 if pattern.length_ticks.0 <= 0 || pattern.steps == 0 || pattern.step_ticks.0 <= 0 {
                     return Err(CommandError::Invalid("pattern length".into()));
+                }
+                if let Some(n) = pattern.lanes.iter().flat_map(|l| &l.notes).find(|n| n.end_tick() > pattern.length_ticks) {
+                    return Err(CommandError::Invalid(format!("note {} extends past pattern end", n.id)));
                 }
                 for c in &p.channels {
                     if !pattern.lanes.iter().any(|l| l.channel_id == c.id) {
@@ -912,6 +925,10 @@ impl Command {
                     return Err(CommandError::Invalid("instance id already exists".into()));
                 }
                 let m = p.mixer_channel_mut(mixer_id).ok_or_else(|| unknown("mixer channel", mixer_id))?;
+                let max = crate::validate::Limits::default().max_inserts;
+                if m.inserts.len() >= max {
+                    return Err(CommandError::Full(format!("{} holds {max} effects already, the most a mixer channel can", m.name)));
+                }
                 let id = instance.id;
                 let idx = index.unwrap_or(m.inserts.len()).min(m.inserts.len());
                 m.inserts.insert(idx, instance);
@@ -999,10 +1016,19 @@ impl Command {
             Command::RemoveAssetInternal { id, idx } => {
                 if p.assets.get(idx).is_some_and(|a| a.id == id) {
                     let asset = p.assets.remove(idx);
-                    Ok(Command::AddAsset { asset })
+                    Ok(Command::InsertAssetInternal { asset, idx })
                 } else {
                     Err(unknown("asset", id))
                 }
+            }
+            Command::InsertAssetInternal { asset, idx } => {
+                if p.assets.iter().any(|a| a.id == asset.id) {
+                    return Err(CommandError::Invalid("asset id already exists".into()));
+                }
+                let id = asset.id.clone();
+                let idx = idx.min(p.assets.len());
+                p.assets.insert(idx, asset);
+                Ok(Command::RemoveAssetInternal { id, idx })
             }
             Command::SetMidiMappings { mappings } => {
                 let old = std::mem::replace(&mut p.midi_mappings, mappings);
@@ -1013,24 +1039,36 @@ impl Command {
                     return Err(CommandError::Invalid("asset".into()));
                 }
                 let idx = p.assets.iter().position(|a| a.id == old).ok_or_else(|| unknown("asset", &old))?;
-                let previous = std::mem::replace(&mut p.assets[idx], new.clone());
+                if new.id == old {
+                    let previous = std::mem::replace(&mut p.assets[idx], new);
+                    return Ok(Command::ReplaceAsset { old, new: previous });
+                }
+                // the inverse puts back what was rewritten, each as it was: looked up by id it
+                // would also take the references `new` had before
+                let previous = p.assets.remove(idx);
                 let (o, n) = (old.to_string(), new.id.to_string());
+                let mut undo = vec![Command::InsertAssetInternal { asset: previous, idx }];
                 for c in p.clips.iter_mut() {
-                    if let ClipContent::Audio { asset_id, .. } = &mut c.content
-                        && *asset_id == old
-                    {
-                        *asset_id = new.id.clone();
+                    if matches!(&c.content, ClipContent::Audio { asset_id, .. } if *asset_id == old) {
+                        undo.push(Command::UpdateClip { clip: c.clone() });
+                        if let ClipContent::Audio { asset_id, .. } = &mut c.content {
+                            *asset_id = new.id.clone();
+                        }
                     }
                 }
-                for ch in p.channels.iter_mut() {
-                    rewrite_asset_refs(&mut ch.instrument.state, &o, &n);
-                }
-                for m in p.mixer.channels.iter_mut() {
-                    for ins in m.inserts.iter_mut() {
-                        rewrite_asset_refs(&mut ins.state, &o, &n);
+                for i in p.channels.iter_mut().map(|c| &mut c.instrument).chain(p.mixer.channels.iter_mut().flat_map(|m| m.inserts.iter_mut())) {
+                    let mut state = i.state.clone();
+                    if rewrite_asset_refs(&mut state, &o, &n) > 0 {
+                        let state = std::mem::replace(&mut i.state, state);
+                        undo.push(Command::SetInstanceState { instance_id: i.id, state_version: i.state_version, state });
                     }
                 }
-                Ok(Command::ReplaceAsset { old: new.id.clone(), new: previous })
+                if p.assets.iter().all(|a| a.id != new.id) {
+                    // (undone after `old` came back at `idx`)
+                    undo.push(Command::RemoveAssetInternal { id: new.id.clone(), idx: idx + 1 });
+                    p.assets.insert(idx, new);
+                }
+                Ok(Command::Batch { commands: undo })
             }
             Command::Batch { commands } => {
                 let mut inverses = Vec::with_capacity(commands.len());
@@ -1118,6 +1156,7 @@ impl Command {
             Command::UpdateAutomationCurve { .. } => "Edit automation",
             Command::AddAsset { .. } => "Import asset",
             Command::RemoveAssetInternal { .. } => "Remove asset",
+            Command::InsertAssetInternal { .. } => "Import asset",
             Command::SetMidiMappings { .. } => "MIDI mappings",
             Command::ReplaceAsset { .. } => "Relink asset",
             // a batch is named by what it does to the arrangement's structure, if anything

@@ -326,6 +326,76 @@ fn relink_with_different_content_rewrites_every_reference_and_undoes() {
 }
 
 #[test]
+fn relinking_to_a_sound_the_project_has_leaves_one_entry_and_undoes_exactly() {
+    // issue #111: the asset list held the same id twice (nothing could be saved), and Undo gave
+    // one sample's clips to the other
+    let asset = |name: &str, digit: &str| rawdawg_project::Asset {
+        id: rawdawg_types::AssetId::from_hex(&digit.repeat(64)).unwrap(),
+        path: format!("assets/sha256/{}.wav", digit.repeat(64)),
+        kind: rawdawg_project::AssetKind::Audio,
+        source_name: name.into(),
+        original_rate_hz: Some(48_000),
+        channels: Some(1),
+        frames: Some(4800),
+        bytes: 9644,
+    };
+    let (kick, snare, new) = (asset("kick.wav", "1"), asset("snare.wav", "2"), asset("new.wav", "3"));
+    let mut p = Project::new_default("r", serde_json::json!({}));
+    p.assets = vec![kick.clone(), snare.clone()];
+    let sampler = |a: &rawdawg_project::Asset| rawdawg_project::Instance::native(rawdawg_types::ids::native_types::SAMPLER, serde_json::json!({ "asset_id": a.id.to_string() }));
+    p.channels[0].instrument = sampler(&kick);
+    let master = p.mixer.master_id;
+    p.mixer.channels.iter_mut().find(|m| m.id == master).unwrap().inserts.push(sampler(&snare));
+    let start = p.clone();
+    let mut history = History::new();
+    history.apply(&mut p, Command::ReplaceAsset { old: kick.id.clone(), new: new.clone() }).unwrap();
+    let first = p.clone();
+    history.apply(&mut p, Command::ReplaceAsset { old: snare.id.clone(), new: new.clone() }).unwrap();
+    rawdawg_project::validate(&p).unwrap();
+    let both = p.clone();
+    assert_eq!(p.assets.iter().map(|a| &a.id).collect::<Vec<_>>(), [&new.id], "one entry");
+    let of = |p: &Project| {
+        let insert = &p.mixer.channels.iter().find(|m| m.id == master).unwrap().inserts[0];
+        [p.channels[0].instrument.state["asset_id"].clone(), insert.state["asset_id"].clone()]
+    };
+    assert_eq!(of(&p), [new.id.to_string(), new.id.to_string()]);
+    // twice, so that a Redo's own undo is exact too
+    for _ in 0..2 {
+        history.undo(&mut p).unwrap();
+        assert_eq!(p, first);
+        history.undo(&mut p).unwrap();
+        assert_eq!(p, start);
+        history.redo(&mut p).unwrap();
+        assert_eq!(p, first);
+        history.redo(&mut p).unwrap();
+        assert_eq!(p, both);
+    }
+}
+
+#[test]
+fn a_mixer_channel_takes_no_more_effects_than_a_project_can_hold() {
+    // issue #114: the 33rd was accepted, and nothing could be saved or played after it
+    let mut p = Project::new_default("i", serde_json::json!({}));
+    let mixer_id = p.mixer.master_id;
+    let insert = || Command::AddInsert { mixer_id, instance: rawdawg_project::Instance::native("native.fx.gain", serde_json::Value::Null), index: None };
+    let mut history = History::new();
+    let max = rawdawg_project::validate::Limits::default().max_inserts;
+    for _ in 0..max {
+        history.apply(&mut p, insert()).unwrap();
+    }
+    rawdawg_project::validate(&p).unwrap();
+    let full = p.clone();
+    let refused = history.apply(&mut p, insert()).unwrap_err().to_string();
+    assert_eq!(refused, "Master holds 32 effects already, the most a mixer channel can");
+    assert_eq!(p, full);
+    // one taken away comes back
+    let last = p.mixer.channels.iter().find(|m| m.id == mixer_id).unwrap().inserts[max - 1].id;
+    history.apply(&mut p, Command::RemoveInsert { mixer_id, instance_id: last }).unwrap();
+    history.undo(&mut p).unwrap();
+    assert_eq!(p, full);
+}
+
+#[test]
 fn older_manifests_are_migrated_in_memory_and_newer_ones_refused() {
     let p = Project::new_default("m", serde_json::json!({}));
     let mut v: serde_json::Value = serde_json::from_slice(&rawdawg_project::persist::project_to_json(&p)).unwrap();

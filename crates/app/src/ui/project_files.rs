@@ -1433,8 +1433,9 @@ impl App {
             }
             Ok(asset) => {
                 let name = asset.source_name.clone();
-                self.apply(Command::ReplaceAsset { old: id.clone(), new: asset });
-                self.status_line = format!("Replaced the missing asset with {name} (different content; undoable)");
+                if self.try_apply(Command::ReplaceAsset { old: id.clone(), new: asset }) {
+                    self.status_line = format!("Replaced the missing asset with {name} (different content; undoable)");
+                }
             }
             Err(e) => self.status_line = format!("Relink failed: {e}"),
         }
