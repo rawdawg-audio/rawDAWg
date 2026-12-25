@@ -484,6 +484,21 @@ pub(crate) struct App {
     pub(crate) session: u64,
 }
 
+/// Copy a media file into the project folder. A SoundFont that cannot be read is refused here,
+/// before the project has it.
+fn import_media(dir: &std::path::Path, path: &std::path::Path) -> Result<rawdawg_project::Asset, String> {
+    let sf2 = path.extension().and_then(|e| e.to_str()).and_then(rawdawg_project::assets::kind_for_extension) == Some(rawdawg_project::AssetKind::Sf2);
+    if sf2 {
+        let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+        if size > rawdawg_sampler::sf2::MAX_SF2_BYTES {
+            return Err(rawdawg_sampler::sf2::Sf2Error::TooLarge(size).to_string());
+        }
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        rawdawg_sampler::sf2::parse(&bytes).map_err(|e| e.to_string())?;
+    }
+    rawdawg_project::assets::import_asset(dir, path).map_err(|e| e.to_string())
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, opts: GuiOptions) -> Self {
         Self::build(&cc.egui_ctx, opts, Preferences::load(), true)
@@ -1339,7 +1354,7 @@ impl App {
             return Err(self.status_line.clone());
         }
         let dir = self.working_dir().ok_or("No writable folder for assets")?;
-        let asset = rawdawg_project::assets::import_asset(&dir, path).map_err(|e| format!("Import failed: {e}"))?;
+        let asset = import_media(&dir, path).map_err(|e| format!("Import failed: {e}"))?;
         let id = asset.id.to_string();
         if self.project.assets.iter().all(|a| a.id != asset.id) {
             self.apply(Command::AddAsset { asset });
@@ -1355,7 +1370,7 @@ impl App {
             self.status_line = "No writable folder for assets".into();
             return;
         };
-        let asset = match rawdawg_project::assets::import_asset(&dir, path) {
+        let asset = match import_media(&dir, path) {
             Ok(a) => a,
             Err(e) => {
                 self.status_line = format!("Import failed: {e}");

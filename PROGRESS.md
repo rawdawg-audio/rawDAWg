@@ -8,6 +8,15 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - **Environment used:** Ubuntu 22.04 (WSL2, WSLg), Rust 1.99.0, 16 cores. Audio output available through WSLg's PulseAudio bridge via ALSA (`Default Audio Device`), which is *not* a real Ubuntu desktop/hardware device. No Windows machine, no display screenshots captured, no MIDI hardware, no independent plugin hosts or validators installed.
 - **Build label:** pre-release (version 0.1.0 in `Cargo.toml`; releases are versioned by tag through `.github/workflows/release.yml`).
 
+### Three crashes (2026-12-25, CORE-04, IO-05, issues #205, #206, #176, branch `fix/crashes` from `main` at `9626518`)
+
+- Fixed (#205): the tempo and time-signature windows remembered their marker's place in the list. After an undo, **Remove** was out of range and crashed, and **Apply** or **Remove** could take another marker. They go by the marker's tick now, and close when no marker is there.
+- Fixed (#206): pressing the left edge of a clip that ends before one grid step crashed (`clamp` with its bounds reversed). The start of such a clip can stay where it is or go left.
+- Fixed (#176): a SoundFont whose RIFF size ends inside its own header crashed the parser. It is `Malformed`, and the app now reads a SoundFont before it copies it in (import and relink), so a damaged one is refused with its reason instead of "Imported".
+- Tests: `a_marker_window_closes_with_its_marker_and_edits_only_that_marker`, `the_left_edge_of_a_clip_shorter_than_the_grid_can_be_pressed_and_dragged`, `a_damaged_soundfont_is_refused_without_a_crash`, sizes 0 to 3 in `malformed_files_are_rejected`, and the fuzz regression input `sf2/riff-size-inside-the-header.sf2`; 7 mutations, all caught.
+- Commands (Ubuntu 22.04 on WSL2, all exit 0): `cargo fmt --all -- --check`; clippy for the workspace and for `x86_64-pc-windows-msvc`; `cargo test --workspace --locked` (1530 passed, 8 ignored); `cargo xtask verify --suite headless` (MIDI-02 `BLOCKED`: no ALSA sequencer) and `--suite plugins` (PL-03, PL-04 and PL-05 `BLOCKED`: validators and an independent host).
+- Not run: Windows, and a session on a real desktop.
+
 ### Velocity of each MIDI input device (2026-12-22, IO-01, IO-03, issue #94, branch `feat/midi-input-velocity` from `main` at `92ee1c5`, ADR 0023, plan `docs/plans/midi-input-velocity.md`)
 
 - Done: in Settings › MIDI input each enabled device has a velocity multiplier (0.25×–4.00×), an optional fixed velocity, a monitor of its last note (`40 → 80`) and Reset. The device's thread adjusts a note-on once, after the parser and before the route and the display (`DeviceThread::receive`, `VelocityCell`: one atomic word, no reconnection), so native instruments, hosted plugins and takes get the same note. Kept in the preferences (`midi_velocity`) by the device's name without its ALSA address.

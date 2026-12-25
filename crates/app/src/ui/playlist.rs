@@ -37,11 +37,11 @@ pub(crate) fn lane_point(st: &PlaylistState, full: Rect, tick: i64, row: usize) 
 
 pub(crate) struct PlaylistState {
     scroll_tick: f32,
-    px_per_tick: f32,
+    pub(crate) px_per_tick: f32,
     pub snap: Snap,
     pub selection: HashSet<ClipId>,
     gesture: Option<Gesture>,
-    /// Marker editor: (kind, index) with its working values.
+    /// Marker editor: the marker's kind and tick, with its working values.
     marker_edit: Option<MarkerEdit>,
     /// Tick where the marker row was right-clicked: the menu's "At bar" and what it adds.
     pub marker_menu_tick: Option<i64>,
@@ -65,11 +65,11 @@ pub(crate) struct PlaylistState {
 #[derive(Clone)]
 struct MarkerEdit {
     tempo: bool,
-    index: usize,
+    /// Where the marker is: its place in the list changes with undo and with other markers.
+    tick: i64,
     bpm: f64,
     numerator: u8,
     denominator: u8,
-    tick: i64,
 }
 
 impl Default for PlaylistState {
@@ -497,7 +497,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
             let m = &app.project.meter[index];
             (120.0, m.numerator, m.denominator, m.tick.0)
         };
-        app.playlist.marker_edit = Some(MarkerEdit { tempo, index, bpm, numerator, denominator, tick });
+        app.playlist.marker_edit = Some(MarkerEdit { tempo, tick, bpm, numerator, denominator });
     }
     // marker row right-click: add markers where the right-click happened (not where the
     // pointer is when an entry is clicked, which is to the right of it)
@@ -939,7 +939,9 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                 let updated: Vec<Clip> = orig
                     .iter()
                     .map(|c| {
-                        let start = snap_round(c.start_tick.0 + dt, egrid).clamp(0, c.end_tick().0 - egrid.unwrap_or(PPQ / 4).max(1));
+                        // a clip shorter than a grid step has no room for one: its start may stay
+                        let last = (c.end_tick().0 - egrid.unwrap_or(PPQ / 4).max(1)).max(c.start_tick.0);
+                        let start = snap_round(c.start_tick.0 + dt, egrid).clamp(0, last);
                         let shift = start - c.start_tick.0;
                         let content = match &c.content {
                             ClipContent::Pattern { pattern_id, source_offset_ticks, looped } => {
@@ -1392,6 +1394,9 @@ pub(crate) fn make_unique(app: &mut App, cmds: &mut Vec<Command>) {
 
 fn marker_dialog(app: &mut App, ui: &mut egui::Ui) {
     let Some(mut m) = app.playlist.marker_edit.take() else { return };
+    // undone, or removed another way: the window goes with its marker
+    let at = if m.tempo { app.project.tempo.iter().position(|t| t.tick.0 == m.tick) } else { app.project.meter.iter().position(|x| x.tick.0 == m.tick) };
+    let Some(index) = at else { return };
     let mut open = true;
     let mut apply = false;
     let mut remove = false;
@@ -1417,7 +1422,7 @@ fn marker_dialog(app: &mut App, ui: &mut egui::Ui) {
             if ui.button("Apply").clicked() {
                 apply = true;
             }
-            if m.index > 0 && ui.button("Remove").clicked() {
+            if index > 0 && ui.button("Remove").clicked() {
                 remove = true;
             }
         });
@@ -1426,8 +1431,8 @@ fn marker_dialog(app: &mut App, ui: &mut egui::Ui) {
         if m.tempo {
             let mut tempo = app.project.tempo.clone();
             if remove {
-                tempo.remove(m.index);
-            } else if let Some(t) = tempo.get_mut(m.index) {
+                tempo.remove(index);
+            } else if let Some(t) = tempo.get_mut(index) {
                 match UsPerQuarter::from_bpm(m.bpm) {
                     Ok(v) => t.us_per_quarter = v,
                     Err(e) => app.status_line = format!("Tempo rejected: {e}"),
@@ -1437,8 +1442,8 @@ fn marker_dialog(app: &mut App, ui: &mut egui::Ui) {
         } else {
             let mut meter = app.project.meter.clone();
             if remove {
-                meter.remove(m.index);
-            } else if let Some(x) = meter.get_mut(m.index) {
+                meter.remove(index);
+            } else if let Some(x) = meter.get_mut(index) {
                 x.numerator = m.numerator;
                 x.denominator = m.denominator;
             }

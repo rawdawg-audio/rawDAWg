@@ -20926,3 +20926,101 @@ fn a_take_holds_the_adjusted_velocity_and_replays_it_unscaled() {
     let lowest = velocity_heard(VelocityAdjust::new(1.0, Some(1)), 1.0 / 127.0);
     assert!(lowest < normal, "{lowest} under {normal}");
 }
+
+/// Issue #205: the marker window stayed open when Undo took its marker away, and Remove crashed.
+#[test]
+fn a_marker_window_closes_with_its_marker_and_edits_only_that_marker() {
+    use rawdawg_project::{Command, MeterPoint, TempoPoint};
+    let mut h = Harness::new(None);
+    h.frame(vec![]);
+    let shown = |h: &mut Harness, title: &str| {
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h.drawn_texts().iter().any(|t| t == title)
+    };
+    let tempo =
+        |ticks: &[(i64, f64)]| ticks.iter().map(|(t, bpm)| TempoPoint { tick: Tick(*t), us_per_quarter: rawdawg_types::UsPerQuarter::from_bpm(*bpm).unwrap() }).collect::<Vec<_>>();
+    let meter = |ticks: &[(i64, u8)]| ticks.iter().map(|(t, n)| MeterPoint { tick: Tick(*t), numerator: *n, denominator: 4 }).collect::<Vec<_>>();
+    for (is_tempo, title) in [(true, "Tempo change"), (false, "Time signature")] {
+        let set = |ticks: &[i64]| match is_tempo {
+            true => Command::SetTempoMap { tempo: tempo(&ticks.iter().map(|t| (*t, 100.0 + (*t / 3840) as f64)).collect::<Vec<_>>()) },
+            false => Command::SetMeterMap { meter: meter(&ticks.iter().map(|t| (*t, if *t == 3840 { 2 } else { 4 })).collect::<Vec<_>>()) },
+        };
+        let ticks = |h: &Harness| match is_tempo {
+            true => h.app.project.tempo.iter().map(|t| t.tick.0).collect::<Vec<_>>(),
+            false => h.app.project.meter.iter().map(|m| m.tick.0).collect::<Vec<_>>(),
+        };
+        h.app.apply(set(&[0]));
+        h.app.apply(set(&[0, 7680]));
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let marker = h.rect(super::playlist::marker_id(is_tempo, 1));
+        h.click_at(marker.center(), egui::PointerButton::Primary);
+        assert!(shown(&mut h, title), "{title} opens");
+        // another marker before it: Remove takes the one the window is about
+        h.app.apply(set(&[0, 3840, 7680]));
+        assert!(shown(&mut h, title));
+        let remove = h.node("Remove").unwrap();
+        h.click_at(remove.center(), egui::PointerButton::Primary);
+        assert_eq!(ticks(&h), [0, 3840], "{title}");
+        assert!(!shown(&mut h, title));
+        // its marker undone away: the window goes too
+        h.app.apply(set(&[0]));
+        h.app.apply(set(&[0, 7680]));
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let marker = h.rect(super::playlist::marker_id(is_tempo, 1));
+        h.click_at(marker.center(), egui::PointerButton::Primary);
+        assert!(shown(&mut h, title));
+        h.key(egui::Key::Z, egui::Modifiers::CTRL);
+        assert_eq!(ticks(&h), [0], "{title} undone");
+        assert!(!shown(&mut h, title), "{title} closes with its marker");
+    }
+}
+
+/// Issue #206: pressing the left edge of a clip shorter than a grid step crashed.
+#[test]
+fn the_left_edge_of_a_clip_shorter_than_the_grid_can_be_pressed_and_dragged() {
+    use rawdawg_project::{Clip, Command};
+    let mut h = Harness::new(Some("../../fixtures/demo-song.rawdawg"));
+    h.frame(vec![]);
+    let orig = h.app.project.clips.iter().find(|c| matches!(c.content, rawdawg_project::ClipContent::Pattern { .. })).unwrap().clone();
+    let others: Vec<_> = h.app.project.clips.iter().map(|c| c.id).filter(|id| *id != orig.id).collect();
+    for id in others {
+        h.app.apply(Command::RemoveClip { id });
+    }
+    // zoomed in, so that these clips have edges to press
+    h.app.playlist.px_per_tick *= 4.0;
+    let row = h.app.project.tracks.iter().position(|t| t.id == orig.track_id).unwrap();
+    // (start, dragged by, start afterwards) of a clip that ends at tick 576, before beat 2
+    for (start, by, after) in [(0, 0, 0), (0, 960, 0), (240, 960, 240), (240, -960, 0)] {
+        h.app.apply(Command::UpdateClip { clip: Clip { start_tick: Tick(start), length_ticks: Tick(576 - start), ..orig.clone() } });
+        h.frame(vec![]);
+        let surface = h.rect(egui::Id::unique("playlist-surface"));
+        let from = super::playlist::lane_point(&h.app.playlist, surface, start, row) + egui::vec2(2.0, 0.0);
+        let scale = (super::playlist::lane_point(&h.app.playlist, surface, 960, row) - super::playlist::lane_point(&h.app.playlist, surface, 0, row)).x / 960.0;
+        h.drag(from, from + egui::vec2(by as f32 * scale, 0.0), egui::PointerButton::Primary);
+        let c = h.app.project.clips.iter().find(|c| c.id == orig.id).unwrap();
+        assert_eq!((c.start_tick.0, c.end_tick().0), (after, 576), "from {start} by {by}");
+    }
+}
+
+/// Issue #176: a SoundFont with a RIFF size of 0 crashed the app once it was in the project.
+#[test]
+fn a_damaged_soundfont_is_refused_without_a_crash() {
+    let dir = std::env::temp_dir().join(format!("rawdawg-bad-sf2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("bad.sf2");
+    std::fs::write(&file, b"RIFF\0\0\0\0sfbk").unwrap();
+    let mut h = Harness::new(None);
+    h.frame(vec![]);
+    h.app.import_file_as_channel(&file);
+    for _ in 0..5 {
+        h.frame(vec![]);
+    }
+    assert!(h.app.project.assets.is_empty() && h.app.project.channels.len() == 1, "nothing was added");
+    assert!(h.app.status_line.contains("malformed chunk: RIFF size 0"), "{}", h.app.status_line);
+    assert!(h.app.import_asset_only(&file).is_err_and(|e| e.contains("malformed chunk: RIFF size 0")));
+    let _ = std::fs::remove_dir_all(&dir);
+}

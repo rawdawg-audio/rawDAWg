@@ -246,6 +246,9 @@ pub fn parse(data: &[u8]) -> Result<SoundFont, Sf2Error> {
     }
     let riff_size = u32_at(data, 4) as usize;
     let body_end = (8 + riff_size).min(data.len());
+    if body_end < 12 {
+        return Err(Sf2Error::Malformed(format!("RIFF size {riff_size}")));
+    }
     let body = &data[12..body_end];
     let mut name = String::new();
     let mut version = (0u16, 0u16);
@@ -635,6 +638,10 @@ mod tests {
     fn malformed_files_are_rejected() {
         assert_eq!(parse(b"RIFF\0\0\0\0WAVE"), Err(Sf2Error::NotSoundFont));
         assert_eq!(parse(b""), Err(Sf2Error::NotSoundFont));
+        // a RIFF size that ends inside the header (issue #176)
+        for size in 0..4u8 {
+            assert!(matches!(parse(&[b'R', b'I', b'F', b'F', size, 0, 0, 0, b's', b'f', b'b', b'k']), Err(Sf2Error::Malformed(_))));
+        }
         let good = build_fixture(
             "X",
             0,
