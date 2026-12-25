@@ -20926,3 +20926,27 @@ fn a_take_holds_the_adjusted_velocity_and_replays_it_unscaled() {
     let lowest = velocity_heard(VelocityAdjust::new(1.0, Some(1)), 1.0 / 127.0);
     assert!(lowest < normal, "{lowest} under {normal}");
 }
+
+/// The clicks and the song are heard as late as the effects make them (issue #143): a MIDI take
+/// goes to the beat it was played to.
+#[test]
+fn a_midi_take_goes_to_the_beat_that_was_heard_when_an_effect_adds_latency() {
+    let mut h = Harness::new(None);
+    let state = serde_json::json!({ "version": 1, "params": { "latency": 0.25 } });
+    let late = rawdawg_project::Instance::native(rawdawg_effects::testfx::TYPE_ID, state);
+    let mixer_id = h.app.project.mixer.master_id;
+    h.app.apply(rawdawg_project::Command::AddInsert { mixer_id, instance: late, index: None });
+    let mut rig = RecordRig::new(&mut h);
+    h.app.prefs.count_in_bars = 0;
+    h.app.set_record_armed(true);
+    h.app.play_pressed();
+    // beat 2 (frame 24 000) is heard 1 024 frames later
+    rig.note(1, 60, true, 24_000 + 1024);
+    rig.note(1, 60, false, 24_000 + 1024 + 2400);
+    rig.render(120);
+    h.app.poll_record();
+    h.app.set_record_armed(false);
+    rig.render(1);
+    h.app.poll_record();
+    assert_eq!(rig.notes(&h), [(60, 960, 96)]);
+}

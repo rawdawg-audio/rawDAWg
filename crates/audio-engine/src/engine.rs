@@ -2866,10 +2866,7 @@ impl Engine {
                     }
                     seen[n_seen] = key;
                     n_seen += 1;
-                    let ev = TimedEvent::new(block_offset as u32, EventSource::Transport, 0, EventKind::Param { id: p.id, value: p.value });
-                    if !self.stage.push(p.slot as usize, ev) {
-                        self.status.dropped_events.incr();
-                    }
+                    self.stage_automation(p, block_offset);
                 }
             }
             // recorded controllers: the latest of each (channel, CC / bend / pressure) before the
@@ -2980,11 +2977,7 @@ impl Engine {
                 if p.frame < start {
                     continue;
                 }
-                let at = (p.frame - start) as u32 + block_offset as u32;
-                let ev = TimedEvent::new(at, EventSource::Transport, 0, EventKind::Param { id: p.id, value: p.value });
-                if !self.stage.push(p.slot as usize, ev) {
-                    self.status.dropped_events.incr();
-                }
+                self.stage_automation(p, (p.frame - start) as usize + block_offset);
             }
             // recorded controllers in [start, end), before the note-ons of the same frame (a bend
             // recorded with a note is in place when it starts). At most the block's controller
@@ -3153,9 +3146,47 @@ impl Engine {
         self.monitor_write = 0;
     }
 
+    /// An automation value the transport reaches at block offset `at`, to its processor. An insert
+    /// whose audio arrives late gets it when that audio does ([`Self::deliver_late_params`]).
+    fn stage_automation(&mut self, p: crate::schedule::ScheduledParam, at: usize) {
+        if let Some(crate::plan::Slot::Insert { mixer, insert }) = self.plan.slots.get(usize::from(p.slot)).copied() {
+            let ins = &mut self.plan.mixer[mixer].inserts[insert];
+            if ins.input_latency > 0 {
+                let due = self.rendered + at as u64 + u64::from(ins.input_latency);
+                if !ins.late.push(crate::plan::LateParam { due, id: p.id, value: p.value }) {
+                    // counted, and the latest value of each parameter written again next block
+                    self.status.dropped_events.incr();
+                    self.chase_params = true;
+                }
+                return;
+            }
+        }
+        let ev = TimedEvent::new(at as u32, EventSource::Transport, 0, EventKind::Param { id: p.id, value: p.value });
+        if !self.stage.push(usize::from(p.slot), ev) {
+            self.status.dropped_events.incr();
+        }
+    }
+
+    /// Stage the waiting automation whose audio reaches its insert in this block. It goes on
+    /// after a stop: so does the audio.
+    fn deliver_late_params(&mut self, frames: usize) {
+        let start = self.rendered;
+        for ins in self.plan.mixer.iter_mut().flat_map(|m| m.inserts.iter_mut()).filter(|i| i.input_latency > 0) {
+            while let Some(p) = ins.late.pop_before(start + frames as u64) {
+                let ev = TimedEvent::new(p.due.saturating_sub(start) as u32, EventSource::Transport, 0, EventKind::Param { id: p.id, value: p.value });
+                if !self.stage.push(ins.slot, ev) {
+                    self.status.dropped_events.incr();
+                }
+            }
+        }
+    }
+
     /// Drain captured blocks into the ring and add `frames` of them to the monitored mixer
     /// channel. Bounded: at most the ring's capacity is held; older audio is dropped when
     /// the ring is full (counted as dropped events). No allocation.
+    ///
+    /// Not delayed by the node's latency, as its other sources are: whoever sings or plays would
+    /// hear themselves that much later (ADR 0024).
     fn render_monitor(&mut self, frames: usize) {
         let Some(queue) = self.monitor.as_mut() else { return };
         let target = self.monitor_target;
@@ -3233,7 +3264,8 @@ impl Engine {
                 }
                 let from = clip.start_frame.max(start);
                 let to = clip_end.min(end);
-                let (bl, br) = plan.mixer[clip.mixer_index].buffer.stereo_mut(offset + len);
+                let node = &mut plan.mixer[clip.mixer_index];
+                let (bl, br) = node.clips.as_mut().map_or(&mut node.buffer, |c| &mut c.buffer).stereo_mut(offset + len);
                 let mut dropouts = 0u64;
                 let fades = ClipFades::of(clip);
                 match &mut clip.source {
@@ -3604,6 +3636,7 @@ impl Engine {
         self.prepared = None;
         // 3. transport schedule
         self.schedule_block(frames);
+        self.deliver_late_params(frames);
         debug_assert_eq!(self.later_chokes, self.active.iter().filter(|n| n.owes.later().is_some()).count(), "the notes kept to a later choke, counted");
         // the block's events are final: a panic of one channel still staged lets the schedule go
         // of the notes it ends
@@ -3614,10 +3647,25 @@ impl Engine {
             if m.sidechain_fed {
                 m.sidechain.clear(frames);
             }
+            if let Some(c) = &mut m.clips {
+                c.buffer.clear(frames);
+            }
         }
-        // 4a. audio clips (song mode) straight into their track's mixer buffer
+        // 4a. audio clips (song mode) into their track's mixer channel, in time with what else
+        // plays there (the delay runs on in pattern mode, so what is in it plays out)
         if self.mode == TransportMode::Song {
             self.render_audio_clips();
+        }
+        for m in &mut self.plan.mixer {
+            let Some(c) = &mut m.clips else { continue };
+            let (cl, cr) = c.buffer.stereo_mut(frames);
+            c.comp[0].delay_block(cl, c.comp_frames);
+            c.comp[1].delay_block(cr, c.comp_frames);
+            let (bl, br) = m.buffer.stereo_mut(frames);
+            for i in 0..frames {
+                bl[i] += cl[i];
+                br[i] += cr[i];
+            }
         }
         // 4b. input monitoring (off by default): captured blocks → the chosen mixer channel
         self.render_monitor(frames);
@@ -3725,6 +3773,7 @@ impl Engine {
                 let events = stage.events.get_mut(slot).map(|v| v.as_mut_slice()).unwrap_or(&mut []);
                 sort_events_with(events, &mut stage.scratch);
                 let (node, fx_in) = (&mut plan.mixer[mi], &mut plan.fx_in);
+                let node_sidechain = &mut node.sidechain;
                 let ins = &mut node.inserts[ii];
                 let (bl, br) = node.buffer.stereo_mut(frames);
                 if ins.bypass {
@@ -3739,6 +3788,7 @@ impl Engine {
                             ins.processor.set_param(id, value);
                         }
                     }
+                    delay_sidechain(node_sidechain, ins, frames);
                     continue;
                 }
                 let (il, ir) = fx_in.stereo_mut(frames);
@@ -3746,7 +3796,7 @@ impl Engine {
                 ir.copy_from_slice(br);
                 {
                     let inputs: [&[f32]; 2] = [il, ir];
-                    let (scl, scr) = node.sidechain.stereo_mut(frames);
+                    let (scl, scr) = node_sidechain.stereo_mut(frames);
                     let sidechain: [&[f32]; 2] = [scl, scr];
                     let mut outputs: [&mut [f32]; 2] = [bl, br];
                     let mut ctx = ProcessContext {
@@ -3785,6 +3835,7 @@ impl Engine {
                         ins.dry[1].push(ir[i]);
                     }
                 }
+                delay_sidechain(node_sidechain, ins, frames);
                 if let Some(m) = ins.processor.meter(0)
                     && let Some(a) = self.status.slot_meters.get(slot)
                 {
@@ -3865,8 +3916,18 @@ impl Engine {
         // placed on the transport spans the schedule played, and what its release messages did
         // in the arpeggiators that played them
         self.send_echo(frames);
-        self.count_in_block(&mut out_l[..frames], &mut out_r[..frames]);
-        self.metronome_block(&mut out_l[..frames], &mut out_r[..frames]);
+        // the clicks, as late as the music they belong to (same left and right)
+        let mut scratch = std::mem::replace(&mut self.plan.scratch, AudioBuffer::new(0, 0));
+        scratch.clear(frames);
+        let (cl, cr) = scratch.stereo_mut(frames);
+        self.count_in_block(cl, cr);
+        self.metronome_block(cl, cr);
+        self.plan.click_comp.delay_block(cl, self.plan.output_latency as usize);
+        for i in 0..frames {
+            out_l[i] += cl[i];
+            out_r[i] += cl[i];
+        }
+        self.plan.scratch = scratch;
         self.preview_block(&mut out_l[..frames], &mut out_r[..frames]);
         let plan = &mut self.plan;
         if plan.master_protection {
@@ -3927,6 +3988,15 @@ impl Engine {
     }
     pub fn is_playing(&self) -> bool {
         self.playing
+    }
+}
+
+/// Delay a node's sidechain signal by the latency of the insert it just passed, for the next one.
+fn delay_sidechain(sidechain: &mut AudioBuffer, ins: &mut crate::plan::InsertNode, frames: usize) {
+    if ins.sidechain_frames > 0 {
+        let (l, r) = sidechain.stereo_mut(frames);
+        ins.sidechain_comp[0].delay_block(l, ins.sidechain_frames);
+        ins.sidechain_comp[1].delay_block(r, ins.sidechain_frames);
     }
 }
 

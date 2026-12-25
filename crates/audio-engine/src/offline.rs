@@ -162,6 +162,11 @@ pub fn render_project_with(
     if seconds > MAX_SECONDS {
         return Err(RenderError::TooLong { seconds, limit: MAX_SECONDS });
     }
+    // the file starts with the song, not with the latency of its effects: what each output is
+    // late by is rendered on top and dropped from its front
+    let late = (plan.output_latency + if opts.unprotected { 0 } else { plan.master_limiter.latency_frames() }) as usize;
+    let stems_late: Vec<usize> = if stems.is_some() { plan.mixer.iter().map(|m| m.latency_out as usize).collect() } else { Vec::new() };
+    let lead = stems_late.iter().copied().fold(late, usize::max);
     let (mut engine, mut handle) = Engine::new(rate, block, &limits);
     let old = engine.install_plan(plan);
     drop(old);
@@ -180,14 +185,22 @@ pub fn render_project_with(
     handle.send(EngineCommand::Play).ok();
     let mut left = vec![0.0f32; total];
     let mut right = vec![0.0f32; total];
+    // frames `pos..` of an output into its buffer, without the `late` ones at its front
+    let keep = |out: &mut [f32], rendered: &[f32], pos: usize, late: usize| {
+        let from = late.saturating_sub(pos).min(rendered.len());
+        let at = (pos + from).saturating_sub(late).min(total);
+        let n = (rendered.len() - from).min(total - at);
+        out[at..at + n].copy_from_slice(&rendered[from..from + n]);
+    };
+    let (mut block_l, mut block_r) = (vec![0.0f32; block], vec![0.0f32; block]);
     let mut pos = 0usize;
     let mut stopped = false;
     // (the musical range, in frames: the transport plays from `start_frame`, never looping)
     let range = (end_frame - start_frame) as usize;
-    while pos < total {
+    while pos < total + lead {
         // the last musical block ends at the range's end: nothing of the transport (an
         // arpeggiator's next step) plays past it, whatever the block size (review 6426295402)
-        let n = if stopped || pos >= range { block.min(total - pos) } else { block.min(range - pos) };
+        let n = if stopped || pos >= range { block.min(total + lead - pos) } else { block.min(range - pos) };
         // stop the transport (release notes) once the musical range is done; the tail continues
         if !stopped && (pos >= range || engine.position_frame() >= end_frame) {
             handle.send(EngineCommand::Pause).ok();
@@ -198,18 +211,19 @@ pub fn render_project_with(
         while !engine.streams_ready(n) && waited.elapsed() < std::time::Duration::from_secs(10) {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        let (l, r) = (&mut left[pos..pos + n], &mut right[pos..pos + n]);
-        engine.render_block(l, r);
+        engine.render_block(&mut block_l[..n], &mut block_r[..n]);
+        keep(&mut left, &block_l[..n], pos, late);
+        keep(&mut right, &block_r[..n], pos, late);
         if let Some(stems) = stems.as_deref_mut() {
             for (i, (_, sl, sr)) in stems.iter_mut().enumerate() {
                 if let Some((bl, br)) = engine.stem(i, n) {
-                    sl[pos..pos + n].copy_from_slice(bl);
-                    sr[pos..pos + n].copy_from_slice(br);
+                    keep(sl, bl, pos, stems_late[i]);
+                    keep(sr, br, pos, stems_late[i]);
                 }
             }
         }
         pos += n;
-        if !progress(pos, total) {
+        if !progress(pos.saturating_sub(lead), total) {
             return Err(RenderError::Cancelled);
         }
     }
