@@ -1425,7 +1425,7 @@ impl App {
             return;
         }
         let Some(dir) = self.working_dir() else { return };
-        match rawdawg_project::assets::import_asset(&dir, source) {
+        match super::import_media(&dir, source) {
             Ok(asset) if &asset.id == id => {
                 self.assets.sync(self.project_path.clone(), &self.project);
                 self.recompile();
