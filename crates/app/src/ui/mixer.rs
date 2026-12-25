@@ -677,10 +677,11 @@ fn inserts_and_sends(app: &mut App, ui: &mut egui::Ui, id: MixerChannelId, all: 
                         let mut inst = Instance::native(fx.type_id, serde_json::Value::Null);
                         inst.display_name = fx.name.to_owned();
                         let iid = inst.id;
-                        cmds.push(Command::AddInsert { mixer_id: id, instance: inst, index: None });
                         app.mixer.add_open = false;
-                        app.effect_editor = Some(iid);
-                        app.editor_view = EditorView::Effect;
+                        if app.try_apply(Command::AddInsert { mixer_id: id, instance: inst, index: None }) {
+                            app.effect_editor = Some(iid);
+                            app.editor_view = EditorView::Effect;
+                        }
                     } else if let Some((desc, path)) = pick_hosted {
                         app.mixer.add_open = false;
                         app.add_catalog_plugin(&desc, &path, id);

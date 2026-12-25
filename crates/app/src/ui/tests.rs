@@ -3380,6 +3380,47 @@ fn browser_search_filters_and_favorites_sort_first_and_effects_add_to_the_select
 }
 
 #[test]
+fn a_rack_preset_too_many_and_a_midi_file_without_note_offs_leave_a_project_that_saves() {
+    // issues #114 and #112
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-saveable-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let mut h = Harness::with_preset(None, Some("mixer"));
+    h.app.save_project_as(root.join("Song"));
+    let master = h.app.project.mixer.master_id;
+    let effects = |h: &Harness| h.app.project.mixer_channel(master).unwrap().inserts.len();
+    let gain = rawdawg_effects::CATALOG[0].type_id;
+    let chain: Vec<_> = (0..12).map(|_| rawdawg_project::Instance::native(gain, serde_json::Value::Null)).collect();
+    let rack = root.join("Rack.rawdawgpreset");
+    rawdawg_project::preset::write_preset(&rack, &rawdawg_project::preset::PresetManifest::new_rack("Rack", &chain), &[]).unwrap();
+    h.app.mixer.selected = Some(master);
+    h.app.mixer.rack_preset_path = rack.display().to_string();
+    for (loads, held) in [(1, 12), (2, 24), (3, 24)] {
+        click_menu_item(&mut h, "Rack preset…", "Load");
+        assert_eq!(effects(&h), held, "after {loads} loads: {}", h.app.status_line);
+    }
+    assert_eq!(h.app.status_line, "Edit rejected: Master holds 32 effects already, the most a mixer channel can");
+    // as a preset file opened from the browser
+    h.app.status_line.clear();
+    h.app.import_preset_file(&rack);
+    assert!(h.app.status_line.starts_with("Edit rejected"), "{}", h.app.status_line);
+    assert_eq!(effects(&h), 24);
+    // a drum file of note-ons only, three bars
+    let mut file = b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk\0\0\0\x40".to_vec();
+    file.extend([0, 0x99, 36, 100]);
+    file.extend((1..12).flat_map(|_| [0x83, 0x60, 0x99, 36, 100]));
+    file.extend([0, 0xff, 0x2f, 0]);
+    file[21] = (file.len() - 22) as u8;
+    let midi = root.join("drums.mid");
+    std::fs::write(&midi, file).unwrap();
+    h.app.import_midi_file(&midi);
+    assert_eq!(h.app.project.patterns.last().unwrap().lanes.iter().map(|l| l.notes.len()).sum::<usize>(), 12, "{}", h.app.status_line);
+    h.app.save_project_checked();
+    assert!(!h.app.history.is_dirty(), "{}", h.app.status_line);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn projects_save_as_autosave_recover_lock_and_relink() {
     use rawdawg_project::{Command, Note};
     use rawdawg_types::NoteId;
