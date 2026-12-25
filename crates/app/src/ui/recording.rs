@@ -21,6 +21,9 @@ pub(crate) struct RecordState {
     pub armed_track: Option<TrackId>,
     /// Running audio take.
     pub audio: Option<AudioTake>,
+    /// Takes that ended and are not in the project yet, in the order they ended. One leaves
+    /// this queue only when the project accepted it ([`App::place_finished_takes`]).
+    pub finished: std::collections::VecDeque<FinishedTake>,
     /// Last take's report (lost frames, placement) for the status line.
     pub last_audio_report: Option<String>,
     /// Loopback latency measurement of a take (shown in its own window until closed).
@@ -46,6 +49,28 @@ pub(crate) struct RecordState {
     /// The tempo map of each plan revision the engine accepted and may still record with: a take
     /// is read with the one its recording started under ([`Recorded::Start`]'s revision).
     pub plan_tempos: PlanTempos,
+}
+
+/// A take that ended and waits to go into the project ([`RecordState::finished`]).
+pub(crate) enum FinishedTake {
+    /// A MIDI take; a Song-mode one with the pattern (id and name) it makes.
+    Midi {
+        take: Box<Take>,
+        song_pattern: Option<(PatternId, String)>,
+    },
+    Audio(RecordedAudio),
+}
+
+/// A finished audio take: its files in `recovery/takes` and where it goes.
+#[derive(Clone, Debug)]
+pub(crate) struct RecordedAudio {
+    pub wav_path: std::path::PathBuf,
+    pub journal_path: std::path::PathBuf,
+    pub track: TrackId,
+    pub start_frame: i64,
+    pub frames: u64,
+    pub lost: u64,
+    pub sample_rate: u32,
 }
 
 /// The tempo maps of the plans the engine accepted, by revision, from the one it plays on: an
@@ -192,6 +217,19 @@ pub(crate) fn aligned_start_frame(position_frame: i64, output_latency_frames: i6
 /// How long a MIDI-controlled parameter may rest before its state is committed as one undo entry.
 const MIDI_COMMIT_QUIET: Duration = Duration::from_millis(300);
 
+/// The pattern `id` holding `take` on its channel, `length` ticks long.
+fn take_pattern(take: &Take, id: PatternId, name: String, length: i64) -> Pattern {
+    Pattern {
+        id,
+        name,
+        color: None,
+        length_ticks: Tick(length),
+        steps: (length / (PPQ / 4)).clamp(1, 1024) as u16,
+        step_ticks: Tick(PPQ / 4),
+        lanes: vec![Lane { channel_id: take.channel, notes: take.notes.clone(), controllers: take.controllers.clone() }],
+    }
+}
+
 impl App {
     /// Play from the toolbar/space: count in first when recording is armed. With Rec on this
     /// starts a recording, which waits while the project is being saved (project persistence
@@ -247,10 +285,12 @@ impl App {
     /// Project persistence (Save, Save As, Open, New, Close) waits for it.
     pub(crate) fn recording_session(&mut self) -> bool {
         self.poll_record();
+        self.place_finished_takes();
         let running = self.engine_running();
         let engine_recording = engine_handle!(self).is_some_and(|e| e.status.recording.load(std::sync::atomic::Ordering::Relaxed));
         self.record.take.is_some()
             || self.record.audio.is_some()
+            || !self.record.finished.is_empty()
             || self.record.start_sent
             || self.record.fence.is_some()
             || !self.record.pending.is_empty()
@@ -369,26 +409,94 @@ impl App {
         self.status_line = "Recording…".into();
     }
 
-    /// Finish the MIDI take at transport clock `clock`.
+    /// Finish the MIDI take at transport clock `clock` and put it into the project, now or as
+    /// soon as the project takes edits ([`Self::place_finished_takes`]).
     pub(crate) fn finish_take(&mut self, clock: i64) {
         let Some(mut take) = self.record.take.take() else { return };
+        let song_pattern = self.record.song_pattern.take();
         take.finish(clock);
         if take.is_empty() {
             self.status_line = "Recording stopped: nothing played".into();
             return;
         }
+        self.take_ended(FinishedTake::Midi { take: Box::new(take), song_pattern });
+    }
+
+    /// A take ended: it goes into the project now, or waits and the status line says so.
+    fn take_ended(&mut self, take: FinishedTake) {
+        self.record.finished.push_back(take);
+        self.place_finished_takes();
+        if !self.record.finished.is_empty() {
+            self.status_line = "Recorded: it goes into the project once the edit you are making is done".into();
+        }
+    }
+
+    /// Put the takes that ended into the project, in order (each a single undo step). The project
+    /// refuses edits while another edit is open, so they wait for a drag to end; the quantize
+    /// preview, which stays open for as long as the user likes, steps aside instead (it starts
+    /// again on its next frame). Called when a take ends and every UI frame.
+    pub(crate) fn place_finished_takes(&mut self) {
+        if self.record.finished.is_empty() || self.history.is_held() {
+            return;
+        }
+        super::piano_roll::suspend_quantize_preview(self);
+        if self.history.gesture_active() {
+            return;
+        }
+        while let Some(finished) = self.record.finished.pop_front() {
+            match finished {
+                FinishedTake::Midi { take, song_pattern } => self.place_midi_take(*take, song_pattern),
+                FinishedTake::Audio(audio) => {
+                    self.place_take(&audio);
+                }
+            }
+        }
+    }
+
+    /// Put a finished MIDI take into the project as it is now: into the pattern it was recorded
+    /// in, made as long again as it was when notes lie past its end, or a new pattern (Song mode,
+    /// or its pattern was deleted), on its channel, or a new one when that was deleted.
+    fn place_midi_take(&mut self, mut take: Take, song_pattern: Option<(PatternId, String)>) {
         let note_ids: Vec<_> = take.notes.iter().map(|n| n.id).collect();
         let count = take.notes.len();
         let mut batch = Vec::new();
-        match self.record.song_pattern.take() {
-            None => {
-                if !take.notes.is_empty() {
-                    batch.push(Command::AddNotes { pattern_id: take.pattern, channel_id: take.channel, notes: take.notes.clone() });
+        let mut moved = String::new();
+        if self.project.channel(take.channel).is_none() {
+            let (command, id) = super::channels::new_synth_channel(&self.project, None);
+            batch.push(command);
+            take.channel = id;
+            moved.push_str(", on a new channel (its own was deleted)");
+        }
+        match song_pattern {
+            None => match self.project.pattern(take.pattern) {
+                Some(pattern) => {
+                    let end = take.notes.iter().map(|n| n.end_tick().0).chain(take.controllers.iter().map(|c| c.tick.0)).max().unwrap_or(0);
+                    if end > pattern.length_ticks.0 {
+                        // (no event of a Pattern take lies past the length it was recorded at)
+                        let length = take.length_ticks.max(end);
+                        batch.push(Command::SetPatternLength {
+                            id: take.pattern,
+                            length_ticks: Tick(length),
+                            steps: (length / pattern.step_ticks.0.max(1)).clamp(1, 1024) as u16,
+                            step_ticks: pattern.step_ticks,
+                        });
+                        moved.push_str(", the pattern made longer again to hold it");
+                    }
+                    if !take.notes.is_empty() {
+                        batch.push(Command::AddNotes { pattern_id: take.pattern, channel_id: take.channel, notes: take.notes.clone() });
+                    }
+                    if !take.controllers.is_empty() {
+                        batch.push(Command::AddControllerEvents { pattern_id: take.pattern, channel_id: take.channel, events: take.controllers.clone() });
+                    }
                 }
-                if !take.controllers.is_empty() {
-                    batch.push(Command::AddControllerEvents { pattern_id: take.pattern, channel_id: take.channel, events: take.controllers.clone() });
+                None => {
+                    let pid = PatternId::new();
+                    let name = format!("Take {}", self.project.patterns.len() + 1);
+                    batch.push(Command::AddPattern { pattern: take_pattern(&take, pid, name, take.length_ticks) });
+                    batch.push(Command::SelectPattern { id: Some(pid) });
+                    moved.push_str(", in a new pattern (its own was deleted)");
                 }
-            }
+            },
             Some((pid, name)) => {
                 // the clip starts at the bar where recording started, or earlier when a loop
                 // brought the playhead back before it; the pattern is whole bars covering the take
@@ -406,17 +514,7 @@ impl App {
                     .max()
                     .unwrap_or(0);
                 let length = ((last / bar) + 1).max(1) * bar;
-                let steps = (length / (PPQ / 4)).clamp(1, 1024) as u16;
-                let pattern = Pattern {
-                    id: pid,
-                    name,
-                    color: None,
-                    length_ticks: Tick(length),
-                    steps,
-                    step_ticks: Tick(PPQ / 4),
-                    lanes: vec![Lane { channel_id: take.channel, notes: take.notes.clone(), controllers: take.controllers.clone() }],
-                };
-                batch.push(Command::AddPattern { pattern });
+                batch.push(Command::AddPattern { pattern: take_pattern(&take, pid, name, length) });
                 // a clip at the take origin on the first track (created when the playlist is empty)
                 let track_id = match self.project.tracks.first() {
                     Some(t) => t.id,
@@ -443,11 +541,19 @@ impl App {
                 batch.push(Command::SelectPattern { id: Some(pid) });
             }
         }
-        self.apply(Command::Batch { commands: batch });
+        if !self.try_apply(Command::Batch { commands: batch }) {
+            // nothing above makes an edit the project refuses: said as what it is if one ever is
+            log::error!("a finished MIDI take was refused: {}", self.status_line);
+            self.status_line = format!("The recording could not be put into the project. {}", self.status_line);
+            return;
+        }
+        if self.selected_channel.is_none_or(|c| self.project.channel(c).is_none()) {
+            self.selected_channel = Some(take.channel);
+        }
         self.piano_roll.selection = note_ids.into_iter().collect();
         self.piano_roll.channel = Some(take.channel);
         let late = if take.late_events > 0 { format!(", {} late", take.late_events) } else { String::new() };
-        self.status_line = format!("Recorded {count} note(s), {} controller event(s){late} — raw timing kept; use Quantize… (F7) to snap", take.controllers.len());
+        self.status_line = format!("Recorded {count} note(s), {} controller event(s){late}{moved} — raw timing kept; use Quantize… (F7) to snap", take.controllers.len());
         if count > 0 && self.editor_view == EditorView::Rack {
             self.editor_view = EditorView::PianoRoll;
         }
@@ -472,6 +578,10 @@ impl App {
     /// records with an armed track and an input device, stop it when recording ends and
     /// place the take as an audio clip; drain the capture queue while idle.
     pub(crate) fn poll_audio_take(&mut self) {
+        // a track that is gone (deleted, or of a project no longer open) is not armed
+        if self.record.armed_track.is_some_and(|t| !self.project.tracks.iter().any(|x| x.id == t)) {
+            self.record.armed_track = None;
+        }
         let (playing, frame, out_latency, in_latency_s, sample_rate, has_input) = match &self.audio {
             AudioState::Running(s) => (
                 s.handle.status.playing.load(std::sync::atomic::Ordering::Relaxed),
@@ -542,26 +652,28 @@ impl App {
                     self.status_line = "Audio take stopped: nothing captured".into();
                     return;
                 }
-                self.place_take(&wav_path, &journal_path, track, start_frame, journal.frames_written, journal.lost_frames, sample_rate);
+                let (frames, lost) = (journal.frames_written, journal.lost_frames);
+                self.take_ended(FinishedTake::Audio(RecordedAudio { wav_path, journal_path, track, start_frame, frames, lost, sample_rate }));
             }
             Err(e) => self.status_line = format!("Audio take failed: {e} (the file stays in recovery/takes)"),
         }
     }
 
-    /// Import a finished take as an asset and place it as a clip (one undo step).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn place_take(&mut self, wav_path: &std::path::Path, journal_path: &std::path::Path, track: TrackId, start_frame: i64, frames: u64, lost: u64, sample_rate: u32) {
-        // (a take never finishes during a save: Save As waits for recording to stop; the files
-        // stay in recovery/takes if it ever did)
-        if self.held_for_saving() {
-            return;
-        }
-        let Some(dir) = self.working_dir() else { return };
+    /// Import a finished take as an asset and place it as a clip (one undo step), on a new track
+    /// when its own is gone. Whether the project took it: only then are its files deleted; else
+    /// they stay in recovery/takes, where the next open of the project finds them
+    /// ([`Self::recover_takes`]), and the status line says so.
+    pub(crate) fn place_take(&mut self, audio: &RecordedAudio) -> bool {
+        let RecordedAudio { ref wav_path, ref journal_path, track, start_frame, frames, lost, sample_rate } = *audio;
+        let Some(dir) = self.working_dir() else {
+            self.status_line = format!("The recording could not be placed: no writable project folder. It stays in {}", wav_path.display());
+            return false;
+        };
         let asset = match rawdawg_project::assets::import_asset(&dir, wav_path) {
             Ok(a) => a,
             Err(e) => {
-                self.status_line = format!("Take kept in recovery/takes but could not be imported: {e}");
-                return;
+                self.status_line = format!("The recording could not be imported: {e}. It stays in {}", wav_path.display());
+                return false;
             }
         };
         let rate = rawdawg_types::SampleRate::new(sample_rate).unwrap_or(self.project.sample_rate_hz);
@@ -576,10 +688,21 @@ impl App {
             })
             .unwrap_or(PPQ)
             .max(1);
+        let mut commands = Vec::new();
+        let mut where_to = String::new();
+        let track_id = if self.project.tracks.iter().any(|t| t.id == track) {
+            track
+        } else {
+            let id = TrackId::new();
+            let new = Track { id, name: "Recorded".into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
+            commands.push(Command::AddTrack { track: new, index: None });
+            where_to.push_str(" on a new track “Recorded” (its own was deleted)");
+            id
+        };
         let clip = Clip {
             split_from: None,
             id: ClipId::new(),
-            track_id: track,
+            track_id,
             start_tick: Tick(start_tick),
             length_ticks: Tick(length_ticks),
             muted: false,
@@ -595,52 +718,69 @@ impl App {
                 fade_out_offset_frames: 0,
             },
         };
-        let mut commands = Vec::new();
         if self.project.assets.iter().all(|a| a.id != asset.id) {
             commands.push(Command::AddAsset { asset });
         }
         commands.push(Command::AddClip { clip });
-        self.apply(Command::Batch { commands });
-        let _ = std::fs::remove_file(wav_path);
+        if !self.try_apply(Command::Batch { commands }) {
+            self.status_line = format!("The recording could not be placed ({}). It stays in {}", self.status_line, wav_path.display());
+            return false;
+        }
+        // the journal first: a take is offered again only while it has one
         let _ = std::fs::remove_file(journal_path);
+        let _ = std::fs::remove_file(wav_path);
         let report = if lost > 0 {
             format!(
-                "Recorded {:.2} s at bar {} — {} frames were lost (queue overflow) and replaced by silence",
+                "Recorded {:.2} s at bar {}{where_to} — {} frames were lost (queue overflow) and replaced by silence",
                 frames as f64 / f64::from(sample_rate),
                 start_tick / (PPQ * 4) + 1,
                 lost
             )
         } else {
-            format!("Recorded {:.2} s, placed at bar {}", frames as f64 / f64::from(sample_rate), start_tick / (PPQ * 4) + 1)
+            format!("Recorded {:.2} s, placed at bar {}{where_to}", frames as f64 / f64::from(sample_rate), start_tick / (PPQ * 4) + 1)
         };
         self.record.last_audio_report = Some(report.clone());
         self.status_line = report;
+        true
     }
 
-    /// On open: unfinished takes left by a crash get their headers rebuilt and come back
-    /// as clips on a "Recovered" track (nothing is deleted until the import succeeds).
+    /// On open: takes not in the project (left unfinished by a crash, their headers rebuilt, or
+    /// kept because they could not be placed) come back as clips on a "Recovered" track (nothing
+    /// is deleted until the project took it).
     pub(crate) fn recover_takes(&mut self) {
         let Some(dir) = self.project_path.clone() else { return };
-        let found = rawdawg_audio_io::capture_writer::scan_unfinished(&dir);
-        if found.is_empty() {
-            return;
-        }
         let track = Track { id: TrackId::new(), name: "Recovered".into(), color: Some([0xE6, 0x6E, 0x6E]), mute: false, solo: false, height: None, mixer_id: None };
         let tid = track.id;
-        self.apply(Command::AddTrack { track, index: None });
-        let mut n = 0;
-        for (journal_path, journal) in found {
-            let wav = rawdawg_audio_io::capture_writer::takes_dir(&dir).join(&journal.wav);
-            match rawdawg_audio_io::capture_writer::finalize_from_data(&wav) {
-                Ok(frames) if frames > 0 => {
-                    self.place_take(&wav, &journal_path, tid, journal.start_project_frame, frames, journal.lost_frames, journal.sample_rate);
-                    n += 1;
-                }
+        let mut found = Vec::new();
+        for (journal_path, journal) in rawdawg_audio_io::capture_writer::scan_unplaced(&dir) {
+            let wav_path = rawdawg_audio_io::capture_writer::takes_dir(&dir).join(&journal.wav);
+            // (a finished one has its header already)
+            let frames = if journal.finished { Ok(journal.frames_written) } else { rawdawg_audio_io::capture_writer::finalize_from_data(&wav_path) };
+            match frames {
+                Ok(frames) if frames > 0 => found.push(RecordedAudio {
+                    wav_path,
+                    journal_path,
+                    track: tid,
+                    start_frame: journal.start_project_frame,
+                    frames,
+                    lost: journal.lost_frames,
+                    sample_rate: journal.sample_rate,
+                }),
                 Ok(_) => {}
                 Err(e) => log::warn!("take {} not recoverable: {e}", journal.id),
             }
         }
-        self.status_line = format!("Recovered {n} unfinished recording(s) onto the “Recovered” track");
+        if found.is_empty() {
+            return;
+        }
+        self.apply(Command::AddTrack { track, index: None });
+        let placed = found.iter().filter(|audio| self.place_take(audio)).count();
+        // (one that was not placed said why)
+        if placed == found.len() {
+            self.status_line = format!("Recovered {placed} unfinished recording(s) onto the “Recovered” track");
+        } else {
+            self.status_line = format!("Recovered {placed} of {} recording(s) onto the “Recovered” track. {}", found.len(), self.status_line);
+        }
     }
 
     /// Route a MIDI controller event: learning, or mapped parameter control.

@@ -150,8 +150,10 @@ fn write_journal(path: &Path, j: &TakeJournal) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
-/// Unfinished takes left by a crash: journals with `finished == false` whose WAV exists.
-pub fn scan_unfinished(project_dir: &Path) -> Vec<(PathBuf, TakeJournal)> {
+/// Takes that never went into the project, oldest first: journals whose WAV exists. The app
+/// deletes both once the project took a take, so what is left was cut off by a crash
+/// (`finished == false`) or could not be placed.
+pub fn scan_unplaced(project_dir: &Path) -> Vec<(PathBuf, TakeJournal)> {
     let dir = takes_dir(project_dir);
     let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
     let mut out = Vec::new();
@@ -162,7 +164,7 @@ pub fn scan_unfinished(project_dir: &Path) -> Vec<(PathBuf, TakeJournal)> {
         }
         let Ok(bytes) = std::fs::read(&p) else { continue };
         let Ok(j) = serde_json::from_slice::<TakeJournal>(&bytes) else { continue };
-        if !j.finished && dir.join(&j.wav).is_file() {
+        if dir.join(&j.wav).is_file() {
             out.push((p, j));
         }
     }
@@ -257,7 +259,10 @@ mod tests {
         assert_eq!(samples[0], 0.25);
         assert_eq!(samples[2 * 300], 0.0, "lost range is silence");
         assert_eq!(samples[2 * 1024], 0.75);
-        assert_eq!(scan_unfinished(&dir).len(), 0, "finished takes are not recovery candidates");
+        let left = scan_unplaced(&dir);
+        assert_eq!(left.len(), 2, "a finished take stays on offer while its files are there");
+        std::fs::remove_file(&left[0].0).unwrap();
+        assert_eq!(scan_unplaced(&dir).len(), 1, "one whose journal is gone was placed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -275,13 +280,13 @@ mod tests {
         // wait for the writer's periodic flush (about once a second) to journal the frames; a
         // fixed sleep loses the race when the machine is busy (the thread starts late)
         let deadline = Instant::now() + Duration::from_secs(10);
-        while scan_unfinished(&dir).first().is_none_or(|(_, j)| j.frames_written < 768) && Instant::now() < deadline {
+        while scan_unplaced(&dir).first().is_none_or(|(_, j)| j.frames_written < 768) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         // "crash": forget the writer without stop (thread keeps the file open until dropped)
         let wav = w.wav_path.clone();
         std::mem::forget(w);
-        let found = scan_unfinished(&dir);
+        let found = scan_unplaced(&dir);
         assert_eq!(found.len(), 1);
         assert!(!found[0].1.finished);
         assert_eq!(found[0].1.start_project_frame, 99);

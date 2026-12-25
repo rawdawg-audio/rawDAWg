@@ -385,6 +385,17 @@ impl App {
         }
     }
 
+    /// This session is done with a never-saved project's folder: it is deleted, unless it holds the
+    /// only copy of a recording that could not be placed (the status line said where it stays).
+    /// Returns that recording's folder then.
+    fn leave_unsaved_folder(&self, dir: &Path) -> Option<PathBuf> {
+        if rawdawg_audio_io::capture_writer::scan_unplaced(dir).is_empty() {
+            self.remove_unsaved_folder(dir);
+            return None;
+        }
+        Some(rawdawg_audio_io::capture_writer::takes_dir(dir))
+    }
+
     /// Delete the autosaves this session wrote: the work they protect was saved or given up.
     /// Older ones (a crash the user chose to keep) stay.
     fn forget_session_autosaves(&mut self) {
@@ -400,7 +411,7 @@ impl App {
         self.forget_session_autosaves();
         if let Some(dir) = self.unsaved_folder() {
             self.files.lock = None;
-            self.remove_unsaved_folder(&dir);
+            let _ = self.leave_unsaved_folder(&dir);
         }
     }
 
@@ -492,7 +503,7 @@ impl App {
             self.recover_takes();
         }
         if let Some(old) = left_unsaved {
-            self.remove_unsaved_folder(&old);
+            let _ = self.leave_unsaved_folder(&old);
         }
         // a copy open read-only beside a running one: that one's autosaves are not a crash
         self.files.recovery = if self.files.read_only.is_some() { Vec::new() } else { rawdawg_project::recovery_candidates(&dir) };
@@ -625,6 +636,8 @@ impl App {
                 self.files.last_autosave = Some(Instant::now());
                 self.files.last_autosave_note = None;
                 self.status_line = if unsaved {
+                    // the recording the crash cut off comes back with its project
+                    self.recover_takes();
                     "Recovered the never-saved project; File › Save As… to keep it".to_owned()
                 } else {
                     format!("Recovered the autosave from {}; save to keep it", ago(candidate.saved_unix_ms))
@@ -873,9 +886,7 @@ impl App {
                 self.files.last_autosave_note = None;
                 // a never-saved project's per-user folder is done with (its media were copied; the
                 // project was held while they were)
-                if let Some(old) = unsaved_before {
-                    self.remove_unsaved_folder(&old);
-                }
+                let kept_takes = unsaved_before.and_then(|old| self.leave_unsaved_folder(&old));
                 self.project_path = Some(dst.clone());
                 self.history.mark_saved_at(revision);
                 self.prefs.remember_project(dst.clone());
@@ -886,6 +897,9 @@ impl App {
                 self.files.dialog = None;
                 let (said, kept) = disposal(&old);
                 self.status_line = format!("Saved as {}{said}", dst.display());
+                if let Some(takes) = kept_takes {
+                    self.status_line.push_str(&format!("; a recording that could not be placed is still in {}", takes.display()));
+                }
                 Ok(kept)
             }
             Err(e) => {
@@ -1204,12 +1218,16 @@ impl App {
     /// Save As, Open, New, Close) waits until the engine ended the recording and its take is
     /// committed (the two are exclusive; the take belongs to this project). Says so when it does.
     pub(crate) fn recording_blocks(&mut self) -> bool {
-        if self.recording_session() {
-            self.status_line = "Recording… stop recording first: saving, opening and closing wait until the take is in".into();
-            true
-        } else {
-            false
+        if !self.recording_session() {
+            return false;
         }
+        // (a take that ended waits only for another edit's drag to end)
+        self.status_line = if self.record.take.is_none() && self.record.audio.is_none() && !self.record.finished.is_empty() {
+            "Finish the edit first: saving, opening and closing wait until the recording is in the project".into()
+        } else {
+            "Recording… stop recording first: saving, opening and closing wait until the take is in".into()
+        };
+        true
     }
 
     /// The piano roll's quantize preview is on: its result is shown in the project's notes but is
