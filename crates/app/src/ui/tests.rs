@@ -7110,6 +7110,114 @@ fn incompatible_corners_become_a_morph_rack_whose_pad_and_xy_automation_work() {
     assert!(h.app.plan_error.is_none(), "{:?}", h.app.plan_error);
 }
 
+/// The synth's `params` automated in the selected (one-bar) pattern with `mode`, playing in
+/// Pattern mode. The instrument and the curves.
+fn armed_pattern_curves(h: &mut Harness, params: &[u32], mode: rawdawg_project::AutomationMode) -> (rawdawg_types::InstanceId, Vec<rawdawg_types::CurveId>) {
+    let instance = h.app.project.channels[0].instrument.id;
+    let curves = params
+        .iter()
+        .map(|p| {
+            super::automation::create_pattern_curve_for(&mut h.app, instance, *p);
+            let curve = h.app.project.automation.last().unwrap().clone();
+            h.app.apply(rawdawg_project::Command::UpdateAutomationCurve { curve: rawdawg_project::AutomationCurve { mode, ..curve.clone() } });
+            curve.id
+        })
+        .collect();
+    h.app.transport_mode = TransportMode::Pattern;
+    (instance, curves)
+}
+
+/// Move a control as a drag does: from pattern tick `ticks[0]` to the last, one value each, with
+/// frames in between.
+fn move_control(h: &mut Harness, instance: rawdawg_types::InstanceId, param: u32, moves: &[(i64, f32)]) {
+    for (k, (tick, value)) in moves.iter().enumerate() {
+        h.app.automation.test_transport = Some((true, *tick));
+        super::automation::poll_capture(&mut h.app);
+        super::automation::capture_edit(&mut h.app, instance, param, *value, k == 0, k + 1 == moves.len());
+    }
+}
+
+fn playhead_at(h: &mut Harness, playing: bool, tick: i64) {
+    h.app.automation.test_transport = Some((playing, tick));
+    super::automation::poll_capture(&mut h.app);
+}
+
+fn curve_points(h: &Harness, curve: rawdawg_types::CurveId) -> Vec<(i64, f32)> {
+    h.app.project.automation.iter().find(|c| c.id == curve).unwrap().points.iter().map(|p| (p.tick.0, p.value)).collect()
+}
+
+#[test]
+fn a_write_pass_keeps_every_touch_of_every_control() {
+    // issue #208: each touch replaced what the one before it had written
+    use rawdawg_synthesizer::params::{DESCRIPTORS, MASTER_GAIN};
+    let other = DESCRIPTORS.iter().find(|d| d.id.0 != MASTER_GAIN && !d.flags.read_only).unwrap().id.0;
+    let mut h = Harness::new(None);
+    let (instance, curves) = armed_pattern_curves(&mut h, &[MASTER_GAIN, other], rawdawg_project::AutomationMode::Write);
+    let undo = h.app.history.undo_len();
+    move_control(&mut h, instance, MASTER_GAIN, &[(480, 0.9), (720, 0.95)]);
+    playhead_at(&mut h, true, 1200);
+    move_control(&mut h, instance, other, &[(1440, 0.3), (1920, 0.6)]);
+    move_control(&mut h, instance, MASTER_GAIN, &[(2400, 0.2), (2640, 0.25)]);
+    playhead_at(&mut h, true, 3000);
+    playhead_at(&mut h, false, 3000);
+    let master = curve_points(&h, curves[0]);
+    for p in [(480, 0.9), (720, 0.95), (1200, 0.95), (2400, 0.2), (2640, 0.25), (3000, 0.25)] {
+        assert!(master.contains(&p), "{p:?} in {master:?}");
+    }
+    let second = curve_points(&h, curves[1]);
+    for p in [(1440, 0.3), (1920, 0.6), (3000, 0.6)] {
+        assert!(second.contains(&p), "{p:?} in {second:?}");
+    }
+    assert_eq!(h.app.history.undo_len(), undo + 1, "one undo step for the pass");
+    assert!(!super::automation::capture_in_progress(&h.app));
+}
+
+#[test]
+fn a_touch_across_the_loop_point_is_written_on_both_sides_of_it() {
+    // issue #210: only the last value was written after the loop
+    use rawdawg_synthesizer::params::MASTER_GAIN;
+    let mut h = Harness::new(None);
+    let (instance, curves) = armed_pattern_curves(&mut h, &[MASTER_GAIN], rawdawg_project::AutomationMode::Touch);
+    let moves = [(3000, 0.9), (3240, 0.8), (3480, 0.7), (3720, 0.6), (120, 0.5), (360, 0.4), (600, 0.3), (840, 0.2), (1080, 0.1)];
+    move_control(&mut h, instance, MASTER_GAIN, &moves);
+    let expected = [(0, 0.6), (120, 0.5), (360, 0.4), (600, 0.3), (840, 0.2), (1080, 0.1), (3000, 0.9), (3240, 0.8), (3480, 0.7), (3720, 0.6), (3840, 0.6)];
+    assert_eq!(curve_points(&h, curves[0]), expected);
+}
+
+#[test]
+fn a_write_latch_ends_where_the_loop_starts_again_unless_the_control_is_held() {
+    use rawdawg_synthesizer::params::MASTER_GAIN;
+    let mut h = Harness::new(None);
+    let (instance, curves) = armed_pattern_curves(&mut h, &[MASTER_GAIN], rawdawg_project::AutomationMode::Write);
+    move_control(&mut h, instance, MASTER_GAIN, &[(960, 0.9), (1920, 0.4)]);
+    for tick in [2880, 3800, 40, 960, 1920] {
+        playhead_at(&mut h, true, tick);
+    }
+    playhead_at(&mut h, false, 1920);
+    let points = curve_points(&h, curves[0]);
+    for p in [(960, 0.9), (1920, 0.4), (3840, 0.4)] {
+        assert!(points.contains(&p), "the first pass is kept: {p:?} in {points:?}");
+    }
+    // held into the next pass, the control goes on writing
+    h.app.automation.test_transport = Some((true, 3400));
+    super::automation::capture_edit(&mut h.app, instance, MASTER_GAIN, 0.7, true, false);
+    for tick in [3800, 40, 1200] {
+        playhead_at(&mut h, true, tick);
+    }
+    playhead_at(&mut h, false, 1200);
+    let points = curve_points(&h, curves[0]);
+    assert!(points.contains(&(0, 0.7)) && points.contains(&(1200, 0.7)) && !points.iter().any(|(t, _)| *t == 960), "{points:?}");
+    // a jump back is no loop: nothing is written up to the end, nor from the start
+    let before = points.len();
+    h.app.automation.test_transport = Some((true, 1920));
+    super::automation::capture_edit(&mut h.app, instance, MASTER_GAIN, 0.5, true, true);
+    playhead_at(&mut h, true, 480);
+    playhead_at(&mut h, false, 480);
+    let points = curve_points(&h, curves[0]);
+    assert!(points.contains(&(1920, 0.5)) && points.contains(&(3840, 0.7)) && points.contains(&(0, 0.7)), "{points:?}");
+    assert_eq!(points.len(), before, "one point replaced");
+}
+
 #[test]
 fn pattern_automation_is_created_captured_in_both_modes_and_learns_from_midi_controllers() {
     use rawdawg_project::{AutomationMode, Clip, ClipContent, Command, MidiMapping, Track};

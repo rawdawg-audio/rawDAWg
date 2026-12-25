@@ -8,6 +8,15 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - **Environment used:** Ubuntu 22.04 (WSL2, WSLg), Rust 1.99.0, 16 cores. Audio output available through WSLg's PulseAudio bridge via ALSA (`Default Audio Device`), which is *not* a real Ubuntu desktop/hardware device. No Windows machine, no display screenshots captured, no MIDI hardware, no independent plugin hosts or validators installed.
 - **Build label:** pre-release (version 0.1.0 in `Cargo.toml`; releases are versioned by tag through `.github/workflows/release.yml`).
 
+### Write-mode automation keeps the whole pass (2026-12-25, CORE-08, issues #208, #210, branch `fix/automation-write-passes` from `main` at `9626518`)
+
+- Fixed: the app had room for one capture, so in Write mode each touch dropped what the one before it had written, on the same or another control. Each curve has its own capture now, a new touch goes on with it, and the pass is written as one undo step (`ui/automation.rs`, `Capture`, `write_ended_captures`).
+- Fixed with it (#210): a movement over a pattern's loop point kept only its last value. A capture ends where the playhead goes back and the next one goes on from the pattern's start.
+- Decision, for the owner to confirm: a Write latch ends where its loop starts again, unless the control is still held. Going on "until you stop" would write the last value over everything the pass before had recorded. The user guide says so.
+- Tests: `a_write_pass_keeps_every_touch_of_every_control`, `a_touch_across_the_loop_point_is_written_on_both_sides_of_it`, `a_write_latch_ends_where_the_loop_starts_again_unless_the_control_is_held`; 8 mutations, all caught.
+- Commands (Ubuntu 22.04 on WSL2, all exit 0): `cargo fmt --all -- --check`; clippy for the workspace and for `x86_64-pc-windows-msvc`; `cargo test --workspace --locked` (1530 passed, 8 ignored); `cargo xtask verify --suite headless` (MIDI-02 `BLOCKED`: no ALSA sequencer) and `--suite plugins` (PL-03, PL-04 and PL-05 `BLOCKED`: validators and an independent host).
+- Not run: a pass with a hardware controller, and Windows.
+
 ### Velocity of each MIDI input device (2026-12-22, IO-01, IO-03, issue #94, branch `feat/midi-input-velocity` from `main` at `92ee1c5`, ADR 0023, plan `docs/plans/midi-input-velocity.md`)
 
 - Done: in Settings › MIDI input each enabled device has a velocity multiplier (0.25×–4.00×), an optional fixed velocity, a monitor of its last note (`40 → 80`) and Reset. The device's thread adjusts a note-on once, after the parser and before the route and the display (`DeviceThread::receive`, `VelocityCell`: one atomic word, no reconnection), so native instruments, hosted plugins and takes get the same note. Kept in the preferences (`midi_velocity`) by the device's name without its ALSA address.

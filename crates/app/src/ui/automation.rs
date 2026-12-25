@@ -20,8 +20,9 @@ pub(crate) struct AutomationState {
     px_per_tick: f32,
     selected: Option<PointId>,
     drag: Option<(PointId, Vec<AutomationPoint>)>,
-    /// Gesture capture while the transport plays (touch/write): curve, points captured so far.
-    capture: Option<Capture>,
+    /// What is being written while the transport plays (touch/write), in the order it began: at
+    /// most one open capture a curve, and ended ones the project could not take yet.
+    captures: Vec<Capture>,
     /// Deterministic tests only: the transport state (playing, tick) instead of the engine's.
     #[cfg(test)]
     pub test_transport: Option<(bool, i64)>,
@@ -36,9 +37,37 @@ struct Capture {
     first_tick: i64,
     last_tick: i64,
     points: Vec<(i64, f32)>,
-    /// Write mode keeps writing the last value until the gesture ends or playback stops.
+    /// Write mode keeps writing the last value until playback stops or its loop starts again.
     latch: bool,
     last_value: f32,
+    /// The control is held (between a gesture's start and its end).
+    held: bool,
+    /// Still being written; an ended one goes into the project as soon as it takes edits.
+    open: bool,
+}
+
+impl Capture {
+    /// The control is at `value` at curve tick `tick` (the last value there wins).
+    fn add(&mut self, tick: i64, value: f32) {
+        match self.points.last_mut() {
+            Some(last) if last.0 == tick => last.1 = value,
+            _ => self.points.push((tick, value)),
+        }
+        self.last_tick = tick;
+        self.last_value = value;
+    }
+
+    /// The playhead is at curve tick `rel`, before what this capture wrote last (a loop started
+    /// again, or a jump back): the capture ends, for one run of the playhead writes one range of
+    /// the curve. Over a pattern's loop point it writes its last value up to the end; the capture
+    /// that carries the control on from the pattern's start is returned (`None` for a jump).
+    fn end_before(&mut self, rel: i64) -> Option<Self> {
+        self.open = false;
+        // (from one frame, or one move of the control, to the next: a longer way is a jump)
+        let end = self.period.filter(|p| *p - self.last_tick + rel <= PPQ)?;
+        self.add(end, self.last_value);
+        Some(Self { first_tick: 0, last_tick: 0, points: vec![(0, self.last_value)], open: true, ..*self })
+    }
 }
 
 impl Default for AutomationState {
@@ -49,7 +78,7 @@ impl Default for AutomationState {
             px_per_tick: 80.0 / PPQ as f32,
             selected: None,
             drag: None,
-            capture: None,
+            captures: Vec::new(),
             #[cfg(test)]
             test_transport: None,
         }
@@ -240,19 +269,33 @@ pub(crate) fn capture_at(app: &mut App, playing: bool, tick: i64, instance_id: I
         return;
     };
     let rel = relative_tick(tick, anchor, period);
-    let st = &mut app.automation;
-    if started || st.capture.as_ref().is_none_or(|c| c.curve != curve.id) {
-        st.capture =
-            Some(Capture { curve: curve.id, anchor, period, first_tick: rel, last_tick: rel, points: Vec::new(), latch: curve.mode == AutomationMode::Write, last_value: value });
-    }
-    if let Some(c) = st.capture.as_mut() {
-        c.points.push((rel, value));
-        c.last_tick = rel;
-        c.last_value = value;
-        if stopped && !c.latch {
-            finish_capture(app);
+    let captures = &mut app.automation.captures;
+    // a new touch goes on with what its curve is writing already (a Write latch): a pass keeps
+    // every movement, and other curves keep theirs
+    let mut at = captures.iter().position(|c| c.open && c.curve == curve.id);
+    if let Some(i) = at {
+        if captures[i].anchor != anchor || captures[i].period != period {
+            // another clip of the curve
+            captures[i].open = false;
+            at = None;
+        } else if rel < captures[i].last_tick {
+            let next = captures[i].end_before(rel).filter(|_| !started);
+            at = next.map(|c| {
+                captures.push(c);
+                captures.len() - 1
+            });
         }
     }
+    let i = at.unwrap_or_else(|| {
+        let latch = curve.mode == AutomationMode::Write;
+        captures.push(Capture { curve: curve.id, anchor, period, first_tick: rel, last_tick: rel, points: Vec::new(), latch, last_value: value, held: false, open: true });
+        captures.len() - 1
+    });
+    let c = &mut captures[i];
+    c.add(rel, value);
+    c.held = (c.held || started) && !stopped;
+    c.open = c.latch || !stopped;
+    write_ended_captures(app);
 }
 
 /// Where `curve` is playing at the playhead `tick`: the tick its tick 0 plays at, and its
@@ -294,13 +337,17 @@ fn relative_tick(tick: i64, anchor: i64, period: Option<i64>) -> i64 {
 /// A mapped MIDI controller came to rest: a touch capture of that instrument or effect ends
 /// (Write keeps latching until playback stops).
 pub(crate) fn release_touch(app: &mut App, instance_id: InstanceId) {
-    let ends = app.automation.capture.as_ref().is_some_and(|c| !c.latch && app.project.automation.iter().any(|x| x.id == c.curve && x.target.instance_id == instance_id));
-    if ends {
-        finish_capture(app);
+    let project = &app.project;
+    for c in app.automation.captures.iter_mut().filter(|c| !c.latch) {
+        if project.automation.iter().any(|x| x.id == c.curve && x.target.instance_id == instance_id) {
+            c.open = false;
+        }
     }
+    write_ended_captures(app);
 }
 
-/// Called every frame: extend write-mode latch while playing, finish when playback stops.
+/// Called every frame: extend the write-mode latches while playing, end every capture when
+/// playback stops, and write those that ended.
 pub(crate) fn poll_capture(app: &mut App) {
     let (playing, tick) = match transport(app) {
         Some((playing, tick)) => (playing, Some(tick)),
@@ -311,48 +358,78 @@ pub(crate) fn poll_capture(app: &mut App) {
 
 /// [`poll_capture`] at a given transport state.
 pub(crate) fn poll_capture_at(app: &mut App, playing: bool, tick: Option<i64>) {
-    let Some(c) = app.automation.capture.as_mut() else { return };
-    if playing
-        && c.latch
-        && let Some(t) = tick
-    {
-        let rel = relative_tick(t, c.anchor, c.period);
-        if rel > c.last_tick {
-            c.points.push((rel, c.last_value));
-            c.last_tick = rel;
+    if app.automation.captures.is_empty() {
+        return;
+    }
+    let mut carried = Vec::new();
+    for c in app.automation.captures.iter_mut().filter(|c| c.open) {
+        if !playing {
+            c.open = false;
+        } else if c.latch
+            && let Some(t) = tick
+        {
+            let rel = relative_tick(t, c.anchor, c.period);
+            if rel > c.last_tick {
+                c.add(rel, c.last_value);
+            } else if rel < c.last_tick {
+                // the latch ends where the loop starts again, or the next pass would write its
+                // last value over all this one wrote; a control still held goes on
+                carried.extend(c.end_before(rel).filter(|c| c.held));
+            }
         }
     }
-    if !playing {
-        finish_capture(app);
-    }
+    app.automation.captures.extend(carried);
+    write_ended_captures(app);
 }
 
 /// Automation is being written (a Write latch or a Touch gesture holds points not yet in the
 /// project).
 pub(crate) fn capture_in_progress(app: &App) -> bool {
-    app.automation.capture.is_some()
+    !app.automation.captures.is_empty()
 }
 
-fn finish_capture(app: &mut App) {
-    // the pass keeps its points until they can go into the project: while a Save As holds it, or
+/// Write the captures that ended into their curves, in the order they began, as one undo step.
+fn write_ended_captures(app: &mut App) {
+    // a pass keeps its points until they can go into the project: while a Save As holds it, or
     // another edit's drag holds the history, they are written once that is done
-    if app.history.is_held() || app.history.gesture_active() {
+    if app.history.is_held() || app.history.gesture_active() || app.automation.captures.iter().all(|c| c.open) {
         return;
     }
-    let Some(c) = app.automation.capture.take() else { return };
-    let Some(mut curve) = app.project.automation.iter().find(|x| x.id == c.curve).cloned() else { return };
-    if c.points.is_empty() {
+    let (open, ended): (Vec<_>, Vec<_>) = std::mem::take(&mut app.automation.captures).into_iter().partition(|c| c.open);
+    app.automation.captures = open;
+    let mut curves: Vec<AutomationCurve> = Vec::new();
+    let mut added = 0;
+    for c in ended {
+        let i = match curves.iter().position(|x| x.id == c.curve) {
+            Some(i) => i,
+            None => {
+                let Some(curve) = app.project.automation.iter().find(|x| x.id == c.curve) else { continue };
+                curves.push(curve.clone());
+                curves.len() - 1
+            }
+        };
+        added += write_points(&mut curves[i], &c);
+    }
+    if curves.is_empty() {
         return;
     }
-    let (lo, hi) = (c.first_tick.min(c.last_tick), c.first_tick.max(c.last_tick));
-    // replace what was under the gesture, keep points outside it; thin to ≥ 1/64 note
-    curve.points.retain(|p| p.tick.0 < lo || p.tick.0 > hi);
+    // reported as written only once it is in the project
+    if app.try_apply(Command::Batch { commands: curves.into_iter().map(|curve| Command::UpdateAutomationCurve { curve }).collect() }) {
+        app.status_line = format!("Automation written: {added} point(s)");
+    }
+}
+
+/// Put what `c` wrote into `curve`: it replaces what was under it, the points outside stay;
+/// thinned to ≥ 1/64 note. How many points it added.
+fn write_points(curve: &mut AutomationCurve, c: &Capture) -> usize {
+    curve.points.retain(|p| p.tick.0 < c.first_tick || p.tick.0 > c.last_tick);
     let mut last_t = i64::MIN;
     let mut added = 0;
+    let mut add = |t: i64, v: f32| curve.points.push(AutomationPoint { id: PointId::new(), tick: Tick(t.max(0)), value: v.clamp(0.0, 1.0), interpolation: Interpolation::Linear });
     for (t, v) in &c.points {
         // the first point always goes in (and `last_t` starts at i64::MIN: no subtraction then)
         if added == 0 || t.saturating_sub(last_t) >= PPQ / 16 {
-            curve.points.push(AutomationPoint { id: PointId::new(), tick: Tick((*t).max(0)), value: v.clamp(0.0, 1.0), interpolation: Interpolation::Linear });
+            add(*t, *v);
             last_t = *t;
             added += 1;
         }
@@ -360,14 +437,11 @@ fn finish_capture(app: &mut App) {
     if let Some((t, v)) = c.points.last()
         && *t != last_t
     {
-        curve.points.push(AutomationPoint { id: PointId::new(), tick: Tick((*t).max(0)), value: v.clamp(0.0, 1.0), interpolation: Interpolation::Linear });
+        add(*t, *v);
         added += 1;
     }
     curve.points.sort_by_key(|p| p.tick.0);
-    // reported as written only once it is in the project
-    if app.try_apply(Command::UpdateAutomationCurve { curve }) {
-        app.status_line = format!("Automation written: {added} point(s)");
-    }
+    added
 }
 
 /// Bake a recorded morph gesture (x, y, seconds) into curves for every parameter it changed.
@@ -528,7 +602,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                 AutomationMode::Off => "not played".to_owned(),
                 AutomationMode::Read => plays,
                 AutomationMode::Touch => format!("{plays}; moving the control (or a MIDI-learned knob) while playing writes points until you let go"),
-                AutomationMode::Write => format!("{plays}; the first touch writes the control's value until playback stops"),
+                AutomationMode::Write => format!("{plays}; the first touch writes the control's value until playback stops or loops"),
             })
             .color(theme::TEXT_SECONDARY),
         );
