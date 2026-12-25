@@ -119,6 +119,14 @@ pub(crate) fn safe_file_name(name: &str) -> String {
     if s.is_empty() { "export".to_owned() } else { s }
 }
 
+/// Sanitize only the final component of an export path, preserving its parent directory.
+fn sanitize_target_stem(mut stem: PathBuf) -> PathBuf {
+    if let Some(name) = stem.file_name().map(|name| name.to_string_lossy().into_owned()) {
+        stem.set_file_name(safe_file_name(&name));
+    }
+    stem
+}
+
 /// What the typed path means, without a known export extension (`mix.wav` → `mix`): a
 /// relative path lies in the project folder (else the folder rawDAWg started in), a folder
 /// gets the project's name inside it.
@@ -136,11 +144,8 @@ fn target_stem(app: &App) -> Option<PathBuf> {
         p = p.join(safe_file_name(&app.project.name));
     }
     let known = p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).is_some_and(|e| matches!(e.as_str(), "wav" | "flac" | "mid" | "midi"));
-    let mut stem = if known { p.with_extension("") } else { p };
-    if let Some(name) = stem.file_name().map(|name| name.to_string_lossy().into_owned()) {
-        stem.set_file_name(safe_file_name(&name));
-    }
-    Some(stem)
+    let stem = if known { p.with_extension("") } else { p };
+    Some(sanitize_target_stem(stem))
 }
 
 /// `stem` with `.ext` added (not replacing a dot already in the name).
@@ -510,10 +515,10 @@ mod tests {
         assert_eq!(safe_file_name("trailing. . "), "trailing");
         assert_eq!(safe_file_name("..."), "export");
         let typed_path = PathBuf::from("exports").join("Mix: final?");
-        let mut sanitized_path = typed_path.clone();
-        let typed_name = sanitized_path.file_name().unwrap().to_string_lossy().into_owned();
-        sanitized_path.set_file_name(safe_file_name(&typed_name));
-        assert_eq!(sanitized_path, PathBuf::from("exports").join("Mix_ final_"));
+        assert_eq!(
+            sanitize_target_stem(typed_path),
+            PathBuf::from("exports").join("Mix_ final_")
+        );
         assert!(is_stem_file(std::path::Path::new("/x/06-Bass.wav")));
         assert!(is_stem_file(std::path::Path::new("12-Lead-2.FLAC")));
         assert!(!is_stem_file(std::path::Path::new("notes.txt")));
