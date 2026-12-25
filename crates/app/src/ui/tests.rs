@@ -3269,6 +3269,286 @@ fn export_dialog_renders_on_a_worker_with_progress_and_midi_import_round_trips()
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The finished audio take of journal `j`, for `track`.
+fn recorded_audio(
+    wav: &std::path::Path,
+    journal: &std::path::Path,
+    track: rawdawg_types::TrackId,
+    j: &rawdawg_audio_io::capture_writer::TakeJournal,
+) -> super::recording::RecordedAudio {
+    super::recording::RecordedAudio {
+        wav_path: wav.to_owned(),
+        journal_path: journal.to_owned(),
+        track,
+        start_frame: j.start_project_frame,
+        frames: j.frames_written,
+        lost: j.lost_frames,
+        sample_rate: j.sample_rate,
+    }
+}
+
+/// Record half a second of audio for `track` into the open project's folder and end the take as
+/// Stop does. Its WAV and journal.
+fn record_audio(h: &mut Harness, track: rawdawg_types::TrackId) -> (PathBuf, PathBuf) {
+    let dir = h.app.working_dir().unwrap();
+    let (mut producer, queues) = rawdawg_audio_io::capture::CaptureProducer::new(1, rawdawg_audio_io::capture::InputChannels::Mono(0)).unwrap();
+    let writer = rawdawg_audio_io::capture_writer::CaptureWriter::start(&dir, queues.writer, 48_000, 0).unwrap();
+    producer.push_interleaved(&vec![0.3f32; 24_000]);
+    producer.flush_partial();
+    let files = (writer.wav_path.clone(), writer.journal_path.clone());
+    h.app.record.audio = Some(super::recording::AudioTake { writer, track, start_frame: 0, sample_rate: 48_000 });
+    h.app.finish_audio_take();
+    files
+}
+
+fn add_track(h: &mut Harness, name: &str) -> rawdawg_types::TrackId {
+    let id = rawdawg_types::TrackId::new();
+    let track = rawdawg_project::Track { id, name: name.into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
+    assert!(h.app.try_apply(rawdawg_project::Command::AddTrack { track, index: None }));
+    id
+}
+
+/// End a one-bar Pattern take (or, with `song`, a Song take) of one note in the last beat of the
+/// first bar, recorded into the selected pattern and channel.
+fn record_a_late_note(h: &mut Harness, song: bool, meanwhile: impl FnOnce(&mut Harness)) {
+    use rawdawg_types::events::{EventSource, TimedEvent};
+    let (pid, cid) = (h.app.project.selected_pattern.unwrap_or(h.app.project.patterns[0].id), h.app.selected_channel.unwrap());
+    let (tempo, sr) = (h.app.project.tempo_map().unwrap(), h.app.project.sample_rate_hz);
+    let new = rawdawg_types::PatternId::new();
+    let mut take = rawdawg_audio_engine::record::Take::new(if song { new } else { pid }, cid, if song { i64::MAX / 4 } else { 3840 }, 0, !song, tempo, sr, 0.0);
+    let dev = EventSource::MidiDevice(0);
+    // 25 frames a tick (120 BPM, 48 kHz): ticks 2880 to 3360
+    for (frame, event) in [(72_000, TimedEvent::note_on(0, dev, 0, 1, 72, 0.8)), (84_000, TimedEvent::note_off(0, dev, 0, 1, 72))] {
+        take.push(rawdawg_audio_engine::commands::RecordedEvent { frame, clock: frame, event });
+    }
+    h.app.record.take = Some(take);
+    h.app.record.song_pattern = song.then(|| (new, "Take 2".into()));
+    meanwhile(h);
+    h.app.finish_take(96_000);
+}
+
+/// Where the recorded note (pitch 72) is: its pattern, channel and tick.
+fn recorded_notes(h: &Harness) -> Vec<(rawdawg_types::PatternId, rawdawg_types::ChannelId, i64)> {
+    let lanes = h.app.project.patterns.iter().flat_map(|p| p.lanes.iter().map(move |l| (p.id, l)));
+    lanes.flat_map(|(p, l)| l.notes.iter().filter(|n| n.pitch == 72).map(move |n| (p, l.channel_id, n.tick.0))).collect()
+}
+
+#[test]
+fn an_audio_take_whose_track_was_deleted_goes_on_a_new_track() {
+    // issue #203: it was reported as placed, its files were deleted, and no clip was made
+    let mut h = Harness::new(None);
+    let tid = add_track(&mut h, "Vocals");
+    h.app.record.armed_track = Some(tid);
+    h.frame(vec![]);
+    assert_eq!(h.app.record.armed_track, Some(tid), "armed while its track is there");
+    assert!(h.app.try_apply(rawdawg_project::Command::RemoveTrack { id: tid }));
+    h.frame(vec![]);
+    assert_eq!(h.app.record.armed_track, None, "a deleted track is not armed");
+    // deleted while its take was recorded
+    let undo = h.app.history.undo_len();
+    let (wav, journal) = record_audio(&mut h, tid);
+    assert_eq!((h.app.project.clips.len(), h.app.project.tracks.len(), h.app.project.assets.len()), (1, 1, 1));
+    assert_eq!(h.app.project.clips[0].track_id, h.app.project.tracks[0].id);
+    assert_eq!(h.app.history.undo_len(), undo + 1, "one undo step");
+    assert!(h.app.status_line.contains("on a new track “Recorded”"), "{}", h.app.status_line);
+    assert!(!wav.exists() && !journal.exists());
+}
+
+#[test]
+fn takes_that_end_during_a_drag_go_in_when_it_ends() {
+    // issues #203 and #204: the history refuses edits while a gesture is open, and the takes
+    // were dropped
+    let mut h = Harness::new(None);
+    let tid = add_track(&mut h, "Vocals");
+    h.app.history.begin_gesture(ANOTHER_EDIT).unwrap();
+    let (wav, journal) = record_audio(&mut h, tid);
+    record_a_late_note(&mut h, false, |_| {});
+    h.frame(vec![]);
+    assert!(h.app.project.clips.is_empty() && recorded_notes(&h).is_empty());
+    assert!(wav.exists() && journal.exists(), "the recording is kept while it waits");
+    assert!(h.app.status_line.starts_with("Recorded: it goes into the project once"), "{}", h.app.status_line);
+    // nothing leaves the project without them
+    h.app.new_project();
+    assert!(h.app.status_line.starts_with("Finish the edit first"), "{}", h.app.status_line);
+    assert_eq!(h.app.record.finished.len(), 2);
+    // a take the project refuses is not reported as placed, and its files stay
+    let Some(super::recording::FinishedTake::Audio(audio)) = h.app.record.finished.front() else { panic!("the audio take is first") };
+    let audio = audio.clone();
+    assert!(!h.app.place_take(&audio));
+    assert!(h.app.status_line.starts_with("The recording could not be placed"), "{}", h.app.status_line);
+    assert!(wav.exists() && journal.exists());
+    h.app.history.commit_gesture(ANOTHER_EDIT).unwrap();
+    h.frame(vec![]);
+    assert_eq!(h.app.project.clips.len(), 1);
+    assert_eq!(recorded_notes(&h).len(), 1);
+    assert!(h.app.record.finished.is_empty() && !h.app.recording_session());
+    assert!(!wav.exists() && !journal.exists());
+}
+
+#[test]
+fn an_audio_take_that_cannot_be_imported_is_kept_and_offered_on_the_next_open() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-kept-take-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("K.rawdawg");
+    let mut h = Harness::new(None);
+    let tid = add_track(&mut h, "Vocals");
+    rawdawg_project::save_project_dir(&dir, &h.app.project).unwrap();
+    assert!(h.app.open_project_checked(dir.clone()));
+    // a file where the media folder goes: nothing can be imported
+    let _ = std::fs::remove_dir_all(dir.join("assets"));
+    std::fs::write(dir.join("assets"), b"in the way").unwrap();
+    let (wav, journal) = record_audio(&mut h, tid);
+    assert!(h.app.project.clips.is_empty());
+    assert!(wav.exists() && journal.exists(), "kept");
+    assert!(h.app.status_line.starts_with("The recording could not be imported") && h.app.status_line.contains("It stays in"), "{}", h.app.status_line);
+    // still not possible on the next open: said, and kept
+    assert!(h.app.open_project_checked(dir.clone()));
+    assert!(h.app.status_line.starts_with("Recovered 0 of 1"), "{}", h.app.status_line);
+    assert!(wav.exists() && journal.exists(), "kept");
+    std::fs::remove_file(dir.join("assets")).unwrap();
+    assert!(h.app.open_project_checked(dir.clone()));
+    assert!(h.app.status_line.starts_with("Recovered 1 "), "{}", h.app.status_line);
+    assert_eq!(h.app.project.clips.len(), 1);
+    assert!(!wav.exists() && !journal.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_unfinished_recording_without_audio_adds_no_track_on_open() {
+    // issue #268: every open added another empty "Recovered" track
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-empty-take-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("E.rawdawg");
+    let mut h = Harness::new(None);
+    rawdawg_project::save_project_dir(&dir, &h.app.project).unwrap();
+    let (_producer, queues) = rawdawg_audio_io::capture::CaptureProducer::new(1, rawdawg_audio_io::capture::InputChannels::Mono(0)).unwrap();
+    let writer = rawdawg_audio_io::capture_writer::CaptureWriter::start(&dir, queues.writer, 48_000, 0).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100)); // its header is on disk
+    std::mem::forget(writer);
+    assert_eq!(rawdawg_audio_io::capture_writer::scan_unplaced(&dir).len(), 1);
+    assert!(h.app.open_project_checked(dir.clone()));
+    assert!(h.app.project.tracks.is_empty(), "{:?}", h.app.project.tracks);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn save_as_leaves_a_never_saved_projects_folder_that_still_holds_a_recording() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-kept-unsaved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let mut h = Harness::new(None);
+    let tid = add_track(&mut h, "Vocals");
+    let working = h.app.working_dir().unwrap();
+    let _ = std::fs::remove_dir_all(working.join("assets"));
+    std::fs::write(working.join("assets"), b"in the way").unwrap();
+    let (wav, _) = record_audio(&mut h, tid);
+    assert!(wav.exists());
+    std::fs::remove_file(working.join("assets")).unwrap();
+    h.app.save_project_as(root.join("Saved.rawdawg"));
+    assert_eq!(h.app.project_path, Some(root.join("Saved.rawdawg")), "{}", h.app.status_line);
+    assert!(wav.exists(), "the only copy of the recording");
+    assert!(h.app.status_line.contains("a recording that could not be placed is still in"), "{}", h.app.status_line);
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&working);
+}
+
+#[test]
+fn a_never_saved_projects_recording_outlives_new_and_comes_back_with_its_recovery() {
+    let mut h = Harness::new(None);
+    let tid = add_track(&mut h, "Vocals");
+    let working = h.app.working_dir().unwrap();
+    let _ = std::fs::remove_dir_all(working.join("assets"));
+    std::fs::write(working.join("assets"), b"in the way").unwrap();
+    let (wav, journal) = record_audio(&mut h, tid);
+    let snapshot = h.app.project.clone();
+    // New gives the project up; the recording it could not take stays where the user was told
+    h.app.new_project();
+    assert_ne!(h.app.project.project_id, snapshot.project_id, "{}", h.app.status_line);
+    assert!(wav.exists() && journal.exists(), "the only copy of the recording");
+    // the same folder as a crash leaves it: its recovery brings the recording back
+    std::fs::remove_file(working.join("assets")).unwrap();
+    rawdawg_project::save_project_dir(&working, &snapshot).unwrap();
+    let candidate = rawdawg_project::persist::latest_snapshot(&working).expect("offered");
+    h.app.files.recovery_unsaved = true;
+    h.app.recover_from(&candidate);
+    assert_eq!(h.app.project.project_id, snapshot.project_id, "{}", h.app.status_line);
+    assert_eq!(h.app.project.clips.len(), 1);
+    assert!(!wav.exists() && !journal.exists());
+    let _ = std::fs::remove_dir_all(&working);
+}
+
+#[test]
+fn a_midi_take_goes_in_while_the_quantize_preview_is_on() {
+    // issue #204: the preview holds the history's gesture, and the take was refused
+    let (mut h, _) = roll_with_selected(&[(130, 240, 60)]);
+    let before = h.lane_notes();
+    for button in ["Quantize…", "Preview (hear it before applying)"] {
+        let at = h.node(button).unwrap().center();
+        h.click_at(at, egui::PointerButton::Primary);
+    }
+    h.frame(vec![]);
+    assert!(super::piano_roll::quantize_previewing(&h.app) && h.app.history.gesture_active());
+    record_a_late_note(&mut h, false, |_| {});
+    assert_eq!(recorded_notes(&h).len(), 1, "{}", h.app.status_line);
+    assert!(h.app.status_line.starts_with("Recorded 1 note(s)"), "{}", h.app.status_line);
+    // the preview goes on, and Cancel brings back the notes as they were played
+    h.frame(vec![]);
+    assert!(super::piano_roll::quantize_previewing(&h.app) && h.app.history.gesture_active(), "the preview is back");
+    let at = h.node("Cancel").unwrap().center();
+    h.click_at(at, egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert!(!h.app.history.gesture_active());
+    assert_eq!(recorded_notes(&h).iter().map(|n| n.2).collect::<Vec<_>>(), [2880]);
+    let kept: Vec<_> = h.lane_notes().into_iter().filter(|n| before.contains(n)).collect();
+    assert_eq!(kept, before, "the notes from before the take are as they were");
+}
+
+#[test]
+fn a_midi_take_past_the_end_of_a_shortened_pattern_makes_it_long_enough_again() {
+    let mut h = Harness::new(None);
+    let pid = h.app.project.patterns[0].id;
+    h.app.project.selected_pattern = Some(pid);
+    let shorten = |h: &mut Harness| {
+        let half = rawdawg_project::Command::SetPatternLength { id: pid, length_ticks: Tick(1920), steps: 8, step_ticks: Tick(240) };
+        assert!(h.app.try_apply(half));
+    };
+    record_a_late_note(&mut h, false, shorten);
+    let pattern = h.app.project.pattern(pid).unwrap();
+    assert_eq!((pattern.length_ticks, pattern.steps), (Tick(3840), 16), "as long as it was recorded");
+    assert_eq!(recorded_notes(&h).len(), 1);
+    // one Undo takes the recording and the length back
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(h.app.project.pattern(pid).unwrap().length_ticks, Tick(1920));
+    assert!(recorded_notes(&h).is_empty());
+}
+
+#[test]
+fn a_midi_take_whose_channel_or_pattern_was_deleted_gets_a_new_one() {
+    use rawdawg_project::Command;
+    // the channel, in both modes
+    for song in [false, true] {
+        let mut h = Harness::new(None);
+        let gone = h.app.selected_channel.unwrap();
+        record_a_late_note(&mut h, song, |h| assert!(h.app.try_apply(Command::RemoveChannel { id: gone })));
+        let notes = recorded_notes(&h);
+        assert_eq!(notes.len(), 1, "song {song}: {}", h.app.status_line);
+        assert!(h.app.project.channel(notes[0].1).is_some(), "song {song}: on a channel of the project");
+        assert_eq!(h.app.selected_channel, Some(notes[0].1));
+        rawdawg_project::validate(&h.app.project).unwrap();
+    }
+    // the pattern
+    let mut h = Harness::new(None);
+    let first = h.app.project.patterns[0].clone();
+    let other = rawdawg_project::Pattern { id: rawdawg_types::PatternId::new(), name: "Other".into(), ..first.clone() };
+    assert!(h.app.try_apply(Command::AddPattern { pattern: other.clone() }));
+    h.app.project.selected_pattern = Some(first.id);
+    record_a_late_note(&mut h, false, |h| assert!(h.app.try_apply(Command::RemovePattern { id: first.id })));
+    let notes = recorded_notes(&h);
+    assert_eq!(notes.len(), 1, "{}", h.app.status_line);
+    assert_ne!(notes[0].0, other.id, "not into another pattern's notes");
+    assert_eq!(h.app.project.selected_pattern, Some(notes[0].0));
+}
+
 #[test]
 fn audio_takes_are_aligned_placed_as_clips_and_recovered_after_a_crash() {
     use rawdawg_audio_io::capture::{CaptureProducer, InputChannels};
@@ -3302,9 +3582,10 @@ fn audio_takes_are_aligned_placed_as_clips_and_recovered_after_a_crash() {
     std::thread::sleep(std::time::Duration::from_millis(50));
     let (wav, journal) = (writer.wav_path.clone(), writer.journal_path.clone());
     let (j, _queue) = writer.stop().unwrap();
+    let audio = recorded_audio(&wav, &journal, tid, &j);
     assert_eq!(j.frames_written, 72_000);
     let clips = h.app.project.clips.len();
-    h.app.place_take(&wav, &journal, tid, j.start_project_frame, j.frames_written, j.lost_frames, 48_000);
+    assert!(h.app.place_take(&audio));
     assert_eq!(h.app.project.clips.len(), clips + 1);
     let clip = h.app.project.clips.last().unwrap().clone();
     assert_eq!(clip.track_id, tid);
@@ -7254,8 +7535,9 @@ fn a_loopback_take_of_the_metronome_measures_the_recording_latency() {
     std::thread::sleep(std::time::Duration::from_millis(50));
     let (wav, journal) = (writer.wav_path.clone(), writer.journal_path.clone());
     let (j, _queue) = writer.stop().unwrap();
+    let audio = recorded_audio(&wav, &journal, tid, &j);
     assert_eq!((j.frames_written, j.lost_frames), (frames as u64, 0), "the whole take was captured");
-    h.app.place_take(&wav, &journal, tid, j.start_project_frame, j.frames_written, j.lost_frames, 48_000);
+    assert!(h.app.place_take(&audio));
     let clip = h.app.project.clips.last().unwrap().clone();
     // measure: 12 ms late, eight clicks, tight
     h.app.prefs.record_offset_ms = 3.0;

@@ -3351,6 +3351,7 @@ impl App {
         self.poll_midi();
         self.poll_record();
         self.poll_audio_take();
+        self.place_finished_takes();
         self.sample_input_meter();
         self.commit_quiet_midi_changes();
         automation::poll_capture(self);

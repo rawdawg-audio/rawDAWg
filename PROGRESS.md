@@ -8,6 +8,15 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - **Environment used:** Ubuntu 22.04 (WSL2, WSLg), Rust 1.99.0, 16 cores. Audio output available through WSLg's PulseAudio bridge via ALSA (`Default Audio Device`), which is *not* a real Ubuntu desktop/hardware device. No Windows machine, no display screenshots captured, no MIDI hardware, no independent plugin hosts or validators installed.
 - **Build label:** pre-release (version 0.1.0 in `Cargo.toml`; releases are versioned by tag through `.github/workflows/release.yml`).
 
+### A finished recording is never dropped (2026-12-24, IO-03, IO-04, issues #203, #204, #268, branch `fix/lost-recordings` from `main` at `9626518`, plan `docs/plans/finished-takes-are-kept.md`)
+
+- Fixed: a take that ended was reported as recorded although the project had refused it, and an audio take's files were deleted. It happened when its track, channel or pattern was deleted or the pattern shortened while recording, and when a drag or the quantize preview was open at Stop. A take now stays queued until the project accepts it, and gets a new track, channel or pattern where its own is gone.
+- Fixed with it: a deleted track stayed armed; a take kept in `recovery/takes` after a failed import was never offered again (`scan_unplaced`, was `scan_unfinished`); saving, closing or replacing a never-saved project deleted such a take with the working folder; recovering a never-saved project after a crash left its unfinished recording behind; an unfinished recording without audio added an empty "Recovered" track at every open (#268).
+- Tests: nine new, listed in the plan. 16 mutations, all caught (plan).
+- Commands (Ubuntu 22.04 on WSL2, all exit 0): `cargo fmt --all -- --check`; clippy for the workspace and for `x86_64-pc-windows-msvc`; `cargo test --workspace --locked` (run as `-p rawdawg` and the other crates: 1,536 passed, 8 ignored); `cargo xtask verify --suite headless` (MIDI-02 `BLOCKED`: no ALSA sequencer) and `--suite plugins` (PL-03, PL-04 and PL-05 `BLOCKED`: validators and an independent host).
+- Not run: a recording from real audio or MIDI hardware, and Windows.
+- Open: a real input device and MIDI keyboard (HW-01, MIDI-01, E2E-03); takes that fail while they are written (#162) or pass 4 GiB (#165).
+
 ### Velocity of each MIDI input device (2026-12-22, IO-01, IO-03, issue #94, branch `feat/midi-input-velocity` from `main` at `92ee1c5`, ADR 0023, plan `docs/plans/midi-input-velocity.md`)
 
 - Done: in Settings › MIDI input each enabled device has a velocity multiplier (0.25×–4.00×), an optional fixed velocity, a monitor of its last note (`40 → 80`) and Reset. The device's thread adjusts a note-on once, after the parser and before the route and the display (`DeviceThread::receive`, `VelocityCell`: one atomic word, no reconnection), so native instruments, hosted plugins and takes get the same note. Kept in the preferences (`midi_velocity`) by the device's name without its ALSA address.

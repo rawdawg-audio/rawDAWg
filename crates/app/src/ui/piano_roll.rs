@@ -794,6 +794,14 @@ pub(crate) fn quantize_previewing(app: &App) -> bool {
     app.piano_roll.quantize.as_ref().is_some_and(|q| q.previewing)
 }
 
+/// Take the quantize preview back for an edit that must not wait for it (a finished recording):
+/// the dialog, still open with Preview on, previews the notes as they are then on its next frame.
+pub(crate) fn suspend_quantize_preview(app: &mut App) {
+    if app.history.owns_gesture(QUANTIZE) {
+        let _ = app.history.cancel_gesture(QUANTIZE, &mut app.project);
+    }
+}
+
 /// The quantize dialog belongs to the project it was opened in: a project switch (Open, New,
 /// Recover) closes it with the notes it captured, so nothing of it acts on the next project.
 /// (Its preview, if one were on, went with the history it was held in.)
