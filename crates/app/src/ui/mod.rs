@@ -1978,16 +1978,20 @@ impl App {
         self.live_route.set_destination(self.selected_channel, &ui_controls);
     }
 
-    /// The transport plays or counts in: what Stop ends (the toolbar's Stop, Space).
-    pub(crate) fn transport_running(&self) -> bool {
-        let status = match &self.audio {
+    /// What the running engine reports, if one runs.
+    pub(crate) fn engine_status(&self) -> Option<&rawdawg_audio_engine::EngineStatus> {
+        match &self.audio {
             AudioState::Running(s) => Some(&s.handle.status),
             #[cfg(test)]
-            _ => self.test_engine.as_ref().map(|e| &e.status),
+            _ => self.test_engine.as_ref().map(|e| &*e.status),
             #[cfg(not(test))]
             _ => None,
-        };
-        status.is_some_and(|s| s.count_in_frames.load(std::sync::atomic::Ordering::Relaxed) > 0 || s.playing.load(std::sync::atomic::Ordering::Relaxed))
+        }
+    }
+
+    /// The transport plays or counts in: what Stop ends (the toolbar's Stop, Space).
+    pub(crate) fn transport_running(&self) -> bool {
+        self.engine_status().is_some_and(|s| s.count_in_frames.load(std::sync::atomic::Ordering::Relaxed) > 0 || s.playing.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     pub(crate) fn is_playing(&self) -> bool {

@@ -306,6 +306,11 @@ impl App {
                     // open here lost its end with an engine that went away
                     self.finish_take(clock);
                     self.start_take(frame, rate, mode, revision);
+                    // played to what is heard: late by the mix's latency, the clicks too
+                    let late = self.engine_status().map_or(0, |s| i64::from(s.output_latency.load(std::sync::atomic::Ordering::Relaxed)));
+                    if let Some(take) = self.record.take.as_mut() {
+                        take.heard_late(late, frame, clock);
+                    }
                 }
                 Recorded::Event(_) | Recorded::ArpRelease { .. } => {
                     if let Some(take) = self.record.take.as_mut() {

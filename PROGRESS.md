@@ -8,6 +8,14 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - **Environment used:** Ubuntu 22.04 (WSL2, WSLg), Rust 1.99.0, 16 cores. Audio output available through WSLg's PulseAudio bridge via ALSA (`Default Audio Device`), which is *not* a real Ubuntu desktop/hardware device. No Windows machine, no display screenshots captured, no MIDI hardware, no independent plugin hosts or validators installed.
 - **Build label:** pre-release (version 0.1.0 in `Cargo.toml`; releases are versioned by tag through `.github/workflows/release.yml`).
 
+### Parts in time when an effect adds latency (2026-12-25, issues #138, #141, #143, #144, #146, branch `fix/latency-alignment` from `main` at `9626518`, ADR 0024)
+
+- Done: audio clips, the metronome and the count-in, sidechains and insert automation are delayed with the audio they belong to; an export and each stem start at the chosen start and keep their end; a MIDI take is placed by what was heard.
+- Decision: monitored input is not delayed (ADR 0024, accepted limitations).
+- Tests: seven in `crates/audio-engine/tests/latency.rs` (each project against itself without the latency, sample by sample, with plan swaps, allocations and dropped events counted), one in the recorder, one in the app. Tests that expected the silence at the start of an export were changed. Mutations: 21, all caught, one of them only after the short-loop test was made denser.
+- Commands (Ubuntu 22.04 on WSL2, all exit 0): `cargo fmt --all -- --check`; clippy for the workspace and for `x86_64-pc-windows-msvc`; `cargo test --workspace --locked` (1536 passed, 8 ignored); `cargo xtask verify --suite headless` (MIDI-02 `BLOCKED`: no ALSA sequencer) and `--suite plugins` (PL-03, PL-04 and PL-05 `BLOCKED`: validators and an independent host).
+- Not run: Windows, real audio and MIDI hardware, and a hosted third-party plugin with latency.
+
 ### Velocity of each MIDI input device (2026-12-22, IO-01, IO-03, issue #94, branch `feat/midi-input-velocity` from `main` at `92ee1c5`, ADR 0023, plan `docs/plans/midi-input-velocity.md`)
 
 - Done: in Settings › MIDI input each enabled device has a velocity multiplier (0.25×–4.00×), an optional fixed velocity, a monitor of its last note (`40 → 80`) and Reset. The device's thread adjusts a note-on once, after the parser and before the route and the display (`DeviceThread::receive`, `VelocityCell`: one atomic word, no reconnection), so native instruments, hosted plugins and takes get the same note. Kept in the preferences (`midi_velocity`) by the device's name without its ALSA address.

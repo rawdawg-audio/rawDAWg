@@ -122,7 +122,8 @@ fn playback_and_export_sound_as_the_steps_written_as_notes_at_any_block_size_and
     }
     let export = |p: &Project| render_project(p, &OfflineOptions { tail_seconds: 0.5, ..Default::default() }).unwrap().0;
     assert!(export(&arp) == export(&written));
-    assert!(export(&arp)[..BAR - 4096] == played(&arp, TransportMode::Pattern, BAR, 256)[..BAR - 4096], "export equals playback");
+    // (playback is later by the master limiter's lookahead, 48 frames)
+    assert!(export(&arp)[..BAR - 4096] == played(&arp, TransportMode::Pattern, BAR, 256)[48..BAR - 4096 + 48], "export equals playback");
 }
 
 /// `p`'s pattern looped over three bars of a song, 120 BPM, then 60 from beat 2, then 400 from an

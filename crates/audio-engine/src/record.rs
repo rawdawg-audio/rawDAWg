@@ -42,6 +42,10 @@ pub struct Take {
     rate: SampleRate,
     /// Latency compensation subtracted from every event (frames).
     offset_frames: i64,
+    /// How late the performer heard the song and its clicks ([`Self::heard_late`]), and what the
+    /// transport clock is ahead of the playhead by until the take's first loop wrap.
+    heard_late: i64,
+    first_pass: i64,
     /// Notes held, in the order they were pressed (a release ends the notes the rack's note
     /// stage ends: `note_stage::release_reaches`).
     open: Vec<HeldNote>,
@@ -72,6 +76,8 @@ impl Take {
             tempo,
             rate,
             offset_frames,
+            heard_late: 0,
+            first_pass: 0,
             open: Vec::new(),
             ended: Vec::new(),
             presses: 0,
@@ -80,6 +86,24 @@ impl Take {
             late_events: 0,
             pedals: [None; 16],
         }
+    }
+
+    /// The song this take is played to is heard `frames` late (its effects' latency): what is
+    /// played goes that much earlier, to what it was played to. The recording started at project
+    /// frame `frame`, transport clock `clock`.
+    pub fn heard_late(&mut self, frames: i64, frame: i64, clock: i64) {
+        self.heard_late = frames.max(0);
+        self.first_pass = clock - frame;
+    }
+
+    /// Where the song was heard to be when `ev` was played: after a loop wrap the end of the
+    /// pattern is still heard for a while. Before the take's start, its start.
+    fn heard_at(&self, ev: &RecordedEvent) -> i64 {
+        let at = ev.frame - self.heard_late;
+        if at >= 0 || !self.wrap || ev.clock - ev.frame <= self.first_pass {
+            return at.max(0);
+        }
+        at.rem_euclid(self.tempo.tick_to_frame(Tick(self.length_ticks), self.rate).max(1))
     }
 
     /// The tick a performed frame is saved at: on the sample-rounded timeline the schedule
@@ -147,7 +171,7 @@ impl Take {
 
     /// Feed one applied event. Returns true when it changed the take.
     pub fn push(&mut self, ev: RecordedEvent) -> bool {
-        let frame = ev.frame;
+        let frame = self.heard_at(&ev);
         let e = ev.event;
         // mouse/preview auditions are not performances
         if matches!(e.source, EventSource::Mouse | EventSource::Preview) {
@@ -406,6 +430,35 @@ mod tests {
         assert_eq!(t.notes[0].tick.0, 970, "off-grid timing preserved (not snapped)");
         assert_eq!(t.notes[0].duration_ticks.0, 480);
         assert_eq!(t.notes[0].pitch, 60);
+    }
+
+    #[test]
+    fn a_take_played_to_a_song_heard_late_goes_where_it_was_heard() {
+        // 1 000 frames (40 ticks) late, a one-bar pattern of 96 000 frames, three passes
+        let mut t = take(true, 0.0);
+        t.heard_late(1000, 0, 500);
+        let play = |t: &mut Take, id: u32, clock: i64| {
+            for (on, clock) in [(true, clock), (false, clock + 2500)] {
+                let ev = if on { TimedEvent::note_on(0, EventSource::MidiDevice(0), 0, id, 60, 0.9) } else { TimedEvent::note_off(0, EventSource::MidiDevice(0), 0, id, 60) };
+                t.push(RecordedEvent { frame: clock.rem_euclid(96_000), clock: clock + 500, event: ev });
+            }
+        };
+        // to beat 2; ahead of the first downbeat (nothing was before it); to the second pass's
+        // downbeat; to the last sixteenth of the second pass, heard after the third began
+        for (id, clock) in [(1, 25_000), (2, 750), (3, 97_000), (4, 192_000 - 100 + 1000)] {
+            play(&mut t, id, clock);
+        }
+        assert_eq!(t.notes.iter().map(|n| n.tick.0).collect::<Vec<_>>(), [960, 0, 0, 3836]);
+        assert_eq!(t.notes[..3].iter().map(|n| n.duration_ticks.0).collect::<Vec<_>>(), [100; 3], "as long as they were held");
+        // a song take does not wrap: what came before its start goes to it
+        let mut t = take(false, 0.0);
+        t.heard_late(1000, 0, 0);
+        t.push(on(400, 1, 60));
+        t.push(on(25_000, 2, 62));
+        t.finish(30_000);
+        let mut ticks: Vec<_> = t.notes.iter().map(|n| n.tick.0).collect();
+        ticks.sort();
+        assert_eq!(ticks, [0, 960]);
     }
 
     #[test]

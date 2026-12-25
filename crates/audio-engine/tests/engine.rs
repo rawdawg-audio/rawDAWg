@@ -713,17 +713,17 @@ fn insert_latency_is_compensated_at_summing_points_within_one_frame() {
     let r = render_song_or_pattern(&reference);
     let out = render_song_or_pattern(&p);
     let (on_ref, on_out) = (first_onset(&r), first_onset(&out));
-    assert_eq!(on_out, on_ref + 1000, "master output is delayed by the longest path (1000 frames) once, not twice");
+    assert_eq!(on_out, on_ref, "an export starts with the song: the longest path (1000 frames) counts once, not twice, and is dropped");
     // the summed signal is exactly twice the reference (both paths aligned): compare shapes
     let n = 20_000;
-    let err = (0..n).map(|i| (out[i + 1000] - 2.0 * r[i]).abs()).fold(0.0f32, f32::max);
+    let err = (0..n).map(|i| (out[i] - 2.0 * r[i]).abs()).fold(0.0f32, f32::max);
     assert!(err < 1e-4, "misaligned parallel paths: max error {err}");
     // bypassing the latency insert keeps the alignment (true bypass retains latency)
     let mut bypassed = p.clone();
     bypassed.mixer_channel_mut(bus).unwrap().inserts[0].bypass = true;
     let outb = render_song_or_pattern(&bypassed);
-    assert_eq!(first_onset(&outb), on_ref + 1000);
-    let errb = (0..n).map(|i| (outb[i + 1000] - 2.0 * r[i]).abs()).fold(0.0f32, f32::max);
+    assert_eq!(first_onset(&outb), on_ref);
+    let errb = (0..n).map(|i| (outb[i] - 2.0 * r[i]).abs()).fold(0.0f32, f32::max);
     assert!(errb < 1e-4, "bypass broke the alignment: {errb}");
     // compile reports the output latency
     let limits = EngineLimits::DEFAULT;
@@ -1533,10 +1533,14 @@ fn render_with_swaps(project: &Project, swaps: &[(&Project, usize)], blocks: usi
     out
 }
 
-/// The first `blocks` blocks of the project's export, laid out like [`render_with_swaps`].
+/// The first `blocks` blocks of the project's export, laid out like [`render_with_swaps`] and as
+/// late: playback has its effects' latency and the master limiter's lookahead (48 frames), which
+/// an export drops.
 fn export_blocks(project: &Project, blocks: usize) -> Vec<f32> {
     let (l, r, _) = render_project(project, &OfflineOptions { block_frames: 256, ..Default::default() }).unwrap();
     assert!(l.len() >= blocks * 256);
+    let late = compile(project, 1, 256, &EngineLimits::DEFAULT, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().output_latency as usize + 48;
+    let [l, r] = [l, r].map(|x| [vec![0.0f32; late], x].concat());
     (0..blocks).flat_map(|b| l[b * 256..(b + 1) * 256].iter().chain(&r[b * 256..(b + 1) * 256]).copied()).collect()
 }
 
@@ -1548,7 +1552,13 @@ fn assert_heard(what: &str, base: &Project, swaps: &[(&Project, usize)], result:
     let first = swaps[0].1;
     let settled = swaps.iter().map(|s| s.1).max().unwrap() + 60; // 0.32 s: every smoother at its target
     let before = render_with_swaps(base, &[], BLOCKS);
-    assert_eq!(before, export_blocks(base, BLOCKS), "{what}: playing the project unedited is its export");
+    // (an oversampled effect rings a little ahead of a note: that of the first one lies before the
+    // song's start, which an export does not hold)
+    let export = export_blocks(base, BLOCKS);
+    let start = export.iter().position(|v| *v != 0.0).unwrap();
+    assert!(peak(&before[..start]) < 1e-4);
+    assert_eq!(before[start..256], export[start..256], "{what}: playing the project unedited is its export");
+    assert_eq!(before[512..], export[512..], "{what}: playing the project unedited is its export");
     let after = export_blocks(result, BLOCKS);
     let live = render_with_swaps(base, swaps, BLOCKS);
     let window = settled * 512..BLOCKS * 512;

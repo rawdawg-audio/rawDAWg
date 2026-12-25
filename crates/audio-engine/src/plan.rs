@@ -106,7 +106,75 @@ pub struct MixerNode {
     /// Latency at this node's input (max over its sources) and output (+ inserts).
     pub latency_in: u32,
     pub latency_out: u32,
+    /// The audio clips playing into this node, delayed by `latency_in` like its other sources.
+    /// `None`: no clip plays here, or nothing here is late, and clips go straight into `buffer`.
+    pub clips: Option<ClipBus>,
 }
+
+/// Where a node's audio clips are summed before their compensation delay.
+pub struct ClipBus {
+    pub buffer: AudioBuffer,
+    pub comp_frames: usize,
+    pub comp: [DelayLine; 2],
+}
+
+/// Automation on its way to an insert: the audio a value belongs to arrives there later, by the
+/// latency before the insert, so the value waits as long. In the order it falls due (the wait is
+/// the same for all). Bounded; allocated off the audio thread.
+pub struct LateParams {
+    queue: std::collections::VecDeque<LateParam>,
+    capacity: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LateParam {
+    /// Frame of the engine's own count of rendered frames.
+    pub due: u64,
+    pub id: rawdawg_types::ParamId,
+    pub value: f32,
+}
+
+impl LateParams {
+    pub fn new(capacity: usize) -> Self {
+        Self { queue: std::collections::VecDeque::with_capacity(capacity), capacity }
+    }
+    /// `false` when full (nothing is allocated here).
+    pub fn push(&mut self, p: LateParam) -> bool {
+        let room = self.queue.len() < self.capacity;
+        if room {
+            self.queue.push_back(p);
+        }
+        room
+    }
+    /// The next value due before frame `end`.
+    pub fn pop_before(&mut self, end: u64) -> Option<LateParam> {
+        if self.queue.front()?.due >= end { None } else { self.queue.pop_front() }
+    }
+}
+
+/// Room for every automation value that can wait `delay` frames for one insert, whose values are
+/// scheduled at `frames` (ascending): the densest stretch of the song that long, twice over
+/// for a seek or a loop wrap inside it, the whole loop as often as it fits, and the values a
+/// restore writes.
+fn late_capacity(frames: &[i64], delay: u32, max_frames: usize, (loop_start, loop_end): (i64, i64)) -> usize {
+    if frames.is_empty() || delay == 0 {
+        return 0;
+    }
+    let window = i64::from(delay) + max_frames as i64;
+    let (mut most, mut lo) = (0usize, 0usize);
+    for hi in 0..frames.len() {
+        while frames[hi] - frames[lo] > window {
+            lo += 1;
+        }
+        most = most.max(hi - lo + 1);
+    }
+    let in_loop = frames.partition_point(|f| *f < loop_end).saturating_sub(frames.partition_point(|f| *f < loop_start));
+    let passes = (window / (loop_end - loop_start).max(1)) as usize + 2;
+    (2 * most).max(in_loop.saturating_mul(passes)).saturating_add(256).min(MAX_LATE_PARAMS)
+}
+
+/// Most automation values that wait for one insert.
+const MAX_LATE_PARAMS: usize = 1 << 16;
 
 /// One effect in a mixer channel's insert chain.
 pub struct InsertNode {
@@ -124,6 +192,14 @@ pub struct InsertNode {
     pub dry: [DelayLine; 2],
     /// Processor slot (event stage / meter index).
     pub slot: usize,
+    /// How late the audio is when it reaches this insert: the node's `latency_in` and the
+    /// inserts before it. Automation waits as long (`late`).
+    pub input_latency: u32,
+    pub late: LateParams,
+    /// Delay of the node's sidechain signal after this insert, so that it reaches the next one
+    /// with the audio (0: no sidechain, no later insert, or no latency here).
+    pub sidechain_frames: usize,
+    pub sidechain_comp: [DelayLine; 2],
 }
 
 /// A send edge into another mixer channel (main input or sidechain).
@@ -195,6 +271,8 @@ pub struct Plan {
     pub fx_in: AudioBuffer,
     /// Latency from the master's sources to its output, frames (published for UI/export).
     pub output_latency: u32,
+    /// Delay of the metronome and the count-in by `output_latency`: a click falls on the beat heard.
+    pub click_comp: DelayLine,
     /// Audio clips of unmuted tracks (song mode), sorted by start frame.
     pub audio_clips: Vec<AudioClipNode>,
 }
@@ -588,6 +666,10 @@ pub fn compile_with(
                 latency,
                 dry: [DelayLine::new(latency as usize), DelayLine::new(latency as usize)],
                 slot,
+                input_latency: 0,
+                late: LateParams::new(0),
+                sidechain_frames: 0,
+                sidechain_comp: [DelayLine::new(0), DelayLine::new(0)],
             });
         }
         let mut keys: Vec<SendKey> = Vec::with_capacity(m.sends.len());
@@ -633,6 +715,7 @@ pub fn compile_with(
             comp: [DelayLine::new(0), DelayLine::new(0)],
             latency_in: 0,
             latency_out: 0,
+            clips: None,
         });
     }
     for mi in 0..mixer.len() {
@@ -816,6 +899,34 @@ pub fn compile_with(
     let loop_frames = (song_schedule.loop_start_frame, song_schedule.loop_end_frame);
     let (audio_clips, stream_worker) = audio_clip_nodes(project, &tempo, rate, master_index, assets, loop_frames);
     let _ = Db::UNITY;
+    for clip in &audio_clips {
+        let node = &mut mixer[clip.mixer_index];
+        let need = node.latency_in as usize;
+        if need > 0 && node.clips.is_none() {
+            node.clips = Some(ClipBus { buffer: AudioBuffer::new(2, max_frames), comp_frames: need, comp: [DelayLine::new(need), DelayLine::new(need)] });
+        }
+    }
+    // what each late insert's automation and sidechain wait for
+    for node in mixer.iter_mut() {
+        let last = node.inserts.len().saturating_sub(1);
+        let mut late = node.latency_in;
+        for (ii, ins) in node.inserts.iter_mut().enumerate() {
+            ins.input_latency = late;
+            if late > 0 {
+                let capacity = |s: &Schedule| {
+                    let frames: Vec<i64> = s.params.iter().filter(|p| usize::from(p.slot) == ins.slot).map(|p| p.frame).collect();
+                    late_capacity(&frames, late, max_frames, (s.loop_start_frame, s.loop_end_frame))
+                };
+                ins.late = LateParams::new(capacity(&pattern_schedule).max(capacity(&song_schedule)));
+            }
+            if node.sidechain_fed && ii < last && ins.latency > 0 {
+                let need = ins.latency as usize;
+                ins.sidechain_frames = need;
+                ins.sidechain_comp = [DelayLine::new(need), DelayLine::new(need)];
+            }
+            late += ins.latency;
+        }
+    }
     let plan = Plan {
         revision,
         commands_before: 0,
@@ -841,6 +952,7 @@ pub fn compile_with(
         slot_instances: slot_instances.clone(),
         fx_in: AudioBuffer::new(2, max_frames),
         output_latency,
+        click_comp: DelayLine::new(output_latency as usize),
     };
     let slot_map: HashMap<InstanceId, usize> = slot_instances.iter().enumerate().map(|(i, id)| (*id, i)).collect();
     Ok(CompileOutput { stream_worker, missing_plugins, plan, table_senders, fingerprints, slots: slot_map, output_latency })
@@ -886,6 +998,7 @@ impl Plan {
                 comp: [DelayLine::new(0), DelayLine::new(0)],
                 latency_in: 0,
                 latency_out: 0,
+                clips: None,
             }],
             mixer_order: vec![0],
             master_index: 0,
@@ -905,6 +1018,7 @@ impl Plan {
             slot_instances: vec![],
             fx_in: AudioBuffer::new(2, max_frames),
             output_latency: 0,
+            click_comp: DelayLine::new(0),
         }
     }
 
@@ -965,7 +1079,8 @@ impl Plan {
     ///   smoothers continue sample for sample); hosted plugins move their running audio half
     ///   through `migrate_from`.
     /// - Latency compensation and dry lines of channels, mixer nodes, inserts and sends that
-    ///   still exist carry their contents when their lengths match.
+    ///   still exist carry their contents when their lengths match, and so do those of a node's
+    ///   audio clips, an insert's sidechain, the automation on its way to it, and the clicks.
     /// - Their gain and mix smoothers continue from the level that is playing toward the value
     ///   this plan was compiled with: an edited volume glides to the new value, an unchanged
     ///   one stays where it is.
@@ -1019,6 +1134,11 @@ impl Plan {
             if node.comp_frames == prev.comp_frames {
                 std::mem::swap(&mut node.comp, &mut prev.comp);
             }
+            if let (Some(c), Some(p)) = (&mut node.clips, &mut prev.clips)
+                && c.comp_frames == p.comp_frames
+            {
+                std::mem::swap(&mut c.comp, &mut p.comp);
+            }
             for ins in node.inserts.iter_mut() {
                 let Some(p) = prev.inserts.iter_mut().find(|o| o.instance_id == ins.instance_id) else { continue };
                 if ins.carry_over {
@@ -1028,6 +1148,18 @@ impl Plan {
                 ins.mix.continue_from(&p.mix);
                 if ins.latency == p.latency {
                     std::mem::swap(&mut ins.dry, &mut p.dry);
+                }
+                if ins.sidechain_frames == p.sidechain_frames {
+                    std::mem::swap(&mut ins.sidechain_comp, &mut p.sidechain_comp);
+                }
+                if ins.input_latency == p.input_latency {
+                    // moved, not swapped: this plan's queue has the room its automation needs.
+                    // One that no longer fits is restored by the chase after the swap
+                    while let Some(v) = p.late.pop_before(u64::MAX) {
+                        if !ins.late.push(v) {
+                            break;
+                        }
+                    }
                 }
             }
             // the same edges in both plans: one merge over the key orders prepared at compile time
@@ -1050,5 +1182,8 @@ impl Plan {
             }
         }
         std::mem::swap(&mut self.master_limiter, &mut old.master_limiter);
+        if self.output_latency == old.output_latency {
+            std::mem::swap(&mut self.click_comp, &mut old.click_comp);
+        }
     }
 }
