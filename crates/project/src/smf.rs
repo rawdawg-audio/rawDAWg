@@ -7,6 +7,7 @@
 //! one conductor track plus one track per channel at PPQ 960.
 
 use crate::model::*;
+use crate::arrangement::{entry_state, SplitLinks};
 use midly::num::{u4, u7, u15, u24, u28};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
 use rawdawg_types::units::{PPQ, Tick, UsPerQuarter};
@@ -428,6 +429,7 @@ pub fn export_pattern(project: &Project, pattern_id: rawdawg_types::PatternId) -
 /// Export the song as SMF type 1 (conductor track + one track per channel, PPQ 960).
 pub fn export_song<'a>(project: &'a Project) -> Result<Vec<u8>, SmfError> {
     let mut smf = Smf::new(Header::new(Format::Parallel, Timing::Metrical(u15::new(PPQ as u16))));
+    let split_links = SplitLinks::of(project);
     // conductor
     let mut cond: Vec<(i64, u8, TrackEventKind<'a>)> = Vec::new();
     cond.push((0, 0, TrackEventKind::Meta(MetaMessage::TrackName(project.name.as_bytes()))));
@@ -451,12 +453,17 @@ pub fn export_song<'a>(project: &'a Project) -> Result<Vec<u8>, SmfError> {
             evs.push((n.end_tick().0, 2, TrackEventKind::Midi { channel, message: MidiMessage::NoteOff { key, vel: u7::new(0) } }));
         }
         // controllers from every clip of this channel's patterns (same expansion as notes)
-        for clip in project.clips.iter().filter(|c| !c.muted) {
+        for (clip_index, clip) in project.clips.iter().enumerate().filter(|(_, c)| !c.muted) {
             let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &clip.content else { continue };
             let Some(pat) = project.pattern(*pattern_id) else { continue };
             let plen = pat.length_ticks.0.max(1);
             let reps = if *looped { ((clip.length_ticks.0 + source_offset_ticks.0 + plen - 1) / plen).max(1) } else { 1 };
             for lane in pat.lanes.iter().filter(|l| l.channel_id == ch.id) {
+                if !split_links.continues[clip_index] {
+                    for (midi_channel, kind) in entry_state(lane, plen, source_offset_ticks.0, *looped) {
+                        evs.push((clip.start_tick.0, 1, TrackEventKind::Midi { channel: u4::new(midi_channel.min(15)), message: controller_message(kind) }));
+                    }
+                }
                 for rep in 0..reps {
                     for c in &lane.controllers {
                         let local = c.tick.0 + rep * plen - source_offset_ticks.0;
@@ -464,16 +471,7 @@ pub fn export_song<'a>(project: &'a Project) -> Result<Vec<u8>, SmfError> {
                             continue;
                         }
                         let channel = u4::new(c.channel.min(15));
-                        let message = match c.kind {
-                            ControllerKind::Cc { cc, value } => {
-                                MidiMessage::Controller { controller: u7::new(cc.min(127)), value: u7::new((value.clamp(0.0, 1.0) * 127.0).round() as u8) }
-                            }
-                            ControllerKind::PitchBend { value } => {
-                                MidiMessage::PitchBend { bend: midly::PitchBend(midly::num::u14::new(rawdawg_types::events::bend_to_midi(value))) }
-                            }
-                            ControllerKind::ChannelPressure { value } => MidiMessage::ChannelAftertouch { vel: u7::new((value.clamp(0.0, 1.0) * 127.0).round() as u8) },
-                        };
-                        evs.push((clip.start_tick.0 + local, 1, TrackEventKind::Midi { channel, message }));
+                        evs.push((clip.start_tick.0 + local, 1, TrackEventKind::Midi { channel, message: controller_message(c.kind) }));
                     }
                 }
             }
@@ -483,6 +481,14 @@ pub fn export_song<'a>(project: &'a Project) -> Result<Vec<u8>, SmfError> {
     let mut out = Vec::new();
     smf.write_std(&mut out).map_err(|e| SmfError::Write(e.to_string()))?;
     Ok(out)
+}
+
+fn controller_message(kind: ControllerKind) -> MidiMessage {
+    match kind {
+        ControllerKind::Cc { cc, value } => MidiMessage::Controller { controller: u7::new(cc.min(127)), value: u7::new((value.clamp(0.0, 1.0) * 127.0).round() as u8) },
+        ControllerKind::PitchBend { value } => MidiMessage::PitchBend { bend: midly::PitchBend(midly::num::u14::new(rawdawg_types::events::bend_to_midi(value))) },
+        ControllerKind::ChannelPressure { value } => MidiMessage::ChannelAftertouch { vel: u7::new((value.clamp(0.0, 1.0) * 127.0).round() as u8) },
+    }
 }
 
 /// Sort by (tick, priority: meta 0/1, note-off 2, note-on 3) and delta-encode, ending with EndOfTrack.

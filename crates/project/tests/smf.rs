@@ -395,3 +395,72 @@ fn a_note_across_a_split_ends_in_the_midi_export_where_song_playback_ends_it() {
     placed.clips[1].split_from = None;
     assert_eq!(notes(export_song(&placed).unwrap()), [(0, 480)], "two clips placed to meet");
 }
+
+
+#[test]
+fn midi_export_restores_controllers_at_a_clip_or_range_entry_but_not_a_split_seam() {
+    use midly::{MidiMessage, TrackEventKind};
+    use rawdawg_project::smf::{export_song, range_view};
+
+    let mut p = song();
+    let lane = &mut p.patterns[0].lanes[0];
+    lane.notes = vec![Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: NoteId::new(),
+        tick: Tick(960),
+        duration_ticks: Tick(480),
+        pitch: 60,
+        velocity: 0.8,
+        channel: 0,
+    }];
+    lane.controllers = vec![
+        ControllerEvent { id: ControllerEventId::new(), tick: Tick(100), channel: 0, kind: ControllerKind::Cc { cc: 64, value: 1.0 } },
+        ControllerEvent { id: ControllerEventId::new(), tick: Tick(200), channel: 0, kind: ControllerKind::PitchBend { value: 0.5 } },
+        ControllerEvent { id: ControllerEventId::new(), tick: Tick(300), channel: 0, kind: ControllerKind::Cc { cc: 11, value: 0.75 } },
+    ];
+
+    let start_events = |bytes: &[u8]| {
+        let smf = midly::Smf::parse(bytes).unwrap();
+        let mut tick = 0u64;
+        let mut messages = Vec::new();
+        for event in &smf.tracks[1] {
+            tick += u64::from(event.delta.as_int());
+            if tick == 0 {
+                if let TrackEventKind::Midi { message, .. } = &event.kind {
+                    messages.push(message.clone());
+                }
+            }
+        }
+        messages
+    };
+    let assert_entry_state = |bytes: &[u8]| {
+        let messages = start_events(bytes);
+        let cc64 = messages.iter().position(|m| matches!(m, MidiMessage::Controller { controller, value } if controller.as_int() == 64 && value.as_int() == 127)).expect("held sustain at clip entry");
+        let bend = messages.iter().position(|m| matches!(m, MidiMessage::PitchBend { .. })).expect("pitch bend at clip entry");
+        let expression = messages.iter().position(|m| matches!(m, MidiMessage::Controller { controller, value } if controller.as_int() == 11 && value.as_int() == 95)).expect("expression at clip entry");
+        let note = messages.iter().position(|m| matches!(m, MidiMessage::NoteOn { .. })).expect("note at clip entry");
+        assert!(cc64 < note && bend < note && expression < note, "controller state must precede the first note: {messages:?}");
+    };
+
+    p.clips[0].length_ticks = Tick(2880);
+    p.clips[0].content = ClipContent::Pattern { pattern_id: p.patterns[0].id, source_offset_ticks: Tick(960), looped: false };
+    assert_entry_state(&export_song(&p).unwrap());
+
+    let mut loop_song = p.clone();
+    loop_song.clips[0].length_ticks = Tick(3840);
+    loop_song.clips[0].content = ClipContent::Pattern { pattern_id: loop_song.patterns[0].id, source_offset_ticks: Tick::ZERO, looped: true };
+    assert_entry_state(&export_song(&range_view(&loop_song, 960, 1920)).unwrap());
+
+    let mut split_song = loop_song;
+    let left = Clip { length_ticks: Tick(960), content: ClipContent::Pattern { pattern_id: split_song.patterns[0].id, source_offset_ticks: Tick::ZERO, looped: false }, ..split_song.clips[0].clone() };
+    let right = Clip { id: ClipId::new(), split_from: Some(left.id), start_tick: Tick(960), length_ticks: Tick(2880), content: ClipContent::Pattern { pattern_id: split_song.patterns[0].id, source_offset_ticks: Tick(960), looped: false }, ..left.clone() };
+    split_song.clips = vec![left, right];
+    let split_bytes = export_song(&split_song).unwrap();
+    let smf = midly::Smf::parse(&split_bytes).unwrap();
+    let count = smf.tracks[1].iter().filter(|event| matches!(event.kind, TrackEventKind::Midi { message: MidiMessage::Controller { controller, .. }, .. } if controller.as_int() == 64)).count();
+    assert_eq!(count, 1, "a split continuation must not replay the pre-seam controller state");
+}

@@ -384,7 +384,7 @@ impl Schedule {
     /// existing channel).
     ///
     /// The first and last pass count exactly what of them the clip keeps, the passes between
-    /// them every event; a late entry adds the state [`entry_state`] carries in.
+    /// them every event; a late entry adds the state `rawdawg_project::arrangement::entry_state` carries in.
     pub fn song_events(project: &Project) -> u128 {
         let mut total: u128 = 0;
         let index = SongClips::of(project);
@@ -403,7 +403,7 @@ impl Schedule {
                 };
                 total = total.saturating_add(first).saturating_add(rest);
                 if !index.continues[i] {
-                    total = total.saturating_add(entry_state(l, plen, offset, *looped, 0, 0).len() as u128);
+                    total = total.saturating_add(rawdawg_project::arrangement::entry_state(l, plen, offset, *looped).len() as u128);
                 }
             }
         }
@@ -448,7 +448,11 @@ impl Schedule {
                 // of a looped clip, the latest anywhere in it
                 let clip_frame = tempo.tick_to_frame(clip.start_tick, rate);
                 if !index.continues[i] {
-                    tagged.extend(entry_state(lane, plen, source_offset_ticks.0, *looped, ci as u16, clip_frame).into_iter().map(|c| (precedence, c)));
+                    tagged.extend(
+                        rawdawg_project::arrangement::entry_state(lane, plen, source_offset_ticks.0, *looped)
+                            .into_iter()
+                            .map(|(midi_channel, kind)| (precedence, ScheduledController { frame: clip_frame, channel_index: ci as u16, midi_channel, kind })),
+                    );
                 }
                 // the controllers a pass can place, picked once: the passes walk only these
                 let playable: Vec<&rawdawg_project::ControllerEvent> = lane.controllers.iter().filter(|c| (0..plen).contains(&c.tick.0)).collect();
@@ -579,56 +583,6 @@ fn pass_events(lane: &rawdawg_project::Lane, rep: i64, plen: i64, offset: i64, l
     (notes + controllers) as u128
 }
 
-/// The expression a clip entering its pattern late (`offset` ticks in) starts with, at its first
-/// frame: of each restorable controller ([`ScheduledController::restorable`]) the latest value
-/// recorded before the entry, in recorded order (so a reset of all controllers still cancels the
-/// values set before it), before anything recorded at the entry itself. Found in the pattern,
-/// not by walking the passes before it: before the entry's place in the pattern, or, for a
-/// looped clip entered on a later pass, anywhere in it (this pass's events being later). Used by
-/// the placement and by [`Schedule::song_events`] alike.
-fn entry_state(lane: &rawdawg_project::Lane, plen: i64, offset: i64, looped: bool, channel_index: u16, clip_frame: i64) -> Vec<ScheduledController> {
-    let offset = offset.max(0);
-    if offset == 0 {
-        return Vec::new();
-    }
-    let into = if looped { offset.rem_euclid(plen) } else { offset };
-    let earlier_pass = looped && offset >= plen;
-    // the restorable controllers before the entry, in recorded order (this pass's after the
-    // earlier pass's; within one, by tick, then as recorded)
-    // where an event was recorded (this pass, tick, index in the lane), and the event
-    type Placed = ((bool, i64, usize), ScheduledController);
-    let mut before: Vec<Placed> = lane
-        .controllers
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| (0..plen).contains(&c.tick.0))
-        .filter_map(|(i, c)| {
-            let this_pass = c.tick.0 < into;
-            let at = ScheduledController { frame: clip_frame, channel_index, midi_channel: c.channel, kind: c.kind };
-            // a state, not a command: an all-sound-off recorded before the entry is not replayed
-            ((this_pass || earlier_pass) && at.restorable()).then_some(((this_pass, c.tick.0, i), at))
-        })
-        .collect();
-    before.sort_by_key(|(rank, _)| *rank);
-    // the state they leave, applied in order: a value replaces its controller's; a reset of all
-    // controllers sets the ones it touches to their defaults (and is not itself sent: replayed,
-    // its pedal-up would release notes a later pedal-down holds in the whole clip)
-    let mut state: std::collections::BTreeMap<(u16, u8, u8), Placed> = std::collections::BTreeMap::new();
-    for (rank, c) in before {
-        if c.is_controller_reset() {
-            // the defaults of everything it covers, set before or not (a value after it replaces one)
-            for d in c.reset_writes() {
-                state.insert(d.key(), (rank, d));
-            }
-        } else {
-            state.insert(c.key(), (rank, c));
-        }
-    }
-    let mut state: Vec<_> = state.into_values().collect();
-    state.sort_by_key(|(rank, _)| *rank);
-    state.into_iter().map(|(_, c)| c).collect()
-}
-
 /// What the Song schedule knows of each clip of the project (by index), built once in one pass
 /// over the clips, so neither the size check nor the placement scans the arrangement per clip.
 pub struct SongClips {
@@ -636,7 +590,7 @@ pub struct SongClips {
     pub plays: Vec<bool>,
     /// It carries on where another playing clip of the same pattern stops, in the song and in
     /// the source (what Split makes): its entry is a seam, not a new start, so it gets no entry
-    /// state ([`entry_state`]) and the song's merged timeline holds across it.
+    /// state (`rawdawg_project::arrangement::entry_state`) and the song's merged timeline holds across it.
     pub continues: Vec<bool>,
     /// The ticks from each clip's start to the end of its source as the song plays it on: its
     /// own length, and that of each playing clip that carries on where it stops (a split's right
@@ -657,7 +611,7 @@ impl SongClips {
         let clips = &project.clips;
         // which clips play and carry each other on, and how far their notes reach: one
         // calculation for Song playback and MIDI export (review 6426295402)
-        let rawdawg_project::arrangement::SplitLinks { plays, next, reach } = rawdawg_project::arrangement::SplitLinks::of(project);
+        let rawdawg_project::arrangement::SplitLinks { plays, next, reach, .. } = rawdawg_project::arrangement::SplitLinks::of(project);
         // where each playing pattern clip stops: in the song, in its source, its pattern and loop.
         // Not a split's left half: its end is a seam Split made, not an end of a clip, and a clip
         // of another track entering there keeps its entry state, as before the split (review

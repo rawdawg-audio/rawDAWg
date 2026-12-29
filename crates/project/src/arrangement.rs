@@ -3,7 +3,7 @@
 //! only): which clips play, which clip carries on where another stops (Split's right half), and
 //! how far each clip's notes reach.
 
-use crate::model::{ClipContent, Project};
+use crate::model::{ClipContent, ControllerEvent, ControllerKind, Lane, Project};
 
 /// The clips of a project (by index) as the song plays them on across splits.
 pub struct SplitLinks {
@@ -15,6 +15,8 @@ pub struct SplitLinks {
     /// from where clips lay, independent clips were joined and notes of existing projects ran on
     /// past their clip).
     pub next: Vec<Option<usize>>,
+    /// A continuation at a Split seam, where the preceding clip carries its source on.
+    pub continues: Vec<bool>,
     /// The ticks from each clip's start to the end of its source as the song plays it on: its
     /// own length, and that of each playing clip that carries it on. A note of the clip, and its
     /// choke, are cut there, not at a seam (review 6415184228: a split ended the left half's
@@ -62,6 +64,73 @@ impl SplitLinks {
                 None => clips[i].length_ticks.0,
             };
         }
-        Self { plays, next, reach }
+        let mut continues = vec![false; clips.len()];
+        for &right in next.iter().flatten() {
+            continues[right] = true;
+        }
+        Self { plays, next, continues, reach }
     }
+}
+
+/// The controller state a pattern clip enters with, in playback order.
+///
+/// Continuous values keep their latest state, while pedal transitions and controller resets
+/// retain their recorded ordering. A looped clip entered on a later pass uses the last pass'
+/// values before events from the current pass.
+pub fn entry_state(lane: &Lane, plen: i64, offset: i64, looped: bool) -> Vec<(u8, ControllerKind)> {
+    let offset = offset.max(0);
+    if offset == 0 {
+        return Vec::new();
+    }
+    let plen = plen.max(1);
+    let into = if looped { offset.rem_euclid(plen) } else { offset };
+    let earlier_pass = looped && offset >= plen;
+    type Rank = (bool, i64, usize);
+    let mut before: Vec<(Rank, ControllerEvent)> = lane
+        .controllers
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, c)| (0..plen).contains(&c.tick.0))
+        .filter_map(|(index, c)| {
+            let this_pass = c.tick.0 < into;
+            let restorable = match c.kind {
+                ControllerKind::Cc { cc, .. } => {
+                    matches!(cc, 64..=69 | 121)
+                        || !matches!(cc, 6 | 38 | 96..=101 | 120..=127)
+                }
+                ControllerKind::PitchBend { .. } | ControllerKind::ChannelPressure { .. } => true,
+            };
+            (restorable && (this_pass || earlier_pass)).then_some(((this_pass, c.tick.0, index), c))
+        })
+        .collect();
+    before.sort_by_key(|(rank, _)| *rank);
+    let mut state: std::collections::BTreeMap<(u8, u8), (Rank, (u8, ControllerKind))> =
+        std::collections::BTreeMap::new();
+    for (rank, c) in before {
+        let key = |kind: ControllerKind| match kind {
+            ControllerKind::Cc { cc, .. } => (c.channel, cc.min(127)),
+            ControllerKind::PitchBend { .. } => (c.channel, 128),
+            ControllerKind::ChannelPressure { .. } => (c.channel, 129),
+        };
+        if matches!(c.kind, ControllerKind::Cc { cc: 121, .. }) {
+            for kind in [
+                ControllerKind::PitchBend { value: 0.0 },
+                ControllerKind::ChannelPressure { value: 0.0 },
+                ControllerKind::Cc { cc: 1, value: 0.0 },
+                ControllerKind::Cc { cc: 11, value: 1.0 },
+                ControllerKind::Cc { cc: 64, value: 0.0 },
+                ControllerKind::Cc { cc: 65, value: 0.0 },
+                ControllerKind::Cc { cc: 66, value: 0.0 },
+                ControllerKind::Cc { cc: 67, value: 0.0 },
+            ] {
+                state.insert(key(kind), (rank, (c.channel, kind)));
+            }
+        } else {
+            state.insert(key(c.kind), (rank, (c.channel, c.kind)));
+        }
+    }
+    let mut values: Vec<_> = state.into_values().collect();
+    values.sort_by_key(|(rank, _)| *rank);
+    values.into_iter().map(|(_, controller)| controller).collect()
 }
