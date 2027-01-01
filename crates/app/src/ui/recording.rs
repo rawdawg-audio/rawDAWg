@@ -652,7 +652,10 @@ impl App {
     pub(crate) fn handle_midi_control(&mut self, ev: &TimedEvent) -> bool {
         let EventKind::Control { cc, value } = ev.kind else { return false };
         let EventSource::MidiDevice(dev) = ev.source else { return false };
-        if let Some(target) = self.midi_learn.take() {
+        // (Reset All Controllers is no control to learn: `UiControls::takes`)
+        if cc != crate::live_route::RESET_ALL_CONTROLLERS
+            && let Some(target) = self.midi_learn.take()
+        {
             let device = self.midi.devices().iter().find(|d| d.source_index == dev).map(|d| d.name.clone());
             let mut mappings = self.project.midi_mappings.clone();
             let replaced: Vec<String> = mappings.iter().filter(|m| m.cc == cc && (m.device.is_none() || m.device == device)).map(|m| format!("{}", m.target.param_id)).collect();

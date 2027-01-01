@@ -2,7 +2,20 @@
 //! roll's keys): their names (C4 is middle C) and, when they form a chord, its name. The toolbar
 //! shows them; the piano roll and the on-screen keyboards light them up.
 
+use rawdawg_types::ChannelId;
 use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+
+/// A key held on the typing keyboard or the on-screen piano ([`super::App::press_key`]): what its
+/// release needs. It goes to the channel the note went to, whichever is selected by then
+/// (issue #49).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HeldKey {
+    pub source: EventSource,
+    pub note_id: u32,
+    pub pitch: u8,
+    /// `None`: no channel was selected, so nothing sounds.
+    pub channel: Option<ChannelId>,
+}
 
 /// Bound on remembered keys (a stuck controller cannot grow it).
 const MAX_HELD: usize = 128;

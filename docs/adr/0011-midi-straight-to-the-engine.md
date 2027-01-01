@@ -41,7 +41,9 @@ The rest of the audit (no change needed):
   channel or any; the device's tap carries its port name). All other controllers, including
   the sustain pedal, travel with the notes so their order is kept. (Review 6137408530: the
   route used to match the CC number alone, so a CC 64 mapped on another channel or device
-  sent this device's pedal the slow way, behind its note-offs.) Events rawDAWg makes itself (the
+  sent this device's pedal the slow way, behind its note-offs.) The UI's queue may be full when it
+  does not draw for a while; a controller left to it would then be lost, so the route sends it
+  instead (a mapped one is dropped: it plays nothing). Events rawDAWg makes itself (the
   releases after a disconnect) carry no time and go through the UI path.
 - **One block, not two.** An event queued now is drained at the start of the next block, so
   `timing::earliest_frame` is the next block's start (it was the one after). The stamp can be
@@ -207,6 +209,29 @@ finding can be judged against it.
 - *A device's note-off goes where its note went.* The route remembers the channel each of a
   device's notes went to (bounded) and sends its note-off there, and the device's releases
   when it ends, also after another channel was selected as **IN** (review 6137408530).
+- *Every other live input does the same* (issue #49, 2026-12-23). A key of the typing keyboard or
+  the on-screen piano is remembered with the channel it was pressed on (`App::press_key`,
+  `release_key`). A hold pedal (CC 64, 66, 69) is lifted on every channel it went down on, whichever thread saw
+  the press and the lift: a controller the UI kept (MIDI learn, a mapping) and did not use goes
+  back to the route (`LiveRoute::deliver_kept`) instead of the command queue. Until the UI has
+  dealt with it, the device's next messages of that controller go through the UI too, and both
+  ways share one order of stream frames, so a pedal-up never overtakes its pedal-down (review of
+  2026-12-26). Reset All Controllers acts on many controllers and the pitch bend, so it never waits:
+  the route sends it at once, unless a mapping uses it (review of 2026-12-28). Devices on one MIDI
+  channel of an instrument share its pedal and controllers (ADR 0012), so this order holds between
+  them as well: what one sends there is not undone by what another played before it and the UI had
+  (review 6526475273). Each rack channel's pedal has its own newest message: a press on one takes no
+  pedal-up away from another (review 6569786971). Every message gets a number under the route's lock and
+  keeps it through the UI, so messages of two devices that come back in another order still count in the
+  order they were played; and controllers that reach the engine late keep the order they came in there
+  (review 6571584108), as do those asked for after one that was moved or put off to the next block
+  (reviews 6572903117 and 6574112973). A press of a pedal does not take the place of a pedal-up played
+  before it that the UI still has: the route lifts the pedal first, so the notes it held end (review
+  6574531672). A pedal-up that a mapping uses does not play, but it still lifts what its device holds
+  down, at once, so a mapping made or removed meanwhile leaves no note behind (review 6577347832).
+  That lift is not played a second time when the message comes back (review 6578706743). Where the
+  queue took only a part of it, what was refused counts for nothing: it replaces no other device's
+  message, and a pedal it was to lift is still to be lifted (review 6580571299).
 - *Ending a device releases its notes*, in rawDAWg's instruments and in hosted plugins.
   Disabling and unplugging queue a note-off for each note the device holds, on the MIDI
   channel it was played on, before the device's cancellation, so a plugin gets the same
@@ -233,9 +258,12 @@ finding can be judged against it.
   before this change). A plugin note whose note-off was lost to an overflow can then keep
   sounding until the user stops it. Tracking which notes each hosted plugin received, per
   device and channel, is a change to the plugin host, not to this route.
-- *Switching IN while holding, outside the direct route*: notes from the typing keyboard and
-  the on-screen piano, and controllers of any input (the sustain pedal too), go to the channel
-  selected when they arrive, as before this change (issue #49).
+- *Controllers other than the sustain pedal follow the selection*: pitch bend, mod wheel, pressure
+  and the rest go to the channel selected when they arrive. A wheel held off centre while **IN**
+  changes leaves the first channel bent until the wheel moves there again.
+- *MIDI learn takes the next controller, whatever it is* (but no Reset All Controllers): a pedal lifted while learn waits is
+  learned, not played, and stays down where it was. A pedal pressed while it waits reaches the
+  engine a UI frame late: notes let go within that frame are not held.
 - *Transport notes across a plan swap* follow the plan's channel index, not the instrument
   (as before this change; issue #48). This also covers the transport releases kept for the
   next block.

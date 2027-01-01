@@ -450,7 +450,7 @@ decision 2026-12-01):
   channel), so notes a pedal holds on a channel selected before do not sound on; the take keeps
   a pedal level repeated at one tick once, against the latest CC 64 or CC 121 of that tick (a
   press after a reset is kept; review 6163823108) (review 6163609630 and its independent
-  review; the rest of issue #49, the UI inputs and other controllers, stays open); a live
+  review; the rest of issue #49, the UI inputs, is fixed since: ADR 0011, Scope); a live
   pedal lift (CC 64 up, CC 121) that finds its channel's block full is owed to that channel and
   staged first in the next block, the source's later events waiting behind it (bounded,
   `OWED_PEDAL_LIFTS`; beyond it the source's release is owed; review 6163823108). A

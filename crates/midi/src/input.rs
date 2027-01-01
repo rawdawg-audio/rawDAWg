@@ -28,7 +28,9 @@ pub struct MidiEvent {
 /// Called on a device's thread for every event it receives, before the coordinator sees it.
 /// Returns whether it delivered the event (the coordinator then only displays it). It may
 /// lock and allocate (a device thread is not the audio thread) but should be quick.
-pub type LiveTap = Box<dyn FnMut(&TimedEvent, MidiTime) -> bool + Send>;
+/// The last argument says whether the coordinator can get the event at all: `false` when its queue
+/// is full, and an event left to it is lost.
+pub type LiveTap = Box<dyn FnMut(&TimedEvent, MidiTime, bool) -> bool + Send>;
 
 /// Makes the tap of a device from its source index (`EventSource::MidiDevice(index)`) and its
 /// name (the port name, as in [`MidiDeviceInfo::name`]).
@@ -62,7 +64,9 @@ impl DeviceThread {
                 *velocity = self.velocity.adjust(*velocity);
             }
             let event = TimedEvent::new(0, self.source, channel, kind);
-            let routed = self.tap.as_mut().is_some_and(|tap| tap(&event, time));
+            // (only this thread fills the queue: room there is now is there for the push)
+            let room = self.producer.free_slots() > 0;
+            let routed = self.tap.as_mut().is_some_and(|tap| tap(&event, time, room));
             let _ = self.producer.push(MidiEvent { event, time, routed });
         }
     }
@@ -689,29 +693,36 @@ impl MidiInputManager {
         Some((source, held.release_all(source)))
     }
 
-    /// Drain all queues and return the events with their source and their time: the device's
-    /// own timestamp and the arrival on the process clock. An event marked `routed` already
+    /// Drain all queues and return the events in the order they arrived, whichever device each is
+    /// from, with their source and their time: the device's own timestamp and the arrival on the
+    /// process clock. (Between two calls the order may differ: a device can send while the queues are
+    /// drained.) An event marked `routed` already
     /// reached the engine from the device's thread. A device that was unplugged ends here, once,
     /// after the last of its events: note-offs for the keys it held (for the display) and an
     /// all-notes-off of its source, untimed and never routed (the coordinator cancels the
     /// source in the engine, as for a disabled device).
     pub fn poll(&mut self) -> Vec<MidiEvent> {
-        let mut out = Vec::new();
+        // each with its place: its arrival, and for what ends a device, after the last of its events
+        let mut out: Vec<(u64, MidiEvent)> = Vec::new();
         for c in self.connections.values_mut() {
+            let mut at = 0;
             while let Some(m) = c.consumer.pop() {
                 c.info.messages += 1;
                 c.held.track(&m.event);
-                out.push(m);
+                at = at.max(m.time.arrival_us);
+                out.push((at, m));
             }
             c.info.dropped = c.consumer.stats().overflowed();
             if c.ended {
                 c.ended = false;
                 let src = EventSource::MidiDevice(c.info.source_index);
-                out.extend(c.held.release_all(src).into_iter().map(|event| MidiEvent { event, time: MidiTime::UNTIMED, routed: false }));
-                out.push(MidiEvent { event: TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: Some(src) }), time: MidiTime::UNTIMED, routed: false });
+                out.extend(c.held.release_all(src).into_iter().map(|event| (at, MidiEvent { event, time: MidiTime::UNTIMED, routed: false })));
+                out.push((at, MidiEvent { event: TimedEvent::new(0, src, 0, EventKind::AllNotesOff { source: Some(src) }), time: MidiTime::UNTIMED, routed: false }));
             }
         }
-        out
+        // (a stable sort: each device's stay as they are)
+        out.sort_by_key(|(at, _)| *at);
+        out.into_iter().map(|(_, m)| m).collect()
     }
 
     /// Ids of enabled devices (for preferences).
@@ -770,7 +781,7 @@ mod tests {
         let seen: Arc<Mutex<Vec<TimedEvent>>> = Arc::default();
         let log = seen.clone();
         // a tap that takes notes and leaves controllers to the coordinator
-        let tap: LiveTap = Box::new(move |event, time| {
+        let tap: LiveTap = Box::new(move |event, time, _| {
             assert!(time.arrival_us > 0 || time.device_us > 0, "events carry their time");
             log.lock().unwrap().push(*event);
             !matches!(event.kind, EventKind::Control { .. })
@@ -797,6 +808,26 @@ mod tests {
             DeviceThread { producer, parser: MidiParser::new(), source: EventSource::MidiDevice(0), velocity: Arc::default(), tap: None, let_in: Arc::new(true.into()) };
         plain.receive(1_000, &[0x90, 60, 100]);
         assert!(!consumer.pop().unwrap().routed);
+    }
+
+    #[test]
+    fn the_tap_is_told_when_the_coordinator_cannot_get_the_event() {
+        use std::sync::Mutex;
+        let told: Arc<Mutex<Vec<bool>>> = Arc::default();
+        let log = told.clone();
+        let tap: LiveTap = Box::new(move |_, _, room| {
+            log.lock().unwrap().push(room);
+            false
+        });
+        let (producer, mut consumer) = ControlQueue::create::<MidiEvent>(2);
+        let mut thread =
+            DeviceThread { producer, parser: MidiParser::new(), source: EventSource::MidiDevice(0), velocity: Arc::default(), tap: Some(tap), let_in: Arc::new(true.into()) };
+        // (three in one message, and one after a place is free)
+        thread.receive(1_000, &[0xB0, 64, 127, 0xB0, 64, 0, 0xB0, 64, 127]);
+        assert!(consumer.pop().is_some());
+        thread.receive(2_000, &[0xB0, 64, 0]);
+        assert_eq!(*told.lock().unwrap(), [true, true, false, true]);
+        assert_eq!(std::iter::from_fn(|| consumer.pop()).count(), 2, "what it was told is what happened");
     }
 
     /// The events a device's messages become in the coordinator's queue.
@@ -827,7 +858,7 @@ mod tests {
         let log = seen.clone();
         let mut m = MidiInputManager::with_tap(Arc::new(move |_, _| {
             let log = log.clone();
-            Box::new(move |event, _| {
+            Box::new(move |event, _, _| {
                 log.lock().unwrap().push(*event);
                 true
             })
@@ -1020,7 +1051,7 @@ mod tests {
             let log = heard.clone();
             let mut m = MidiInputManager::with_tap(Arc::new(move |_, _| {
                 let log = log.clone();
-                Box::new(move |event, _| {
+                Box::new(move |event, _, _| {
                     log.lock().unwrap().push(*event);
                     true
                 })
@@ -1063,7 +1094,7 @@ mod tests {
             let log = heard.clone();
             let mut m = MidiInputManager::with_tap(Arc::new(move |_, _| {
                 let log = log.clone();
-                Box::new(move |event, _| {
+                Box::new(move |event, _, _| {
                     log.lock().unwrap().push(*event);
                     true
                 })
@@ -1228,6 +1259,36 @@ mod tests {
         assert!(m.poll().is_empty(), "once");
         // back: reported for reconnection (the port is opened by `rescan`)
         assert_eq!(m.apply_presence(&[("keys".to_owned(), "keys".to_owned())]), vec!["keys".to_owned()]);
+    }
+
+    #[test]
+    fn the_events_of_several_devices_come_in_the_order_they_were_played() {
+        // review of 2026-12-31 (6571584108): one device after the other, in no order
+        let ids = ["20:0", "24:0", "28:0"];
+        for first in 0..ids.len() {
+            let mut m = MidiInputManager { available: true, ..MidiInputManager::new() };
+            let mut devices = ids.map(|id| m.add_test_device(id, &format!("Keys {id}")));
+            // (a note that stays down, then controllers in turn)
+            devices[first].send(1, &[0x90, 60, 100]);
+            let turns: Vec<usize> = [0, 1, 2, 2, 0, 1, 1].iter().map(|i| (first + i) % ids.len()).collect();
+            for (n, &d) in turns.iter().enumerate() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                // (each device has a clock of its own, which says nothing about the others)
+                devices[d].send(1_000_000 - 1_000 * d as u64 + n as u64, &[0xB0, 1, n as u8]);
+            }
+            // the first one is unplugged: its end comes after its last event
+            m.unplug_test_device(ids[first]);
+            m.rescan();
+            let (source, events) = (EventSource::MidiDevice(m.source_for(ids[first])), m.poll());
+            let played: Vec<u8> =
+                events.iter().filter_map(|e| if let EventKind::Control { value, .. } = e.event.kind { Some((value * 127.0).round() as u8) } else { None }).collect();
+            assert_eq!(played, (0..turns.len() as u8).collect::<Vec<_>>());
+            let own: Vec<_> = events.iter().filter(|e| e.event.source == source).map(|e| e.event.kind).collect();
+            assert!(
+                matches!(own[..], [EventKind::NoteOn { .. }, EventKind::Control { .. }, EventKind::Control { .. }, EventKind::NoteOff { .. }, EventKind::AllNotesOff { .. }]),
+                "{own:?}"
+            );
+        }
     }
 
     #[test]
