@@ -172,6 +172,9 @@ pub trait HostedInstance: Processor {
     fn activate_for_rt(&mut self, spec: &PrepareSpec) -> Result<Box<dyn Processor>, String>;
     /// Take back realtime halves returned by dropped plans and deactivate.
     fn collect_returns(&mut self);
+    /// Render without real-time limits from the next activation on (the copy an export plays,
+    /// ADR 0025). `Err` with the reason when the plugin cannot: it only runs in real time.
+    fn set_offline(&mut self) -> Result<(), String>;
     fn is_active(&self) -> bool;
     fn plugin_id(&self) -> &str;
     fn display_name(&self) -> &str;
@@ -209,6 +212,9 @@ impl HostedInstance for ClapInstance {
     }
     fn collect_returns(&mut self) {
         ClapInstance::collect_returns(self)
+    }
+    fn set_offline(&mut self) -> Result<(), String> {
+        ClapInstance::set_offline(self)
     }
     fn is_active(&self) -> bool {
         ClapInstance::is_active(self)
@@ -251,6 +257,9 @@ impl HostedInstance for Vst3Instance {
     }
     fn collect_returns(&mut self) {
         Vst3Instance::collect_returns(self)
+    }
+    fn set_offline(&mut self) -> Result<(), String> {
+        Vst3Instance::set_offline(self)
     }
     fn is_active(&self) -> bool {
         Vst3Instance::is_active(self)

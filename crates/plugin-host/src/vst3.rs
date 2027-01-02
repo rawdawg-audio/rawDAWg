@@ -812,6 +812,11 @@ pub struct Vst3Instance {
     editor: Option<MainThreadCell<Vst3Editor>>,
     /// Whether the controller offers an embeddable view (asked once).
     has_editor: std::cell::Cell<Option<bool>>,
+    /// Activate for offline processing: the copy an export plays (ADR 0025).
+    offline: bool,
+    /// The process mode of the current activation (`ProcessModes_`), which every `process` call
+    /// of its audio half repeats.
+    process_mode: i32,
 }
 
 /// The embedded view type of this platform.
@@ -1009,7 +1014,22 @@ impl Vst3Instance {
             problems: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             editor: None,
             has_editor: std::cell::Cell::new(None),
+            offline: false,
+            process_mode: ProcessModes_::kRealtime as i32,
         })
+    }
+
+    /// Render without real-time limits from the next activation on: for the copy an export plays
+    /// (ADR 0025). The plugin is set up with VST3's offline process mode and told so in every
+    /// `process` call, and may then take the time it needs (wait for its samples, use its best
+    /// quality). One that refuses that setup is set up as for playback. Main thread, before
+    /// activation.
+    pub fn set_offline(&mut self) -> Result<(), String> {
+        if self.active.is_some() {
+            return Err("the plugin is already active".into());
+        }
+        self.offline = true;
+        Ok(())
     }
 
     pub fn plugin_id(&self) -> &str {
@@ -1239,14 +1259,21 @@ impl Vst3Instance {
                 return Err("plugin cannot process 32-bit float audio".into());
             }
             let mut setup = ProcessSetup {
-                processMode: ProcessModes_::kRealtime as i32,
+                processMode: if self.offline { ProcessModes_::kOffline } else { ProcessModes_::kRealtime } as i32,
                 symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
                 maxSamplesPerBlock: spec.max_frames as i32,
                 sampleRate: spec.sample_rate,
             };
-            if m.processor.setupProcessing(&mut setup) != kResultOk {
+            let mut set_up = m.processor.setupProcessing(&mut setup);
+            if set_up != kResultOk && self.offline {
+                // a plugin without an offline mode renders as it plays
+                setup.processMode = ProcessModes_::kRealtime as i32;
+                set_up = m.processor.setupProcessing(&mut setup);
+            }
+            if set_up != kResultOk {
                 return Err("setupProcessing failed".into());
             }
+            self.process_mode = setup.processMode;
             for (i, _) in self.layout.inputs.iter().enumerate() {
                 m.component.activateBus(MediaTypes_::kAudio as MediaType, BusDirections_::kInput as BusDirection, i as i32, 1);
             }
@@ -1503,6 +1530,8 @@ pub struct Vst3Processor {
     /// The ids given the attacks known only by their pitch ([`crate::hosted::PitchIds`]): a VST3
     /// note id of -1 leaves the plugin to pick a note on the key, maybe another sender's.
     pitch_ids: crate::hosted::PitchIds,
+    /// The process mode the plugin was set up with (`ProcessModes_`), repeated in every call.
+    process_mode: i32,
 }
 
 // SAFETY: raw channel pointers point into our own scratch vectors (owned by this struct) and
@@ -1520,6 +1549,12 @@ impl Vst3Processor {
     /// tests, where a note it was given before plays on as a plugin's own sequencer would.
     pub fn ignore_note_input(&mut self) {
         self.layout.event_input = false;
+    }
+
+    /// Whether the plugin was set up for offline processing and is told so in every call
+    /// ([`Vst3Instance::set_offline`]).
+    pub fn renders_offline(&self) -> bool {
+        self.process_mode == ProcessModes_::kOffline as i32
     }
 
     fn new(inst: &Vst3Instance, spec: &PrepareSpec, processor: Option<ComPtr<IAudioProcessor>>) -> Self {
@@ -1574,6 +1609,7 @@ impl Vst3Processor {
             problems: inst.problems.clone(),
             sounding: Vec::with_capacity(SOUNDING_NOTES),
             pitch_ids: crate::hosted::PitchIds::new(),
+            process_mode: inst.process_mode,
         };
         p.rewire(n);
         p
@@ -1867,7 +1903,7 @@ impl Vst3Processor {
         let Some(sink) = self.sink.to_com_ptr::<IParameterChanges>() else { return };
         unsafe { (*self.events_out.events.get()).clear() };
         let mut data: ProcessData = unsafe { std::mem::zeroed() };
-        data.processMode = ProcessModes_::kRealtime as i32;
+        data.processMode = self.process_mode;
         data.symbolicSampleSize = SymbolicSampleSizes_::kSample32 as i32;
         data.numSamples = frames as i32;
         data.numInputs = self.in_buses.len() as i32;

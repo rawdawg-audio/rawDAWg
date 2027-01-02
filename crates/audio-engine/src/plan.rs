@@ -523,11 +523,11 @@ impl Processor for MissingPlugin {
 }
 
 fn missing_label(inst: &rawdawg_project::Instance, owner: &str) -> String {
-    format!("{} is not available — its state is preserved", missing_plugin(inst, owner))
+    format!("{} is not available — its state is preserved", plugin_label(inst, owner))
 }
 
-/// A plugin that is not there: whose it is, its name and its format.
-pub(crate) fn missing_plugin(inst: &rawdawg_project::Instance, owner: &str) -> String {
+/// A plugin as a message names it: whose it is, its name and its format.
+pub fn plugin_label(inst: &rawdawg_project::Instance, owner: &str) -> String {
     format!("{owner}: {} ({:?})", if inst.display_name.is_empty() { inst.type_id.as_str() } else { inst.display_name.as_str() }, inst.format)
 }
 
@@ -749,6 +749,13 @@ fn audio_clip_nodes(
     (out, worker)
 }
 
+/// What a plan compiled for `rate`, blocks of at most `max_frames` and `limits` prepares its
+/// processors for. A processor made before the compile (a hosted plugin's audio half,
+/// [`crate::externals::PreparedExternals`]) is made for this.
+pub fn prepare_spec(rate: SampleRate, max_frames: usize, limits: &EngineLimits) -> PrepareSpec {
+    PrepareSpec::new(rate.as_f64(), max_frames, BusLayout::Stereo).with_max_events(crate::engine::delivery_bound(limits))
+}
+
 pub fn compile(
     project: &Project,
     revision: u64,
@@ -784,7 +791,7 @@ pub fn compile_with(
     }
     let rate = project.sample_rate_hz;
     let sr = rate.as_f64();
-    let spec = PrepareSpec::new(sr, max_frames, BusLayout::Stereo).with_max_events(crate::engine::delivery_bound(limits));
+    let spec = prepare_spec(rate, max_frames, limits);
 
     let n_channels = project.channels.len();
     let mut fingerprints = HashMap::new();

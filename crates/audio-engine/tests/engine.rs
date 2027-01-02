@@ -7249,6 +7249,88 @@ fn a_render_names_the_plugins_and_files_it_had_to_leave_out() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// ADR 0025 (issue #101): an export plays a third-party plugin with the processor it is given
+/// for it, names one it is given none for with the reason it was told, and asks before it
+/// renders without it.
+#[test]
+fn an_export_plays_the_plugins_it_is_given_and_asks_before_it_renders_without_one() {
+    use rawdawg_audio_engine::offline::{Export, ExportFormat, RenderError};
+    use rawdawg_audio_engine::{NoExternals, PreparedExternals};
+    use std::cell::RefCell;
+    // a short note, and a third-party echo on the master
+    let mut p = project_with_notes(&[(0, 240, 69)]);
+    let fx = rawdawg_project::Instance::external(rawdawg_project::PluginFormat::Clap, "com.example.echo", "Example Echo", "Example", "1.0", None);
+    let id = fx.id;
+    p.mixer.channels[0].inserts.push(fx);
+    let named = format!("plugin {} / Example Echo: Example Echo (Clap)", p.mixer.channels[0].name);
+    let opts = OfflineOptions { tail_seconds: 0.0, ..Default::default() };
+    // (the note and its release are over after half a second)
+    let echoes = |l: &[f32]| rms(&l[30_000..90_000]);
+    let events = RefCell::new(Vec::new());
+    let render_of = |p: &Project, plugins: &mut dyn rawdawg_audio_engine::ExternalPlugins, go_on: bool| {
+        events.borrow_mut().clear();
+        let mut incomplete = |lines: &[String]| {
+            events.borrow_mut().push(format!("asked {lines:?}"));
+            go_on
+        };
+        let mut progress = |_, _| {
+            events.borrow_mut().push("rendered".to_owned());
+            true
+        };
+        Export::of(p, &opts, plugins, &mut incomplete).render(&mut progress, None)
+    };
+    let render = |plugins: &mut dyn rawdawg_audio_engine::ExternalPlugins, go_on: bool| render_of(&p, plugins, go_on);
+    let asked = || events.borrow().iter().filter(|e| e.starts_with("asked")).cloned().collect::<Vec<_>>();
+
+    // without its processor the stand-in passes the note on: asked once, before anything is
+    // rendered, and named in the result
+    let (dry, _, stats) = render(&mut NoExternals, true).unwrap();
+    assert_eq!(stats.left_out, std::slice::from_ref(&named));
+    assert_eq!(asked(), [format!("asked {:?}", [&named])]);
+    assert!(events.borrow()[0].starts_with("asked") && events.borrow().len() > 1, "{:?}", &events.borrow()[..2]);
+    assert!(rms(&dry[..6_000]) > 0.02 && echoes(&dry) == 0.0, "the note, and no echo");
+
+    // given one, it plays it and lacks nothing
+    let mut given = PreparedExternals::default();
+    given.insert(id, rawdawg_effects::make_effect("native.fx.delay", None).unwrap());
+    let (wet, _, stats) = render(&mut given, true).unwrap();
+    assert!(given.is_empty(), "the render took the processor");
+    assert!(stats.left_out.is_empty() && asked().is_empty(), "{:?} {:?}", stats.left_out, asked());
+    assert!(echoes(&wet) > 1e-3, "the plugin's echo: {}", echoes(&wet));
+
+    // told why there is none, it says so
+    let mut without = PreparedExternals::default();
+    without.leave_out(id, "not in the plugin catalog".into());
+    let (same, _, stats) = render(&mut without, true).unwrap();
+    assert_eq!(stats.left_out, [format!("{named} — not in the plugin catalog")]);
+    assert_eq!(asked(), [format!("asked {:?}", stats.left_out)]);
+    assert!(same == dry);
+
+    // a no cancels it: nothing was rendered, and the file that was there stays
+    assert!(matches!(render(&mut without, false), Err(RenderError::Cancelled)));
+    assert_eq!(events.borrow().len(), 1, "{:?}", events.borrow());
+    let dir = std::env::temp_dir().join(format!("rawdawg-export-asks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("mix.wav");
+    std::fs::write(&file, b"earlier").unwrap();
+    let mut stepped = false;
+    let refused = Export::of(&p, &opts, &mut without, &mut |_| false).to_file(ExportFormat::Wav(WavFormat::Pcm16), &file, &mut |_| {
+        stepped = true;
+        true
+    });
+    assert!(matches!(refused, Err(RenderError::Cancelled)) && !stepped);
+    assert_eq!(std::fs::read(&file).unwrap(), b"earlier");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing else was written");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // what the render does not play is not asked about: here no note reaches the plugin
+    let mut silent = p.clone();
+    silent.patterns[0].lanes[0].notes.clear();
+    let (_, _, stats) = render_of(&silent, &mut without, false).unwrap();
+    assert!(stats.left_out.is_empty() && asked().is_empty());
+}
+
 /// Issue #177: what needs a whole file in memory says why it has none of one that is all right.
 #[test]
 fn a_file_too_big_for_memory_is_named_with_the_reason() {

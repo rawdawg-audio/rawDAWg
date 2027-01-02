@@ -3,7 +3,8 @@
 
 use crate::commands::{EngineCommand, TransportMode};
 use crate::engine::Engine;
-use crate::plan::{CompileError, compile};
+use crate::externals::{ExternalPlugins, NoExternals};
+use crate::plan::{CompileError, compile_with};
 use crate::publish_lock::HeldFolders;
 use rawdawg_project::Project;
 use rawdawg_project::place::Place;
@@ -27,6 +28,21 @@ pub struct OfflineOptions {
     pub metronome: bool,
     /// Project folder for resolving assets (samples, SoundFonts); `None` = no assets.
     pub project_dir: Option<std::path::PathBuf>,
+}
+
+impl OfflineOptions {
+    /// The sample rate and the block size a render of `project` runs at.
+    fn rate_and_block(&self, project: &Project) -> (SampleRate, usize) {
+        (self.sample_rate.unwrap_or(project.sample_rate_hz), self.block_frames.clamp(1, EngineLimits::DEFAULT.max_block_frames as usize))
+    }
+
+    /// What a render of `project` prepares its processors for. The audio half of a hosted plugin
+    /// that is made before the render ([`crate::externals::PreparedExternals`]) is activated for
+    /// this: the render refuses one made for another rate or a smaller block.
+    pub fn prepare_spec(&self, project: &Project) -> rawdawg_dsp::processor::PrepareSpec {
+        let (rate, block) = self.rate_and_block(project);
+        crate::plan::prepare_spec(rate, block, &EngineLimits::DEFAULT)
+    }
 }
 
 impl Default for OfflineOptions {
@@ -171,125 +187,178 @@ pub fn render_project_with(
     project: &Project,
     opts: &OfflineOptions,
     progress: &mut dyn FnMut(usize, usize) -> bool,
-    mut stems: Option<&mut StemBuffers>,
+    stems: Option<&mut StemBuffers>,
 ) -> Result<(Vec<f32>, Vec<f32>, RenderStats), RenderError> {
-    let started = std::time::Instant::now();
-    let mut project = project.clone();
-    if let Some(sr) = opts.sample_rate {
-        project.sample_rate_hz = sr;
+    Export::of(project, opts, &mut NoExternals, &mut |_| true).render(progress, stems)
+}
+
+/// One export of a project: what it plays its third-party plugins with, and whom it asks.
+///
+/// The engine loads no plugin itself ([`crate::externals`]). The functions of this module that
+/// take only a project ([`render_project`], [`export_project`], …) play none: a hosted
+/// instrument is silent, a hosted effect passes its input on, and both are named in
+/// [`RenderStats::left_out`]. The program that hosts the plugins exports through this (ADR 0025).
+pub struct Export<'a> {
+    pub project: &'a Project,
+    pub opts: &'a OfflineOptions,
+    /// The third-party plugins the render plays: it asks for each one's processor once, while
+    /// it compiles its plan. Those it is not given are left out of the file and named, with the
+    /// reason the provider has ([`ExternalPlugins::why_not`]).
+    pub plugins: &'a mut dyn ExternalPlugins,
+    /// Asked once, after the plan is compiled and before a frame is rendered, when the file will
+    /// lack something of what it is to play: the lines of [`RenderStats::left_out`]. `false`
+    /// cancels the export ([`RenderError::Cancelled`]); nothing has been written then.
+    pub incomplete: &'a mut dyn FnMut(&[String]) -> bool,
+}
+
+impl<'a> Export<'a> {
+    pub fn of(project: &'a Project, opts: &'a OfflineOptions, plugins: &'a mut dyn ExternalPlugins, incomplete: &'a mut dyn FnMut(&[String]) -> bool) -> Self {
+        Self { project, opts, plugins, incomplete }
     }
-    let rate = project.sample_rate_hz;
-    let limits = EngineLimits::DEFAULT;
-    let block = opts.block_frames.clamp(1, limits.max_block_frames as usize);
-    let mut cache = crate::assets::ProjectAssetCache::new(opts.project_dir.clone());
-    cache.sync(opts.project_dir.clone(), &project);
-    let compiled = compile(&project, 1, block, &limits, &std::collections::HashMap::new(), &cache)?;
-    let _stream_worker = compiled.stream_worker;
-    let mut plan = compiled.plan;
-    let sched = match opts.mode {
-        TransportMode::Pattern => &plan.pattern_schedule,
-        TransportMode::Song => &plan.song_schedule,
-    };
-    let tempo = plan.tempo_for(opts.mode);
-    let start_frame = tempo.tick_to_frame(opts.start_tick, rate);
-    let end_frame = match opts.end_tick {
-        Some(t) => tempo.tick_to_frame(t, rate),
-        None => sched.end_frame,
-    };
-    if end_frame <= start_frame {
-        return Err(RenderError::EmptyRange);
-    }
-    let tail_frames = (opts.tail_seconds.max(0.0) * rate.as_f64()).round() as i64;
-    let total = (end_frame - start_frame + tail_frames) as usize;
-    let seconds = total as f64 / rate.as_f64();
-    if seconds > MAX_SECONDS {
-        return Err(RenderError::TooLong { seconds, limit: MAX_SECONDS });
-    }
-    // (hosted plugins do not run offline yet, issue #101: they are among what is left out)
-    let left_out = crate::left_out::of(&project, &mut plan, &cache, &crate::left_out::Range { mode: opts.mode, start_frame, end_frame, stems: stems.is_some() });
-    // the file starts with the song, not with the latency of its effects: what each output is
-    // late by is rendered on top and dropped from its front
-    let late = (plan.output_latency + if opts.unprotected { 0 } else { plan.master_limiter.latency_frames() }) as usize;
-    let stems_late: Vec<usize> = if stems.is_some() { plan.mixer.iter().map(|m| m.latency_out as usize).collect() } else { Vec::new() };
-    let lead = stems_late.iter().copied().fold(late, usize::max);
-    let (mut engine, mut handle) = Engine::new(rate, block, &limits);
-    let old = engine.install_plan(plan);
-    drop(old);
-    if let Some(stems) = stems.as_deref_mut() {
-        engine.enable_stems();
-        stems.clear();
-        for id in engine.mixer_ids() {
-            stems.push((id, vec![0.0f32; total], vec![0.0f32; total]));
+
+    /// Render to planar stereo buffers, as [`render_project_with`] does.
+    pub fn render(self, progress: &mut dyn FnMut(usize, usize) -> bool, mut stems: Option<&mut StemBuffers>) -> Result<(Vec<f32>, Vec<f32>, RenderStats), RenderError> {
+        let Export { project, opts, plugins, incomplete } = self;
+        let started = std::time::Instant::now();
+        let mut project = project.clone();
+        let (rate, block) = opts.rate_and_block(&project);
+        project.sample_rate_hz = rate;
+        let limits = EngineLimits::DEFAULT;
+        let mut cache = crate::assets::ProjectAssetCache::new(opts.project_dir.clone());
+        cache.sync(opts.project_dir.clone(), &project);
+        let compiled = compile_with(&project, 1, block, &limits, &std::collections::HashMap::new(), &cache, &mut *plugins)?;
+        let _stream_worker = compiled.stream_worker;
+        let mut plan = compiled.plan;
+        let sched = match opts.mode {
+            TransportMode::Pattern => &plan.pattern_schedule,
+            TransportMode::Song => &plan.song_schedule,
+        };
+        let tempo = plan.tempo_for(opts.mode);
+        let start_frame = tempo.tick_to_frame(opts.start_tick, rate);
+        let end_frame = match opts.end_tick {
+            Some(t) => tempo.tick_to_frame(t, rate),
+            None => sched.end_frame,
+        };
+        if end_frame <= start_frame {
+            return Err(RenderError::EmptyRange);
         }
-    }
-    handle.send(EngineCommand::SetMode(opts.mode)).ok();
-    handle.send(EngineCommand::SetLoopEnabled(false)).ok();
-    handle.send(EngineCommand::SetMasterProtection(!opts.unprotected)).ok();
-    handle.send(EngineCommand::SetMetronome(opts.metronome)).ok();
-    handle.send(EngineCommand::SeekTick(opts.start_tick.0)).ok();
-    handle.send(EngineCommand::Play).ok();
-    let mut left = vec![0.0f32; total];
-    let mut right = vec![0.0f32; total];
-    // frames `pos..` of an output into its buffer, without the `late` ones at its front
-    let keep = |out: &mut [f32], rendered: &[f32], pos: usize, late: usize| {
-        let from = late.saturating_sub(pos).min(rendered.len());
-        let at = (pos + from).saturating_sub(late).min(total);
-        let n = (rendered.len() - from).min(total - at);
-        out[at..at + n].copy_from_slice(&rendered[from..from + n]);
-    };
-    let (mut block_l, mut block_r) = (vec![0.0f32; block], vec![0.0f32; block]);
-    let mut pos = 0usize;
-    let mut stopped = false;
-    // (the musical range, in frames: the transport plays from `start_frame`, never looping)
-    let range = (end_frame - start_frame) as usize;
-    while pos < total + lead {
-        // the last musical block ends at the range's end: nothing of the transport (an
-        // arpeggiator's next step) plays past it, whatever the block size (review 6426295402)
-        let n = if stopped || pos >= range { block.min(total + lead - pos) } else { block.min(range - pos) };
-        // stop the transport (release notes) once the musical range is done; the tail continues
-        if !stopped && (pos >= range || engine.position_frame() >= end_frame) {
-            handle.send(EngineCommand::Pause).ok();
-            stopped = true;
+        let tail_frames = (opts.tail_seconds.max(0.0) * rate.as_f64()).round() as i64;
+        let total = (end_frame - start_frame + tail_frames) as usize;
+        let seconds = total as f64 / rate.as_f64();
+        if seconds > MAX_SECONDS {
+            return Err(RenderError::TooLong { seconds, limit: MAX_SECONDS });
         }
-        // streamed clips: wait (outside the audio path) until their data is in
-        let waited = std::time::Instant::now();
-        while !engine.streams_ready(n) && waited.elapsed() < std::time::Duration::from_secs(10) {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        engine.render_block(&mut block_l[..n], &mut block_r[..n]);
-        keep(&mut left, &block_l[..n], pos, late);
-        keep(&mut right, &block_r[..n], pos, late);
-        if let Some(stems) = stems.as_deref_mut() {
-            for (i, (_, sl, sr)) in stems.iter_mut().enumerate() {
-                if let Some((bl, br)) = engine.stem(i, n) {
-                    keep(sl, bl, pos, stems_late[i]);
-                    keep(sr, br, pos, stems_late[i]);
-                }
-            }
-        }
-        pos += n;
-        if !progress(pos.saturating_sub(lead), total) {
+        let left_out = crate::left_out::of(&project, &mut plan, &cache, &crate::left_out::Range { mode: opts.mode, start_frame, end_frame, stems: stems.is_some() }, &|instance| {
+            plugins.why_not(instance)
+        });
+        // asked before a render that may take minutes, and before a plugin plays a note
+        if !left_out.is_empty() && !incomplete(&left_out) {
             return Err(RenderError::Cancelled);
         }
+        // the file starts with the song, not with the latency of its effects: what each output is
+        // late by is rendered on top and dropped from its front
+        let late = (plan.output_latency + if opts.unprotected { 0 } else { plan.master_limiter.latency_frames() }) as usize;
+        let stems_late: Vec<usize> = if stems.is_some() { plan.mixer.iter().map(|m| m.latency_out as usize).collect() } else { Vec::new() };
+        let lead = stems_late.iter().copied().fold(late, usize::max);
+        let (mut engine, mut handle) = Engine::new(rate, block, &limits);
+        let old = engine.install_plan(plan);
+        drop(old);
+        if let Some(stems) = stems.as_deref_mut() {
+            engine.enable_stems();
+            stems.clear();
+            for id in engine.mixer_ids() {
+                stems.push((id, vec![0.0f32; total], vec![0.0f32; total]));
+            }
+        }
+        handle.send(EngineCommand::SetMode(opts.mode)).ok();
+        handle.send(EngineCommand::SetLoopEnabled(false)).ok();
+        handle.send(EngineCommand::SetMasterProtection(!opts.unprotected)).ok();
+        handle.send(EngineCommand::SetMetronome(opts.metronome)).ok();
+        handle.send(EngineCommand::SeekTick(opts.start_tick.0)).ok();
+        handle.send(EngineCommand::Play).ok();
+        let mut left = vec![0.0f32; total];
+        let mut right = vec![0.0f32; total];
+        // frames `pos..` of an output into its buffer, without the `late` ones at its front
+        let keep = |out: &mut [f32], rendered: &[f32], pos: usize, late: usize| {
+            let from = late.saturating_sub(pos).min(rendered.len());
+            let at = (pos + from).saturating_sub(late).min(total);
+            let n = (rendered.len() - from).min(total - at);
+            out[at..at + n].copy_from_slice(&rendered[from..from + n]);
+        };
+        let (mut block_l, mut block_r) = (vec![0.0f32; block], vec![0.0f32; block]);
+        let mut pos = 0usize;
+        let mut stopped = false;
+        // (the musical range, in frames: the transport plays from `start_frame`, never looping)
+        let range = (end_frame - start_frame) as usize;
+        while pos < total + lead {
+            // the last musical block ends at the range's end: nothing of the transport (an
+            // arpeggiator's next step) plays past it, whatever the block size (review 6426295402)
+            let n = if stopped || pos >= range { block.min(total + lead - pos) } else { block.min(range - pos) };
+            // stop the transport (release notes) once the musical range is done; the tail continues
+            if !stopped && (pos >= range || engine.position_frame() >= end_frame) {
+                handle.send(EngineCommand::Pause).ok();
+                stopped = true;
+            }
+            // streamed clips: wait (outside the audio path) until their data is in
+            let waited = std::time::Instant::now();
+            while !engine.streams_ready(n) && waited.elapsed() < std::time::Duration::from_secs(10) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            engine.render_block(&mut block_l[..n], &mut block_r[..n]);
+            keep(&mut left, &block_l[..n], pos, late);
+            keep(&mut right, &block_r[..n], pos, late);
+            if let Some(stems) = stems.as_deref_mut() {
+                for (i, (_, sl, sr)) in stems.iter_mut().enumerate() {
+                    if let Some((bl, br)) = engine.stem(i, n) {
+                        keep(sl, bl, pos, stems_late[i]);
+                        keep(sr, br, pos, stems_late[i]);
+                    }
+                }
+            }
+            pos += n;
+            if !progress(pos.saturating_sub(lead), total) {
+                return Err(RenderError::Cancelled);
+            }
+        }
+        let st = engine.status();
+        let peak = rawdawg_dsp::math::peak(&left).max(rawdawg_dsp::math::peak(&right));
+        let clipped = left.iter().chain(right.iter()).filter(|s| s.abs() >= 1.0).count() as u64;
+        let elapsed = started.elapsed().as_secs_f64();
+        let stats = RenderStats {
+            frames: total,
+            sample_rate: rate.0,
+            peak,
+            clipped_samples: clipped,
+            nonfinite_blocks: st.nonfinite_blocks.get(),
+            dropped_events: st.dropped_events.get(),
+            stream_dropouts: st.stream_dropouts.get(),
+            left_out,
+            still_there: Vec::new(),
+            render_seconds: elapsed,
+            realtime_factor: if elapsed > 0.0 { seconds / elapsed } else { f64::INFINITY },
+        };
+        Ok((left, right, stats))
     }
-    let st = engine.status();
-    let peak = rawdawg_dsp::math::peak(&left).max(rawdawg_dsp::math::peak(&right));
-    let clipped = left.iter().chain(right.iter()).filter(|s| s.abs() >= 1.0).count() as u64;
-    let elapsed = started.elapsed().as_secs_f64();
-    let stats = RenderStats {
-        frames: total,
-        sample_rate: rate.0,
-        peak,
-        clipped_samples: clipped,
-        nonfinite_blocks: st.nonfinite_blocks.get(),
-        dropped_events: st.dropped_events.get(),
-        stream_dropouts: st.stream_dropouts.get(),
-        left_out,
-        still_there: Vec::new(),
-        render_seconds: elapsed,
-        realtime_factor: if elapsed > 0.0 { seconds / elapsed } else { f64::INFINITY },
-    };
-    Ok((left, right, stats))
+
+    /// Render and write an audio file, as [`export_project`] does.
+    pub fn to_file(self, format: ExportFormat, path: &Path, on_step: OnStep<'_>) -> Result<RenderStats, RenderError> {
+        let (l, r, mut stats) = self.render(&mut |d, t| on_step(ExportStep::Rendering(d, t)), None)?;
+        stats.still_there = write_together(&[(path, &l, &r)], None, &[], stats.sample_rate, format, on_step)?;
+        Ok(stats)
+    }
+
+    /// Render once and write the mix and its stems, as [`export_with_stems`] does.
+    pub fn with_stems(self, format: ExportFormat, path: &Path, dir: &Path, superseded: &[PathBuf], on_step: OnStep<'_>) -> Result<(Vec<StemFile>, RenderStats), RenderError> {
+        let mut stems: StemBuffers = Vec::new();
+        let files = stem_files(self.project, format, dir);
+        // (asked before a render that may take minutes, and again once the folder is there)
+        each_its_own_file(std::iter::once(path).chain(files.iter().map(|f| f.path.as_path())), &place_of)?;
+        let (l, r, mut stats) = self.render(&mut |d, t| on_step(ExportStep::Rendering(d, t)), Some(&mut stems))?;
+        let mut outputs: Vec<Output<'_>> = vec![(path, &l, &r)];
+        outputs.extend(stem_outputs(&files, &stems));
+        stats.still_there = write_together(&outputs, Some(dir), superseded, stats.sample_rate, format, on_step)?;
+        Ok((files, stats))
+    }
 }
 
 /// WAV output format for the headless renderer.
@@ -310,9 +379,7 @@ pub fn render_project_to_wav(project: &Project, opts: &OfflineOptions, format: W
 /// Render and write an audio file in `format` (WAV or FLAC). An earlier file at `path` stays as it
 /// was unless the export goes through.
 pub fn export_project(project: &Project, opts: &OfflineOptions, format: ExportFormat, path: &Path, on_step: OnStep<'_>) -> Result<RenderStats, RenderError> {
-    let (l, r, mut stats) = render_project_with(project, opts, &mut |d, t| on_step(ExportStep::Rendering(d, t)), None)?;
-    stats.still_there = write_together(&[(path, &l, &r)], None, &[], stats.sample_rate, format, on_step)?;
-    Ok(stats)
+    Export::of(project, opts, &mut NoExternals, &mut |_| true).to_file(format, path, on_step)
 }
 
 /// Render once and write one file per mixer channel (post-fader, before its output; the
@@ -341,15 +408,7 @@ pub fn export_with_stems(
     superseded: &[PathBuf],
     on_step: OnStep<'_>,
 ) -> Result<(Vec<StemFile>, RenderStats), RenderError> {
-    let mut stems: StemBuffers = Vec::new();
-    let files = stem_files(project, format, dir);
-    // (asked before a render that may take minutes, and again once the folder is there)
-    each_its_own_file(std::iter::once(path).chain(files.iter().map(|f| f.path.as_path())), &place_of)?;
-    let (l, r, mut stats) = render_project_with(project, opts, &mut |d, t| on_step(ExportStep::Rendering(d, t)), Some(&mut stems))?;
-    let mut outputs: Vec<Output<'_>> = vec![(path, &l, &r)];
-    outputs.extend(stem_outputs(&files, &stems));
-    stats.still_there = write_together(&outputs, Some(dir), superseded, stats.sample_rate, format, on_step)?;
-    Ok((files, stats))
+    Export::of(project, opts, &mut NoExternals, &mut |_| true).with_stems(format, path, dir, superseded, on_step)
 }
 
 /// A file to write: its path, and what is in it.

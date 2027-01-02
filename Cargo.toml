@@ -65,7 +65,7 @@ object = { version = "0.41.0", default-features = false, features = ["read_core"
 # Plugin ABI
 clack-plugin = "0.2.0"
 clack-host = "0.2.0"
-clack-extensions = { version = "0.2.0", features = ["audio-ports", "note-ports", "params", "state", "latency", "tail", "gui", "log", "timer", "posix-fd"] }
+clack-extensions = { version = "0.2.0", features = ["audio-ports", "note-ports", "params", "state", "latency", "tail", "gui", "log", "timer", "posix-fd", "render"] }
 vst3 = "0.3.0"
 libloading = "0.9.1"
 libc = "0.2.191"

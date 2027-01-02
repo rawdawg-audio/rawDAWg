@@ -7,10 +7,10 @@
 
 use crate::assets::ProjectAssetCache;
 use crate::commands::TransportMode;
-use crate::plan::{InsertNode, MISSING_EFFECT, MISSING_INSTRUMENT, Plan, missing_plugin};
+use crate::plan::{InsertNode, MISSING_EFFECT, MISSING_INSTRUMENT, Plan, plugin_label};
 use crate::schedule::Schedule;
 use rawdawg_dsp::processor::Processor;
-use rawdawg_project::{ClipContent, Project};
+use rawdawg_project::{ClipContent, Instance, Project};
 use rawdawg_types::AssetId;
 
 /// What of a plan a render plays.
@@ -23,8 +23,13 @@ pub(crate) struct Range {
     pub stems: bool,
 }
 
-/// The plugins, then the media files, that the render had to leave out: a line each.
-pub(crate) fn of(project: &Project, plan: &mut Plan, cache: &ProjectAssetCache, range: &Range) -> Vec<String> {
+/// The plugins, then the media files, that the render had to leave out: a line each. `why` gives
+/// the reason a plugin is not there, where the render was told one.
+pub(crate) fn of(project: &Project, plan: &mut Plan, cache: &ProjectAssetCache, range: &Range, why: &dyn Fn(&Instance) -> Option<String>) -> Vec<String> {
+    let named = |instance: &Instance, owner: &str| match why(instance) {
+        Some(reason) => format!("{} — {reason}", plugin_label(instance, owner)),
+        None => plugin_label(instance, owner),
+    };
     let (start, end) = (range.start_frame, range.end_frame);
     let schedule = if range.mode == TransportMode::Pattern { &plan.pattern_schedule } else { &plan.song_schedule };
     let mut plays = vec![false; plan.channels.len()];
@@ -80,7 +85,7 @@ pub(crate) fn of(project: &Project, plan: &mut Plan, cache: &ProjectAssetCache, 
         for (ii, insert) in strip.inserts.iter_mut().enumerate().filter(|(_, i)| !i.bypass) {
             if Processor::type_id(&*insert.processor) == MISSING_EFFECT {
                 let instance = &project.mixer.channels[mi].inserts[ii];
-                plugins.push(missing_plugin(instance, &format!("{} / {}", strip.name, instance.display_name)));
+                plugins.push(named(instance, &format!("{} / {}", strip.name, instance.display_name)));
             } else if let Some(c) = insert.processor.as_any_mut().downcast_mut::<rawdawg_effects::convolution::Convolution>() {
                 files.extend(c.ir_asset_id().and_then(AssetId::from_hex).and_then(|id| lacks_sample(cache, &id, "an impulse response")));
             }
@@ -88,7 +93,7 @@ pub(crate) fn of(project: &Project, plan: &mut Plan, cache: &ProjectAssetCache, 
     }
     for (ci, ch) in plan.channels.iter_mut().enumerate().filter(|(ci, ch)| plays[*ci] && heard[ch.mixer_index]) {
         if Processor::type_id(&*ch.processor) == MISSING_INSTRUMENT {
-            plugins.push(missing_plugin(&project.channels[ci].instrument, &ch.name));
+            plugins.push(named(&project.channels[ci].instrument, &ch.name));
             continue;
         }
         let instrument = ch.processor.as_any_mut();

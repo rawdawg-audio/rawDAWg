@@ -21,6 +21,7 @@ use clack_extensions::audio_ports::{AudioPortInfoBuffer, PluginAudioPorts};
 use clack_extensions::latency::PluginLatency;
 use clack_extensions::note_ports::{NoteDialects, NotePortInfoBuffer, PluginNotePorts};
 use clack_extensions::params::{ParamInfoBuffer, ParamInfoFlags, PluginParams};
+use clack_extensions::render::{PluginRender, RenderMode};
 use clack_extensions::state::PluginState;
 use clack_extensions::tail::PluginTail;
 use clack_host::events::event_types::{
@@ -569,6 +570,26 @@ impl ClapInstance {
             self.with_instance(|inst| inst.deactivate(stopped));
             self.active = None;
         }
+    }
+
+    /// Render without real-time limits from the next activation on: for the copy an export plays
+    /// (ADR 0025). A plugin that has CLAP's `render` extension is told so, and may then take the
+    /// time it needs (wait for its samples, use its best quality); one that has not renders as it
+    /// plays, and so does one that declines. `Err` for a plugin that says it can only run in real
+    /// time (a proxy of hardware): an export cannot play it. Main thread, before activation.
+    pub fn set_offline(&mut self) -> Result<(), String> {
+        if self.active.is_some() {
+            return Err("the plugin is already active".into());
+        }
+        self.with_handle(|handle| {
+            let Some(render) = handle.get_extension::<PluginRender>() else { return Ok(()) };
+            if render.has_realtime_requirement(handle) {
+                return Err("it can only run in real time".to_owned());
+            }
+            let _ = render.set(handle, RenderMode::Offline);
+            Ok(())
+        })
+        .unwrap_or_else(|| Err("plugin instance used off its main thread".to_owned()))
     }
 
     /// Produce the RT half for a plan compiled with `spec`. If an audio half is already out
