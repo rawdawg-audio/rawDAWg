@@ -53,9 +53,74 @@ impl DelayLine {
     }
 }
 
+/// A delay of many seconds: as large as asked for (not rounded up), emptied without touching its
+/// memory, and read at an f64 delay (an f32 has no fraction left at several million samples).
+#[derive(Clone, Debug)]
+pub struct LongDelayLine {
+    buf: Vec<f32>,
+    write: usize,
+    /// Samples pushed since the last reset, up to the size: what lies before them reads as silence.
+    filled: usize,
+}
+
+impl LongDelayLine {
+    /// Holds delays up to `max_delay`, fractional ones included.
+    pub fn new(max_delay: usize) -> Self {
+        Self { buf: vec![0.0; max_delay + 2], write: 0, filled: 0 }
+    }
+    pub fn reset(&mut self) {
+        self.write = 0;
+        self.filled = 0;
+    }
+    #[inline]
+    pub fn push(&mut self, x: f32) {
+        self.buf[self.write] = x;
+        self.write = if self.write + 1 == self.buf.len() { 0 } else { self.write + 1 };
+        self.filled = (self.filled + 1).min(self.buf.len());
+    }
+    /// Sample written `delay` pushes ago (0 = the most recent push); silence past what it holds.
+    #[inline]
+    pub fn read(&self, delay: usize) -> f32 {
+        if delay >= self.filled {
+            return 0.0;
+        }
+        let back = if self.write > delay { self.write } else { self.write + self.buf.len() };
+        self.buf[back - 1 - delay]
+    }
+    /// Linear-interpolated read at a fractional delay (≥ 0).
+    #[inline]
+    pub fn read_frac(&self, delay: f64) -> f32 {
+        let d = delay.max(0.0);
+        let i = d as usize;
+        let f = (d - i as f64) as f32;
+        let a = self.read(i);
+        let b = self.read(i + 1);
+        a + (b - a) * f
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_line_reads_back_what_it_holds_and_silence_past_it() {
+        let mut d = LongDelayLine::new(5);
+        for i in 1..=20 {
+            d.push(i as f32);
+            for delay in 0..=6usize {
+                let want = (i as usize).saturating_sub(delay) as f32;
+                assert_eq!(d.read(delay), want, "{delay} before {i}");
+            }
+            assert_eq!(d.read(7), 0.0, "past its end");
+        }
+        assert_eq!(d.read_frac(5.0), 15.0, "the longest delay asked for");
+        assert!((d.read_frac(2.25) - 17.75).abs() < 1e-6);
+        d.reset();
+        assert_eq!(d.read(0), 0.0, "nothing is left after a reset");
+        d.push(7.0);
+        assert_eq!((d.read(0), d.read(1), d.read(5)), (7.0, 0.0, 0.0));
+    }
 
     #[test]
     fn integer_and_fractional_reads() {

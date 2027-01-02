@@ -1,10 +1,10 @@
 //! Delay (`native.fx.delay`): stereo, ping-pong, tape (wow + saturation), multitap
-//! (16 taps with time/gain/pan) and reverse (segment buffers, latency reported).
+//! (16 taps with time/gain/pan) and reverse (segments, latency reported).
 //! Time in ms or tempo-synced; feedback bounded below unity with a soft clip;
 //! damping low-pass and high-pass in the feedback path.
 
 use crate::common::{Params, Preset, TAIL_DB};
-use rawdawg_dsp::delayline::DelayLine;
+use rawdawg_dsp::delayline::LongDelayLine;
 use rawdawg_dsp::math::{db_to_lin, decay_frames, fast_tanh, lin_to_db};
 use rawdawg_dsp::processor::{PrepareError, PrepareSpec, ProcessContext, Processor, Tail};
 use rawdawg_types::events::EventKind;
@@ -14,7 +14,12 @@ use rawdawg_types::{ParamDescriptor, ParamId};
 pub const TYPE_ID: &str = "native.fx.delay";
 pub const DISPLAY_NAME: &str = "Delay";
 pub const STATE_VERSION: u32 = 1;
+/// The longest of the Time knob.
 pub const MAX_TIME_MS: f32 = 2000.0;
+/// The longest synced time: 1/1 at the slowest tempo, 20 BPM.
+pub const MAX_SYNC_MS: f32 = 12_000.0;
+/// The latest tap, in times the base time.
+pub const MAX_TAP_RATIO: f32 = 4.0;
 pub const MAX_TAPS: usize = 16;
 pub const MAX_FEEDBACK: f32 = 0.98;
 
@@ -106,7 +111,7 @@ pub static PRESETS: [Preset; 7] = [
 ];
 
 struct Channel {
-    line: DelayLine,
+    line: LongDelayLine,
     damp_z: f32,
     hp_z: f32,
 }
@@ -116,13 +121,12 @@ pub struct Delay {
     sr: f32,
     ch: [Channel; 2],
     /// Current (smoothed) delay times in samples.
-    time_smp: [f32; 2],
+    time_smp: [f64; 2],
     wow_phase: f32,
-    // reverse mode: segment buffers
-    seg: [Vec<f32>; 2],
-    seg_prev: [Vec<f32>; 2],
+    // reverse mode: a segment's length, the place in it, and whether there is one before it to play
     seg_len: usize,
     seg_pos: usize,
+    seg_ready: bool,
     latency: u32,
     /// The host's tempo in the last block: a synced delay's echoes last as long as it says.
     tempo: f64,
@@ -135,7 +139,7 @@ impl Default for Delay {
 }
 
 fn new_channel(cap: usize) -> Channel {
-    Channel { line: DelayLine::new(cap), damp_z: 0.0, hp_z: 0.0 }
+    Channel { line: LongDelayLine::new(cap), damp_z: 0.0, hp_z: 0.0 }
 }
 
 impl Delay {
@@ -143,13 +147,12 @@ impl Delay {
         Self {
             params: Params::new(&DESCRIPTORS),
             sr: 48_000.0,
-            ch: [new_channel(96_000 + 4096), new_channel(96_000 + 4096)],
+            ch: [new_channel(0), new_channel(0)],
             time_smp: [24_000.0; 2],
             wow_phase: 0.0,
-            seg: [vec![0.0; 1], vec![0.0; 1]],
-            seg_prev: [vec![0.0; 1], vec![0.0; 1]],
             seg_len: 1,
             seg_pos: 0,
+            seg_ready: false,
             latency: 0,
             tempo: 120.0,
         }
@@ -164,25 +167,23 @@ impl Delay {
         let sync = self.params.as_index(P_SYNC);
         if sync > 0 && sync < SYNC_QUARTERS.len() {
             let beat_ms = 60_000.0 / tempo_bpm.clamp(20.0, 400.0) as f32;
-            (beat_ms * SYNC_QUARTERS[sync]).clamp(1.0, MAX_TIME_MS)
+            (beat_ms * SYNC_QUARTERS[sync]).clamp(1.0, MAX_SYNC_MS)
         } else {
             self.params.phys(P_TIME).clamp(1.0, MAX_TIME_MS)
         }
     }
 
-    /// The longest delay the lines hold, in samples.
-    fn max_delay(&self) -> f32 {
-        (self.ch[0].line.capacity() - 4096) as f32
+    /// The length of a reverse segment of `ms`, in samples.
+    fn segment(&self, ms: f32) -> usize {
+        ((ms / 1000.0 * self.sr) as usize).max(32)
     }
 
     fn configure_reverse(&mut self, tempo_bpm: f64) {
-        let len = ((self.base_time_ms(tempo_bpm) / 1000.0 * self.sr) as usize).clamp(32, self.seg[0].len().max(32));
+        let len = self.segment(self.base_time_ms(tempo_bpm));
         if len != self.seg_len {
             self.seg_len = len;
             self.seg_pos = 0;
-            for s in self.seg.iter_mut().chain(self.seg_prev.iter_mut()) {
-                s[..].fill(0.0);
-            }
+            self.seg_ready = false;
         }
         self.latency = if self.mode() == 4 { self.seg_len as u32 } else { 0 };
     }
@@ -213,11 +214,10 @@ impl Processor for Delay {
         }
         self.sr = spec.sample_rate as f32;
         self.params.set_sample_rate(self.sr);
-        let cap = (MAX_TIME_MS / 1000.0 * self.sr) as usize + 4096;
-        self.ch = [new_channel(cap), new_channel(cap)];
-        let seg_cap = (MAX_TIME_MS / 1000.0 * self.sr) as usize + 1;
-        self.seg = [vec![0.0; seg_cap], vec![0.0; seg_cap]];
-        self.seg_prev = [vec![0.0; seg_cap], vec![0.0; seg_cap]];
+        // the left line holds the latest tap; both hold two reverse segments, which is more than the
+        // L/R offset and the wow need
+        let longest = |rounds: f32| (MAX_SYNC_MS / 1000.0 * self.sr * rounds) as usize + 64;
+        self.ch = [new_channel(longest(MAX_TAP_RATIO)), new_channel(longest(2.0))];
         self.seg_len = 0;
         self.configure_reverse(120.0);
         self.reset();
@@ -249,48 +249,47 @@ impl Processor for Delay {
         let wow_depth = self.params.phys_smoothed(P_WOW_DEPTH, frames);
         let damp_c = 1.0 - (-std::f32::consts::TAU * damp_hz / self.sr).exp();
         let hp_c = 1.0 - (-std::f32::consts::TAU * hp_hz / self.sr).exp();
-        let base_smp = base_ms / 1000.0 * self.sr;
-        let max_smp = self.max_delay();
+        let base_smp = f64::from(base_ms) / 1000.0 * f64::from(self.sr);
         let (first, rest) = ctx.audio.outputs.split_at_mut(1);
         let (l, r) = (&mut first[0][..frames], &mut rest[0][..frames]);
         let inputs = ctx.audio.inputs;
         if mode == 4 {
             // reverse: play the previous segment backwards while recording the current one
-            if self.seg_len == 0 || (base_smp as usize).clamp(32, self.seg[0].len()) != self.seg_len {
+            if self.segment(base_ms) != self.seg_len {
                 self.configure_reverse(tempo);
             }
             for i in 0..frames {
                 let (xl, xr) = (inputs[0][i], inputs[1][i]);
-                let p = self.seg_pos;
-                let ridx = self.seg_len - 1 - p;
-                let (wl, wr) = (self.seg_prev[0][ridx], self.seg_prev[1][ridx]);
+                // this segment moves on by a sample while the one before it is read back by one
+                let back = 2 * self.seg_pos;
+                let (wl, wr) = if self.seg_ready { (self.ch[0].line.read(back), self.ch[1].line.read(back)) } else { (0.0, 0.0) };
                 // feedback: the reversed output re-enters the segment
-                self.seg[0][p] = xl + wl * fb;
-                self.seg[1][p] = xr + wr * fb;
+                self.ch[0].line.push(xl + wl * fb);
+                self.ch[1].line.push(xr + wr * fb);
                 self.seg_pos += 1;
                 if self.seg_pos >= self.seg_len {
                     self.seg_pos = 0;
-                    for c in 0..2 {
-                        let (a, b) = (&mut self.seg[c], &mut self.seg_prev[c]);
-                        b[..self.seg_len].copy_from_slice(&a[..self.seg_len]);
-                    }
+                    self.seg_ready = true;
                 }
                 l[i] = xl + (wl - xl) * mix;
                 r[i] = xr + (wr - xr) * mix;
             }
             return;
         }
+        // the lines hold no segment: Reverse starts with one when it is chosen again
+        self.seg_pos = 0;
+        self.seg_ready = false;
         let wow_inc = wow_rate / self.sr;
-        let time_c = 1.0 - (-1.0 / (0.02 * self.sr)).exp(); // 20 ms glide on time changes
+        let time_c = 1.0 - (-1.0 / (0.02 * f64::from(self.sr))).exp(); // 20 ms glide on time changes
         // positive offset delays the right channel, negative the left
-        let target_l = (base_smp * (1.0 + (-offset).max(0.0))).clamp(1.0, max_smp);
-        let target_r = (base_smp * (1.0 + offset.max(0.0))).clamp(1.0, max_smp);
-        let mut tap_gains: [(f32, f32, f32); MAX_TAPS] = [(1.0, 0.0, 0.0); MAX_TAPS];
+        let target_l = (base_smp * f64::from(1.0 + (-offset).max(0.0))).max(1.0);
+        let target_r = (base_smp * f64::from(1.0 + offset.max(0.0))).max(1.0);
+        let mut tap_gains: [(f64, f32, f32); MAX_TAPS] = [(1.0, 0.0, 0.0); MAX_TAPS];
         let mut n_taps = 0usize;
         if mode == 3 {
             for t in self.taps().iter().filter(|t| t.0) {
                 let (pl, pr) = rawdawg_types::units::Pan(f64::from(t.3)).equal_power_gains();
-                tap_gains[n_taps] = ((t.1 * base_smp).clamp(1.0, max_smp), db_to_lin(t.2) * pl * std::f32::consts::SQRT_2, db_to_lin(t.2) * pr * std::f32::consts::SQRT_2);
+                tap_gains[n_taps] = ((f64::from(t.1) * base_smp).max(1.0), db_to_lin(t.2) * pl * std::f32::consts::SQRT_2, db_to_lin(t.2) * pr * std::f32::consts::SQRT_2);
                 n_taps += 1;
             }
         }
@@ -298,29 +297,31 @@ impl Processor for Delay {
             let (xl, xr) = (inputs[0][i], inputs[1][i]);
             self.time_smp[0] += time_c * (target_l - self.time_smp[0]);
             self.time_smp[1] += time_c * (target_r - self.time_smp[1]);
-            let mut wow = 0.0;
+            let mut wow = 0.0f64;
             if mode == 2 {
                 self.wow_phase = (self.wow_phase + wow_inc).fract();
-                wow = (self.wow_phase * std::f32::consts::TAU).sin() * wow_depth / 1000.0 * self.sr;
+                wow = f64::from((self.wow_phase * std::f32::consts::TAU).sin() * wow_depth / 1000.0 * self.sr);
             }
+            // a line is read before this sample goes into it: its latest is one sample old already
+            let echo = |line: &LongDelayLine, time: f64| line.read_frac(time - 1.0);
             let (dl, dr) = match mode {
                 3 => {
                     let mut al = 0.0;
                     let mut ar = 0.0;
                     for (t, gl, gr) in &tap_gains[..n_taps] {
-                        let v = self.ch[0].line.read_frac(*t);
+                        let v = echo(&self.ch[0].line, *t);
                         al += v * gl;
                         ar += v * gr;
                     }
                     (al, ar)
                 }
-                _ => (self.ch[0].line.read_frac((self.time_smp[0] + wow).max(1.0)), self.ch[1].line.read_frac((self.time_smp[1] + wow).max(1.0))),
+                _ => (echo(&self.ch[0].line, self.time_smp[0] + wow), echo(&self.ch[1].line, self.time_smp[1] + wow)),
             };
             // feedback path: damping low-pass, low cut, bounded gain with a soft clip
             let (fl, fr) = match mode {
                 1 => (dr, dl), // ping-pong crosses
                 3 => {
-                    let f = self.ch[0].line.read_frac(self.time_smp[0]);
+                    let f = echo(&self.ch[0].line, self.time_smp[0]);
                     (f, f)
                 }
                 _ => (dl, dr),
@@ -375,11 +376,9 @@ impl Processor for Delay {
         }
         self.wow_phase = 0.0;
         self.seg_pos = 0;
-        for s in self.seg.iter_mut().chain(self.seg_prev.iter_mut()) {
-            s.fill(0.0);
-        }
+        self.seg_ready = false;
         self.params.snap_all();
-        let t = self.params.phys(P_TIME) / 1000.0 * self.sr;
+        let t = f64::from(self.params.phys(P_TIME) / 1000.0 * self.sr);
         self.time_smp = [t, t];
     }
     fn latency_frames(&self) -> u32 {
@@ -400,14 +399,14 @@ impl Processor for Delay {
                 let gain: f32 = on().map(|t| db_to_lin(t.2) * std::f32::consts::SQRT_2).sum();
                 // the loop is read from the left line, which a negative offset makes longer
                 let round = base * (1.0 + (-self.params.phys(P_OFFSET) / 100.0).max(0.0));
-                (round.min(self.max_delay()), on().map(|t| t.1 * base).fold(0.0, f32::max).min(self.max_delay()), lin_to_db(gain).max(0.0))
+                (round, on().map(|t| t.1 * base).fold(0.0, f32::max), lin_to_db(gain).max(0.0))
             }
             // a segment is heard after it ends, backwards: its start comes last
             4 => (base, 2.0 * base, 0.0),
             _ => {
                 let offset = 1.0 + self.params.phys(P_OFFSET).abs() / 100.0;
                 let wow = if mode == 2 { ms(self.params.phys(P_WOW_DEPTH)) } else { 0.0 };
-                let echo = (base * offset).min(self.max_delay()) + wow;
+                let echo = base * offset + wow;
                 (echo, echo, 0.0)
             }
         };
@@ -438,7 +437,7 @@ impl Processor for Delay {
         self.params.load(bytes, STATE_VERSION)?;
         self.seg_len = 0;
         self.configure_reverse(120.0);
-        let t = self.params.phys(P_TIME) / 1000.0 * self.sr;
+        let t = f64::from(self.params.phys(P_TIME) / 1000.0 * self.sr);
         self.time_smp = [t, t];
         Ok(())
     }
