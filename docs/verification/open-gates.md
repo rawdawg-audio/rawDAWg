@@ -114,6 +114,17 @@ On Windows 11 and an Ubuntu desktop (GNOME or KDE).
   a hosted plugin's top-level editor.
 - Ubuntu 24.04 GNOME (Wayland and X11) with the deb installed: dock, Activities, app grid.
 
+### No terminal on Windows (PLAT-01, ADR 0026) — NOT RUN
+
+On Windows 11, with the MSI installed and with the portable zip. The tests check the executable's
+kind and its output; only this shows the desktop.
+
+- `rawdawg.exe` in Explorer, the Start-menu shortcut, a pinned taskbar item, a `project.rawdawg` and
+  a `.rawdawgpreset`: the rawDAWg window and no terminal, also not for a moment.
+- **Settings › Plugins › Scan plugin folders** with plugins installed: no terminal flashes.
+- Start `rawdawg` from `cmd` and from PowerShell, then close that terminal: rawDAWg stays open.
+- `rawdawg 2> "%TEMP%\rawdawg-log.txt"` from `cmd`: the file has the log.
+
 ### Piano roll clipboard (CORE-03, ADR 0022) — NOT RUN
 
 On Windows 11 and Ubuntu with a real keyboard. Only this shows that the window system sends the

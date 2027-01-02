@@ -137,7 +137,37 @@ pub enum WavFormatArg {
     Flac24,
 }
 
+impl Args {
+    /// Whether this run opens the rawDAWg window. Every other one prints, and exits by itself.
+    pub fn opens_window(&self) -> bool {
+        !(self.scan_plugin.is_some()
+            || self.scan_plugins
+            || self.audio_backends
+            || self.list_audio_devices
+            || self.audio_smoke
+            || self.capture_smoke
+            || self.headless_render.is_some())
+    }
+}
+
 pub fn run(args: Args) -> anyhow::Result<i32> {
+    // first, so a command-line mode missing from `opens_window` opens the window at once instead
+    // of running without its output on Windows
+    if args.opens_window() {
+        crate::ui::run_gui(crate::ui::GuiOptions {
+            recovery_dir: None,
+            presets_dir: None,
+            open: args.open.clone(),
+            safe_mode: args.safe_mode,
+            device: args.device.clone(),
+            buffer: args.buffer,
+            no_audio: args.no_audio,
+            screenshot: args.screenshot.clone().map(|p| (p, std::time::Duration::from_millis(args.screenshot_delay_ms))),
+            ui_preset: args.ui_preset.clone(),
+            catalog: args.catalog.clone(),
+        })?;
+        return Ok(0);
+    }
     if let Some(path) = &args.scan_plugin {
         let format = match args.scan_format.as_str() {
             "clap" => rawdawg_plugin_host::Format::Clap,
@@ -236,17 +266,32 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
         }
         return Ok(0);
     }
-    crate::ui::run_gui(crate::ui::GuiOptions {
-        recovery_dir: None,
-        presets_dir: None,
-        open: args.open.clone(),
-        safe_mode: args.safe_mode,
-        device: args.device.clone(),
-        buffer: args.buffer,
-        no_audio: args.no_audio,
-        screenshot: args.screenshot.clone().map(|p| (p, std::time::Duration::from_millis(args.screenshot_delay_ms))),
-        ui_preset: args.ui_preset.clone(),
-        catalog: args.catalog.clone(),
-    })?;
-    Ok(0)
+    bail!("no command-line mode given")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On Windows a run that opens the window leaves the terminal it was started from alone, and
+    /// every other one prints there (ADR 0026).
+    #[test]
+    fn only_a_run_that_prints_and_exits_opens_no_window() {
+        let window = |args: &[&str]| Args::try_parse_from([&["rawdawg"], args].concat()).unwrap().opens_window();
+        for args in [&[][..], &["--open", "a.rawdawg"], &["--safe-mode", "--no-audio"], &["--device", "x", "--buffer", "64"], &["--screenshot", "a.png"], &["--catalog", "c.json"]]
+        {
+            assert!(window(args), "{args:?}");
+        }
+        for args in [
+            &["--headless-render", "a.rawdawg", "--output", "a.wav"][..],
+            &["--scan-plugins"],
+            &["--scan-plugin", "a.clap"],
+            &["--list-audio-devices"],
+            &["--audio-backends"],
+            &["--audio-smoke"],
+            &["--capture-smoke"],
+        ] {
+            assert!(!window(args), "{args:?}");
+        }
+    }
 }

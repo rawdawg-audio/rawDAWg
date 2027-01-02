@@ -120,8 +120,9 @@ microKEY2) with a Windows package produced by CI. Record each result in
    nothing changes.
 10. Back on WASAPI with **System default**: the sample rates, the buffer list (one size) and
     the hint (shared mode) are the Windows device's, not the ASIO driver's; audio runs.
-11. `rawdawg.exe --audio-smoke --device "asio:Focusrite USB ASIO"`: exit code 0; copy its two
-    lines (buffers, callback size, latency, glitch counts).
+11. `start /wait rawdawg.exe --audio-smoke --device "asio:Focusrite USB ASIO"` in `cmd`, then
+    `echo %ERRORLEVEL%`: exit code 0 (the prompt does not wait without `start /wait`, ADR 0026);
+    copy its two lines (buffers, callback size, latency, glitch counts).
 
 Not available in the pinned CPAL (0.18.2) and therefore not testable: WASAPI exclusive mode and
 `IAudioClient3` low-latency shared streams. Record them as unsupported, not as failed.
