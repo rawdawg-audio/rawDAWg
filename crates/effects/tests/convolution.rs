@@ -147,6 +147,79 @@ fn resampling_trim_normalize_and_length_cap() {
     assert!(peak(&l) < 1e-6 && !none.has_ir());
 }
 
+/// A room's response as a file at `rate` holds it: decaying tones, for a third of a second.
+fn room(rate: u32) -> ImpulseResponse {
+    let at = |t: f64| [(200.0, 1.0), (1_000.0, 0.7), (3_000.0, 0.5)].iter().map(|(hz, level)| level * (std::f64::consts::TAU * hz * t).sin()).sum::<f64>();
+    let h = (0..rate / 3).map(|i| f64::from(i) / f64::from(rate)).map(|t| (at(t) * 0.02 * (-t * 25.0).exp()) as f32).collect();
+    ImpulseResponse { name: "room".into(), sample_rate: rate, channels: vec![h] }
+}
+
+/// Gain in dB at 200, 1,000 and 3,000 Hz of the effect at `rate`, fully wet.
+fn gains(ir: ImpulseResponse, rate: f64, normalize: bool) -> [f64; 3] {
+    let mut c = Convolution::new();
+    c.prepare(&PrepareSpec::new(rate, 256, BusLayout::Stereo)).unwrap();
+    set(&mut c, convolution::P_MIX, 100.0);
+    set(&mut c, convolution::P_NORMALIZE, if normalize { 1.0 } else { 0.0 });
+    c.reset();
+    c.set_ir(Some(Arc::new(ir)));
+    let mut x = vec![0.0f32; rate as usize / 2];
+    x[0] = 1.0;
+    let (l, _) = run(&mut c, &x, &x, 256);
+    [200.0, 1_000.0, 3_000.0].map(|hz| {
+        let (mut re, mut im) = (0.0, 0.0);
+        for (i, v) in l.iter().enumerate() {
+            let (s, c) = (std::f64::consts::TAU * hz * i as f64 / rate).sin_cos();
+            re += f64::from(*v) * c;
+            im += f64::from(*v) * s;
+        }
+        10.0 * (re * re + im * im).log10()
+    })
+}
+
+#[test]
+fn a_response_is_as_loud_at_every_project_rate() {
+    // issue #191: an export at 96 kHz had a louder reverb than playback at 48 kHz
+    for normalize in [true, false] {
+        let want = gains(room(48_000), 48_000.0, normalize);
+        for file in [44_100, 48_000, 96_000] {
+            // without Normalize a file counts as it is at its own rate: in twice as many samples,
+            // the same tones add up to twice as much
+            let more = if normalize { 0.0 } else { 20.0 * (f64::from(file) / 48_000.0).log10() };
+            for project in [44_100.0, 48_000.0, 88_200.0, 96_000.0, 192_000.0] {
+                let got = gains(room(file), project, normalize);
+                let same = got.iter().zip(&want).all(|(got, want)| (got - want - more).abs() < 0.1);
+                assert!(same, "normalize {normalize}, {file} Hz file at {project} Hz: {got:.2?}, want {want:.2?} and {more:.2}");
+            }
+        }
+    }
+}
+
+#[test]
+fn resampling_loses_no_part_of_a_response() {
+    // issue #191: a response often starts with its loudest sample, and its hiss goes up to the top
+    for file in [44_100, 48_000, 96_000] {
+        let response = |h: &dyn Fn(usize) -> f32| ImpulseResponse { name: "ir".into(), sample_rate: file, channels: vec![(0..file as usize / 4).map(h).collect()] };
+        let hiss = noise(file as usize / 4, 3);
+        let responses = [
+            ("a spike at the start", response(&|i| if i == 0 { 0.5 } else { 0.0 })),
+            ("a spike at the second sample", response(&|i| if i == 1 { 0.5 } else { 0.0 })),
+            ("a spike later", response(&|i| if i == 101 { 0.5 } else { 0.0 })),
+            ("hiss", response(&|i| hiss[i] * 0.1 * (-(i as f32) / 2_000.0).exp())),
+        ];
+        for (name, ir) in responses {
+            let want = gains(ir.clone(), f64::from(file), false);
+            for project in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+                let got = gains(ir.clone(), project, false);
+                assert!(got.iter().zip(&want).all(|(got, want)| (got - want).abs() < 0.3), "{name}, {file} Hz file at {project} Hz: {got:.2?}, want {want:.2?}");
+            }
+        }
+        // thirty seconds are thirty seconds
+        let c = conv(ImpulseResponse { name: "long".into(), sample_rate: file, channels: vec![vec![0.001; 31 * file as usize]] }, false, false);
+        let info = c.info().unwrap();
+        assert!(info.truncated && info.used_frames == 30 * 48_000, "{info:?}");
+    }
+}
+
 #[test]
 fn state_keeps_the_asset_reference_and_process_is_allocation_free() {
     let mut c = conv(ImpulseResponse { name: "n".into(), sample_rate: 48_000, channels: vec![noise(20_000, 11)] }, true, true);
