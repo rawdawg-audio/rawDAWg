@@ -553,7 +553,7 @@ pub mod gate {
             let rel = coeff(self.params.phys(P_RELEASE) / 1000.0, self.sr);
             let hold = (self.params.phys(P_HOLD) / 1000.0 * self.sr) as u32;
             let floor = db_to_lin(self.params.phys_smoothed(P_RANGE, frames));
-            let det_c = coeff(0.0005, self.sr);
+            let decay = 1.0 - 1.0 / (0.05 * self.sr);
             let use_sc = self.params.as_bool(P_SIDECHAIN) && ctx.audio.sidechain.len() >= 2;
             let (first, rest) = ctx.audio.outputs.split_at_mut(1);
             let (l, r) = (&mut first[0][..frames], &mut rest[0][..frames]);
@@ -562,8 +562,9 @@ pub mod gate {
             let mut gr_max = 0.0f32;
             for i in 0..frames {
                 let key = sc_l[i].abs().max(sc_r[i].abs());
-                // fast peak follower with a 50 ms decay
-                self.env = if key > self.env { self.env + det_c * (key - self.env) * 40.0 } else { self.env * (1.0 - 1.0 / (0.05 * self.sr)) };
+                // the peak at once, with a 50 ms decay: one that rises over some samples opens the
+                // gate at another level at each sample rate (issue #200)
+                self.env = key.max(self.env * decay);
                 if self.env > thr {
                     self.open = true;
                     self.hold_left = hold;
