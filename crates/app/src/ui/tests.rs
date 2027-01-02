@@ -6295,6 +6295,29 @@ fn an_unreadable_preset_is_reported_in_the_browser_and_blocks_the_save() {
     let _ = std::fs::remove_dir_all(user_preset_dir(&h));
 }
 
+#[test]
+fn favorites_only_hides_user_presets() {
+    let mut h = Harness::new(None);
+    put_user_preset(&h, "My Bass.rawdawgpreset", "My Bass");
+    let rescan = h.scroll_into_view("Rescan", |h| h.node("Rescan"));
+    h.click_at(rescan.center(), egui::PointerButton::Primary);
+    settle_presets(&mut h);
+    assert!(h.drawn_texts().iter().any(|t| t == "👤 My Bass"), "user preset shown before filter");
+
+    let fav_only = h.scroll_into_view("★ only", |h| h.node("★ only"));
+    h.click_at(fav_only.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert!(h.app.synth_panel.presets.favorites_only, "★ only toggled on");
+    assert!(!h.drawn_texts().iter().any(|t| t == "👤 My Bass"), "user preset hidden when ★ only is on");
+
+    let fav_only = h.scroll_into_view("★ only", |h| h.node("★ only"));
+    h.click_at(fav_only.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert!(!h.app.synth_panel.presets.favorites_only, "★ only toggled off");
+    assert!(h.drawn_texts().iter().any(|t| t == "👤 My Bass"), "user preset shown again when ★ only is off");
+    let _ = std::fs::remove_dir_all(user_preset_dir(&h));
+}
+
 /// A named pipe in the preset folder, under a preset's name (Linux: opening it for reading
 /// would wait for a writer for ever).
 #[cfg(target_os = "linux")]

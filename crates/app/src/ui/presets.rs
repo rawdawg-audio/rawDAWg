@@ -1162,6 +1162,9 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
                 }
             }
             for up in &app.synth_panel.presets.user {
+                if favorites_only {
+                    continue;
+                }
                 if !search.is_empty() && !up.name.to_lowercase().contains(&search) {
                     continue;
                 }
