@@ -6,7 +6,7 @@
 
 use crate::common::{Params, Preset, mix_wet};
 use rawdawg_dsp::processor::{PrepareError, PrepareSpec, ProcessContext, Processor, Tail};
-use rawdawg_dsp::stft::{Stft, interp, princarg};
+use rawdawg_dsp::stft::{Stft, advance, interp, true_frequency};
 use rawdawg_types::events::EventKind;
 use rawdawg_types::params::{ParamCategory, ParamMapping, ParamUnit};
 use rawdawg_types::{ParamDescriptor, ParamId};
@@ -60,11 +60,12 @@ struct Channel {
 /// Per-channel vocoder state (all buffers fixed at prepare time).
 struct VocState {
     last_phase: Vec<f32>,
-    phase_acc: Vec<f32>,
+    /// f64, and within one turn: see `advance`.
+    phase_acc: Vec<f64>,
     mag: Vec<f32>,
-    freq: Vec<f32>,
+    freq: Vec<f64>,
     mag_s: Vec<f32>,
-    freq_s: Vec<f32>,
+    freq_s: Vec<f64>,
     logmag: Vec<Complex<f32>>,
     cep: Vec<f32>,
     env_c: Vec<Complex<f32>>,
@@ -143,19 +144,14 @@ fn vocode(ch: &mut VocState, cep: &mut Cepstrum, spec: &mut [Complex<f32>], rati
     if warp {
         cep.envelope(ch, spec);
     }
-    let expct = std::f32::consts::TAU * HOP as f32 / FRAME as f32;
-    let osamp = (FRAME / HOP) as f32;
     let (lo, hi) = (-MAX_CUT_DB / 8.6859, MAX_BOOST_DB / 8.6859);
     if shift {
         // analysis: true frequency of every bin from the phase advance since the last hop
         for k in 0..BINS {
             let phase = spec[k].arg();
-            let mut d = phase - ch.last_phase[k];
+            ch.freq[k] = true_frequency(k, phase, ch.last_phase[k], HOP, FRAME);
             ch.last_phase[k] = phase;
-            d -= k as f32 * expct;
-            d = princarg(d);
             ch.mag[k] = spec[k].norm();
-            ch.freq[k] = k as f32 + osamp * d / std::f32::consts::TAU;
         }
         ch.mag_s.fill(0.0);
         ch.freq_s.fill(0.0);
@@ -163,7 +159,7 @@ fn vocode(ch: &mut VocState, cep: &mut Cepstrum, spec: &mut [Complex<f32>], rati
             let idx = (k as f32 * ratio).round() as usize;
             if idx < BINS {
                 ch.mag_s[idx] += ch.mag[k];
-                ch.freq_s[idx] = ch.freq[k] * ratio;
+                ch.freq_s[idx] = ch.freq[k] * f64::from(ratio);
             }
         }
         // envelope correction: the shifted spectrum carries env(k/ratio); impose env(k/(ratio·formant))
@@ -175,9 +171,10 @@ fn vocode(ch: &mut VocState, cep: &mut Cepstrum, spec: &mut [Complex<f32>], rati
             } else {
                 1.0
             };
-            ch.phase_acc[k] += ch.freq_s[k] * expct;
+            ch.phase_acc[k] = advance(ch.phase_acc[k], ch.freq_s[k], HOP, FRAME);
+            let ph = ch.phase_acc[k] as f32;
             let m = ch.mag_s[k] * g;
-            spec[k] = Complex::new(m * ch.phase_acc[k].cos(), m * ch.phase_acc[k].sin());
+            spec[k] = Complex::new(m * ph.cos(), m * ph.sin());
         }
         true
     } else {
@@ -185,7 +182,7 @@ fn vocode(ch: &mut VocState, cep: &mut Cepstrum, spec: &mut [Complex<f32>], rati
         for k in 0..BINS {
             let phase = spec[k].arg();
             ch.last_phase[k] = phase;
-            ch.phase_acc[k] = phase;
+            ch.phase_acc[k] = f64::from(phase);
             if warp {
                 let want = interp(&ch.env, k as f32 / formant);
                 let g = (want - ch.env[k]).clamp(lo, hi).exp();

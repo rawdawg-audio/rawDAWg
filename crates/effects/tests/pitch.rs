@@ -102,6 +102,21 @@ fn strongest_harmonic(buf: &[f32], f0: f64) -> usize {
     (3..=27).max_by(|a, b| spec[bin(*a as f64 * f0)].partial_cmp(&spec[bin(*b as f64 * f0)]).unwrap()).unwrap()
 }
 
+/// Level of the sine at `hz` in half a second of `buf`, and how far all the rest is below it in dB.
+fn tone_and_noise(buf: &[f32], hz: f64) -> (f64, f64) {
+    let buf = &buf[..24_000];
+    let wave = |i: usize| (std::f64::consts::TAU * hz * i as f64 / SR).sin_cos();
+    let scale = 2.0 / buf.len() as f64;
+    let (mut a, mut b) = (0.0, 0.0);
+    for (i, v) in buf.iter().enumerate() {
+        a += scale * f64::from(*v) * wave(i).0;
+        b += scale * f64::from(*v) * wave(i).1;
+    }
+    let rest: f64 = buf.iter().enumerate().map(|(i, v)| (f64::from(*v) - a * wave(i).0 - b * wave(i).1).powi(2)).sum();
+    let power = a * a + b * b;
+    (power.sqrt(), 10.0 * (power / (scale * rest)).log10())
+}
+
 #[test]
 fn pitch_shift_lands_within_ten_cents_on_steady_tones() {
     for (semis, cent, expect) in [
@@ -123,6 +138,21 @@ fn pitch_shift_lands_within_ten_cents_on_steady_tones() {
         let steady = &y[16_000..];
         let (lo, hi) = (rawdawg_dsp::math::rms(&steady[..8000]), rawdawg_dsp::math::rms(&steady[steady.len() - 8000..]));
         assert!((lo / hi - 1.0).abs() < 0.2, "steady level: {lo} vs {hi}");
+    }
+}
+
+#[test]
+fn a_shifted_tone_stays_as_it_was_for_minutes() {
+    // issue #190: the bins' phases lost their precision, and the highs turned into noise
+    let hz = 9_005.0;
+    let mut p = prepared();
+    set(p.as_mut(), pitch::P_PITCH, 12.0);
+    p.reset();
+    let y = run(p.as_mut(), &sine(hz, 181 * 48_000, 0.5));
+    let (level, clean) = tone_and_noise(&y[48_000..], 2.0 * hz);
+    for second in [60, 180] {
+        let (later, rest) = tone_and_noise(&y[second * 48_000..], 2.0 * hz);
+        assert!((later / level - 1.0).abs() < 0.01 && rest > clean - 1.0, "after {second} s: level {later:.3}, was {level:.3}; the rest {rest:.1} dB below, was {clean:.1}");
     }
 }
 

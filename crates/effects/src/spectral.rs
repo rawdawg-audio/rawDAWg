@@ -8,7 +8,7 @@
 use crate::common::{Params, Preset, mix_wet};
 use rawdawg_dsp::math::db_to_lin;
 use rawdawg_dsp::processor::{PrepareError, PrepareSpec, ProcessContext, Processor, Tail};
-use rawdawg_dsp::stft::{Stft, princarg};
+use rawdawg_dsp::stft::{Stft, advance, true_frequency};
 use rawdawg_types::events::EventKind;
 use rawdawg_types::params::{ParamCategory, ParamMapping, ParamUnit};
 use rawdawg_types::{ParamDescriptor, ParamId};
@@ -54,13 +54,14 @@ pub static PRESETS: [Preset; 6] = [
 
 struct State {
     last_phase: Vec<f32>,
-    phase_acc: Vec<f32>,
+    /// f64, and within one turn: see `advance`.
+    phase_acc: Vec<f64>,
     mag: Vec<f32>,
-    freq: Vec<f32>,
+    freq: Vec<f64>,
     mag_f: Vec<f32>,
-    freq_f: Vec<f32>,
+    freq_f: Vec<f64>,
     mag_blur: Vec<f32>,
-    freq_hold: Vec<f32>,
+    freq_hold: Vec<f64>,
     work: Vec<Complex<f32>>,
     frozen: bool,
     shift_phase: f32,
@@ -106,14 +107,11 @@ struct Settings {
 fn process_frame(st: &mut State, spec: &mut [Complex<f32>], s: Settings) -> bool {
     let neutral = !s.freeze && s.blur <= 0.0 && s.shift_bins == 0 && s.threshold <= 0.0 && s.tilt_db.abs() < 1e-3 && !s.robot;
     let expct = std::f32::consts::TAU * HOP as f32 / FRAME as f32;
-    let osamp = (FRAME / HOP) as f32;
     // analysis (always: freeze needs the previous phases when it engages)
     for k in 0..BINS {
         let phase = spec[k].arg();
-        let mut d = phase - st.last_phase[k];
+        st.freq[k] = true_frequency(k, phase, st.last_phase[k], HOP, FRAME);
         st.last_phase[k] = phase;
-        d -= k as f32 * expct;
-        st.freq[k] = k as f32 + osamp * princarg(d) / std::f32::consts::TAU;
         st.mag[k] = spec[k].norm();
     }
     if neutral {
@@ -128,11 +126,13 @@ fn process_frame(st: &mut State, spec: &mut [Complex<f32>], s: Settings) -> bool
             st.mag_f.copy_from_slice(&st.mag);
             st.freq_f.copy_from_slice(&st.freq);
             // continue from the analysed phases so the freeze does not click in
-            st.phase_acc.copy_from_slice(&st.last_phase);
+            for (acc, phase) in st.phase_acc.iter_mut().zip(&st.last_phase) {
+                *acc = f64::from(*phase);
+            }
             st.frozen = true;
         }
         for k in 0..BINS {
-            st.phase_acc[k] += st.freq_f[k] * expct;
+            st.phase_acc[k] = advance(st.phase_acc[k], st.freq_f[k], HOP, FRAME);
             st.mag[k] = st.mag_f[k];
         }
         st.mag_blur.copy_from_slice(&st.mag);
@@ -144,15 +144,17 @@ fn process_frame(st: &mut State, spec: &mut [Complex<f32>], s: Settings) -> bool
             st.mag_blur[k] = blur * st.mag_blur[k] + (1.0 - blur) * st.mag[k];
             if st.mag[k] >= 0.5 * st.mag_blur[k] {
                 st.freq_hold[k] = st.freq[k];
-                st.phase_acc[k] = st.last_phase[k];
+                st.phase_acc[k] = f64::from(st.last_phase[k]);
             } else {
-                st.phase_acc[k] += st.freq_hold[k] * expct;
+                st.phase_acc[k] = advance(st.phase_acc[k], st.freq_hold[k], HOP, FRAME);
             }
             st.mag[k] = st.mag_blur[k];
         }
     } else {
         st.frozen = false;
-        st.phase_acc.copy_from_slice(&st.last_phase);
+        for (acc, phase) in st.phase_acc.iter_mut().zip(&st.last_phase) {
+            *acc = f64::from(*phase);
+        }
         st.mag_blur.copy_from_slice(&st.mag);
     }
     if s.threshold > 0.0 {
@@ -172,7 +174,7 @@ fn process_frame(st: &mut State, spec: &mut [Complex<f32>], s: Settings) -> bool
     }
     // rebuild the spectrum: synthesised phases (freeze/robot) or the analysed ones
     for k in 0..BINS {
-        let ph = if s.robot { 0.0 } else { st.phase_acc[k] };
+        let ph = if s.robot { 0.0 } else { st.phase_acc[k] as f32 };
         st.work[k] = Complex::new(st.mag[k] * ph.cos(), st.mag[k] * ph.sin());
     }
     if s.shift_bins != 0 {
