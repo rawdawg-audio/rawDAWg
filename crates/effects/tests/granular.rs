@@ -206,3 +206,112 @@ fn granular_presets_differ_voices_are_bounded_and_processing_is_allocation_free(
     assert!(g.active_grains() <= granular::MAX_GRAINS);
     assert!(y.iter().all(|v| v.is_finite()) && peak(&y) < 4.0);
 }
+
+/// A granular that takes every grain from 2 s back, with nothing random about it.
+fn from_two_seconds_back(pitch: f64, size_ms: f64, reverse: bool) -> Box<dyn Processor> {
+    let mut p = regular(size_ms, 30.0);
+    set(p.as_mut(), granular::P_POSITION, 2000.0);
+    set(p.as_mut(), granular::P_PITCH, pitch);
+    set(p.as_mut(), granular::P_REVERSE, if reverse { 100.0 } else { 0.0 });
+    p.reset();
+    p
+}
+
+/// Silence for 7 s (longer than the buffer), then a level of 0.5 for `seconds`.
+fn level_after_silence(seconds: usize) -> Vec<f32> {
+    let mut x = vec![0.0f32; 336_000];
+    x.extend(vec![0.5f32; seconds * 48_000]);
+    x
+}
+
+#[test]
+fn slow_and_reversed_grains_are_taken_from_as_far_back_as_position_says() {
+    // issue #195: the recording overtook these grains, and they played the live sound
+    for (pitch, size, reverse) in
+        [(0.0, 120.0, false), (-12.0, 250.0, false), (-24.0, 500.0, false), (-24.0, 500.0, true), (0.0, 250.0, true), (0.0, 500.0, true), (12.0, 500.0, true), (24.0, 500.0, true)]
+    {
+        let what = format!("pitch {pitch}, size {size} ms, reversed {reverse}");
+        let mut p = from_two_seconds_back(pitch, size, reverse);
+        let y = run(p.as_mut(), &level_after_silence(8));
+        let first = y[336_000..].iter().position(|v| v.abs() > 1e-3).unwrap() as f64 / 48.0;
+        // a grain that starts as the sound comes within reach opens with its window, and a
+        // reversed one reads older sound still: never before 2 s, and soon after it
+        assert!((1999.0..2200.0).contains(&first), "{what}: first heard after {first:.0} ms");
+    }
+}
+
+#[test]
+fn a_grain_keeps_its_place_when_freeze_is_switched_while_it_plays() {
+    // what is played after the switch was recorded more than 2 s before it, silence; then the
+    // recording goes on with a sound the grains that play already must not reach
+    for (pitch, reverse) in [(-24.0, false), (24.0, true)] {
+        let mut p = from_two_seconds_back(pitch, 500.0, reverse);
+        set(p.as_mut(), granular::P_FREEZE, 1.0);
+        let silent = vec![0.0f32; 96_000];
+        assert_eq!(peak(&run(p.as_mut(), &silent)), 0.0);
+        set(p.as_mut(), granular::P_FREEZE, 0.0);
+        let y = run(p.as_mut(), &vec![0.5f32; 90_000]);
+        assert_eq!(peak(&y), 0.0, "pitch {pitch}, reversed {reverse}: the live sound is heard");
+    }
+}
+
+#[test]
+fn fast_grains_end_before_the_newest_sample() {
+    // +24 and a spread of 12 reach 8 times the speed: a grain of 500 ms plays up to 4 s. It may
+    // not read past the newest sample, into the oldest of the buffer
+    let mut p = regular(500.0, 30.0);
+    set(p.as_mut(), granular::P_POSITION, 0.0);
+    set(p.as_mut(), granular::P_PITCH, 24.0);
+    set(p.as_mut(), granular::P_SPREAD, 12.0);
+    p.reset();
+    // a level that falls to silence and has been silent for longer than any grain reads
+    let mut x = vec![0.5f32; 96_000];
+    x.extend(vec![0.0f32; 48_000 * 12]);
+    let y = run(p.as_mut(), &x);
+    assert!(peak(&y[..192_000]) > 0.1);
+    assert_eq!(peak(&y[96_000 + 216_000..]), 0.0, "sound from before the silence comes back");
+}
+
+#[test]
+fn a_reversed_grain_at_position_0_starts_with_the_newest_sample() {
+    // (the sample after it in the buffer is the oldest one)
+    let mut p = regular(20.0, 30.0);
+    set(p.as_mut(), granular::P_POSITION, 0.0);
+    set(p.as_mut(), granular::P_REVERSE, 100.0);
+    set(p.as_mut(), granular::P_WINDOW, 3.0);
+    p.reset();
+    let mut x = vec![0.5f32; 48_000 * 8];
+    x.extend(vec![0.0f32; 48_000 * 3]);
+    let y = run(p.as_mut(), &x);
+    assert!(peak(&y[..48_000 * 8]) > 0.1);
+    assert_eq!(peak(&y[48_000 * 9..]), 0.0, "the oldest sample is heard");
+}
+
+#[test]
+fn the_reported_tail_covers_the_last_grain() {
+    use rawdawg_dsp::processor::Tail;
+    // (pitch, spread, jitter, size, reversed)
+    for (pitch, spread, jitter, size, reverse) in [
+        (0.0, 0.0, 0.0, 120.0, false),
+        (0.0, 0.0, 1000.0, 120.0, false),
+        (-24.0, 0.0, 0.0, 500.0, false),
+        (24.0, 12.0, 0.0, 500.0, false),
+        (0.0, 0.0, 1000.0, 500.0, true),
+        (24.0, 0.0, 0.0, 500.0, true),
+        (-24.0, 0.0, 0.0, 500.0, true),
+    ] {
+        let what = format!("pitch {pitch}, spread {spread}, jitter {jitter}, size {size} ms, reversed {reverse}");
+        let mut p = from_two_seconds_back(pitch, size, reverse);
+        set(p.as_mut(), granular::P_SPREAD, spread);
+        set(p.as_mut(), granular::P_JITTER, jitter);
+        p.reset();
+        let mut x = vec![0.5f32; 48_000 * 7];
+        x.extend(vec![0.0f32; 48_000 * 8]);
+        let y = run(p.as_mut(), &x);
+        let heard = y.iter().rposition(|v| v.abs() > 1e-4).unwrap() + 1 - 48_000 * 7;
+        let Tail::Frames(tail) = p.tail() else { panic!("{what}: a tail with an end") };
+        assert!(heard <= tail as usize, "{what}: heard for {heard} frames, {tail} reported");
+        // (a random spread seldom picks the very fastest grain)
+        assert!(tail as usize <= heard + 60_000, "{what}: {tail} reported, heard for only {heard}");
+    }
+}
