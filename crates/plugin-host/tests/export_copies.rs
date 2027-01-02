@@ -314,3 +314,45 @@ fn a_clap_copy_made_for_another_configuration_fails_the_export() {
 fn a_vst3_copy_made_for_another_configuration_fails_the_export() {
     with_vst3(a_copy_made_for_another_configuration_fails_the_export);
 }
+
+/// Issue #247: a setting made while the plugin is not active waits for it. A state loaded since
+/// replaces it, for the plugin itself and for the copy an export makes of it.
+fn a_loaded_state_replaces_the_settings_that_waited(make: Make<'_>) {
+    let gain = rawdawg_types::ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
+    let (mut live, ext) = make("synth");
+    let was = live.param(gain).unwrap();
+    let before = live.save_state();
+    assert!(live.set_param(gain, was * 0.5));
+    let turned_down = live.save_state();
+    live.load_state(&before).unwrap();
+    let mut project = project_with_notes(&[(0, 960, 69)]);
+    let id = ext.id;
+    project.channels[0].instrument = ext;
+    let opts = OfflineOptions { tail_seconds: 0.0, ..Default::default() };
+    let spec = opts.prepare_spec(&project);
+    let mut level = |state: &[u8]| {
+        let (mut of, _) = make("synth");
+        of.load_state(state).unwrap();
+        let (mut copy, half) = export_copy(&mut *make, "synth", of.as_ref(), &spec);
+        let mut prepared = PreparedExternals::default();
+        prepared.insert(id, half);
+        let (l, _, _) = Export::of(&project, &opts, &mut prepared, &mut |_| false).render(&mut |_, _| true, None).unwrap();
+        drop(prepared);
+        hosted(&mut copy).collect_returns();
+        rms(&l[4_096..40_000])
+    };
+    let (loud, quiet) = (level(&before), level(&turned_down));
+    assert!(quiet > 0.0 && quiet < loud * 0.8, "a setting that waits is in the state: {quiet}, {loud}");
+    let after = level(&live.save_state());
+    assert!((after - loud).abs() < loud * 0.01, "{after}, not {loud}");
+}
+
+#[test]
+fn a_state_loaded_into_a_clap_plugin_replaces_the_settings_that_waited() {
+    with_clap(a_loaded_state_replaces_the_settings_that_waited);
+}
+
+#[test]
+fn a_state_loaded_into_a_vst3_plugin_replaces_the_settings_that_waited() {
+    with_vst3(a_loaded_state_replaces_the_settings_that_waited);
+}

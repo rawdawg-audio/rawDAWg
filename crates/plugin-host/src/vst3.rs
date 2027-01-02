@@ -1374,6 +1374,8 @@ impl Vst3Instance {
         if unsafe { m.component.setState(p.as_ptr()) } != kResultOk {
             return Err("plugin rejected the component state".into());
         }
+        // the state replaces the sets that waited for the next activation (issue #247)
+        self.pending.clear();
         let s2 = MemStream::new(component.to_vec());
         if let Some(p2) = s2.to_com_ptr::<IBStream>() {
             unsafe { m.controller.setComponentState(p2.as_ptr()) };

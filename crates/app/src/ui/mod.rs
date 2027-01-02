@@ -785,6 +785,19 @@ impl App {
         // assets must resolve even when no audio device is open (editing/offline mode)
         self.assets.sync(self.project_path.clone(), &self.project);
         self.synth_mirrors.clear();
+        // another document (open, new, recover since): its plugins hold what it stores, not what
+        // one of the same id held in the last document. An engine's next plan loads that into
+        // them; without one they are made anew when they are needed
+        if self.edits_session != self.session && !matches!(self.audio, AudioState::Running(_)) {
+            let fingerprints = &mut self.live_fingerprints;
+            self.other_mirrors.retain(|id, p| {
+                let hosted = rawdawg_plugin_host::is_hosted(p.as_ref());
+                if hosted {
+                    fingerprints.remove(id);
+                }
+                !hosted
+            });
+        }
         // hosted plugin instances stay alive while their project instance exists
         let project = &self.project;
         self.other_mirrors.retain(|id, p| rawdawg_plugin_host::is_hosted(p.as_ref()) && project.instance(*id).is_some());
@@ -1582,6 +1595,7 @@ impl App {
         self.rebuild_mirrors();
         for (id, state) in before {
             if self.project.instance(id).map(|i| &i.state) != Some(&state) {
+                self.reload_hosted_without_engine(id);
                 continue;
             }
             if let Some(m) = synths.remove(&id)
@@ -1592,6 +1606,29 @@ impl App {
             if let Some(m) = others.remove(&id) {
                 self.other_mirrors.entry(id).or_insert(m);
             }
+        }
+    }
+
+    /// The project's state of hosted plugin `id` changed under its live instance. With an engine
+    /// the plan compiled next loads it (`AppExternals`); without one nothing else would, and the
+    /// plugin's controls, its next commit and an export would go on with the state that was undone.
+    /// An instance with nothing to load (the project stores no state: as added), or that refuses
+    /// it, goes: it is made anew from the project when it is needed.
+    fn reload_hosted_without_engine(&mut self, id: rawdawg_types::InstanceId) {
+        if matches!(self.audio, AudioState::Running(_)) {
+            return;
+        }
+        let Some(live) = self.other_mirrors.get_mut(&id).and_then(|m| rawdawg_plugin_host::hosted_mut(m.as_mut())) else { return };
+        let Some(inst) = self.project.instance(id) else { return };
+        // (its audio half came back with the last engine's plan)
+        live.collect_returns();
+        let stored = inst.state.as_object().is_some_and(|o| !o.is_empty());
+        let loaded = stored && serde_json::to_vec(&inst.state).is_ok_and(|bytes| live.load_state(&bytes).is_ok());
+        if loaded {
+            self.live_fingerprints.insert(id, rawdawg_audio_engine::fingerprint_state(inst.type_id.as_str(), &inst.state));
+        } else {
+            self.other_mirrors.remove(&id);
+            self.live_fingerprints.remove(&id);
         }
     }
 

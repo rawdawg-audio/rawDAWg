@@ -36,6 +36,11 @@ Three things stood in the way of simply passing the live plugins to the renderer
    reached the project yet. Where there is no live instance (the command line, a plugin rawDAWg
    has not loaded), it gets the state the project stores. A plugin that gives no state gets the
    live instance's parameter values.
+   So the live instance has to follow the project. With audio running the next plan loads a state
+   that Undo, Redo or opening a project changed. Without audio no plan is compiled: there Undo and
+   Redo load it themselves, and an instance that the project has no state for, or that belongs to
+   the document before, is made anew. Settings that waited for a VST3 plugin to be activated are
+   replaced by a state loaded since (issue #247), or the copy would get them.
 3. **Offline mode.** CLAP: the `render` extension is set to offline where the plugin has it; a
    plugin that says it has a hard real-time requirement is not rendered. VST3: `kOffline` in
    `setupProcessing` and in every `process` call; a plugin that refuses that setup is set up as for
@@ -72,8 +77,10 @@ Three things stood in the way of simply passing the live plugins to the renderer
 Changes: the offline renderer's entry points, the export dialog (start, question, end, closing
 while an export runs), `--headless-render`, and the offline switch of the two hosting adapters.
 
-Unchanged: live hosting and ADR 0004, the project format, the scanner and the catalog, how a
-plugin's state gets into the project, what `left_out` counts as played, MIDI export, and
+Also, for decision 2: a hosted plugin follows Undo, Redo and opening a project without audio.
+
+Unchanged: live hosting while audio runs and ADR 0004, the project format, the scanner and the
+catalog, how a plugin's state gets into the project, what `left_out` counts as played, MIDI export, and
 `cargo xtask render` (no provider: it plays no third-party plugin and says so).
 
 ## Invariants
@@ -120,9 +127,10 @@ main-thread call takes rawDAWg with it.
   position, a random seed, a sample it can no longer find) is not in the copy, so the file can
   differ from what was heard, and two exports from each other.
 - **The plugin that plays wins over the project.** That is what an edit needs that has not
-  reached the project yet. It also holds where the two disagree for another reason: an undo that
-  did not reach the plugin (issue #240; with audio off none does) is not in the file either,
-  which then differs from a command-line render of the saved project.
+  reached the project yet. It also holds where the two disagree for another reason: with audio
+  running, undoing the first change to a plugin does not reach it (issue #240: the project stores
+  no state to load), so the change is still heard, and is in the file. A command-line render of
+  the saved project does not have it.
 - **Automation that already played.** A copy starts with the values its plugin is at. A
   parameter that automation moved during playback starts the export there, until the curve's
   first point: as playback from the start does.
@@ -171,7 +179,8 @@ feature of the version already pinned.
   catalog entry brings the question, **Cancel** (or closing the dialog) writes nothing and
   renders nothing, **Export without them** writes and lists, the buttons stay in the window with
   25 lines; closing rawDAWg during an export ends it first; a plugin that had problems is named
-  only when it played; playback's instances are as they were.
+  only when it played; playback's instances are as they were; without audio, an export after
+  Undo, Redo or opening the project again has the state the project has.
 - `crates/app/tests/headless_render.rs`: `--headless-render` with a catalog renders the hosted
   synth, and leaves it out with `--safe-mode` (exit 3).
 - Not verifiable here (`docs/verification/open-gates.md`): independent third-party instruments

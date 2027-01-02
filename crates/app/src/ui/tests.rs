@@ -24403,6 +24403,72 @@ fn an_export_plays_a_hosted_plugin_with_what_it_holds_now() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Review of 2027-01-02, issue #240: without audio no plan is compiled, and only a plan loaded the
+/// project's state into a hosted plugin. After an undo, or with the project opened again, the plugin
+/// kept what was given up, and an export had that in the file.
+#[test]
+fn without_audio_an_export_has_the_state_undo_redo_and_open_give_a_hosted_plugin() {
+    let (mut h, root, id) = hosted_synth_to_export("export-undone");
+    assert!(!matches!(h.app.audio, AudioState::Running(_)));
+    let gain = rawdawg_types::ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
+    // what the plugin's own controls show, and the level of an export
+    let heard = |h: &mut Harness, name: &str| {
+        h.frame(vec![]);
+        h.app.export.path = root.join(name).display().to_string();
+        super::export::request_audio(&mut h.app);
+        let result = export_result(h);
+        assert!(result.starts_with("Exported") && h.app.export.warnings.is_empty(), "{result} {:?}", h.app.export.warnings);
+        (h.app.other_mirrors[&id].param(gain).unwrap(), exported_level(&root.join(name)))
+    };
+    let same = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < b.1 * 0.01;
+    let turn = |h: &mut Harness, to: f32| {
+        assert!(h.app.other_mirrors.get_mut(&id).unwrap().set_param(gain, to));
+        h.app.commit_plugin_state(id, "plugin window edit");
+    };
+    let added = heard(&mut h, "added.wav");
+    assert!(h.app.project.instance(id).unwrap().state.is_null());
+    turn(&mut h, added.0 * 0.9);
+    let first = heard(&mut h, "first.wav");
+    turn(&mut h, added.0 * 0.5);
+    let second = heard(&mut h, "second.wav");
+    assert!(second.1 < first.1 * 0.9 && first.1 < added.1 * 0.99, "{added:?} {first:?} {second:?}");
+    // back to the first change, and forth
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    let undone = heard(&mut h, "undone.wav");
+    assert!(same(undone, first), "{undone:?}, not {first:?}");
+    h.app.redo();
+    let redone = heard(&mut h, "redone.wav");
+    assert!(same(redone, second), "{redone:?}, not {second:?}");
+    // an undo of something else leaves the plugin what it holds, also what is not committed yet
+    let channel = h.app.project.channels[0].id;
+    h.app.apply(rawdawg_project::Command::RenameChannel { id: channel, name: "Lead".into() });
+    assert!(h.app.other_mirrors.get_mut(&id).unwrap().set_param(gain, first.0));
+    h.app.undo();
+    let kept = heard(&mut h, "kept.wav");
+    assert!(same(kept, first), "{kept:?}, not {first:?}");
+    h.app.other_mirrors.get_mut(&id).unwrap().set_param(gain, second.0);
+    // before the first change the project stores no state: the plugin is as it was added
+    h.app.undo();
+    h.app.undo();
+    assert!(h.app.project.instance(id).unwrap().state.is_null());
+    let as_added = heard(&mut h, "as-added.wav");
+    assert!(same(as_added, added), "{as_added:?}, not {added:?}");
+    // the project is opened again, without the change made since it was saved
+    h.app.redo();
+    let dir = root.join("Saved.rawdawg");
+    rawdawg_project::persist::save_project_dir(&dir, &h.app.project).unwrap();
+    turn(&mut h, second.0);
+    assert!(h.app.open_project(dir), "{}", h.app.status_line);
+    h.app.selected_channel = Some(channel);
+    h.app.export.open = true;
+    h.app.export.song = false;
+    h.frame(vec![]);
+    let reopened = heard(&mut h, "reopened.wav");
+    assert!(same(reopened, first), "{reopened:?}, not {first:?}");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// ADR 0025: a plugin the export cannot play is named, with the reason, before anything is
 /// rendered; the export goes on only when told to.
 #[test]
