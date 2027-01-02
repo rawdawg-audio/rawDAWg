@@ -620,7 +620,8 @@ impl Harness {
         self.ctx.enable_accesskit();
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), ..Default::default() };
         let update = self.run(input).platform_output.accesskit_update.expect("accessibility tree");
-        update.nodes.into_iter().find(|(_, n)| n.value() == Some(value)).map(|(id, _)| id)
+        // (the run of text inside the field has the same value, and the nodes come in no order)
+        update.nodes.into_iter().find(|(_, n)| n.role() == egui::accesskit::Role::TextInput && n.value() == Some(value)).map(|(id, _)| id)
     }
 
     /// The main window's first accessibility node (in tree order) that `wanted` accepts.
@@ -10163,6 +10164,14 @@ fn tempo_is_edited_in_the_toolbar_and_through_its_markers() {
     h.key(egui::Key::Enter, egui::Modifiers::NONE);
     assert!((bpm(&h) - 140.0).abs() < 1e-3, "typed tempo: {}", bpm(&h));
     assert_eq!(h.app.history.undo_len(), depth + 1);
+    // Escape gives the typed number up, also in the frames after it
+    let field = node(&mut h, "140.00 BPM");
+    h.click_at(field.center(), egui::PointerButton::Primary);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.frame(vec![egui::Event::Text("90".into())]);
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!((bpm(&h) - 140.0).abs() < 1e-3, "given up: {}", bpm(&h));
+    assert_eq!(h.app.history.undo_len(), depth + 1);
     // dragging it is one undo step too
     let field = node(&mut h, "140.00 BPM");
     h.drag(field.center(), field.center() + egui::vec2(60.0, 0.0), egui::PointerButton::Primary);
@@ -11339,6 +11348,24 @@ fn drafts_in_the_main_window_wait_while_a_file_window_holds_it() {
         h.frame(vec![]);
     }
     assert_eq!((bpm(&h), h.app.history.revision()), (120.0, revision), "nor once Save As was given up");
+
+    // a step slider's number is egui's too
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::Synth;
+    h.app.synth_panel.advanced = true;
+    h.frame(vec![]);
+    let field = number_box(&mut h, "Transpose").center();
+    type_number(&mut h, field, "12");
+    let revision = h.app.history.revision();
+    h.app.open_save_as();
+    h.frame(vec![]);
+    h.click_at(field, egui::PointerButton::Primary);
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.files.dialog.is_none());
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.app.history.revision(), revision, "the waiting main window took no number");
 }
 
 /// A file window opens only from a main window at rest: Ctrl+S on a project never saved while
@@ -14469,6 +14496,163 @@ fn transpose_and_voices_show_and_take_their_real_values() {
     assert!(!row.iter().any(|t| t == "31"));
 }
 
+/// The number box on the row labelled `label` of the editor panel (the first such row with one).
+fn number_box(h: &mut Harness, label: &str) -> egui::Rect {
+    h.scroll_into_view(label, |h| {
+        let nodes = h.accessibility_nodes();
+        let rows: Vec<egui::Rect> = nodes.iter().filter(|n| n.label().or(n.value()) == Some(label)).map(Harness::node_rect).collect();
+        let boxes: Vec<egui::Rect> = nodes.iter().filter(|n| n.role() == egui::accesskit::Role::SpinButton).map(Harness::node_rect).collect();
+        rows.iter().find_map(|l| boxes.iter().find(|b| (b.center().y - l.center().y).abs() < 6.0 && b.left() > l.right()).copied())
+    })
+}
+
+/// Click the number box at `at` and type `text` into it, a key a frame, in place of its number.
+fn type_number(h: &mut Harness, at: egui::Pos2, text: &str) {
+    h.click_at(at, egui::PointerButton::Primary);
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    for c in text.chars() {
+        h.frame(vec![egui::Event::Text(c.into())]);
+    }
+}
+
+/// Issue #254: every digit typed into a step slider was applied and was an undo step of its own.
+#[test]
+fn a_number_typed_into_a_step_slider_is_applied_once_when_its_field_is_left() {
+    let transpose = |h: &Harness, channel: usize| -> i32 {
+        let sound: rawdawg_synthesizer::Patch = serde_json::from_value(h.app.project.channels[channel].instrument.state.clone()).unwrap();
+        sound.tuning.transpose_semitones
+    };
+    let advanced = || {
+        let mut h = Harness::new(None);
+        h.app.editor_view = EditorView::Synth;
+        h.app.synth_panel.advanced = true;
+        h.frame(vec![]);
+        // (the oscillators' Transpose column has no number boxes)
+        let field = number_box(&mut h, "Transpose").center();
+        (h, field)
+    };
+    for (what, button) in [("another view", "Piano roll"), ("the song", "+ Track")] {
+        let (mut h, field) = advanced();
+        let depth = h.app.history.undo_len();
+        type_number(&mut h, field, "12");
+        let instance = h.app.project.channels[0].instrument.id;
+        let heard = |h: &Harness| h.app.synth_mirrors[&instance].patch().tuning.transpose_semitones;
+        assert_eq!((heard(&h), transpose(&h, 0), h.app.history.undo_len()), (0, 0, depth), "{what}: nothing is applied while typing");
+        let at = h.node(button).expect(button).center();
+        h.move_to(at);
+        h.frame(vec![primary(at, true)]);
+        assert_eq!((heard(&h), transpose(&h, 0), h.app.history.undo_len()), (12, 12, depth + 1), "{what}: pressed, the number is applied once");
+        h.frame(vec![primary(at, false)]);
+        h.frame(vec![]);
+        assert_eq!(transpose(&h, 0), 12, "{what}");
+        h.app.undo();
+        if what == "the song" {
+            // (the click added a track, which is the first step back)
+            h.app.undo();
+        }
+        assert_eq!((transpose(&h, 0), h.app.history.undo_len()), (0, depth), "{what}: one step back");
+    }
+
+    // Enter applies it, a right-click elsewhere leaves it in the field, and Escape gives it up
+    let (mut h, field) = advanced();
+    let depth = h.app.history.undo_len();
+    type_number(&mut h, field, "12");
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!((transpose(&h, 0), h.app.history.undo_len()), (12, depth + 1), "Enter");
+    type_number(&mut h, field, "-7");
+    let elsewhere = h.node("+ Track").unwrap().right_center() + egui::vec2(40.0, 0.0);
+    h.click_at(elsewhere, egui::PointerButton::Secondary);
+    h.frame(vec![]);
+    assert_eq!((transpose(&h, 0), h.app.history.undo_len()), (12, depth + 1), "a right-click elsewhere");
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!((transpose(&h, 0), h.app.history.undo_len()), (-7, depth + 2), "Enter after the right-click");
+    type_number(&mut h, field, "24");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    h.frame(vec![]);
+    assert_eq!((transpose(&h, 0), h.app.history.undo_len()), (-7, depth + 2), "Escape");
+
+    // another channel's sound takes the panel while a number is typed (a screen reader selects
+    // it without a press): the number is not its own
+    let (mut h, _) = advanced();
+    let first = h.app.selected_channel;
+    h.app.add_synth_channel();
+    let second = h.app.selected_channel;
+    h.app.selected_channel = first;
+    h.frame(vec![]);
+    let field = number_box(&mut h, "Transpose").center();
+    type_number(&mut h, field, "12");
+    h.app.selected_channel = second;
+    h.frame(vec![]);
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    h.click_at(elsewhere, egui::PointerButton::Primary);
+    assert!((0..h.app.project.channels.len()).filter(|c| Some(h.app.project.channels[*c].id) == second).all(|c| transpose(&h, c) == 0), "typed for the first channel");
+}
+
+/// Issue #254 in the panel of every other instrument.
+#[test]
+fn a_number_typed_for_a_sampler_is_applied_once() {
+    let mut h = Harness::sampler_demo();
+    let sampler = h.app.project.channels.iter().find(|c| c.instrument.type_id.as_str() == rawdawg_types::ids::native_types::SAMPLER).expect("a sampler channel");
+    let (channel, instance) = (sampler.id, sampler.instrument.id);
+    h.app.selected_channel = Some(channel);
+    h.app.editor_view = EditorView::Synth;
+    h.frame(vec![]);
+    let root = |h: &Harness| (h.app.other_mirrors[&instance].param(rawdawg_types::ParamId(rawdawg_sampler::sampler::P_ROOT)).unwrap() * 127.0).round();
+    let (before, depth) = (root(&h), h.app.history.undo_len());
+    let field = number_box(&mut h, "Root Note").center();
+    type_number(&mut h, field, "48");
+    assert_eq!((root(&h), h.app.history.undo_len()), (before, depth), "nothing is applied while typing");
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!((root(&h), h.app.history.undo_len()), (48.0, depth + 1));
+}
+
+/// Issue #254: every digit typed into a graph node was applied and was an undo step of its own.
+#[test]
+fn a_number_typed_into_a_graph_node_is_applied_once_when_its_field_is_left() {
+    use rawdawg_synthesizer::graph::NodeKind;
+    let open = || {
+        let mut h = Harness::new(Some("../../fixtures/demo-graph.rawdawg"));
+        h.app.synth_panel.advanced = true;
+        h.app.editor_view = EditorView::Synth;
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        h
+    };
+    let time = |h: &Harness| {
+        let sound: rawdawg_synthesizer::Patch = serde_json::from_value(h.app.project.channel(h.app.selected_channel.unwrap()).unwrap().instrument.state.clone()).unwrap();
+        sound.graph.voice.nodes.iter().find(|n| n.kind == NodeKind::Delay).unwrap().params[0]
+    };
+    // the Delay node's time in the voice graph, focused as a screen reader does
+    let type_time = |h: &mut Harness, text: &str| {
+        let field = h.main_node_where(|n| n.min_numeric_value() == Some(1.5) && n.max_numeric_value() == Some(500.0)).expect("the Delay's time");
+        h.frame(vec![egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Focus,
+            target_node: field,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            data: None,
+        })]);
+        h.key(egui::Key::A, egui::Modifiers::COMMAND);
+        for c in text.chars() {
+            h.frame(vec![egui::Event::Text(c.into())]);
+        }
+    };
+    let mut h = open();
+    let (before, depth) = (time(&h), h.app.history.undo_len());
+    type_time(&mut h, "120.25");
+    assert_eq!((time(&h), h.app.history.undo_len()), (before, depth), "nothing is applied while typing");
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!((time(&h), h.app.history.undo_len()), (120.25, depth + 1), "Enter applies it once");
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!((time(&h), h.app.history.undo_len()), (before, depth), "one step back");
+    // another view's tab hides the graph as it is clicked
+    type_time(&mut h, "90");
+    let tab = h.node("Piano roll").expect("the view's tab").center();
+    h.click_at(tab, egui::PointerButton::Primary);
+    assert_eq!(h.app.editor_view, EditorView::PianoRoll);
+    assert_eq!((time(&h), h.app.history.undo_len()), (90.0, depth + 1), "a click on another view");
+}
+
 /// The sound the engine's synth `instance` plays.
 fn running_sound(h: &Harness, instance: rawdawg_types::InstanceId) -> rawdawg_synthesizer::Patch {
     let (p, _) = h.engine.as_ref().unwrap().plan().processor_of(instance).expect("the synth runs");
@@ -14501,14 +14685,8 @@ fn voices_set_in_the_advanced_view_are_saved_and_played() {
     // live, a held note sounds on
     for (was, count, live) in [(32, 48, false), (48, 8, true), (8, 16, true)] {
         hold_a_live_note(&mut h);
-        let label = h.scroll_into_view("Voices", |h| h.node("Voices"));
-        let value = h
-            .drawn_nodes()
-            .into_iter()
-            .filter(|(t, r)| *t == was.to_string() && (r.center().y - label.center().y).abs() < 6.0 && r.left() > label.right())
-            .map(|(_, r)| r)
-            .next_back()
-            .expect("the count's box");
+        let value = number_box(&mut h, "Voices");
+        assert!(h.drawn_nodes().iter().any(|(t, r)| *t == was.to_string() && *r == value), "the count's box shows {was}");
         pause(&mut h);
         h.click_at(value.center(), egui::PointerButton::Primary);
         h.frame(vec![]);

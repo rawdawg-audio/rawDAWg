@@ -179,10 +179,13 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    static DESCRIPTORS: [ParamDescriptor; 3] = [
+    static DESCRIPTORS: [ParamDescriptor; 4] = [
         ParamDescriptor::continuous(1, "gain", "Gain", ParamUnit::Decibel, ParamMapping::Linear { min: -24.0, max: 24.0 }, 0.5, ParamCategory::Effects),
         ParamDescriptor::continuous(2, "on", "Enabled", ParamUnit::None, ParamMapping::Toggle, 1.0, ParamCategory::Effects),
         ParamDescriptor::continuous(3, "mode", "Mode", ParamUnit::None, ParamMapping::Discrete { steps: 3 }, 0.0, ParamCategory::Effects),
+        ParamDescriptor::continuous(4, "transpose", "Transpose", ParamUnit::Semitones, ParamMapping::Discrete { steps: 97 }, 0.5, ParamCategory::Effects)
+            .stepped()
+            .with_display_offset(-48),
     ];
 
     /// Values live in the port, like a plugin's state.
@@ -255,7 +258,9 @@ mod tests {
         d.ctx.enable_accesskit();
         d.frame(vec![]);
         let nodes = d.frame(vec![]);
-        let find = |role: egui::accesskit::Role| nodes.iter().find(|n| n.0 == role).map(|n| n.2).unwrap_or_else(|| panic!("{role:?} not drawn: {nodes:?}"));
+        let find = |role: egui::accesskit::Role| {
+            nodes.iter().filter(|n| n.0 == role).map(|n| n.2).min_by(|a, b| a.top().total_cmp(&b.top())).unwrap_or_else(|| panic!("{role:?} not drawn: {nodes:?}"))
+        };
         assert!(nodes.iter().any(|n| n.1.contains("Test")), "the plugin name is shown");
         assert!(nodes.iter().any(|n| n.1 == "0.0 dB"), "readouts use the descriptor's formatting");
         // drag the gain slider to the right: one gesture with several edits
@@ -284,5 +289,17 @@ mod tests {
         // the discrete parameter is a list named by the port's text
         let nodes = d.frame(vec![]);
         assert!(nodes.iter().any(|n| n.1 == "Soft"), "choice list shows the step name");
+        // a typed number is one gesture, as its field is left (issue #254: one for every digit)
+        port.log.borrow_mut().clear();
+        let field = nodes.iter().find(|n| n.0 == egui::accesskit::Role::SpinButton).map(|n| n.2).expect("the step slider's number").center();
+        d.frame(vec![egui::Event::PointerMoved(field), press(field, true)]);
+        d.frame(vec![press(field, false)]);
+        d.frame(vec![]);
+        d.frame(vec![egui::Event::Text("1".into())]);
+        d.frame(vec![egui::Event::Text("2".into())]);
+        assert!(port.log.borrow().is_empty(), "nothing while typing: {:?}", port.log.borrow());
+        d.frame(vec![egui::Event::PointerMoved(check.center()), press(check.center(), true)]);
+        assert_eq!(*port.log.borrow(), vec!["begin 4", "edit 4", "end 4"]);
+        assert_eq!((port.values.borrow()[3] * 96.0).round(), 60.0, "12 semitones up");
     }
 }

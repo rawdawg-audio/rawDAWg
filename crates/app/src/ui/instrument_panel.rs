@@ -157,7 +157,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId) {
                 theme::TEXT_SECONDARY
             }));
             ui.end_row();
-            if resp.changed() && (n - current).abs() > 1e-7 {
+            if app.number_changed(ui.ctx(), &resp) && (n - current).abs() > 1e-7 {
                 let started = resp.drag_started() || app.instrument_panel.gesture.is_none();
                 edits.push((d.id, n, started, !resp.dragged()));
             } else if resp.drag_stopped() {

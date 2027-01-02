@@ -336,7 +336,7 @@ fn arp_row(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId, edits: &mu
                 });
                 (r, n)
             } else if matches!(d.mapping, ParamMapping::Discrete { .. }) {
-                let (r, n) = rawdawg_ui::params::step_slider(ui, d, current);
+                let (r, n) = rawdawg_ui::params::step_slider(ui, ("arp-step", instance_id, d.id.0), d, current);
                 r.widget_info(|| egui::WidgetInfo::slider(true, d.to_physical(n) + f64::from(d.display_offset), d.name));
                 (r, n)
             } else {
@@ -352,7 +352,7 @@ fn arp_row(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId, edits: &mu
             if !badges.is_empty() {
                 ui.label(egui::RichText::new(badges).small().color(theme::TEXT_SECONDARY));
             }
-            if resp.changed() && (n - current).abs() > 1e-7 {
+            if app.number_changed(ui.ctx(), &resp) && (n - current).abs() > 1e-7 {
                 let started = resp.drag_started() || !app.synth_panel.gesture.as_ref().is_some_and(|(i, _)| *i == instance_id);
                 edits.push((d.id, n, started, !resp.dragged()));
             } else if resp.drag_stopped() {
@@ -808,7 +808,7 @@ fn param_grid(
                         }
                         None => {
                             // the values the steps stand for (Transpose −48…+48, Voices 1…64)
-                            let (r, v) = rawdawg_ui::params::step_slider(ui, d, n);
+                            let (r, v) = rawdawg_ui::params::step_slider(ui, ("synth-step", instance_id, d.id.0), d, n);
                             n = v;
                             r
                         }
@@ -830,7 +830,7 @@ fn param_grid(
                 );
             }
             ui.end_row();
-            if resp.changed() && (n - current).abs() > 1e-7 {
+            if app.number_changed(ui.ctx(), &resp) && (n - current).abs() > 1e-7 {
                 let started = resp.drag_started() || !app.synth_panel.gesture.as_ref().is_some_and(|(i, _)| *i == instance_id);
                 edits.push((d.id, n, started, !resp.dragged()));
             } else if resp.drag_stopped() {

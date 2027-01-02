@@ -40,16 +40,50 @@ pub fn step_combo(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debu
     (r, n)
 }
 
+/// Adds a field whose typed number counts once, as the field is left (the caller sets
+/// `update_while_editing(false)`). Pressing the primary button elsewhere leaves it: egui waits for
+/// the click, which may hide the field (another view, channel or section) before it is drawn again.
+/// Another button opens a menu and leaves the number being typed: `slider` holds its value still
+/// under one, so a field left by it would lose the number.
+pub fn add_number(ui: &mut egui::Ui, field: impl egui::Widget) -> Response {
+    let leave = if ui.input(|i| i.pointer.primary_pressed()) { egui::SurrenderFocusOn::Presses } else { egui::SurrenderFocusOn::Never };
+    let before = ui.ctx().options(|o| o.input_options.surrender_focus_on);
+    ui.ctx().options_mut(|o| o.input_options.surrender_focus_on = leave);
+    let mut r = ui.add(field);
+    ui.ctx().options_mut(|o| o.input_options.surrender_focus_on = before);
+    give_up_on_escape(ui, &mut r);
+    r
+}
+
+/// Escape in a field that applies its typed number as it is left gives the number up. egui reports a
+/// field as left for two frames and looks for the key in each of them, so it would apply the number
+/// in the second. (The raw events: the main window takes Escape as its panic key before its fields
+/// are drawn.)
+pub fn give_up_on_escape(ui: &egui::Ui, field: &mut Response) {
+    let given_up = field.id.with("given up");
+    if !field.lost_focus() {
+        ui.data_mut(|d| d.remove::<bool>(given_up));
+    } else if ui.input(|i| i.raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, .. }))) {
+        ui.data_mut(|d| d.insert_temp(given_up, true));
+    }
+    if ui.data(|d| d.get_temp(given_up) == Some(true)) {
+        field.flags.remove(egui::response::Flags::CHANGED);
+    }
+}
+
 /// A step slider showing the values the steps stand for (Transpose −48…+48, Voices 1…64:
-/// the descriptor's display offset), not the step index. Returns the response and the value.
-pub fn step_slider(ui: &mut egui::Ui, d: &ParamDescriptor, n: f32) -> (Response, f32) {
+/// the descriptor's display offset), not the step index. `salt` names the parameter of this
+/// instance, so a number being typed never lands on another one drawn in the same place.
+/// Returns the response and the value.
+pub fn step_slider(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, d: &ParamDescriptor, n: f32) -> (Response, f32) {
     let ParamMapping::Discrete { steps } = d.mapping else {
         let mut v = n;
         return (ui.add(slider(ui, &mut v, 0.0..=1.0).show_value(false)), v);
     };
     let off = i64::from(d.display_offset);
     let mut shown = d.to_physical(n) as i64 + off;
-    let r = ui.add(slider(ui, &mut shown, off..=(off + i64::from(steps.max(1)) - 1)).show_value(true));
+    let s = slider(ui, &mut shown, off..=(off + i64::from(steps.max(1)) - 1)).show_value(true).update_while_editing(false);
+    let r = ui.push_id(salt, |ui| add_number(ui, s)).inner;
     (r, d.to_normalized((shown - off) as f64))
 }
 
@@ -63,7 +97,7 @@ pub fn param_control(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::D
             (r, if b { 1.0 } else { 0.0 })
         }
         ParamMapping::Discrete { .. } if labels.is_some() => step_combo(ui, salt, d, labels.unwrap_or_default(), n),
-        ParamMapping::Discrete { .. } => step_slider(ui, d, n),
+        ParamMapping::Discrete { .. } => step_slider(ui, salt, d, n),
         _ => {
             let mut v = n;
             let r = ui.add(slider(ui, &mut v, 0.0..=1.0).show_value(false));

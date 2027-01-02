@@ -399,7 +399,9 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId, pa
         // a draft commits only while the main window takes its keys (`main_window_takes_keys`)
         let commits = app.main_window_takes_keys(ui.ctx());
         if zoom >= 0.7 && !n.kind.params().is_empty() || n.kind == NodeKind::Math {
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
+            let mut child = ui.new_child(
+                egui::UiBuilder::new().id_salt(("node-params", instance_id, scope == Scope::Global, n.id)).max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)),
+            );
             child.set_clip_rect(body.intersect(rect));
             child.set_max_width(body.width());
             child.spacing_mut().item_spacing = vec2(4.0, 2.0);
@@ -458,18 +460,19 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId, pa
                     } else {
                         let mut v = live;
                         let speed = if spec.log { (v.abs().max(spec.min.abs()) * 0.01).max(1e-4) } else { (spec.max - spec.min) * 0.004 };
-                        let dv = ui.add(egui::DragValue::new(&mut v).range(spec.min..=spec.max).speed(speed).max_decimals(3));
-                        if dv.changed() {
+                        let field = egui::DragValue::new(&mut v).range(spec.min..=spec.max).speed(speed).max_decimals(3).update_while_editing(false);
+                        let dv = rawdawg_ui::params::add_number(ui, field);
+                        let changed = app.number_changed(ui.ctx(), &dv);
+                        if changed {
                             app.synth_panel.graph.param_drag = Some((n.id, pi, v));
                         }
-                        let left = app.field_left_by_the_user(ui.ctx(), &dv);
-                        if commits && (dv.drag_stopped() || (left && dv.changed()) || (dv.changed() && !dv.dragged())) {
+                        if commits && (dv.drag_stopped() || (changed && !dv.dragged())) {
                             if let Some((id, i, val)) = app.synth_panel.graph.param_drag.take()
                                 && id == n.id
                                 && i == pi
                             {
                                 param_commit = Some((n.id, pi, val));
-                            } else if dv.changed() {
+                            } else if changed {
                                 param_commit = Some((n.id, pi, v));
                             }
                         }

@@ -1825,6 +1825,17 @@ impl App {
         self.suspended_fields.left_by_the_user(takes_keys, field)
     }
 
+    /// Whether the user changed a number field's value in this frame: a drag, a step or a typed
+    /// number. egui applies a typed number itself as its field loses the keyboard (the text is
+    /// egui's: `update_while_editing(false)`). Only a loss the user caused applies it
+    /// (`field_left_by_the_user`); one a file window caused (Escape, a click on the waiting main
+    /// window) gives it up, as egui's own Escape does: there is no draft to keep. Read every frame
+    /// the field is drawn, in place of its `changed()`.
+    pub(crate) fn number_changed(&mut self, ctx: &egui::Context, field: &egui::Response) -> bool {
+        let left = self.field_left_by_the_user(ctx, field);
+        field.changed() && (left || !field.lost_focus())
+    }
+
     /// The input of a frame in which a file window opened (in the frame's logic: Ctrl+S on a
     /// project never saved; while drawing: the File menu, the toolbar's Save, Save and open):
     /// its accessibility actions, keys and typed text still unread when the window opened reach
@@ -2883,9 +2894,10 @@ impl App {
     /// type. Later tempo changes are the markers above the playlist.
     fn tempo_control(&mut self, ui: &mut egui::Ui) {
         let mut bpm = self.project.tempo.first().map(|t| t.us_per_quarter.bpm().0).unwrap_or(120.0);
-        let r = ui
+        let mut r = ui
             .add(egui::DragValue::new(&mut bpm).range(20.0..=400.0).speed(0.1).fixed_decimals(2).suffix(" BPM").update_while_editing(false))
             .on_hover_text("Song tempo: drag, or click and type (tempo changes later in the song: right-click the marker row above the playlist)");
+        rawdawg_ui::params::give_up_on_escape(ui, &mut r);
         let set = |p: &rawdawg_project::Project, bpm: f64| -> Option<Command> {
             let v = rawdawg_types::units::UsPerQuarter::from_bpm(bpm).ok()?;
             let mut tempo = p.tempo.clone();
@@ -2903,13 +2915,7 @@ impl App {
             let _ = self.history.begin_gesture(owner);
         }
         let previewing = owner.filter(|o| self.history.owns_gesture(*o));
-        // A typed tempo is applied by egui itself as its field loses the keyboard (the text is
-        // egui's: `update_while_editing(false)`). Only a loss the user caused applies it
-        // (`field_left_by_the_user`); one a file window caused (Escape, a click on the waiting
-        // main window) gives it up, as egui's own Escape does: there is no draft to keep.
-        let left = self.field_left_by_the_user(ui.ctx(), &r);
-        if r.changed()
-            && (left || !r.lost_focus())
+        if self.number_changed(ui.ctx(), &r)
             && let Some(cmd) = set(&self.project, bpm)
         {
             match previewing {
