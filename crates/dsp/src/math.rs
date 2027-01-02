@@ -2,6 +2,16 @@
 
 use std::f32::consts::PI;
 
+/// Frames until something multiplied by `gain` every frame has fallen by `db`: a huge number, not
+/// infinity, for a gain it does not fall with.
+pub fn decay_frames(gain: f32, db: f32) -> f32 {
+    if gain <= 0.0 || db <= 0.0 {
+        return 0.0;
+    }
+    let per_frame_db = -20.0 * f64::from(gain).log10();
+    (f64::from(db) / per_frame_db.max(1e-9)) as f32
+}
+
 /// Convert decibels to linear gain (f32 fast path).
 #[inline]
 pub fn db_to_lin(db: f32) -> f32 {

@@ -5,8 +5,8 @@
 //! to the bin width) and robotise (phases discarded). Neutral settings are an exact
 //! reconstruction one frame late; the latency is reported.
 
-use crate::common::{Params, Preset, mix_wet};
-use rawdawg_dsp::math::db_to_lin;
+use crate::common::{Params, Preset, TAIL_DB, mix_wet};
+use rawdawg_dsp::math::{db_to_lin, decay_frames};
 use rawdawg_dsp::processor::{PrepareError, PrepareSpec, ProcessContext, Processor, Tail};
 use rawdawg_dsp::stft::{Stft, princarg};
 use rawdawg_types::events::EventKind;
@@ -20,6 +20,8 @@ pub const STATE_VERSION: u32 = 1;
 pub const FRAME: usize = 2048;
 pub const HOP: usize = 512;
 const BINS: usize = FRAME / 2 + 1;
+/// How much of a frame the next one keeps, with Blur at 100 %.
+const MAX_BLUR: f32 = 0.98;
 /// Tilt gain never exceeds this at the band edges (keeps impulses bounded).
 const MAX_TILT_DB: f32 = 18.0;
 
@@ -121,7 +123,7 @@ fn process_frame(st: &mut State, spec: &mut [Complex<f32>], s: Settings) -> bool
         st.mag_blur.copy_from_slice(&st.mag);
         return false;
     }
-    let blur = s.blur.clamp(0.0, 1.0) * 0.98;
+    let blur = s.blur.clamp(0.0, 1.0) * MAX_BLUR;
     let synth = s.freeze || s.robot || blur > 0.0;
     if s.freeze {
         if !st.frozen {
@@ -293,7 +295,14 @@ impl Processor for Spectral {
         FRAME as u32
     }
     fn tail(&self) -> Tail {
-        if self.params.as_bool(P_FREEZE) { Tail::Infinite } else { Tail::Frames(2 * FRAME as u32 + 48_000) }
+        if self.params.as_bool(P_FREEZE) {
+            return Tail::Infinite;
+        }
+        // a blurred frame fades a little on every hop, and a tilt can lift it
+        let blur = self.params.phys(P_BLUR) / 100.0 * MAX_BLUR;
+        let boost = if self.params.phys(P_TILT).abs() >= 1e-3 { MAX_TILT_DB } else { 0.0 };
+        let hops = decay_frames(blur, TAIL_DB + boost).ceil();
+        Tail::Frames(2 * FRAME as u32 + (hops * HOP as f32) as u32)
     }
     fn param(&self, id: ParamId) -> Option<f32> {
         self.params.param(id)

@@ -13,7 +13,7 @@
 //!   256-sample partitions throughout (0.31 ms vs 5.47 ms mean at 48 kHz/256 frames;
 //!   `cargo xtask bench-audio`, `docs/verification/benchmarks.md`).
 
-use crate::common::{Params, Preset};
+use crate::common::{Params, Preset, TAIL_DB};
 use rawdawg_dsp::biquad::{Biquad, BiquadKind, Coeffs};
 use rawdawg_dsp::delayline::DelayLine;
 use rawdawg_dsp::processor::{PrepareError, PrepareSpec, ProcessContext, Processor, Tail};
@@ -552,7 +552,10 @@ impl Processor for Convolution {
         PARTITION as u32
     }
     fn tail(&self) -> Tail {
-        Tail::Frames(self.ir_len as u32 + PARTITION as u32 + (0.2 * self.sr) as u32)
+        let db = TAIL_DB + self.params.phys(P_GAIN).max(0.0);
+        let filter = |kind, hz: f32| Coeffs::design(kind, hz, 0.707, 0.0, self.sr).decay_frames(db);
+        let filters = filter(BiquadKind::HighPass, self.params.phys(P_LOWCUT)) + filter(BiquadKind::LowPass, self.params.phys(P_HIGHCUT).min(self.sr * 0.45));
+        Tail::Frames(self.ir_len as u32 + PARTITION as u32 + (0.2 * self.sr + filters) as u32)
     }
     fn param(&self, id: ParamId) -> Option<f32> {
         self.params.param(id)
