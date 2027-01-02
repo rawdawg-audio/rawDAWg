@@ -4,17 +4,19 @@
 //! window (a pseudoconsole).
 #![cfg(windows)]
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, STATUS_CONTROL_C_EXIT, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, GetProcessId, InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+    CreateProcessW, DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, GetProcessId, InitializeProcThreadAttributeList, OpenProcess,
+    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetDlgItemTextW, GetWindowTextW, PostMessageW, WM_CLOSE};
 use windows_sys::core::BOOL;
@@ -53,6 +55,33 @@ impl Started {
             code
         }
     }
+
+    /// The `rawdawg.exe` this process starts, once it has.
+    fn rawdawg(&self) -> Started {
+        // SAFETY: the process handle is open
+        let parent = unsafe { GetProcessId(self.0.as_raw_handle()) };
+        let since = Instant::now();
+        loop {
+            // SAFETY: the snapshot is owned here; the entry is plain data with its size filled in;
+            // the parent is held open, so its number is not another process's
+            unsafe {
+                let snapshot = OwnedHandle::from_raw_handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+                let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+                entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+                let mut more = Process32FirstW(snapshot.as_raw_handle(), &mut entry);
+                while more != 0 {
+                    if entry.th32ParentProcessID == parent && String::from_utf16_lossy(&entry.szExeFile).starts_with("rawdawg.exe\0") {
+                        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, entry.th32ProcessID);
+                        assert!(!process.is_null(), "{}", std::io::Error::last_os_error());
+                        return Started(OwnedHandle::from_raw_handle(process));
+                    }
+                    more = Process32NextW(snapshot.as_raw_handle(), &mut entry);
+                }
+            }
+            assert!(since.elapsed() < Duration::from_secs(30), "it started no rawdawg.exe");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 /// Have `cmd` run `command`, with no standard handles: in `terminal`, or with no terminal at all, as
@@ -88,33 +117,51 @@ fn start(command: &str, terminal: Option<HPCON>) -> Started {
     }
 }
 
-/// Run `command` in a terminal of its own, with no window: its exit status and what the terminal
-/// showed. Look for single words
-/// in the text: the terminal may send a space as a move of the cursor.
+/// A terminal with no window (a pseudoconsole).
+struct Terminal {
+    handle: HPCON,
+    keys: std::fs::File,
+    shown: std::thread::JoinHandle<String>,
+}
+
+impl Terminal {
+    fn open() -> Terminal {
+        let pipe = || {
+            let (mut read, mut write) = (null_mut(), null_mut());
+            // SAFETY: two handles written by the call and owned here, once each
+            unsafe {
+                assert_ne!(CreatePipe(&mut read, &mut write, null(), 0), 0);
+                (OwnedHandle::from_raw_handle(read), OwnedHandle::from_raw_handle(write))
+            }
+        };
+        let ((typed, keys), (screen, shown)) = (pipe(), pipe());
+        let mut handle: HPCON = 0;
+        // SAFETY: both pipe ends are open; the terminal duplicates them
+        let made = unsafe { CreatePseudoConsole(COORD { X: 400, Y: 50 }, typed.as_raw_handle(), shown.as_raw_handle(), 0, &mut handle) };
+        assert_eq!(made, 0, "a terminal could not be made");
+        let shown = std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = std::fs::File::from(screen).read_to_end(&mut text);
+            String::from_utf8_lossy(&text).into_owned()
+        });
+        Terminal { handle, keys: keys.into(), shown }
+    }
+
+    /// Close it: what it showed.
+    fn close(self) -> String {
+        // SAFETY: the terminal made in `open`, closed once; what it still has to show goes to the
+        // reader
+        unsafe { ClosePseudoConsole(self.handle) };
+        self.shown.join().unwrap()
+    }
+}
+
+/// Run `command` in a terminal of its own: its exit status and what the terminal showed. Look for
+/// single words in the text: the terminal may send a space as a move of the cursor.
 fn in_terminal(command: &str) -> (u32, String) {
-    let pipe = || {
-        let (mut read, mut write) = (null_mut(), null_mut());
-        // SAFETY: two handles written by the call and owned here, once each
-        unsafe {
-            assert_ne!(CreatePipe(&mut read, &mut write, null(), 0), 0);
-            (OwnedHandle::from_raw_handle(read), OwnedHandle::from_raw_handle(write))
-        }
-    };
-    let ((keys, _typing), (screen, shown)) = (pipe(), pipe());
-    let mut terminal: HPCON = 0;
-    // SAFETY: both pipe ends are open; the terminal duplicates them
-    let made = unsafe { CreatePseudoConsole(COORD { X: 400, Y: 50 }, keys.as_raw_handle(), shown.as_raw_handle(), 0, &mut terminal) };
-    assert_eq!(made, 0, "a terminal could not be made");
-    drop((keys, shown));
-    let reader = std::thread::spawn(move || {
-        let mut text = Vec::new();
-        let _ = std::fs::File::from(screen).read_to_end(&mut text);
-        String::from_utf8_lossy(&text).into_owned()
-    });
-    let code = start(command, Some(terminal)).exit();
-    // SAFETY: the terminal made above, closed once; what it still has to show goes to the reader
-    unsafe { ClosePseudoConsole(terminal) };
-    (code, reader.join().unwrap())
+    let terminal = Terminal::open();
+    let code = start(command, Some(terminal.handle)).exit();
+    (code, terminal.close())
 }
 
 #[test]
@@ -173,6 +220,33 @@ fn output_sent_to_a_file_from_a_terminal_goes_to_the_file() {
         assert!(printed.contains(in_file) && !printed.contains(in_terminal_), "{to_file} file: {printed:?}");
         assert!(shown.contains(in_terminal_) && !shown.contains(in_file), "{to_file} terminal: {shown:?}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Windows sends Ctrl+C only to the programs attached to the terminal, so a run joins it also when
+/// nothing it prints goes there. A scanner's output always goes to the scan that started it.
+#[test]
+fn ctrl_c_ends_a_plugin_scan_and_its_scanner_with_all_output_redirected() {
+    let dir = folder("ctrl-c");
+    std::fs::write(dir.join("hangs.clap"), "not loaded").unwrap();
+    let hang = rawdawg_plugin_host::scan::TEST_BEHAVIOUR_ENV;
+    let (folder, exe) = (dir.display(), exe());
+    let mut terminal = Terminal::open();
+    let cmd = start(
+        &format!("set {hang}=hang&& set CLAP_PATH={folder}&& \"{exe}\" --scan-plugins --catalog \"{folder}\\catalog.json\" > \"{folder}\\printed.txt\" 2>&1"),
+        Some(terminal.handle),
+    );
+    let scan = cmd.rawdawg();
+    let scanner = scan.rawdawg();
+    // nothing tells when the scanner has reached its hang; too early would fail the test, not pass it
+    std::thread::sleep(Duration::from_secs(2));
+    terminal.keys.write_all(b"\x03").unwrap();
+    // not the status of a scan that finished, nor of a scanner it stopped after its time limit
+    let ended = [scan.exit(), scanner.exit()];
+    assert_eq!(ended, [STATUS_CONTROL_C_EXIT as u32; 2], "{ended:x?}");
+    cmd.exit();
+    assert!(std::fs::read_to_string(dir.join("printed.txt")).unwrap().contains("scanning"));
+    terminal.close();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

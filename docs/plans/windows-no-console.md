@@ -12,6 +12,8 @@ the ADR is right.
   the terminal (the fallback in "Failure model"), and its log is read with `rawdawg 2> log.txt`.
 - `AttachConsole` replaces redirected handles too, and sets all three itself. So nothing opens
   `CONOUT$`, and the redirected handles are put back after attaching.
+- A command-line mode attaches also when all of its output is redirected, and so does a scanner
+  child: otherwise Ctrl+C in the terminal would not end it.
 - A command-line mode that fails never shows a message box: with nobody there it would never end,
   against invariant 6. Only a usage error and a window that cannot open show one.
 - PowerShell scripts do not wait either unless the output is piped, which accepted limitation 1

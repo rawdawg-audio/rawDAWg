@@ -30,7 +30,7 @@ body:
     id: logs
     attributes:
       label: Output or logs
-      description: Terminal output (start rawdawg from a terminal; `RUST_LOG=debug` gives more detail), the status line text, or a panic message.
+      description: 'The log (Ubuntu: start `rawdawg` from a terminal; Windows: in `cmd`, in the folder of `rawdawg.exe`, run `rawdawg 2> "%TEMP%\rawdawg-log.txt"` and paste that file; the environment variable `RUST_LOG=debug` gives more detail), the status line text, or a panic message.'
       render: text
   - type: dropdown
     id: component

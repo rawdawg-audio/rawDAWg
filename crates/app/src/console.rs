@@ -2,8 +2,8 @@
 //! terminal for it, and gives it no output either unless the caller redirected it. Elsewhere
 //! everything here is what it always was: standard output and standard error.
 
-/// Print in the terminal the program was started from, if there is one. Output the caller sent
-/// somewhere (a pipe, a file, `NUL`) stays there.
+/// Belong to the terminal the program was started from, if there is one: print in it, and end with
+/// Ctrl+C in it. Output the caller sent somewhere (a pipe, a file, `NUL`) stays there.
 ///
 /// Only for a run that prints and exits: Windows ends every program attached to a terminal when
 /// that terminal is closed, and the rawDAWg window must outlive it.
@@ -48,9 +48,7 @@ mod windows {
 
     pub fn join_terminal() {
         let before = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|which| (which, given(which)));
-        if before[1].1.is_some() && before[2].1.is_some() {
-            return;
-        }
+        // also with everything redirected: only what is attached to a terminal gets its Ctrl+C
         // SAFETY: plain calls without pointers, at the start of `main`, before another thread or
         // the logger uses the standard handles; the handles put back were usable just before, and
         // attaching closes none

@@ -28,8 +28,10 @@ What Windows does was measured on Windows 11 (build 26300) with a small GUI prog
    `crates/app/src/main.rs`). Windows then never makes a terminal for it. The unit tests built from
    the same file stay a console program. `xtask package` refuses a `rawdawg.exe` that is not one.
 2. **A run that prints and exits joins the terminal it was started from** (`console::join_terminal`)
-   when standard output or standard error leads nowhere, before the logger starts. The handles that
-   were redirected are put back afterwards.
+   before the logger starts, and the handles that were redirected are put back afterwards. It joins
+   also when all of its output is redirected, as a plugin scanner's is: Windows sends Ctrl+C, and the
+   end of the terminal, only to the programs attached to it. Without that a redirected render went on
+   after both, and a stopped scan left its scanner behind.
 3. **A run that opens the window never joins it** (`Args::opens_window`): closing that terminal, or
    Ctrl+C in it, would end rawDAWg with the work in it. Its log is read by redirecting it.
 4. **A start that fails where nobody could read why shows a message box**: an argument rawDAWg does
@@ -72,7 +74,8 @@ and so does a PowerShell script that does not pipe it (the first two limitations
 
 `crates/app/tests/windows_console.rs` starts the built executable through Windows itself: its
 subsystem, a render with no output to write to, `--version` and a usage error in a pseudoconsole,
-each output redirected to a file with the other left to the terminal, and the message box.
+each output redirected to a file with the other left to the terminal, Ctrl+C in a plugin scan with
+all of its output redirected (the scan and its scanner both end), and the message box.
 `only_a_run_that_prints_and_exits_opens_no_window` covers `opens_window`, and the xtask test
 `a_program_that_opens_a_terminal_is_refused` the packaging check. The desktop itself is the open
 gate "No terminal on Windows" in `docs/verification/open-gates.md`.
