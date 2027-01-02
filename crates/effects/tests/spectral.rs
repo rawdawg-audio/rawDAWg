@@ -67,6 +67,21 @@ fn level_at(buf: &[f32], hz: f64) -> f32 {
     20.0 * v.max(1e-9).log10()
 }
 
+/// Level of the sine at `hz` in half a second of `buf`, and how far all the rest is below it in dB.
+fn tone_and_noise(buf: &[f32], hz: f64) -> (f64, f64) {
+    let buf = &buf[..24_000];
+    let wave = |i: usize| (std::f64::consts::TAU * hz * i as f64 / SR).sin_cos();
+    let scale = 2.0 / buf.len() as f64;
+    let (mut a, mut b) = (0.0, 0.0);
+    for (i, v) in buf.iter().enumerate() {
+        a += scale * f64::from(*v) * wave(i).0;
+        b += scale * f64::from(*v) * wave(i).1;
+    }
+    let rest: f64 = buf.iter().enumerate().map(|(i, v)| (f64::from(*v) - a * wave(i).0 - b * wave(i).1).powi(2)).sum();
+    let power = a * a + b * b;
+    (power.sqrt(), 10.0 * (power / (scale * rest)).log10())
+}
+
 #[test]
 fn neutral_settings_are_a_null_after_exactly_the_reported_latency() {
     let mut p = prepared();
@@ -99,6 +114,22 @@ fn freeze_sustains_the_captured_tone_after_the_input_stops() {
     p.reset();
     let y = run(p.as_mut(), &x);
     assert!(rms(&y[100_000..]) < 1e-4, "unfrozen output decays: {}", rms(&y[100_000..]));
+}
+
+#[test]
+fn a_frozen_sound_stays_as_it_was_for_minutes() {
+    // issue #190: the bins' phases lost their precision, and the highs turned into noise. Between
+    // two bins (23.4 Hz apart) a tone is made of several, which must not drift apart either
+    let hz = 15_010.0;
+    let mut p = prepared();
+    let x = sine(hz, 182 * 48_000, 0.5);
+    run(p.as_mut(), &x[..48_000]);
+    set(p.as_mut(), spectral::P_FREEZE, 1.0);
+    let y = run(p.as_mut(), &x[48_000..]);
+    for second in [1, 60, 180] {
+        let (level, clean) = tone_and_noise(&y[second * 48_000..], hz);
+        assert!((level - 0.375).abs() < 0.001 && clean > 70.0, "after {second} s: level {level:.3}, the rest {clean:.1} dB below");
+    }
 }
 
 #[test]

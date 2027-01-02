@@ -8,16 +8,25 @@ use realfft::num_complex::Complex;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use std::sync::Arc;
 
-/// Wrap a phase difference into (-π, π].
+use std::f64::consts::TAU;
+
+/// The frequency in bin `k`, in bins: what its phase gained over the last `hop` frames tells how
+/// far it is from the bin's centre.
 #[inline]
-pub fn princarg(x: f32) -> f32 {
-    let mut q = (x / std::f32::consts::PI) as i64;
-    if q >= 0 {
-        q += q & 1;
-    } else {
-        q -= q & 1;
-    }
-    x - std::f32::consts::PI * q as f32
+pub fn true_frequency(k: usize, phase: f32, last_phase: f32, hop: usize, frame: usize) -> f64 {
+    let turns = (f64::from(phase) - f64::from(last_phase)) * (1.0 / TAU) - (k * hop) as f64 / frame as f64;
+    // to the nearest whole turn (by a cast, as in `advance`: `round` and `rem_euclid` are slow calls)
+    let whole = (turns + 0.5f64.copysign(turns)) as i64 as f64;
+    k as f64 + (turns - whole) * (frame as f64 / hop as f64)
+}
+
+/// `phase` one `hop` later, for a frequency of `bins`. Kept in f64 and within one turn: a high bin
+/// gains over a thousand radians on every hop. In f32, the sum soon had no precision left for the
+/// phase, and even the rounding of one hop pulls the bins of one tone apart in time (issue #190).
+#[inline]
+pub fn advance(phase: f64, bins: f64, hop: usize, frame: usize) -> f64 {
+    let turns = phase * (1.0 / TAU) + bins * (hop as f64 / frame as f64);
+    (turns - turns as i64 as f64) * TAU
 }
 
 /// Linear interpolation into a table at a fractional index (clamped).
@@ -170,5 +179,25 @@ mod tests {
         let rms = |b: &[f32]| (b.iter().map(|v| v * v).sum::<f32>() / b.len() as f32).sqrt();
         let (rx, ry) = (rms(&x[4096..]), rms(&y[4096..]));
         assert!((ry / rx - 0.75).abs() < 0.02, "{ry} vs {rx}");
+    }
+
+    #[test]
+    fn a_bins_phase_is_as_exact_after_hours_as_after_a_hop() {
+        // issue #190: a tone near the top of the spectrum, 75 % overlap, for two hours
+        let (hop, frame, bins) = (512, 2048, 1000.3);
+        let gain = bins * hop as f64 / frame as f64; // turns in a hop
+        let (first, next) = (0.25f32, (TAU * (0.25 / TAU + gain).fract()) as f32);
+        for k in 999..=1002 {
+            let f = true_frequency(k, next, first, hop, frame);
+            assert!((f - bins).abs() < 1e-5, "the tone is found from bin {k}: {f}");
+        }
+        let hops = 700_000;
+        let mut phase = 0.0;
+        for _ in 0..hops {
+            phase = advance(phase, bins, hop, frame);
+            assert!(phase.abs() <= TAU);
+        }
+        let off = phase / TAU - (gain * f64::from(hops)).fract();
+        assert!((off - off.round()).abs() < 1e-5, "{off} turns off");
     }
 }
