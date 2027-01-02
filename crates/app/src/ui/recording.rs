@@ -95,6 +95,7 @@ pub(crate) struct RecordedAudio {
     /// The id its clip gets (`TakeJournal::clip_id`).
     pub clip: ClipId,
     pub track: TrackId,
+    /// Negative when the take began before what was heard at the song's start ([`aligned_start_frame`]).
     pub start_frame: i64,
     pub frames: u64,
     pub lost: u64,
@@ -236,10 +237,11 @@ pub(crate) struct AudioTake {
 /// Project frame the first captured sample belongs to: the transport position when the
 /// take started, moved earlier by the output latency (what the performer heard was that
 /// late), the input latency (the sound reached the converter before the callback delivered
-/// it) and the user offset (positive = earlier). Never negative.
+/// it) and the user offset (positive = earlier). Negative for a take from the song's start: that
+/// much of it was captured before the song could be heard, and is not part of its clip.
 pub(crate) fn aligned_start_frame(position_frame: i64, output_latency_frames: i64, input_latency_frames: i64, offset_ms: f32, sample_rate: u32) -> i64 {
     let offset = (f64::from(offset_ms) / 1000.0 * f64::from(sample_rate)).round() as i64;
-    (position_frame - output_latency_frames - input_latency_frames - offset).max(0)
+    position_frame - output_latency_frames - input_latency_frames - offset
 }
 
 /// How long a MIDI-controlled parameter may rest before its state is committed as one undo entry.
@@ -750,8 +752,14 @@ impl App {
             }
         };
         let rate = rawdawg_types::SampleRate::new(sample_rate).unwrap_or(self.project.sample_rate_hz);
-        let start_tick = self.project.tempo_map().map(|t| t.tick_at_frame(start_frame, rate).0).unwrap_or(0).max(0);
-        let out_frames = frames as f64 * self.project.sample_rate_hz.as_f64() / f64::from(sample_rate);
+        // what was captured before the song's start stays in the file, before the clip's left edge
+        // (issue #180: the whole take moved later by it). A take that ended before the start was
+        // heard has nothing after it, and is placed whole
+        let early = start_frame.min(0).unsigned_abs();
+        let skipped = if early < frames { early } else { 0 };
+        let length = frames - skipped;
+        let start_tick = self.project.tempo_map().map(|t| t.tick_at_frame(start_frame.max(0), rate).0).unwrap_or(0).max(0);
+        let out_frames = length as f64 * self.project.sample_rate_hz.as_f64() / f64::from(sample_rate);
         let length_ticks = self
             .project
             .tempo_map()
@@ -784,8 +792,8 @@ impl App {
             muted: false,
             content: ClipContent::Audio {
                 asset_id: asset.id.clone(),
-                source_offset_frames: 0,
-                source_length_frames: frames,
+                source_offset_frames: skipped,
+                source_length_frames: length,
                 gain_db: rawdawg_types::units::Db::UNITY,
                 fade_in_frames: 0,
                 fade_out_frames: 0,
@@ -1053,15 +1061,13 @@ impl App {
         let tempo = self.project.tempo_map().map_err(|e| e.to_string())?;
         let meter = self.project.meter_map().map_err(|e| e.to_string())?;
         let rate = self.project.sample_rate_hz;
-        let beat = meter.meter_at(clip.start_tick).beat_ticks().0.max(1);
-        // the metronome clicks on multiples of the beat; where each lands in the take's file
+        // the beats the metronome clicks on, each meter's from where it starts (issue #182); where
+        // each lands in the take's file
         let start_frame = tempo.tick_to_frame(clip.start_tick, rate);
         let to_asset = f64::from(asset.sample_rate) / f64::from(rate.0) * playback_rate;
-        let first_beat = (clip.start_tick.0 + beat - 1).div_euclid(beat) * beat;
-        let beats: Vec<i64> = (0..)
-            .map(|k| first_beat + k * beat)
-            .take_while(|t| *t < clip.end_tick().0)
-            .map(|t| ((tempo.tick_to_frame(Tick(t), rate) - start_frame) as f64 * to_asset).round() as i64 + *source_offset_frames as i64)
+        let beats: Vec<i64> = std::iter::successors(Some(meter.beat_at_or_after(clip.start_tick)), |t| Some(meter.beat_at_or_after(Tick(t.0 + 1))))
+            .take_while(|t| *t < clip.end_tick())
+            .map(|t| ((tempo.tick_to_frame(t, rate) - start_frame) as f64 * to_asset).round() as i64 + *source_offset_frames as i64)
             .collect();
         crate::calibrate::measure_loopback(&audio, asset.sample_rate, &beats)
     }

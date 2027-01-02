@@ -5087,7 +5087,7 @@ fn audio_takes_are_aligned_placed_as_clips_and_recovered_after_a_crash() {
     use rawdawg_project::{ClipContent, Track};
     // alignment: transport at 96 000, 512 frames output latency, 240 input, +10 ms offset → 94 768
     assert_eq!(super::recording::aligned_start_frame(96_000, 512, 240, 10.0, 48_000), 96_000 - 512 - 240 - 480);
-    assert_eq!(super::recording::aligned_start_frame(100, 512, 0, 0.0, 48_000), 0, "never negative");
+    assert_eq!(super::recording::aligned_start_frame(100, 512, 0, 0.0, 48_000), -412, "begun before the song's start was heard");
     let root = std::env::temp_dir().join(format!("rawdawg-ui-take-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let dir = root.join("T.rawdawg");
@@ -10093,6 +10093,157 @@ fn a_loopback_take_of_the_metronome_measures_the_recording_latency() {
     if let Some(id) = other {
         h.app.measure_take_latency(id);
         assert!(h.app.record.latency_check.as_ref().unwrap().1.is_err());
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Record `frames` of audio for `track` that start at project frame `start_frame` (48 kHz), with a
+/// metronome-like click at each of `clicks` (frames of the take), and end the take as Stop does.
+fn record_clicks(h: &mut Harness, track: rawdawg_types::TrackId, start_frame: i64, frames: usize, clicks: impl Iterator<Item = i64>) -> PathBuf {
+    let mut mono = vec![0.0f32; frames];
+    for at in clicks {
+        for k in 0..1200i64 {
+            if let Some(x) = usize::try_from(at + k).ok().and_then(|i| mono.get_mut(i)) {
+                *x = 0.4 * (-(k as f32) / 240.0).exp() * (std::f32::consts::TAU * 1500.0 * k as f32 / 48_000.0 + 0.4).sin();
+            }
+        }
+    }
+    let dir = h.app.working_dir().unwrap();
+    let (mut producer, queues) = rawdawg_audio_io::capture::CaptureProducer::new(1, rawdawg_audio_io::capture::InputChannels::Mono(0)).unwrap();
+    let writer = rawdawg_audio_io::capture_writer::CaptureWriter::start(&dir, queues.writer, 48_000, start_frame).unwrap();
+    // (never faster than the writer drains its bounded queue)
+    let mut pushed = 0u64;
+    for chunk in mono.chunks(4800) {
+        producer.push_interleaved(chunk);
+        pushed += chunk.len() as u64;
+        let waited = std::time::Instant::now();
+        while writer.frames_written() + 64 * (rawdawg_audio_io::capture::BLOCK_FRAMES as u64) < pushed {
+            assert!(waited.elapsed() < std::time::Duration::from_secs(10), "the writer stopped draining");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    producer.flush_partial();
+    let wav = writer.wav_path.clone();
+    h.app.record.audio = Some(super::recording::AudioTake { writer, track, start_frame, sample_rate: 48_000 });
+    h.app.finish_audio_take();
+    wav
+}
+
+/// Issue #180: a take is moved earlier by the recording latency. One from the song's start, which
+/// has no room for that, was placed at the start instead, and all of it played late.
+#[test]
+fn a_take_from_the_start_of_the_song_plays_in_time() {
+    use rawdawg_project::ClipContent;
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-take-from-start-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("S.rawdawg");
+    let mut h = Harness::new(None);
+    h.app.save_project_as(dir.clone());
+    let track = add_track(&mut h, "Vocal");
+    // 20 ms out, 15 ms in and 5 ms of offset: what is played on a beat arrives 1920 frames later
+    let late = 1_920i64;
+    let clip = |h: &Harness| {
+        let c = h.app.project.clips.iter().find(|c| matches!(c.content, ClipContent::Audio { .. })).unwrap_or_else(|| panic!("no clip: {}", h.app.status_line)).clone();
+        let ClipContent::Audio { source_offset_frames, source_length_frames, .. } = c.content else { unreachable!() };
+        (c.id, c.start_tick.0, c.length_ticks.0, source_offset_frames, source_length_frames)
+    };
+    // the frames where the song's clicks start
+    let heard = |h: &Harness| {
+        let opts = rawdawg_audio_engine::offline::OfflineOptions {
+            mode: rawdawg_audio_engine::TransportMode::Song,
+            tail_seconds: 0.0,
+            project_dir: Some(dir.clone()),
+            unprotected: true,
+            ..Default::default()
+        };
+        let (l, _, _) = rawdawg_audio_engine::offline::render_project(&h.app.project, &opts).unwrap();
+        let (mut at, mut i) = (Vec::new(), 0);
+        while i < l.len() {
+            if l[i].abs() > 0.05 {
+                at.push(i as i64);
+                i += 4_800;
+            }
+            i += 1;
+        }
+        at
+    };
+    // the transport's position when the take begins: the start, just after it, as late as the
+    // latency, and bar 2
+    for position in [0i64, 700, 1_920, 96_000] {
+        let start = super::recording::aligned_start_frame(position, 960, 720, 5.0, 48_000);
+        assert_eq!(start, position - late);
+        let frames = 8 * 24_000;
+        record_clicks(&mut h, track, start, frames, (0..12).map(|beat| beat * 24_000 - position + late));
+        let (id, tick, length, offset, source) = clip(&h);
+        let skipped = (late - position).max(0);
+        assert_eq!((offset as i64, source as i64), (skipped, frames as i64 - skipped), "from {position}");
+        let out = h.app.project.tempo_map().unwrap().tick_to_frame(Tick(length), rawdawg_types::SampleRate(48_000));
+        assert!((out - source as i64).abs() <= 25, "from {position}: as long as what it plays, {length} ticks");
+        assert!(tick == 0 || position == 96_000, "from {position}: {tick}");
+        let clicks = heard(&h);
+        assert!(clicks.len() >= 7, "from {position}: {clicks:?}");
+        // (a clip starts on a tick, 25 frames)
+        for at in &clicks {
+            let off = (at + 12_000).rem_euclid(24_000) - 12_000;
+            assert!((-30..=30).contains(&off), "from {position}: a click {off} frames off its beat: {clicks:?}");
+        }
+        assert!(position != 0 || clicks[0] < 30, "the first beat is heard: {clicks:?}");
+        // and so the calibration has nothing to correct
+        h.app.measure_take_latency(id);
+        let m = h.app.record.latency_check.take().unwrap().1.expect("measured");
+        assert!(m.late_ms.abs() < 0.7 && m.clicks >= 7, "from {position}: {m:?}");
+        h.key(egui::Key::Z, egui::Modifiers::CTRL);
+        assert!(!h.app.project.clips.iter().any(|c| c.id == id));
+    }
+    h.app.save_project_checked();
+    // one left by a crash comes back the same
+    record_clicks(&mut h, track, -late, 96_000, (0..4).map(|beat| beat * 24_000 + late));
+    let (_, tick, length, offset, source) = clip(&h);
+    let mut again = Harness::new(None);
+    drop(h);
+    discard_and_open(&mut again, &dir);
+    assert!(again.app.status_line.starts_with("Recovered 1 "), "{}", again.app.status_line);
+    let back = clip(&again);
+    assert_eq!((back.1, back.2, back.3, back.4), (tick, length, offset, source));
+    assert_eq!((back.3, back.4), (1_920, 96_000 - 1_920));
+    // one that ended before the start was heard is kept whole
+    let mut h = again;
+    h.app.new_project();
+    let track = add_track(&mut h, "Short");
+    record_clicks(&mut h, track, -late, 1_000, std::iter::once(100));
+    let (_, tick, _, offset, source) = clip(&h);
+    assert_eq!((tick, offset, source), (0, 0, 1_000));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Issue #182: the measurement looked for the clicks on multiples of the beat from the song's
+/// start, in the meter at the clip's; the metronome counts each meter's beats from where it starts.
+#[test]
+fn the_latency_is_measured_on_the_beats_the_metronome_played() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-latency-meters-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut h = Harness::new(None);
+    h.app.save_project_as(root.join("M.rawdawg"));
+    let track = add_track(&mut h, "Loopback");
+    // a bar of 4/4, one of 7/8 (7 beats of 480 ticks) from tick 3840, and 4/4 again from 7200
+    let mut meter = h.app.project.meter.clone();
+    for (tick, numerator, denominator) in [(3_840, 7, 8), (7_200, 4, 4)] {
+        let mut next = meter[0];
+        (next.tick, next.numerator, next.denominator) = (Tick(tick), numerator, denominator);
+        meter.push(next);
+    }
+    h.app.apply(rawdawg_project::Command::SetMeterMap { meter });
+    let beats: Vec<i64> = (0..4).map(|b| b * 960).chain((0..7).map(|b| 3_840 + b * 480)).chain((0..16).map(|b| 7_200 + b * 960)).collect();
+    // in the last part, and across both changes (120 BPM: 25 frames a tick), 12 ms late
+    for (from, quarters, clicks) in [(7_200 + 3_840, 8, 8), (0, 12, 16)] {
+        let (start, frames) = (from * 25, quarters * 24_000);
+        record_clicks(&mut h, track, start, frames, beats.iter().map(|t| t * 25 - start + 576));
+        let clip = h.app.project.clips.last().unwrap().clone();
+        assert_eq!(clip.start_tick, Tick(from), "{}", h.app.status_line);
+        h.app.measure_take_latency(clip.id);
+        let m = h.app.record.latency_check.take().unwrap().1.expect("measured");
+        assert!((m.late_ms - 12.0).abs() < 0.1 && m.spread_ms < 0.1, "from tick {from}: {m:?}");
+        assert!(m.clicks >= clicks, "from tick {from}: {m:?}");
     }
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -24296,6 +24447,10 @@ fn song_copy(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     while let Some((from, to)) = todo.pop() {
         std::fs::create_dir_all(&to).unwrap();
         for e in std::fs::read_dir(from).unwrap().flatten() {
+            // (the lock in there comes and goes with the other tests that open the fixture)
+            if e.file_name() == "recovery" {
+                continue;
+            }
             let to = to.join(e.file_name());
             if e.path().is_dir() {
                 todo.push((e.path(), to));

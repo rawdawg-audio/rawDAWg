@@ -20,7 +20,8 @@ pub struct TakeJournal {
     pub wav: String,
     pub sample_rate: u32,
     pub channels: u16,
-    /// Project frame (output clock) the take was started at, after latency alignment.
+    /// Project frame (output clock) the take was started at, after latency alignment: negative for
+    /// one whose beginning was captured before the song's start was heard.
     pub start_project_frame: i64,
     pub frames_written: u64,
     pub lost_frames: u64,
