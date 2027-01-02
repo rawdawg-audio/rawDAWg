@@ -138,6 +138,92 @@ fn ping_pong_alternates_channels_and_multitap_places_taps() {
     assert!((window_peak(&r, 4_800 + 48, 200) - a).abs() < 0.01, "centre pan");
 }
 
+/// One click after half a second, through a delay of these settings at `bpm`: where its echoes come
+/// on each side, in ms after it, with their levels.
+fn echoes(settings: &[(u32, f64)], bpm: f64, seconds: usize) -> [Vec<(f64, f32)>; 2] {
+    let mut p = prepared();
+    clean(p.as_mut());
+    for (id, value) in [(delay::P_FEEDBACK, 0.0), (delay::P_WOW_DEPTH, 0.0)].iter().chain(settings) {
+        set(p.as_mut(), *id, *value);
+    }
+    p.reset();
+    let click = 24_000;
+    let x: Vec<f32> = (0..click + seconds * 48_000).map(|i| if i == click { 1.0 } else { 0.0 }).collect();
+    let (l, r) = run_t(p.as_mut(), &x, &x, bpm);
+    [l, r].map(|y| y.iter().enumerate().skip(click).filter(|(_, v)| v.abs() > 0.2).map(|(i, v)| ((i - click) as f64 / 48.0, *v)).collect())
+}
+
+#[test]
+fn a_synced_echo_lands_on_its_note_at_every_tempo() {
+    // issue #194: from 1/1 at 120 BPM down, the echo came after two seconds
+    const WHOLE: f64 = 13.0;
+    const HALF: f64 = 12.0;
+    for (sync, bpm, ms) in [(WHOLE, 120.0, 2_000.0), (WHOLE, 100.0, 2_400.0), (WHOLE, 60.0, 4_000.0), (WHOLE, 20.0, 12_000.0), (HALF, 50.0, 2_400.0)] {
+        for mode in [0.0, 1.0, 2.0] {
+            let [l, r] = echoes(&[(delay::P_MODE, mode), (delay::P_SYNC, sync)], bpm, 13);
+            assert!(l.len() == 1 && l[0].0 == ms && l[0].1 > 0.99, "mode {mode}, {bpm} BPM: {l:?}, want {ms} ms");
+            assert!(mode == 1.0 || r == l, "mode {mode}, {bpm} BPM: {r:?}");
+        }
+    }
+    // with the right side half as late again
+    let [l, r] = echoes(&[(delay::P_SYNC, WHOLE), (delay::P_OFFSET, 50.0)], 20.0, 19);
+    assert!(l.len() == 1 && l[0].0 == 12_000.0 && r.len() == 1 && r[0].0 == 18_000.0, "{l:?} {r:?}");
+}
+
+#[test]
+fn every_tap_plays_where_the_canvas_shows_it() {
+    // issue #193: the taps later than 2.6 seconds all played together
+    let taps = |base: (u32, f64)| -> Vec<(u32, f64)> {
+        let mut settings = vec![(delay::P_MODE, 3.0), base];
+        for t in 0..delay::MAX_TAPS {
+            settings.push((delay::tap_param(t, delay::T_ON), if t < 4 { 1.0 } else { 0.0 }));
+            settings.push((delay::tap_param(t, delay::T_PAN), 0.0));
+            settings.push((delay::tap_param(t, delay::T_GAIN), 0.0));
+            settings.push((delay::tap_param(t, delay::T_TIME), (t as f64 + 1.0).min(4.0)));
+        }
+        settings
+    };
+    for (base, bpm, ms) in [((delay::P_TIME, 1_000.0), 120.0, 1_000.0), ((delay::P_TIME, 2_000.0), 120.0, 2_000.0), ((delay::P_SYNC, 13.0), 20.0, 12_000.0)] {
+        let [l, r] = echoes(&taps(base), bpm, (ms / 250.0) as usize + 1);
+        let all = (1..=4).zip(&l).all(|(k, (at, level))| (at - f64::from(k) * ms).abs() < 0.1 && *level > 0.9);
+        assert!(l.len() == 4 && all && l == r, "base {ms} ms: {l:?}");
+    }
+}
+
+#[test]
+fn reverse_plays_whole_notes_backwards_at_slow_tempos() {
+    // issue #194: 1/1 at 60 BPM is four seconds; and the echoes of its feedback, two segments on
+    let (n, fb) = (4 * 48_000, 0.5);
+    let mut p = prepared();
+    clean(p.as_mut());
+    for (id, value) in [(delay::P_MODE, 4.0), (delay::P_SYNC, 13.0), (delay::P_FEEDBACK, 50.0)] {
+        set(p.as_mut(), id, value);
+    }
+    p.reset();
+    let x: Vec<f32> = (0..4 * n).map(|i| if i < n + n / 2 { 0.5 * (i as f32 * 0.01).sin() + i as f32 * 1e-6 } else { 0.0 }).collect();
+    let (l, _) = run_t(p.as_mut(), &x, &x, 60.0);
+    let mut kept = x.clone();
+    for i in 0..4 * n {
+        // the same place from the end of the segment before this one
+        let before = if i < n { 0.0 } else { kept[(i / n) * n - 1 - i % n] };
+        kept[i] += fb * before;
+        assert!((l[i] - before).abs() < 1e-5, "sample {i}: {} not {before}", l[i]);
+    }
+    // chosen again after another mode, it starts with a silent segment, not with what that played
+    let n = 48_000;
+    let mut p = prepared();
+    clean(p.as_mut());
+    set(p.as_mut(), delay::P_TIME, 1_000.0);
+    for (mode, frames) in [(4.0, 2 * n + n / 2), (0.0, n)] {
+        set(p.as_mut(), delay::P_MODE, mode);
+        run_t(p.as_mut(), &x[..frames], &x[..frames], 120.0);
+    }
+    set(p.as_mut(), delay::P_MODE, 4.0);
+    let (l, _) = run_t(p.as_mut(), &x[..n + 100], &x[..n + 100], 120.0);
+    let (first, next) = (l.iter().position(|v| *v != 0.0), (0..100).map(|i| (l[n + i] - x[n - 1 - i]).abs()).fold(0.0, f32::max));
+    assert!(first >= Some(n) && next < 1e-5, "sound from {first:?}, {next} off");
+}
+
 #[test]
 fn reverse_plays_segments_backwards_and_reports_its_latency() {
     let mut p = prepared();
@@ -176,18 +262,10 @@ fn tape_mode_modulates_and_stays_bounded_at_maximum_feedback() {
     set(p.as_mut(), delay::P_DRIVE, 6.0);
     p.reset();
     let (l, _) = run_t(p.as_mut(), &x, &x, 120.0);
-    let mut onsets = Vec::new();
-    let mut i = 200;
-    while i < 40_000 {
-        if l[i].abs() > 0.05 && peak(&l[i.saturating_sub(300)..i]) < 0.02 {
-            onsets.push(i);
-            i += 2_000;
-        } else {
-            i += 1;
-        }
-    }
-    let spacings: Vec<i64> = onsets.windows(2).map(|w| w[1] as i64 - w[0] as i64).collect();
-    assert!(spacings.len() >= 3 && spacings.iter().any(|s| (s - 4_800).abs() > 10), "wow modulates the repeat spacing: {spacings:?}");
+    let loudest = |k: usize| (k * 4_800 - 600..k * 4_800 + 600).max_by(|a, b| l[*a].abs().total_cmp(&l[*b].abs())).unwrap() as i64;
+    let echoes: Vec<i64> = (1..=6).map(loudest).collect();
+    let spacings: Vec<i64> = echoes.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(spacings.iter().filter(|s| (*s - 4_800).abs() > 30).count() >= 3, "wow modulates the repeat spacing: {spacings:?}");
     assert!(matches!(p.tail(), rawdawg_dsp::processor::Tail::Unknown));
 }
 
