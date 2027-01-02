@@ -144,6 +144,9 @@ fn early_taps(mode: usize) -> [(f32, f32, f32); 8] {
 }
 /// The diffusers' gain with Diffusion at 100 %.
 const MAX_DIFFUSION: f32 = 0.75;
+/// Shimmer amount, in %, above which no number is reported: with a long decay and a small shift, its
+/// return can outlast any that would do for the others.
+const MAX_SHIMMER_WITH_A_TAIL: f32 = 60.0;
 const DIFFUSER_MS: [f32; 4] = [4.3, 6.7, 9.1, 12.3];
 const PLATE_DIFFUSER_MS: [f32; 4] = [13.1, 19.7, 27.3, 36.1];
 const SPRING_ALLPASS_HZ: [f32; 4] = [220.0, 410.0, 790.0, 1500.0];
@@ -458,12 +461,14 @@ impl Processor for Reverb {
     }
     fn tail(&self) -> Tail {
         let rt60 = self.params.phys(P_DECAY);
-        if self.mode() == 5 && self.params.phys(P_SHIMMER_AMOUNT) > 80.0 {
+        if self.mode() == 5 && self.params.phys(P_SHIMMER_AMOUNT) > MAX_SHIMMER_WITH_A_TAIL {
             return Tail::Unknown;
         }
         // the decay shape makes its bands ring for up to twice as long (the spring has none)
         let longest = if self.mode() == 4 { 1.0 } else { (0..4).map(|band| self.params.phys(P_SHAPE0 + band)).fold(1.0, f32::max) };
-        let network = rt60 * longest * 1.5 * self.sr;
+        // (and the shimmer's return makes the network ring longer)
+        let margin = if self.mode() == 5 { 2.0 } else { 1.5 };
+        let network = rt60 * longest * margin * self.sr;
         // with a short decay, the diffusers' ringing is what lasts
         let diffuser = self.diffusers.iter().map(|a| a.len * decay_frames(self.params.phys(P_DIFFUSION) / 100.0 * MAX_DIFFUSION, TAIL_DB).ceil()).fold(0.0, f32::max);
         let early = early_taps(self.mode()).iter().map(|t| t.0).fold(0.0, f32::max) * self.params.phys(P_SIZE) / 100.0;

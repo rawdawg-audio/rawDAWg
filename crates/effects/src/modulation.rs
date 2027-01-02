@@ -593,9 +593,10 @@ pub mod phaser {
             let radius = (1.0 - (g * g - 1.0) * (1.0 - c * c) / (g + c).powi(2)).max(0.0).sqrt();
             // while the input lasts, what goes round adds up
             let db = TAIL_DB - lin_to_db(1.0 - fb as f32);
-            // (and the delay through the stages, all there is without feedback)
+            // (and the delay through the stages, all there is without feedback; equal poles in a row
+            // ring a little longer than one)
             let through = n * (1.0 + c) / (1.0 - c);
-            Tail::Frames(decay_frames(radius as f32, db) as u32 + through as u32 + 1)
+            Tail::Frames(decay_frames(radius as f32, db) as u32 + through as u32 + 64)
         }
         fn param(&self, id: ParamId) -> Option<f32> {
             self.params.param(id)

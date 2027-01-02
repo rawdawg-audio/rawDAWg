@@ -398,7 +398,9 @@ impl Processor for Delay {
             3 => {
                 let on = || self.taps().into_iter().filter(|t| t.0);
                 let gain: f32 = on().map(|t| db_to_lin(t.2) * std::f32::consts::SQRT_2).sum();
-                (base, on().map(|t| t.1 * base).fold(0.0, f32::max).min(self.max_delay()), lin_to_db(gain).max(0.0))
+                // the loop is read from the left line, which a negative offset makes longer
+                let round = base * (1.0 + (-self.params.phys(P_OFFSET) / 100.0).max(0.0));
+                (round.min(self.max_delay()), on().map(|t| t.1 * base).fold(0.0, f32::max).min(self.max_delay()), lin_to_db(gain).max(0.0))
             }
             // a segment is heard after it ends, backwards: its start comes last
             4 => (base, 2.0 * base, 0.0),

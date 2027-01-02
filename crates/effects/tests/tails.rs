@@ -116,11 +116,28 @@ fn the_tail_is_as_long_as_the_settings_make_it_ring() {
     // a host that waits for it
     let driven = [("band0.drive", 14.0), ("low_x", 60.0)];
     let shaped = [("mode", 1.0), ("decay", 1.0), ("mix", 100.0), ("damp", 20_000.0), ("lowcut", 20.0), ("shape0", 2.0), ("shape1", 2.0), ("shape2", 2.0), ("shape3", 2.0)];
-    let cases: [(&str, Settings, f64); 10] = [
+    // one tap, so that no margin for the others' gains hides a loop taken as too short
+    let offset_taps = [
+        ("mode", 3.0),
+        ("time", 500.0),
+        ("feedback", 40.0),
+        ("offset", -50.0),
+        ("mix", 100.0),
+        ("damp", 20_000.0),
+        ("highpass", 20.0),
+        ("tap0.time", 1.0),
+        ("tap0.gain", 0.0),
+        ("tap0.pan", -1.0),
+        ("tap1.on", 0.0),
+        ("tap2.on", 0.0),
+        ("tap3.on", 0.0),
+    ];
+    let cases: [(&str, Settings, f64); 11] = [
         (delay::TYPE_ID, &[("sync", 12.0), ("time", 20.0), ("feedback", 40.0)], 120.0),
         // as long at half the tempo with half the division: the host's tempo counts
         (delay::TYPE_ID, &[("sync", 9.0), ("time", 20.0), ("feedback", 40.0)], 60.0),
         (delay::TYPE_ID, &[("mode", 2.0), ("time", 300.0), ("feedback", 35.0), ("drive", 12.0)], 120.0),
+        (delay::TYPE_ID, &offset_taps, 120.0),
         (reverb::TYPE_ID, &shaped, 120.0),
         (reverb::TYPE_ID, &[("mode", 3.0), ("decay", 0.1), ("size", 200.0), ("diffusion", 100.0)], 120.0),
         (spectral::TYPE_ID, &[("blur", 100.0)], 120.0),
@@ -135,6 +152,8 @@ fn the_tail_is_as_long_as_the_settings_make_it_ring() {
     }
     // tape drive is gain in the loop: with this much the echoes go on, and no number would do
     assert_eq!(measured(delay::TYPE_ID, &[("mode", 2.0), ("feedback", 60.0), ("drive", 12.0)], 120.0), None);
+    // nor for a strong shimmer, whose return can outlast the decay
+    assert_eq!(measured(reverb::TYPE_ID, &[("mode", 5.0), ("shimmer_amount", 70.0)], 120.0), None);
     // nothing switched on, nothing rings
     assert_eq!(measured(eq::TYPE_ID, &[("band0.on", 0.0), ("band1.on", 0.0)], 120.0), Some((0, 0)));
 }
