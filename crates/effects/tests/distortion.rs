@@ -170,9 +170,65 @@ fn oversampling_reduces_aliasing_of_a_clipped_high_tone() {
     };
     let (a1, a4) = (alias_db(0.0), alias_db(2.0));
     assert!(a4 < a1 - 12.0, "4× oversampling lowers the aliased component: 1× {a1} dB, 4× {a4} dB");
+    let a2 = alias_db(1.0);
+    assert!(a4 < a2 - 3.0, "and more than 2× does: 2× {a2} dB, 4× {a4} dB");
     let mut p = prepared(single::TYPE_ID);
     neutral(p.as_mut(), 3.0, 24.0);
     assert!(p.latency_frames() > 0, "oversampling reports its filter delay");
+}
+
+/// What a quiet impulse comes out as, at each oversampling factor: soft clip without drive, which
+/// such a signal passes unchanged, so this is the oversampling filters' own response.
+fn impulse_response(rate: f64, oversampling: f64) -> (Vec<f32>, u32) {
+    let mut p = prepared(single::TYPE_ID);
+    neutral(p.as_mut(), 2.0, 0.0);
+    set(p.as_mut(), single::P_OVERSAMPLE, oversampling);
+    p.prepare(&PrepareSpec::new(rate, 256, BusLayout::Stereo)).unwrap();
+    let mut x = vec![0.0f32; 4_096];
+    x[0] = 0.01;
+    let y = run(p.as_mut(), &x).iter().map(|v| v * 100.0).collect();
+    (y, p.latency_frames())
+}
+
+fn response_db(impulse: &[f32], hz: f64, rate: f64) -> f64 {
+    let (mut re, mut im) = (0.0f64, 0.0f64);
+    for (i, v) in impulse.iter().enumerate() {
+        let phase = std::f64::consts::TAU * hz * i as f64 / rate;
+        re += *v as f64 * phase.cos();
+        im -= *v as f64 * phase.sin();
+    }
+    10.0 * (re * re + im * im).log10()
+}
+
+#[test]
+fn more_oversampling_does_not_dull_the_highs() {
+    // issue #183: 4× lost 2.5 dB at 15 kHz and 7 dB at 18 kHz (44.1 kHz), where 2× lost 0 and 4
+    for rate in [44_100.0, 48_000.0] {
+        let (x2, _) = impulse_response(rate, 1.0);
+        let (x4, _) = impulse_response(rate, 2.0);
+        for hz in [1_000.0, 6_000.0, 12_000.0, 15_000.0, 18_000.0] {
+            let (two, four) = (response_db(&x2, hz, rate), response_db(&x4, hz, rate));
+            assert!(four > two - 0.1, "{rate} Hz, at {hz} Hz: 4× {four:.2} dB, 2× {two:.2} dB");
+            assert!(hz > 15_000.0 || (two.abs() < 0.2 && four.abs() < 0.2), "{rate} Hz, at {hz} Hz: 2× {two:.2} dB, 4× {four:.2} dB");
+        }
+    }
+}
+
+#[test]
+fn the_reported_latency_is_where_an_impulse_comes_out() {
+    // issue #202: 2× and 4× reported one frame more than they delay
+    for (oversampling, name) in [(0.0, "1×"), (1.0, "2×"), (2.0, "4×")] {
+        let (y, latency) = impulse_response(SR, oversampling);
+        let peak_at = (0..y.len()).max_by(|a, b| y[*a].abs().total_cmp(&y[*b].abs())).unwrap();
+        assert_eq!(latency as usize, peak_at, "{name}");
+        assert_eq!(latency > 0, oversampling > 0.0, "{name}");
+        // the filters are symmetrical around it: that is the delay at every frequency
+        if latency > 0 {
+            for d in 1..=peak_at {
+                assert!((y[peak_at - d] - y[peak_at + d]).abs() < 5e-3, "{name}, {d} frames around: {} and {}", y[peak_at - d], y[peak_at + d]);
+            }
+        }
+    }
 }
 
 #[test]
@@ -182,12 +238,12 @@ fn a_reset_keeps_the_oversampling_and_its_latency_until_the_next_preparation() {
     let mut p = prepared(single::TYPE_ID);
     let latency = p.latency_frames();
     assert!(latency > 0);
-    play_change(p.as_mut(), single::P_OVERSAMPLE, 2.0);
+    play_change(p.as_mut(), single::P_OVERSAMPLE, 0.0);
     let ((), allocs) = measure_rt(|| p.reset());
     assert_eq!(allocs, 0, "reset allocates nothing");
     assert_eq!(p.latency_frames(), latency);
     p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
-    assert_ne!(p.latency_frames(), latency, "the next preparation takes the new factor");
+    assert_eq!(p.latency_frames(), 0, "the next preparation takes the new factor");
 }
 
 #[test]
