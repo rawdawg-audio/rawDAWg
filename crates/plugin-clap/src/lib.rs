@@ -2095,10 +2095,8 @@ mod host_tests {
     #[test]
     fn an_editor_and_a_host_oversampling_change_in_one_block_keep_the_activations_delay() {
         // review 6385876837: 2× at activation; 1× in the editor, 4× from the host, one block
+        // (and the other way round: 2× and 4× have the same delay, so 1× is the one that shows)
         use rawdawg_effects::distortion::single::P_OVERSAMPLE;
-        let mut rig = Rig::new("rawdawg.fx.distortion");
-        let latency = rig.latency();
-        assert!(latency > 0);
         // where an impulse is heard (the oversampling filters' peak), before and after
         let mut impulse = [0.0f32; BLOCK];
         impulse[0] = 0.5;
@@ -2109,15 +2107,20 @@ mod host_tests {
             }
             out.iter().enumerate().fold((0, 0.0f32), |best, (i, s)| if s.abs() > best.1 { (i, s.abs()) } else { best }).0
         };
-        let before = heard(&mut rig);
-        let d = rig.core.main().unwrap().processor.descriptors().iter().find(|d| d.id.0 == P_OVERSAMPLE).copied().unwrap();
-        rig.edit(P_OVERSAMPLE, d.to_normalized(0.0));
-        let (_, sent) = rig.block(&[0.0; BLOCK], &[(10, P_OVERSAMPLE, 2.0)]);
-        assert_eq!(sent, vec![("begin", P_OVERSAMPLE, 0.0), ("value", P_OVERSAMPLE, 0.0), ("end", P_OVERSAMPLE, 0.0)]);
-        for _ in 0..4 {
-            rig.silence();
+        for (editor, host) in [(0.0, 2.0), (2.0, 0.0)] {
+            let mut rig = Rig::new("rawdawg.fx.distortion");
+            let latency = rig.latency();
+            assert!(latency > 0);
+            let before = heard(&mut rig);
+            let d = rig.core.main().unwrap().processor.descriptors().iter().find(|d| d.id.0 == P_OVERSAMPLE).copied().unwrap();
+            rig.edit(P_OVERSAMPLE, d.to_normalized(editor));
+            let (_, sent) = rig.block(&[0.0; BLOCK], &[(10, P_OVERSAMPLE, host)]);
+            assert_eq!(sent, vec![("begin", P_OVERSAMPLE, 0.0), ("value", P_OVERSAMPLE, editor), ("end", P_OVERSAMPLE, 0.0)]);
+            for _ in 0..4 {
+                rig.silence();
+            }
+            assert_eq!((heard(&mut rig), rig.latency()), (before, latency), "editor {editor}, host {host}: heard and reported with the activation's delay");
         }
-        assert_eq!((heard(&mut rig), rig.latency()), (before, latency), "heard and reported with the activation's delay");
     }
 
     /// The review's patch: a pool of 64, four layers of four unison voices, then a fifth on
