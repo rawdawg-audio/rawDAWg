@@ -33,9 +33,9 @@ Three things stood in the way of simply passing the live plugins to the renderer
    of the audio thread.
 2. **State.** A copy gets the state the live instance holds when Export is pressed (asked of the
    plugin then, on the main thread), so the file has what is heard, also an edit that has not
-   reached the project yet. Where there is no live instance (audio is off, the command line), it
-   gets the state the project stores. A plugin that gives no state gets the live instance's
-   parameter values.
+   reached the project yet. Where there is no live instance (the command line, a plugin rawDAWg
+   has not loaded), it gets the state the project stores. A plugin that gives no state gets the
+   live instance's parameter values.
 3. **Offline mode.** CLAP: the `render` extension is set to offline where the plugin has it; a
    plugin that says it has a hard real-time requirement is not rendered. VST3: `kOffline` in
    `setupProcessing` and in every `process` call; a plugin that refuses that setup is set up as for
@@ -48,10 +48,18 @@ Three things stood in the way of simply passing the live plugins to the renderer
    `left_out` report: plugins and sound files), the export asks whoever started it
    (`Export::incomplete`). The dialog lists the lines with **Export without them** and
    **Cancel**; the command line goes on, prints them and returns 3, as before. Each plugin's line
-   now ends with the reason. The finished export still lists them.
+   now ends with the reason. The finished export still lists them. The list scrolls, so the
+   buttons stay in the window; closing the dialog at the question is a Cancel, and a dialog that
+   was closed before the question came is brought back.
+   A third-party effect that plays may be keyed by its sidechain, which the engine cannot see:
+   it is taken to listen, so a missing plugin or sound that reaches the file only as its key is
+   named too.
 5. **Problems while rendering.** The adapters mute a block a plugin fails or fills with invalid
-   samples, and count it. An export names each plugin whose copy counted any, among what the
-   file lacks.
+   samples, drop a note or a setting the plugin cannot take, and count each. The render says
+   which third-party plugins the chosen range played (`RenderStats::plugins_played`, by the same
+   rules as `left_out`), and an export names each of those whose copy counted a problem, among
+   what the file lacks. What a plugin did that the range does not play is not missing from the
+   file.
 6. **The engine loads no plugin.** `offline::Export` takes an `ExternalPlugins` provider, as the
    live compile does. `PreparedExternals` hands over processors made beforehand, one for each
    instance. The existing functions (`render_project`, `export_project`, …) stay and play no
@@ -111,6 +119,13 @@ main-thread call takes rawDAWg with it.
 - **Only what a plugin saves.** What a plugin keeps out of its state (a running LFO or sequencer
   position, a random seed, a sample it can no longer find) is not in the copy, so the file can
   differ from what was heard, and two exports from each other.
+- **The plugin that plays wins over the project.** That is what an edit needs that has not
+  reached the project yet. It also holds where the two disagree for another reason: an undo that
+  did not reach the plugin (issue #240; with audio off none does) is not in the file either,
+  which then differs from a command-line render of the saved project.
+- **Automation that already played.** A copy starts with the values its plugin is at. A
+  parameter that automation moved during playback starts the export there, until the curve's
+  first point: as playback from the start does.
 - **Plugins that ignore offline mode** and load their sounds in the background can start silent.
 - **Real-time-only plugins** are left out; there is no real-time export.
 - **Every third-party plugin of the project gets a copy**, also one the chosen range does not
@@ -143,15 +158,20 @@ feature of the version already pinned.
 
 ## Verification
 
-- `crates/plugin-host/tests`: a copy of rawDAWg's own synth and delay, CLAP and VST3, put in
-  offline mode and rendered on another thread, equals the native render; the VST3 copy is told
-  `kOffline`.
+- `crates/plugin-host/tests/export_copies.rs`: a copy of rawDAWg's own synth and delay, CLAP and
+  VST3, put in offline mode and rendered on another thread, equals the native render; the VST3
+  copy is told `kOffline`. `clap_offline.rs`: a CLAP plugin of the test with the `render`
+  extension is told offline before it is activated, one that declines plays all the same, one
+  with a real-time requirement is refused.
 - `crates/audio-engine/tests/engine.rs`: `Export` plays the processors it is given, names those
-  it is not with their reason, asks before rendering and stops at a refusal without writing.
+  it is not with their reason, asks before rendering and stops at a refusal without writing; a
+  missing plugin that only keys a plugin that plays is named, and the render says which played.
 - `crates/app/src/ui/tests.rs`: an export of a project with a hosted instrument and a hosted
   effect has their sound and no warning, with the state of the live instance; a plugin without a
-  catalog entry brings the question, **Cancel** writes nothing, **Export without them** writes
-  and lists; closing during an export ends it first; playback's instances are as they were.
+  catalog entry brings the question, **Cancel** (or closing the dialog) writes nothing and
+  renders nothing, **Export without them** writes and lists, the buttons stay in the window with
+  25 lines; closing rawDAWg during an export ends it first; a plugin that had problems is named
+  only when it played; playback's instances are as they were.
 - `crates/app/tests/headless_render.rs`: `--headless-render` with a catalog renders the hosted
   synth, and leaves it out with `--safe-mode` (exit 3).
 - Not verifiable here (`docs/verification/open-gates.md`): independent third-party instruments

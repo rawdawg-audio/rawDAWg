@@ -219,7 +219,7 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
             }
         };
         // the render is over and the audio halves are back: the copies go
-        let failed = plugins.finish();
+        let failed = plugins.finish(rendered.as_ref().map_or(&[], |(_, stats)| &stats.plugins_played));
         let (files, stats) = rendered.context("render failed")?;
         for f in &files {
             println!("stem {} → {}", f.name, f.path.display());

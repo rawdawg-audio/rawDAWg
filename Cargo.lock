@@ -3707,6 +3707,7 @@ version = "0.1.0"
 dependencies = [
  "clack-extensions",
  "clack-host",
+ "clack-plugin",
  "egui",
  "libc",
  "libloading 0.9.1",

@@ -364,8 +364,8 @@ struct ExportCopy {
 /// it, until the render has ended and that thread with it. Only then may this be finished or
 /// dropped: the halves come back, and the copies are deactivated and destroyed here.
 pub struct ExportPlugins {
-    /// The main-thread half of each copy, with its plugin as messages name it.
-    copies: Vec<(String, Box<dyn Processor>)>,
+    /// The main-thread half of each copy, with its instance and its plugin as messages name it.
+    copies: Vec<(InstanceId, String, Box<dyn Processor>)>,
 }
 
 impl ExportPlugins {
@@ -381,7 +381,7 @@ impl ExportPlugins {
         for (inst, owner) in instruments.chain(inserts).filter(|(i, _)| i.format != PluginFormat::Native) {
             match host.export_copy(inst, live.get(&inst.id).map(|m| m.as_ref()), spec) {
                 Ok(copy) => {
-                    copies.push((rawdawg_audio_engine::plan::plugin_label(inst, &owner), copy.instance));
+                    copies.push((inst.id, rawdawg_audio_engine::plan::plugin_label(inst, &owner), copy.instance));
                     prepared.insert(inst.id, copy.audio);
                 }
                 Err(reason) => prepared.leave_out(inst.id, reason),
@@ -397,18 +397,21 @@ impl ExportPlugins {
     /// Tests: the main-thread half of each copy.
     #[cfg(test)]
     pub(crate) fn copies_for_tests(&mut self) -> impl Iterator<Item = &mut Box<dyn Processor>> {
-        self.copies.iter_mut().map(|(_, copy)| copy)
+        self.copies.iter_mut().map(|(_, _, copy)| copy)
     }
 
     /// The render has ended, and its thread: the copies take their audio halves back and go.
-    /// Gives a line for each plugin that failed in some of its blocks (a refused `process`
-    /// call, invalid samples): its adapter muted those, so the file lacks them.
-    pub fn finish(mut self) -> Vec<String> {
+    /// Gives a line for each plugin among `played` (`RenderStats::plugins_played`: those the
+    /// chosen range plays) whose adapter counted problems: a block the plugin failed or filled
+    /// with invalid samples is muted, a note or a setting it could not take is dropped, so the
+    /// file lacks them. What a plugin that the range does not play did is not missing from it.
+    pub fn finish(mut self, played: &[InstanceId]) -> Vec<String> {
         let mut lines = Vec::new();
-        for (name, copy) in &mut self.copies {
-            let failed = hosted_mut(copy.as_mut()).map_or(0, |h| h.problem_count());
-            if failed > 0 {
-                lines.push(format!("plugin {name} failed {failed} time{} while rendering: it is silent there", if failed == 1 { "" } else { "s" }));
+        for (id, name, copy) in &mut self.copies {
+            let problems = hosted_mut(copy.as_mut()).map_or(0, |h| h.problem_count());
+            if problems > 0 && played.contains(id) {
+                let s = if problems == 1 { "" } else { "s" };
+                lines.push(format!("plugin {name} had {problems} problem{s} while rendering: a block it failed is silent, a note or a setting it could not take is missing"));
             }
         }
         lines
@@ -421,7 +424,7 @@ pub(crate) static LEAKED_COPIES: std::sync::atomic::AtomicUsize = std::sync::ato
 
 impl Drop for ExportPlugins {
     fn drop(&mut self) {
-        for (name, mut copy) in self.copies.drain(..) {
+        for (_, name, mut copy) in self.copies.drain(..) {
             let still_out = hosted_mut(copy.as_mut()).is_some_and(|h| {
                 h.collect_returns();
                 h.is_active()

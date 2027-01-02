@@ -11,7 +11,7 @@ use crate::plan::{InsertNode, MISSING_EFFECT, MISSING_INSTRUMENT, Plan, plugin_l
 use crate::schedule::Schedule;
 use rawdawg_dsp::processor::Processor;
 use rawdawg_project::{ClipContent, Instance, Project};
-use rawdawg_types::AssetId;
+use rawdawg_types::{AssetId, InstanceId};
 
 /// What of a plan a render plays.
 pub(crate) struct Range {
@@ -23,9 +23,18 @@ pub(crate) struct Range {
     pub stems: bool,
 }
 
-/// The plugins, then the media files, that the render had to leave out: a line each. `why` gives
-/// the reason a plugin is not there, where the render was told one.
-pub(crate) fn of(project: &Project, plan: &mut Plan, cache: &ProjectAssetCache, range: &Range, why: &dyn Fn(&Instance) -> Option<String>) -> Vec<String> {
+/// What a render plays of what is not its own.
+pub(crate) struct LeftOut {
+    /// The plugins, then the media files, that the render had to leave out: a line each.
+    pub lines: Vec<String>,
+    /// The third-party plugins that are there and that it plays.
+    pub played: Vec<InstanceId>,
+}
+
+/// What the render had to leave out, and the third-party plugins it plays. `why` gives the reason
+/// a plugin is not there, where the render was told one.
+pub(crate) fn of(project: &Project, plan: &mut Plan, cache: &ProjectAssetCache, range: &Range, why: &dyn Fn(&Instance) -> Option<String>) -> LeftOut {
+    let foreign = |instance: &Instance| instance.format != rawdawg_project::PluginFormat::Native;
     let named = |instance: &Instance, owner: &str| match why(instance) {
         Some(reason) => format!("{} — {reason}", plugin_label(instance, owner)),
         None => plugin_label(instance, owner),
@@ -69,7 +78,19 @@ pub(crate) fn of(project: &Project, plan: &mut Plan, cache: &ProjectAssetCache, 
     }
     // backwards: where a strip's signal ends up in a file. By a sidechain, only where an effect
     // listens to it, and has something to work on
-    let listens: Vec<bool> = plan.mixer.iter().map(|strip| strip.inserts.iter().any(|i| listens(i, schedule, start, end))).collect();
+    // (a third-party plugin that plays may use its sidechain input: the engine cannot know, and
+    // takes it to listen, so what keys it and is missing is named)
+    let listens: Vec<bool> = plan
+        .mixer
+        .iter()
+        .enumerate()
+        .map(|(mi, strip)| {
+            strip.inserts.iter().enumerate().any(|(ii, i)| {
+                let hosted = !i.bypass && Processor::type_id(&*i.processor) != MISSING_EFFECT && project.mixer.channels[mi].inserts.get(ii).is_some_and(foreign);
+                hosted || listens(i, schedule, start, end)
+            })
+        })
+        .collect();
     let mut heard = vec![false; plan.mixer.len()];
     for &mi in plan.mixer_order.iter().rev() {
         let written = (mi == plan.master_index || range.stems) && runs[mi] && !plan.mixer[mi].mute;
@@ -81,11 +102,14 @@ pub(crate) fn of(project: &Project, plan: &mut Plan, cache: &ProjectAssetCache, 
         .map(|(_, id)| cache.why_silent(id, "sample").unwrap_or_else(|| format!("audio file {} could not be played", cache.name_of(id))))
         .collect();
     let mut plugins = Vec::new();
+    let mut played = Vec::new();
     for (mi, strip) in plan.mixer.iter_mut().enumerate().filter(|(mi, _)| fed[*mi] && heard[*mi]) {
         for (ii, insert) in strip.inserts.iter_mut().enumerate().filter(|(_, i)| !i.bypass) {
             if Processor::type_id(&*insert.processor) == MISSING_EFFECT {
                 let instance = &project.mixer.channels[mi].inserts[ii];
                 plugins.push(named(instance, &format!("{} / {}", strip.name, instance.display_name)));
+            } else if project.mixer.channels[mi].inserts.get(ii).is_some_and(foreign) {
+                played.push(insert.instance_id);
             } else if let Some(c) = insert.processor.as_any_mut().downcast_mut::<rawdawg_effects::convolution::Convolution>() {
                 files.extend(c.ir_asset_id().and_then(AssetId::from_hex).and_then(|id| lacks_sample(cache, &id, "an impulse response")));
             }
@@ -94,6 +118,10 @@ pub(crate) fn of(project: &Project, plan: &mut Plan, cache: &ProjectAssetCache, 
     for (ci, ch) in plan.channels.iter_mut().enumerate().filter(|(ci, ch)| plays[*ci] && heard[ch.mixer_index]) {
         if Processor::type_id(&*ch.processor) == MISSING_INSTRUMENT {
             plugins.push(named(&project.channels[ci].instrument, &ch.name));
+            continue;
+        }
+        if foreign(&project.channels[ci].instrument) {
+            played.push(project.channels[ci].instrument.id);
             continue;
         }
         let instrument = ch.processor.as_any_mut();
@@ -109,7 +137,7 @@ pub(crate) fn of(project: &Project, plan: &mut Plan, cache: &ProjectAssetCache, 
             lines.push(line);
         }
     }
-    lines
+    LeftOut { lines, played }
 }
 
 /// Why sample `id`, which `holder` needs in memory as a whole, is not there; `None` when it is.

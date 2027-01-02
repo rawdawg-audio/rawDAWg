@@ -66,6 +66,14 @@ pub struct LoadedModule {
     entry: PluginEntry,
 }
 
+impl LoadedModule {
+    /// A module that is part of this program instead of a file (`PluginEntry::load_from_clack`):
+    /// tests host a plugin of their own through it.
+    pub fn linked(entry: PluginEntry) -> Arc<Self> {
+        Arc::new(Self { path: PathBuf::new(), entry })
+    }
+}
+
 /// Per-process cache of loaded modules by canonical path.
 #[derive(Default)]
 pub struct ModuleCache {

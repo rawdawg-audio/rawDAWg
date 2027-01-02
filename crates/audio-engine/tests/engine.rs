@@ -7331,6 +7331,58 @@ fn an_export_plays_the_plugins_it_is_given_and_asks_before_it_renders_without_on
     assert!(stats.left_out.is_empty() && asked().is_empty());
 }
 
+/// ADR 0025, invariant 4 (review of 2027-01-02). A third-party effect that plays may be keyed by
+/// its sidechain: a missing plugin whose sound reaches the file only that way is named. And the
+/// render says which third-party plugins it played, so that only their failures count as missing.
+#[test]
+fn a_missing_plugin_that_keys_a_plugin_that_plays_is_named_and_the_render_says_which_played() {
+    use rawdawg_audio_engine::PreparedExternals;
+    use rawdawg_audio_engine::offline::Export;
+    use rawdawg_project::{Instance, PluginFormat, Send, SendTap};
+    let foreign = |name: &str| Instance::external(PluginFormat::Clap, &format!("com.example.{name}"), name, "Example", "1.0", None);
+    // a pad through a third-party ducker, which a third-party instrument on a muted strip keys
+    let ducker = foreign("Ducker");
+    let (mut p, pad) = mixer_project(vec![ducker.clone()]);
+    p.channels[0].mixer_id = pad;
+    let (keys, master) = (rawdawg_types::MixerChannelId::new(), p.mixer.master_id);
+    let send = Send { target_id: pad, level_db: rawdawg_types::units::Db::UNITY, tap: SendTap::PreFader, sidechain: true };
+    p.mixer.channels.push(rawdawg_project::MixerChannel {
+        id: keys,
+        name: "Keys".into(),
+        mute: true,
+        inserts: vec![],
+        sends: vec![send],
+        output_id: Some(master),
+        ..p.mixer_channel(pad).unwrap().clone()
+    });
+    add_channel(&mut p, keys, &[(0, 240, 60)]);
+    p.channels[1].instrument = foreign("Keyer");
+    p.channels[1].name = "Keyer".into();
+    rawdawg_project::validate(&p).unwrap();
+    let opts = OfflineOptions { tail_seconds: 0.0, ..Default::default() };
+    let render = |p: &Project, with_ducker: bool| {
+        let mut plugins = PreparedExternals::default();
+        if with_ducker {
+            plugins.insert(ducker.id, rawdawg_effects::make_effect(rawdawg_effects::dynamics::compressor::TYPE_ID, None).unwrap());
+        }
+        let stats = Export::of(p, &opts, &mut plugins, &mut |_| true).render(&mut |_, _| true, None).unwrap().2;
+        let named: Vec<&str> = ["Ducker", "Keyer"].into_iter().filter(|n| stats.left_out.iter().any(|l| l.contains(&format!(": {n} (")))).collect();
+        (named, stats.plugins_played)
+    };
+    // the ducker plays: what keys it is missing from the file
+    assert_eq!(render(&p, true), (vec!["Keyer"], vec![ducker.id]));
+    // the ducker is missing too: a stand-in is keyed by nothing
+    assert_eq!(render(&p, false), (vec!["Ducker"], vec![]));
+    // bypassed, it neither plays nor listens
+    let mut bypassed = p.clone();
+    bypassed.mixer.channels.iter_mut().find(|m| m.id == pad).unwrap().inserts[0].bypass = true;
+    assert_eq!(render(&bypassed, true), (vec![], vec![]));
+    // nothing plays into its strip: it is not among those that played, and its key is not missed
+    let mut idle = p.clone();
+    idle.patterns[0].lanes[0].notes.clear();
+    assert_eq!(render(&idle, true), (vec![], vec![]));
+}
+
 /// Issue #177: what needs a whole file in memory says why it has none of one that is all right.
 #[test]
 fn a_file_too_big_for_memory_is_named_with_the_reason() {

@@ -75,6 +75,10 @@ pub struct RenderStats {
     /// that could not be loaded. Only of what it was to play: what no note or clip of the chosen
     /// pattern, song or range reaches, or mute and solo keep out, is not missing from it.
     pub left_out: Vec<String>,
+    /// The third-party plugins that played in it: those the render was given a processor for and
+    /// that the chosen pattern, song or range plays (as `left_out` counts it). What one of them
+    /// failed at is missing from the file; what another failed at is not.
+    pub plugins_played: Vec<rawdawg_types::InstanceId>,
     /// Files of an earlier export that this one was to replace and that could not be removed
     /// (another program has them open): what was exported is complete, but they lie beside it.
     pub still_there: Vec<PathBuf>,
@@ -248,9 +252,10 @@ impl<'a> Export<'a> {
         if seconds > MAX_SECONDS {
             return Err(RenderError::TooLong { seconds, limit: MAX_SECONDS });
         }
-        let left_out = crate::left_out::of(&project, &mut plan, &cache, &crate::left_out::Range { mode: opts.mode, start_frame, end_frame, stems: stems.is_some() }, &|instance| {
-            plugins.why_not(instance)
-        });
+        let crate::left_out::LeftOut { lines: left_out, played: plugins_played } =
+            crate::left_out::of(&project, &mut plan, &cache, &crate::left_out::Range { mode: opts.mode, start_frame, end_frame, stems: stems.is_some() }, &|instance| {
+                plugins.why_not(instance)
+            });
         // asked before a render that may take minutes, and before a plugin plays a note
         if !left_out.is_empty() && !incomplete(&left_out) {
             return Err(RenderError::Cancelled);
@@ -333,6 +338,7 @@ impl<'a> Export<'a> {
             dropped_events: st.dropped_events.get(),
             stream_dropouts: st.stream_dropouts.get(),
             left_out,
+            plugins_played,
             still_there: Vec::new(),
             render_seconds: elapsed,
             realtime_factor: if elapsed > 0.0 { seconds / elapsed } else { f64::INFINITY },

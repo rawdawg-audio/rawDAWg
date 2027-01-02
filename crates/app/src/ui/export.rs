@@ -195,7 +195,9 @@ impl Progress {
 
     /// What the export waits to be answered: what its file will lack.
     pub(crate) fn asked(&self) -> Option<Vec<String>> {
-        self.question.lock().ok().and_then(|q| q.lines.clone())
+        // (a Cancel is its answer, also before the worker has taken it)
+        let cancelled = self.state.load(Ordering::Acquire) == CANCELLED;
+        self.question.lock().ok().filter(|_| !cancelled).and_then(|q| q.lines.clone())
     }
 
     /// The answer to what is asked: go on without them.
@@ -526,10 +528,11 @@ pub(crate) fn poll(app: &mut App) {
     if let Some(h) = job.handle.take() {
         let _ = h.join();
     }
-    // the worker has ended: the copies of the plugins take their audio halves back and go, here
-    // where they were made. Those that failed while rendering are named
-    let failed = job.plugins.take().map(ExportPlugins::finish).unwrap_or_default();
     let outcome = job.result.lock().ok().and_then(|mut r| r.take());
+    // the worker has ended: the copies of the plugins take their audio halves back and go, here
+    // where they were made. Those that played and had problems while rendering are named
+    let played = outcome.as_ref().and_then(|o| o.as_ref().ok()).map(|(stats, _)| stats.plugins_played.clone()).unwrap_or_default();
+    let failed = job.plugins.take().map(|plugins| plugins.finish(&played)).unwrap_or_default();
     app.export.warnings.clear();
     app.export.still_there.clear();
     app.export.last_result = Some(match outcome {
@@ -555,6 +558,16 @@ pub(crate) fn poll(app: &mut App) {
         }
         Some(Err(e)) => format!("Export failed: {e}"),
         None => "Export ended without a result".into(),
+    });
+}
+
+/// What a file lacks, a line each: in a list of a bounded height, so that what comes below it (the
+/// buttons that answer a question) stays in the window however many lines there are.
+fn lacks_list(ui: &mut egui::Ui, salt: &str, lines: &[String]) {
+    egui::ScrollArea::vertical().id_salt(salt).max_height(140.0).auto_shrink([false, true]).show(ui, |ui| {
+        for line in lines {
+            ui.colored_label(theme::WARNING, format!("• {line}"));
+        }
     });
 }
 
@@ -642,9 +655,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
             if let Some(lacks) = job.progress.asked() {
                 // asked before anything is rendered (ADR 0025): nothing has been written
                 ui.colored_label(theme::WARNING, "The file will not be complete:");
-                for l in &lacks {
-                    ui.colored_label(theme::WARNING, format!("• {l}"));
-                }
+                lacks_list(ui, "export-will-lack", &lacks);
                 ui.horizontal(|ui| {
                     if ui.button("Export without them").clicked() {
                         job.progress.go_on();
@@ -710,9 +721,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
             }));
             if r.starts_with("Exported") && !app.export.warnings.is_empty() {
                 ui.colored_label(theme::WARNING, "The file is not complete:");
-                for w in &app.export.warnings {
-                    ui.colored_label(theme::WARNING, format!("• {w}"));
-                }
+                lacks_list(ui, "export-lacks", &app.export.warnings);
             }
             if r.starts_with("Exported") && !app.export.still_there.is_empty() {
                 ui.colored_label(theme::WARNING, "These files of the earlier export could not be removed and do not belong to this one (does another program have them open?):");
@@ -722,6 +731,13 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
             }
         }
     });
+    // closing the dialog at its question answers it: no export without an answer
+    if !open
+        && let Some(job) = &app.export.job
+        && job.progress.asked().is_some()
+    {
+        job.progress.cancel();
+    }
     app.export.open = open;
 }
 
@@ -778,5 +794,38 @@ mod tests {
         let p = Progress::default();
         assert!(steps.iter().all(|s| p.on_step(*s)));
         assert!(!p.cancel(), "too late");
+    }
+
+    /// ADR 0025: the worker's question before it renders, and its two answers.
+    #[test]
+    fn the_question_before_a_render_waits_for_its_answer_and_a_cancel_is_a_no() {
+        let lines = vec!["plugin Lead: Example (Clap)".to_owned()];
+        for go_on in [true, false] {
+            let p = Arc::new(Progress::default());
+            assert!(p.asked().is_none());
+            let (worker, asked) = (p.clone(), lines.clone());
+            let answer = std::thread::spawn(move || worker.ask(&asked));
+            let started = std::time::Instant::now();
+            while p.asked().is_none() {
+                assert!(started.elapsed().as_secs() < 10, "it never asked");
+                std::thread::yield_now();
+            }
+            assert_eq!(p.asked(), Some(lines.clone()));
+            assert!(!answer.is_finished(), "it waits");
+            if go_on {
+                p.go_on()
+            } else {
+                assert!(p.cancel())
+            }
+            assert_eq!(answer.join().unwrap(), go_on);
+            assert!(p.asked().is_none(), "answered");
+        }
+        // a Cancel is the answer at once, also before the worker has taken it: nothing is asked
+        // any more (the dialog is not brought back for it)
+        let p = Progress::default();
+        *p.question.lock().unwrap() = Question { lines: Some(lines), go_on: false };
+        assert!(p.asked().is_some());
+        assert!(p.cancel());
+        assert!(p.asked().is_none());
     }
 }
