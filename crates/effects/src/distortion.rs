@@ -23,10 +23,12 @@ pub const SHAPER_LABELS: [&str; 5] = ["Tube", "Tape", "Soft clip", "Hard clip", 
 pub fn shape(mode: usize, x: f32, bias: f32) -> f32 {
     match mode {
         0 => {
-            // asymmetric tube: more compression on the positive half
-            let b = x + bias * 0.75;
-            let y = if b >= 0.0 { fast_tanh(b) } else { fast_tanh(b * 1.5) / 1.5 };
-            y - fast_tanh(bias * 0.75)
+            // asymmetric tube: more compression on the negative half
+            let tube = |b: f32| if b >= 0.0 { fast_tanh(b) } else { fast_tanh(b * 1.5) / 1.5 };
+            // less what the same curve makes of silence, on whichever half the bias is: what is
+            // left of it is a thump when the effect starts or the bias moves (issue #201)
+            let offset = bias * 0.75;
+            tube(x + offset) - tube(offset)
         }
         1 => fast_tanh(x * 0.8) * 1.15, // tape core; emphasis handled around it
         2 => fast_tanh(x),
