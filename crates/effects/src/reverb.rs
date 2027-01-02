@@ -146,6 +146,11 @@ const DIFFUSER_MS: [f32; 4] = [4.3, 6.7, 9.1, 12.3];
 const PLATE_DIFFUSER_MS: [f32; 4] = [13.1, 19.7, 27.3, 36.1];
 const SPRING_ALLPASS_HZ: [f32; 4] = [220.0, 410.0, 790.0, 1500.0];
 
+/// Corner of the high-pass in the shimmer's return. Shifting moves every frequency away from where
+/// it could build up, except 0 Hz, which stays 0 Hz, and the lowest few, where the shifter's
+/// sidebands land back on them: at long decays those came back louder on every round (issue #184).
+const SHIMMER_LOWCUT_HZ: f32 = 40.0;
+
 struct FdnChannel {
     line: DelayLine,
     damp_z: f32,
@@ -186,6 +191,9 @@ pub struct Reverb {
     spring_loop: DelayLine,
     spring_z: f32,
     shifter: TapShifter,
+    shimmer_lowcut: Biquad,
+    /// Level of the shimmer's return, gliding to 0 at a pitch of 0 semitones and to 1 at others.
+    shimmer_return: f32,
     mode_cached: usize,
     /// Scratch for the FDN mixing (fixed size).
     v: [f32; CHANNELS],
@@ -216,6 +224,8 @@ impl Reverb {
             spring_loop: DelayLine::new(ms(120.0)),
             spring_z: 0.0,
             shifter: TapShifter::new(ms(120.0), 0.08 * sr),
+            shimmer_lowcut: Biquad::new(),
+            shimmer_return: 1.0,
             mode_cached: usize::MAX,
             v: [0.0; CHANNELS],
         }
@@ -223,6 +233,12 @@ impl Reverb {
 
     pub fn mode(&self) -> usize {
         self.params.as_index(P_MODE).min(5)
+    }
+
+    /// 0 at a pitch of 0 semitones: a copy that is not shifted only adds to the network's own
+    /// feedback, and at long decays the tail would grow instead of dying away.
+    fn shimmer_return_target(&self) -> f32 {
+        if self.params.phys(P_SHIMMER_PITCH).abs() < 0.5 { 0.0 } else { 1.0 }
     }
 
     /// Per-channel decay gains and band filters for the current decay/size/shape.
@@ -319,6 +335,9 @@ impl Processor for Reverb {
         let shimmer = mode == 5;
         let sh_amount = (self.params.phys_smoothed(P_SHIMMER_AMOUNT, frames) / 100.0).clamp(0.0, 1.0);
         self.shifter.ratio = 2f32.powf(self.params.phys(P_SHIMMER_PITCH) / 12.0);
+        self.shimmer_lowcut.coeffs = Coeffs::design(BiquadKind::HighPass, SHIMMER_LOWCUT_HZ, 0.707, 0.0, self.sr);
+        let shimmer_return = self.shimmer_return_target();
+        let return_glide = 1.0 - (-1.0 / (0.01 * self.sr)).exp();
         let taps = early_taps(mode);
         let tap_smp: [(f32, f32, f32, f32); 8] = std::array::from_fn(|i| {
             let (ms, g, pan) = taps[i];
@@ -399,10 +418,14 @@ impl Processor for Reverb {
                 let mixed = [c0, c1, c2, c3, c4, c5, c6, c7];
                 let mut fb_extra = 0.0;
                 if shimmer {
-                    // pitch-shifted, damped, soft-limited copy of the tail re-enters two network
-                    // channels with a loop gain below unity (bounded: tanh × 0.35 per channel)
+                    // a pitch-shifted, damped, soft-limited copy of the tail re-enters two network
+                    // channels (bounded: tanh × 0.35 per channel); the network loses less than
+                    // that on each round at long decays, so the sound only dies away because the
+                    // shift moves it on until the damping or the low cut takes it
                     let tail = (v[0] + v[3] + v[5] + v[6]) * 0.25;
-                    fb_extra = fast_tanh(self.shifter.process(tail) * 1.5) * sh_amount * 0.35;
+                    let shifted = self.shimmer_lowcut.process(self.shifter.process(tail));
+                    self.shimmer_return += return_glide * (shimmer_return - self.shimmer_return);
+                    fb_extra = fast_tanh(shifted * 1.5) * sh_amount * self.shimmer_return * 0.35;
                 }
                 for (c, ch) in self.fdn.iter_mut().enumerate() {
                     let inj = if c % 2 == 0 { d } else { -d };
@@ -448,8 +471,10 @@ impl Processor for Reverb {
         self.spring_loop.reset();
         self.spring_z = 0.0;
         self.shifter.reset();
+        self.shimmer_lowcut.reset();
         self.mod_phase = 0.0;
         self.params.snap_all();
+        self.shimmer_return = self.shimmer_return_target();
         let mode = self.mode();
         let size = self.params.phys(P_SIZE) / 100.0;
         self.configure(mode, size);
