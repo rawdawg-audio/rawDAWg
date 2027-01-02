@@ -276,6 +276,56 @@ fn gate_opens_above_threshold_uses_hysteresis_hold_and_range() {
     assert!((db(closed / 0.01) + 12.0).abs() < 1.0, "range −12 dB: {}", db(closed / 0.01));
 }
 
+/// Whether a gate at -20 dB, in a project at `rate`, opens for `x`.
+fn opens(rate: f64, x: &[f32]) -> bool {
+    let mut g = rawdawg_effects::make_effect(gate::TYPE_ID, None).unwrap();
+    g.prepare(&PrepareSpec::new(rate, 256, BusLayout::Stereo)).unwrap();
+    set(g.as_mut(), gate::P_THRESHOLD, -20.0);
+    set(g.as_mut(), gate::P_HOLD, 1000.0); // (longer than what is played: once open, it stays so)
+    g.reset();
+    run(g.as_mut(), x);
+    g.as_any_mut().downcast_mut::<gate::Gate>().unwrap().is_open()
+}
+
+#[test]
+fn the_gate_opens_at_its_threshold_at_every_sample_rate() {
+    // issue #200: at 48 kHz a click opened it 4 dB below the threshold, at 192 kHz 8 dB above it
+    for rate in [44_100.0, 48_000.0, 88_200.0, 96_000.0, 176_400.0, 192_000.0] {
+        let n = (rate * 0.2) as usize;
+        let tone = |hz: f64| -> Vec<f32> { (0..n).map(|i| (std::f64::consts::TAU * hz * i as f64 / rate).cos() as f32).collect() };
+        let mut click = vec![0.0f32; n];
+        click[n / 2] = 1.0;
+        for (name, x) in [("a click", click), ("100 Hz", tone(100.0)), ("1 kHz", tone(1000.0)), ("8 kHz", tone(8000.0))] {
+            let at = |db: f32| -> Vec<f32> { x.iter().map(|v| v * 10f32.powf((db - 20.0) / 20.0)).collect() };
+            assert!(!opens(rate, &at(-0.2)), "{rate} Hz: {name} 0.2 dB below the threshold opens it");
+            assert!(opens(rate, &at(0.2)), "{rate} Hz: {name} 0.2 dB above the threshold does not open it");
+        }
+    }
+}
+
+#[test]
+fn the_gate_closes_as_late_at_every_sample_rate() {
+    // a burst at -10 dB, then silence: 50 ms of decay to the closing level (-26 dB, 92 ms), and the hold
+    for rate in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+        let mut g = rawdawg_effects::make_effect(gate::TYPE_ID, None).unwrap();
+        g.prepare(&PrepareSpec::new(rate, 256, BusLayout::Stereo)).unwrap();
+        set(g.as_mut(), gate::P_THRESHOLD, -20.0);
+        set(g.as_mut(), gate::P_HYSTERESIS, 6.0);
+        set(g.as_mut(), gate::P_HOLD, 50.0);
+        g.reset();
+        let level = 10f32.powf(-0.5);
+        run(g.as_mut(), &vec![level; 4096]);
+        let mut blocks = 0;
+        while g.as_any_mut().downcast_mut::<gate::Gate>().unwrap().is_open() {
+            run(g.as_mut(), &[0.0; 64]);
+            blocks += 1;
+            assert!(blocks < 4000, "{rate} Hz: it never closes");
+        }
+        let closed = f64::from(blocks * 64) / rate * 1000.0;
+        assert!((closed - 142.1).abs() < 2.0, "{rate} Hz: closed after {closed:.1} ms");
+    }
+}
+
 #[test]
 fn dynamics_presets_differ_state_round_trips_and_process_is_allocation_free() {
     for type_id in [compressor::TYPE_ID, limiter::TYPE_ID, gate::TYPE_ID] {
