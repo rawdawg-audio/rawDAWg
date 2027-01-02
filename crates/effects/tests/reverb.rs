@@ -199,6 +199,87 @@ fn shimmer_raises_the_tail_spectrum_over_time() {
     assert_eq!(r.mode(), 5);
 }
 
+fn dbfs(buf: &[f32]) -> f32 {
+    20.0 * rms(buf).max(1e-10).log10()
+}
+
+/// The wet sound of one second of noise, then silence: `setup` chooses the settings.
+fn noise_tail(secs: usize, setup: impl Fn(&mut dyn Processor)) -> Vec<f32> {
+    let mut p = prepared();
+    setup(p.as_mut());
+    set(p.as_mut(), reverb::P_MIX, 100.0);
+    p.reset();
+    let mut rng = rawdawg_dsp::rng::DeterministicRng::new(0x5419, 1);
+    let x: Vec<f32> = (0..secs * SR as usize).map(|i| if i < SR as usize { rng.bipolar_f32() * 0.25 } else { 0.0 }).collect();
+    run(p.as_mut(), &x, &x).0
+}
+
+#[test]
+fn a_shimmer_tail_dies_away_at_every_amount_decay_and_pitch() {
+    // issue #184: the tail died away, then a constant offset grew out of nothing and stayed
+    // (half of full scale at 40 % and 10 s); without a shift, the whole tail grew
+    // (pitch, amount %, decay s, size %, damping Hz, decay shape): up to the longest a tail can be,
+    // 30 s and twice that in every band
+    let mut cases = vec![(12.0, 40.0, 10.0, 100.0, 20_000.0, 1.0), (12.0, 100.0, 4.0, 100.0, 20_000.0, 1.0)];
+    cases.extend([-12.0, -7.0, -1.0, 0.0, 0.6, 1.0, 7.0, 12.0, 24.0].map(|pitch| (pitch, 100.0, 10.0, 100.0, 20_000.0, 1.0)));
+    cases.extend([-1.0, 0.0, 1.0].map(|pitch| (pitch, 100.0, 30.0, 50.0, 20_000.0, 2.0)));
+    cases.extend([-12.0, 12.0].map(|pitch| (pitch, 100.0, 30.0, 100.0, 2_000.0, 2.0)));
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+    std::thread::scope(|s| {
+        for t in 0..threads {
+            let cases = &cases;
+            s.spawn(move || {
+                for case @ &(pitch, amount, decay, size, damp, shape) in cases.iter().skip(t).step_by(threads) {
+                    let long = decay > 10.0;
+                    let y = noise_tail(if long { 41 } else { 25 }, |p| {
+                        neutral(p, 5.0, decay);
+                        set(p, reverb::P_SHIMMER_PITCH, pitch);
+                        set(p, reverb::P_SHIMMER_AMOUNT, amount);
+                        set(p, reverb::P_SIZE, size);
+                        set(p, reverb::P_DAMP, damp);
+                        for band in 0..4 {
+                            set(p, reverb::P_SHAPE0 + band, shape);
+                        }
+                    });
+                    let at = |second: usize| dbfs(&y[second * SR as usize..(second + 1) * SR as usize]);
+                    assert!(at(2) > -60.0, "{case:?}: {} dB at 2 s", at(2));
+                    if long {
+                        assert!(at(40) < at(20) - 5.0, "{case:?}: {} dB at 20 s, {} at 40 s", at(20), at(40));
+                    } else {
+                        assert!(at(24) < -100.0, "{case:?}: {} dB at 24 s", at(24));
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn a_shimmer_pitch_of_zero_is_reached_without_a_click() {
+    // the return is silent there; cut off at once, it would put a step into the network
+    let x: Vec<f32> = (0..96_000).map(|i| (std::f32::consts::TAU * 110.0 * i as f32 / SR as f32).sin() * 0.5).collect();
+    let edge = |zero_at: Option<usize>| {
+        let mut p = prepared();
+        neutral(p.as_mut(), 5.0, 4.0);
+        set(p.as_mut(), reverb::P_SHIMMER_PITCH, -12.0);
+        set(p.as_mut(), reverb::P_SHIMMER_AMOUNT, 100.0);
+        p.reset();
+        let at = zero_at.unwrap_or(48_000);
+        run(p.as_mut(), &x[..at], &x[..at]);
+        if zero_at.is_some() {
+            set(p.as_mut(), reverb::P_SHIMMER_PITCH, 0.0);
+        }
+        let (y, _) = run(p.as_mut(), &x[at..at + 14_400], &x[at..at + 14_400]);
+        // (of tones this low the second difference is small, and that of a step is not)
+        y.windows(3).map(|w| (w[2] - 2.0 * w[1] + w[0]).abs()).fold(0.0f32, f32::max)
+    };
+    let still = edge(None);
+    for k in 0..6 {
+        let changed = edge(Some(48_000 + k * 256));
+        assert!(changed < still * 4.0, "no step: {changed}, unchanged {still}");
+    }
+}
+
 #[test]
 fn mix_zero_is_a_null_presets_cover_modes_and_processing_is_allocation_free() {
     let mut p = prepared();
