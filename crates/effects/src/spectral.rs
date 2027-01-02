@@ -2,7 +2,8 @@
 //! overlap-add) with freeze (phase-vocoder sustain of the captured frame), blur (magnitude
 //! smoothing over time), spectral gate (bins under a threshold are removed), tilt
 //! (dB/octave around 1 kHz), linear frequency shift (bins moved with a phase ramp, quantised
-//! to the bin width) and robotise (phases discarded). Neutral settings are an exact
+//! to the bin width) and robotise (the sound's phases replaced by fixed ones, so that every
+//! frame is a pulse). Neutral settings are an exact
 //! reconstruction one frame late; the latency is reported.
 
 use crate::common::{Params, Preset, TAIL_DB, mix_wet};
@@ -24,6 +25,10 @@ const BINS: usize = FRAME / 2 + 1;
 const MAX_BLUR: f32 = 0.98;
 /// Tilt gain never exceeds this at the band edges (keeps impulses bounded).
 const MAX_TILT_DB: f32 = 18.0;
+/// How many samples a pulse of Robotise is spread over, its highs last (2 ms at 48 kHz). With all
+/// bins at the same moment, the pulses of noise or drums stand 17 to 20 dB above the input's
+/// peaks; spread, they are as loud and still clicks, but 15 dB lower.
+const ROBOT_SPREAD: f32 = 96.0;
 
 pub const P_FREEZE: u32 = 1;
 pub const P_BLUR: u32 = 2;
@@ -105,6 +110,15 @@ struct Settings {
     bin_hz: f32,
 }
 
+/// The phase Robotise gives bin `k`: the half turn of every second bin puts the pulse in the middle
+/// of the frame. At 0, all phases equal, it is at the frame's first sample, where the synthesis
+/// window is closed (issue #197). The rest delays each bin by its share of `ROBOT_SPREAD`.
+#[inline]
+fn robot_phase(k: usize) -> f32 {
+    let height = k as f32 / (BINS - 1) as f32;
+    -std::f32::consts::PI * ((k % 2) as f32 + 0.5 * ROBOT_SPREAD * height * height)
+}
+
 #[allow(clippy::needless_range_loop, reason = "bin index addresses several parallel spectra")]
 fn process_frame(st: &mut State, spec: &mut [Complex<f32>], s: Settings) -> bool {
     let neutral = !s.freeze && s.blur <= 0.0 && s.shift_bins == 0 && s.threshold <= 0.0 && s.tilt_db.abs() < 1e-3 && !s.robot;
@@ -122,7 +136,8 @@ fn process_frame(st: &mut State, spec: &mut [Complex<f32>], s: Settings) -> bool
         return false;
     }
     let blur = s.blur.clamp(0.0, 1.0) * MAX_BLUR;
-    let synth = s.freeze || s.robot || blur > 0.0;
+    // (a pulse of Robotise keeps the analysis window's shape, as an intact frame does)
+    let synth = !s.robot && (s.freeze || blur > 0.0);
     if s.freeze {
         if !st.frozen {
             st.mag_f.copy_from_slice(&st.mag);
@@ -174,9 +189,9 @@ fn process_frame(st: &mut State, spec: &mut [Complex<f32>], s: Settings) -> bool
             *m *= db_to_lin((s.tilt_db * oct).clamp(-MAX_TILT_DB, MAX_TILT_DB));
         }
     }
-    // rebuild the spectrum: synthesised phases (freeze/robot) or the analysed ones
+    // rebuild the spectrum: synthesised phases (freeze, blur), fixed ones (robot) or the analysed ones
     for k in 0..BINS {
-        let ph = if s.robot { 0.0 } else { st.phase_acc[k] as f32 };
+        let ph = if s.robot { robot_phase(k) } else { st.phase_acc[k] as f32 };
         st.work[k] = Complex::new(st.mag[k] * ph.cos(), st.mag[k] * ph.sin());
     }
     if s.shift_bins != 0 {
