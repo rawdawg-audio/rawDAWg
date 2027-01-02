@@ -206,6 +206,54 @@ fn blur_smears_a_click_over_time_and_robot_output_is_finite() {
     assert!(y.iter().all(|v| v.is_finite()) && peak(&y) < 2.0 && rms(&y[8000..]) > 0.05);
 }
 
+/// A band-limited saw.
+fn saw(freq: f64, n: usize, amp: f32) -> Vec<f32> {
+    let mut x = vec![0.0f32; n];
+    for h in (1..).take_while(|h| freq * f64::from(*h) < 20_000.0) {
+        for (o, s) in x.iter_mut().zip(sine(freq * f64::from(h), n, amp / h as f32)) {
+            *o += s;
+        }
+    }
+    x
+}
+
+fn robot_preset() -> Box<dyn Processor> {
+    let preset = rawdawg_effects::presets(spectral::TYPE_ID).iter().find(|p| p.name == "Robot").unwrap();
+    let mut p = rawdawg_effects::make_effect(spectral::TYPE_ID, rawdawg_effects::preset_state(spectral::TYPE_ID, preset).as_deref()).unwrap();
+    p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+    p
+}
+
+#[test]
+fn robot_is_a_buzz_about_as_loud_as_the_input_without_spikes() {
+    // issue #197: the synthesis window removed the pulses, 18 dB and more of the sound
+    let n = 96_000;
+    let drums: Vec<f32> = noise(n, 0.5).iter().enumerate().map(|(i, v)| v * (-((i % 24_000) as f32) / 2400.0).exp()).collect();
+    let db = |a: f32, b: f32| 20.0 * (a / b).log10();
+    for (name, x, quietest, highest_peak) in
+        [("saw 55 Hz", saw(55.0, n, 0.2), -4.5, 4.0), ("saw 110 Hz", saw(110.0, n, 0.2), -3.5, 4.0), ("noise", noise(n, 0.3), -3.0, 6.0), ("drums", drums, -3.0, 4.0)]
+    {
+        let y = run(robot_preset().as_mut(), &x);
+        let (x, y) = (&x[24_000..], &y[24_000..]);
+        let level = db(rms(y), rms(x));
+        assert!((quietest..1.0).contains(&level), "{name}: {level:.1} dB against the input");
+        let over = db(peak(y), peak(x));
+        assert!(over < highest_peak, "{name}: its peaks are {over:.1} dB above the input's");
+    }
+}
+
+#[test]
+fn robot_gives_every_steady_sound_the_same_pitch() {
+    // one pulse a hop: the output repeats on every hop, whatever the note
+    for hz in [110.0, 147.0, 233.0] {
+        let y = run(robot_preset().as_mut(), &saw(hz, 72_000, 0.2));
+        let (now, next) = (&y[40_000..64_000], &y[40_000 + spectral::HOP..64_000 + spectral::HOP]);
+        let change: Vec<f32> = now.iter().zip(next).map(|(a, b)| a - b).collect();
+        let change = rms(&change) / rms(now);
+        assert!(change < 0.1, "{hz} Hz: {:.0} % of it changes from pulse to pulse", change * 100.0);
+    }
+}
+
 #[test]
 fn spectral_presets_differ_and_processing_is_allocation_free() {
     let presets = rawdawg_effects::presets(spectral::TYPE_ID);
