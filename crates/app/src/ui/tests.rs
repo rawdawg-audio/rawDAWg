@@ -3176,6 +3176,95 @@ fn midi_learn_maps_a_cc_to_an_effect_parameter_and_lfo_clips_modulate_it() {
     assert_eq!(h.app.project.clips.len(), clips);
 }
 
+/// Issue #270: a clip of a file too long to be kept in memory was an empty box.
+#[test]
+fn a_clip_of_a_file_longer_than_two_minutes_shows_its_waveform() {
+    use rawdawg_audio_engine::AssetResolver;
+    use rawdawg_project::{ClipContent, Command, Track};
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-long-waveform-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    // loud, silent, then half as loud, a third each
+    let write = |name: &str, seconds: u32| {
+        let spec = hound::WavSpec { channels: 1, sample_rate: 8_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut w = hound::WavWriter::create(root.join(name), spec).unwrap();
+        let n = seconds * 8_000;
+        for i in 0..n {
+            let level = [16_000i16, 0, 8_000][(i * 3 / n) as usize];
+            w.write_sample(if i % 2 == 0 { level } else { -level / 2 }).unwrap();
+        }
+        w.finalize().unwrap();
+    };
+    write("long.wav", 123);
+    write("short.wav", 3);
+    let mut h = Harness::new(None);
+    h.app.import_file_as_channel(&root.join("long.wav"));
+    h.app.import_file_as_channel(&root.join("short.wav"));
+    let id = |h: &Harness, name: &str| h.app.project.assets.iter().find(|a| a.source_name == name).unwrap_or_else(|| panic!("no {name}")).id.clone();
+    let (long, short) = (id(&h, "long.wav"), id(&h, "short.wav"));
+    assert!(h.app.assets.sample(&long).is_none(), "CONTROL: it is played from disk");
+    let track = rawdawg_types::TrackId::new();
+    h.app.apply(Command::AddTrack { track: Track { id: track, name: "Audio".into(), color: None, mute: false, solo: false, height: None, mixer_id: None }, index: Some(0) });
+    // the short one placed as a user does, then the same clip with the long file (123 s at 120 BPM)
+    h.app.playlist.place_asset = Some(short.clone());
+    h.app.editor_view = EditorView::Rack;
+    h.app.playlist.px_per_tick = 3.0 / 960.0;
+    h.frame(vec![]);
+    let surface = h.rect(egui::Id::unique("playlist-surface"));
+    let p = super::playlist::lane_point(&h.app.playlist, surface, 1, 0);
+    h.click_at(p, egui::PointerButton::Primary);
+    let mut clip = h.app.project.clips.last().unwrap().clone();
+    let ClipContent::Audio { asset_id, source_length_frames, .. } = &mut clip.content else { panic!("audio clip: {}", h.app.status_line) };
+    (*asset_id, *source_length_frames) = (long.clone(), 123 * 8_000);
+    clip.length_ticks = Tick(123 * 1920);
+    h.app.apply(Command::UpdateClip { clip: clip.clone() });
+    // the heights of the lines drawn in the clip, from its left to its right
+    let drawn = |h: &mut Harness| {
+        let y = super::playlist::lane_point(&h.app.playlist, surface, 0, 0).y;
+        let (left, right) = [0, clip.length_ticks.0].map(|t| super::playlist::lane_point(&h.app.playlist, surface, t, 0).x).into();
+        let mut lines = Vec::new();
+        for s in h.shapes() {
+            if let egui::Shape::LineSegment { points: [a, b], stroke } = s.shape
+                && stroke.width == 2.0
+                && a.x == b.x
+                && (left..right).contains(&a.x)
+                && (a.y - y).abs() < 28.0
+            {
+                lines.push((a.x, (b.y - a.y).abs()));
+            }
+        }
+        lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+        lines.into_iter().map(|l| l.1).collect::<Vec<_>>()
+    };
+    let wait = |h: &mut Harness| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while drawn(h).is_empty() {
+            assert!(std::time::Instant::now() < until, "no waveform is drawn");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        drawn(h)
+    };
+    let lines = wait(&mut h);
+    let [loud, silent, half] = [1, 3, 5].map(|sixth| lines[lines.len() * sixth / 6]);
+    assert!(loud > 5.0 && silent < 0.1 && (half / loud - 0.5).abs() < 0.05, "{loud} {silent} {half}");
+    // the same picture as one from memory (the levels change at a third of either file)
+    let (from_disk, from_memory) = (super::playlist::thumbnail(&mut h.app, &long).unwrap(), super::playlist::thumbnail(&mut h.app, &short).unwrap());
+    assert_eq!(from_disk.len(), from_memory.len());
+    let differ = from_disk.iter().zip(from_memory.iter()).filter(|(a, b)| a != b).count();
+    assert!(differ <= 2, "{differ} parts differ");
+    // restored: read again
+    h.app.playlist.forget_waveform(&long);
+    assert!(super::playlist::thumbnail(&mut h.app, &long).is_none());
+    assert_eq!(wait(&mut h), lines);
+    // a file cut short shows what there is of it, and one that is gone nothing
+    let stored = h.app.working_dir().unwrap().join(&h.app.project.assets.iter().find(|a| a.id == long).unwrap().path);
+    std::fs::OpenOptions::new().write(true).open(&stored).unwrap().set_len(123 * 8_000).unwrap();
+    h.app.playlist.forget_waveform(&long);
+    let cut = wait(&mut h);
+    assert!((cut[cut.len() / 6] - loud).abs() < 0.1 && cut[cut.len() * 5 / 6] < 0.1, "{cut:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn armed_sample_places_an_audio_clip_and_edge_drags_trim_its_source_frames() {
     use rawdawg_project::{ClipContent, Command, Track};

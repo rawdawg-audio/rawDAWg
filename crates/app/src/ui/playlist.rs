@@ -12,7 +12,7 @@ use rawdawg_project::{Clip, ClipContent, Command, LoopRange, MeterPoint, Pattern
 use rawdawg_types::units::{PPQ, Tick, UsPerQuarter};
 use rawdawg_types::{AssetId, ClipId, PatternId, TrackId};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 const HEADER_W: f32 = 184.0;
 const RULER_H: f32 = 22.0;
@@ -58,8 +58,18 @@ pub(crate) struct PlaylistState {
     pub place_asset: Option<AssetId>,
     /// Where a file dragged over the lanes would land (track, tick), refreshed every frame.
     pub drop_target: Option<(TrackId, i64)>,
-    /// Waveform thumbnails per asset: 512 (min, max) buckets over the whole asset.
+    /// Waveform thumbnails per asset: 512 (min, max) buckets over the whole asset, none for a file
+    /// that could not be read.
     thumbs: HashMap<AssetId, Arc<Vec<(f32, f32)>>>,
+    /// The file played from disk whose waveform is being read: one at a time.
+    waveform_read: Option<WaveformRead>,
+}
+
+/// The waveform of a file read on a thread, which ends early once nobody waits for it.
+struct WaveformRead {
+    asset: AssetId,
+    buckets: mpsc::Receiver<(f32, f32)>,
+    read: Vec<(f32, f32)>,
 }
 
 #[derive(Clone)]
@@ -89,6 +99,7 @@ impl Default for PlaylistState {
             place_asset: None,
             drop_target: None,
             thumbs: HashMap::new(),
+            waveform_read: None,
         }
     }
 }
@@ -298,35 +309,106 @@ impl PlaylistState {
     /// The file of an asset was restored: its waveform is drawn from the new one.
     pub(crate) fn forget_waveform(&mut self, asset: &AssetId) {
         self.thumbs.remove(asset);
+        self.waveform_read.take_if(|w| w.asset == *asset);
+    }
+
+    /// Take what the thread reading a waveform has; once it ended, the waveform is kept.
+    fn poll_waveform(&mut self) {
+        let Some(w) = &mut self.waveform_read else { return };
+        loop {
+            match w.buckets.try_recv() {
+                Ok(peaks) => w.read.push(peaks),
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        if let Some(mut w) = self.waveform_read.take() {
+            if !w.read.is_empty() {
+                // (damaged further on: no sound is played from there)
+                w.read.resize(WAVEFORM_BUCKETS, (0.0, 0.0));
+            }
+            self.thumbs.insert(w.asset, Arc::new(w.read));
+        }
     }
 }
 
-/// Waveform thumbnail of an asset (cached; decodes on first use).
+const WAVEFORM_BUCKETS: usize = 512;
+
+/// The frames of bucket `b` in an asset of `n` (at least one each, also of a shorter asset).
+fn bucket_frames(b: usize, n: u64) -> std::ops::Range<u64> {
+    let (b, buckets) = (b as u64, WAVEFORM_BUCKETS as u64);
+    let from = b * n / buckets;
+    from..((b + 1) * n / buckets).max(from + 1).min(n)
+}
+
+fn widen((lo, hi): (f32, f32), samples: &[f32]) -> (f32, f32) {
+    samples.iter().fold((lo, hi), |(lo, hi), v| (lo.min(*v), hi.max(*v)))
+}
+
+/// Waveform thumbnail of an asset (cached; decodes on first use). A file too long for memory is
+/// played from disk: its waveform is read from there on a thread, and is `None` until it is whole.
 pub(crate) fn thumbnail(app: &mut App, asset_id: &AssetId) -> Option<Arc<Vec<(f32, f32)>>> {
+    app.playlist.poll_waveform();
     if let Some(t) = app.playlist.thumbs.get(asset_id) {
-        return Some(t.clone());
+        return (!t.is_empty()).then(|| t.clone());
     }
-    let sample = app.assets.sample(asset_id)?;
+    let Some(sample) = app.assets.sample(asset_id) else {
+        if app.playlist.waveform_read.is_none() {
+            app.playlist.waveform_read = app.assets.stream_info(asset_id).and_then(|file| read_waveform(asset_id, file));
+        }
+        return None;
+    };
     let n = sample.frames();
     if n == 0 {
         return None;
     }
-    const BUCKETS: usize = 512;
-    let mut out = vec![(0.0f32, 0.0f32); BUCKETS];
-    for (b, slot) in out.iter_mut().enumerate() {
-        let (from, to) = (b * n / BUCKETS, ((b + 1) * n / BUCKETS).max(b * n / BUCKETS + 1).min(n));
-        let (mut lo, mut hi) = (0.0f32, 0.0f32);
-        for ch in &sample.channels {
-            for v in &ch[from..to] {
-                lo = lo.min(*v);
-                hi = hi.max(*v);
-            }
-        }
-        *slot = (lo, hi);
-    }
-    let t = Arc::new(out);
+    let bucket = |b: usize| {
+        let frames = bucket_frames(b, n as u64);
+        sample.channels.iter().fold((0.0, 0.0), |peaks, ch| widen(peaks, &ch[frames.start as usize..frames.end as usize]))
+    };
+    let t = Arc::new((0..WAVEFORM_BUCKETS).map(bucket).collect::<Vec<_>>());
     app.playlist.thumbs.insert(asset_id.clone(), t.clone());
     Some(t)
+}
+
+fn read_waveform(asset: &AssetId, file: rawdawg_sampler::stream::StreamInfo) -> Option<WaveformRead> {
+    if file.frames == 0 {
+        return None;
+    }
+    let (tx, buckets) = mpsc::channel();
+    let started = std::thread::Builder::new().name("rawdawg-waveform".into()).spawn(move || send_waveform(&file, &tx));
+    if let Err(e) = started {
+        log::warn!("could not start the waveform reader: {e}");
+        return None;
+    }
+    Some(WaveformRead { asset: asset.clone(), buckets, read: Vec::new() })
+}
+
+fn send_waveform(file: &rawdawg_sampler::stream::StreamInfo, tx: &mpsc::Sender<(f32, f32)>) {
+    let mut reader = match rawdawg_sampler::stream::StreamReader::open(&file.path) {
+        Ok(r) => r,
+        Err(e) => return log::warn!("no waveform of {}: {e}", file.path.display()),
+    };
+    let (mut l, mut r) = (vec![0.0f32; 8192], vec![0.0f32; 8192]);
+    let mut peaks = (0.0, 0.0);
+    for b in 0..WAVEFORM_BUCKETS {
+        let end = bucket_frames(b, file.frames).end;
+        if reader.cursor() < end {
+            peaks = (0.0, 0.0);
+        }
+        while reader.cursor() < end {
+            let want = (end - reader.cursor()).min(l.len() as u64) as usize;
+            let got = reader.read_into(&mut l[..want], &mut r[..want]).unwrap_or(0);
+            if got == 0 {
+                let _ = tx.send(peaks);
+                return;
+            }
+            peaks = widen(widen(peaks, &l[..got]), &r[..got]);
+        }
+        if tx.send(peaks).is_err() {
+            return;
+        }
+    }
 }
 
 fn preview_clips(app: &mut App, clips: Vec<Clip>) {
@@ -686,6 +768,9 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
             egui::StrokeKind::Inside,
         );
         let th = if let ClipContent::Audio { asset_id, .. } = &c.content { thumbnail(app, asset_id) } else { None };
+        if app.playlist.waveform_read.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
+        }
         let (name, mini): (String, Option<&Pattern>) = match &c.content {
             ClipContent::Pattern { pattern_id, looped, .. } => {
                 let p = app.project.pattern(*pattern_id);
