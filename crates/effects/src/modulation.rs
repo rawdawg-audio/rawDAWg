@@ -4,9 +4,10 @@
 //! bounded feedback, or a chain of first-order all-pass stages whose coefficients stay
 //! inside the unit circle for every reachable frequency.
 
-use crate::common::{Params, Preset, mix_wet};
+use crate::common::{Params, Preset, TAIL_DB, mix_wet};
 use crate::delay::{SYNC_LABELS, SYNC_QUARTERS};
 use rawdawg_dsp::delayline::DelayLine;
+use rawdawg_dsp::math::{decay_frames, lin_to_db};
 use rawdawg_dsp::processor::{PrepareError, PrepareSpec, ProcessContext, Processor, Tail};
 use rawdawg_types::events::EventKind;
 use rawdawg_types::params::{ParamCategory, ParamMapping, ParamUnit};
@@ -581,7 +582,20 @@ pub mod phaser {
             self.params.snap_all();
         }
         fn tail(&self) -> Tail {
-            Tail::Frames(4096)
+            // the loop is `n` all-pass stages and the feedback, at its slowest at the bottom of the
+            // sweep: its longest-ringing pole is where every stage has the gain `g`, and together
+            // they make up for the feedback
+            let n = self.stage_count() as f64;
+            let depth = self.params.phys(P_DEPTH) / 100.0;
+            let c = f64::from(Self::coefficient(self.params.phys(P_CENTER) * (-depth * SWEEP_OCTAVES).exp2(), self.sr)).abs();
+            let fb = f64::from((self.params.phys(P_FEEDBACK) / 100.0).clamp(1e-3, MAX_FEEDBACK));
+            let g = fb.powf(-1.0 / n);
+            let radius = (1.0 - (g * g - 1.0) * (1.0 - c * c) / (g + c).powi(2)).max(0.0).sqrt();
+            // while the input lasts, what goes round adds up
+            let db = TAIL_DB - lin_to_db(1.0 - fb as f32);
+            // (and the delay through the stages, all there is without feedback)
+            let through = n * (1.0 + c) / (1.0 - c);
+            Tail::Frames(decay_frames(radius as f32, db) as u32 + through as u32 + 1)
         }
         fn param(&self, id: ParamId) -> Option<f32> {
             self.params.param(id)

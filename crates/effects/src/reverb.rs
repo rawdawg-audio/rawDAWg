@@ -7,10 +7,10 @@
 //! channel's base decay gain, so every band stays below unity: stable by
 //! construction. Convolution lives in `convolution.rs`.
 
-use crate::common::{Params, Preset};
+use crate::common::{Params, Preset, TAIL_DB};
 use rawdawg_dsp::biquad::{Biquad, BiquadKind, Coeffs};
 use rawdawg_dsp::delayline::DelayLine;
-use rawdawg_dsp::math::fast_tanh;
+use rawdawg_dsp::math::{decay_frames, fast_tanh};
 use rawdawg_dsp::pitch::TapShifter;
 use rawdawg_dsp::processor::{PrepareError, PrepareSpec, ProcessContext, Processor, Tail};
 use rawdawg_types::events::EventKind;
@@ -142,6 +142,8 @@ fn early_taps(mode: usize) -> [(f32, f32, f32); 8] {
         _ => [(2.1, 0.6, 0.0), (4.3, 0.5, 0.0), (6.9, 0.4, 0.0), (9.1, 0.3, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)],
     }
 }
+/// The diffusers' gain with Diffusion at 100 %.
+const MAX_DIFFUSION: f32 = 0.75;
 const DIFFUSER_MS: [f32; 4] = [4.3, 6.7, 9.1, 12.3];
 const PLATE_DIFFUSER_MS: [f32; 4] = [13.1, 19.7, 27.3, 36.1];
 const SPRING_ALLPASS_HZ: [f32; 4] = [220.0, 410.0, 790.0, 1500.0];
@@ -306,7 +308,7 @@ impl Processor for Reverb {
         let damp_c = 1.0 - (-std::f32::consts::TAU * damp_hz / self.sr).exp();
         let mix = (self.params.phys_smoothed(P_MIX, frames) / 100.0).clamp(0.0, 1.0);
         let width = (self.params.phys_smoothed(P_WIDTH, frames) / 100.0).clamp(0.0, 1.0);
-        let diffusion = (self.params.phys_smoothed(P_DIFFUSION, frames) / 100.0).clamp(0.0, 1.0) * 0.75;
+        let diffusion = (self.params.phys_smoothed(P_DIFFUSION, frames) / 100.0).clamp(0.0, 1.0) * MAX_DIFFUSION;
         let modulation = (self.params.phys_smoothed(P_MODULATION, frames) / 100.0).clamp(0.0, 1.0);
         let early = (self.params.phys_smoothed(P_EARLY, frames) / 100.0).clamp(0.0, 1.0);
         let lowcut_hz = self.params.phys_smoothed(P_LOWCUT, frames);
@@ -459,7 +461,15 @@ impl Processor for Reverb {
         if self.mode() == 5 && self.params.phys(P_SHIMMER_AMOUNT) > 80.0 {
             return Tail::Unknown;
         }
-        Tail::Frames((rt60 * 1.5 * self.sr) as u32 + (self.params.phys(P_PREDELAY) / 1000.0 * self.sr) as u32)
+        // the decay shape makes its bands ring for up to twice as long (the spring has none)
+        let longest = if self.mode() == 4 { 1.0 } else { (0..4).map(|band| self.params.phys(P_SHAPE0 + band)).fold(1.0, f32::max) };
+        let network = rt60 * longest * 1.5 * self.sr;
+        // with a short decay, the diffusers' ringing is what lasts
+        let diffuser = self.diffusers.iter().map(|a| a.len * decay_frames(self.params.phys(P_DIFFUSION) / 100.0 * MAX_DIFFUSION, TAIL_DB).ceil()).fold(0.0, f32::max);
+        let early = early_taps(self.mode()).iter().map(|t| t.0).fold(0.0, f32::max) * self.params.phys(P_SIZE) / 100.0;
+        let low_cut = Coeffs::design(BiquadKind::HighPass, self.params.phys(P_LOWCUT), 0.707, 0.0, self.sr).decay_frames(TAIL_DB);
+        let before = (self.params.phys(P_PREDELAY) + early) / 1000.0 * self.sr + low_cut;
+        Tail::Frames((network.max(diffuser) + before) as u32)
     }
     fn param(&self, id: ParamId) -> Option<f32> {
         self.params.param(id)

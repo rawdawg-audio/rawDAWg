@@ -22,6 +22,9 @@ pub struct Params {
     sample_rate: f32,
 }
 
+/// A tail is over once it is this far under the input's peak: 60 dB, and a margin.
+pub const TAIL_DB: f32 = 66.0;
+
 impl Params {
     pub fn new(descriptors: &'static [ParamDescriptor]) -> Self {
         let normalized: Vec<f32> = descriptors.iter().map(|d| d.default_normalized).collect();

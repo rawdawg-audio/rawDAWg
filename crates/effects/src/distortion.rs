@@ -5,10 +5,10 @@
 //! (`native.fx.multiband`) splits into four Linkwitz–Riley bands, each with its
 //! own drive/mix/gain, and recombines at unity.
 
-use crate::common::{Params, Preset};
+use crate::common::{Params, Preset, TAIL_DB};
 use crate::oversample::Oversampler;
 use rawdawg_dsp::biquad::{Biquad, BiquadKind, Coeffs};
-use rawdawg_dsp::math::{db_to_lin, fast_tanh};
+use rawdawg_dsp::math::{db_to_lin, decay_frames, fast_tanh};
 use rawdawg_dsp::processor::{PrepareError, PrepareSpec, ProcessContext, Processor, Tail};
 use rawdawg_types::events::EventKind;
 use rawdawg_types::params::{ParamCategory, ParamMapping, ParamUnit};
@@ -39,6 +39,9 @@ pub fn shape(mode: usize, x: f32, bias: f32) -> f32 {
     }
 }
 
+/// Frames that cover the oversampling filters and the tape's emphasis.
+const FILTERS: f32 = 64.0;
+
 struct DcBlocker {
     x1: f32,
     y1: f32,
@@ -55,6 +58,10 @@ impl DcBlocker {
         self.x1 = x;
         self.y1 = y;
         y
+    }
+    /// Frames until what it makes of a sound cut off at a peak has fallen by `db`.
+    fn decay_frames(&self, db: f32) -> f32 {
+        decay_frames(self.r, db)
     }
     fn reset(&mut self) {
         self.x1 = 0.0;
@@ -274,7 +281,11 @@ pub mod single {
             if self.mode() == 5 { 0 } else { self.os[0].latency_frames() }
         }
         fn tail(&self) -> Tail {
-            Tail::Frames(64)
+            let db = TAIL_DB + self.params.phys(P_OUTPUT).max(0.0);
+            // the bitcrusher has no DC blocker, and holds a sample for up to its rate divider
+            let stage = if self.mode() == 5 { self.params.as_index(P_RATE_DIV) as f32 + 1.0 } else { FILTERS + self.dc[0].decay_frames(db) };
+            let tone = Coeffs::design(BiquadKind::LowPass, self.params.phys(P_TONE).min(self.sr * 0.45), 0.707, 0.0, self.sr).decay_frames(db);
+            Tail::Frames((stage + tone) as u32)
         }
         fn param(&self, id: ParamId) -> Option<f32> {
             self.params.param(id)
@@ -510,7 +521,14 @@ pub mod multiband {
             self.params.snap_all();
         }
         fn tail(&self) -> Tail {
-            Tail::Frames(64)
+            let gain = (0..BANDS).map(|b| self.params.phys(band_param(b, B_GAIN))).fold(0.0, f32::max);
+            let db = TAIL_DB + gain + self.params.phys(P_OUTPUT).max(0.0);
+            // (each split is two equal filters in a row)
+            let splits: f32 = [P_LOW_X, P_MID_X, P_HIGH_X]
+                .iter()
+                .map(|x| 2.0 * Coeffs::design(BiquadKind::LowPass, self.params.phys(*x).min(self.sr * 0.45), std::f32::consts::FRAC_1_SQRT_2, 0.0, self.sr).decay_frames(db))
+                .sum();
+            Tail::Frames((FILTERS + splits + self.dc[0][0].decay_frames(db)) as u32)
         }
         fn param(&self, id: ParamId) -> Option<f32> {
             self.params.param(id)

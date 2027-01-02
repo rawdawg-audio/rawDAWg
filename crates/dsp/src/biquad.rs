@@ -109,6 +109,17 @@ impl Coeffs {
         10.0 * (num / den).max(1e-20).log10()
     }
 
+    /// Frames until the filter's own ringing has fallen by `db` once its input stops, from the
+    /// pole nearest the unit circle.
+    pub fn decay_frames(&self, db: f32) -> f32 {
+        // (in f64 from the coefficients the filter runs with: two close real poles at a low
+        // frequency differ by less than an f32 resolves)
+        let (a1, a2) = (f64::from(self.a1), f64::from(self.a2));
+        let disc = a1 * a1 - 4.0 * a2;
+        let radius = if disc < 0.0 { a2.sqrt() } else { (a1.abs() + disc.sqrt()) * 0.5 };
+        crate::math::decay_frames(radius as f32, db)
+    }
+
     pub fn lerp(&self, other: &Coeffs, t: f32) -> Coeffs {
         Coeffs {
             b0: self.b0 + (other.b0 - self.b0) * t,
@@ -176,6 +187,22 @@ mod tests {
         assert!(lp.response_db(8000.0, sr) < -30.0, "12 dB/oct: three octaves ≈ −36 dB");
         let notch = Coeffs::design(BiquadKind::Notch, 60.0, 10.0, 0.0, sr);
         assert!(notch.response_db(60.0, sr) < -40.0 && notch.response_db(1000.0, sr).abs() < 0.1);
+    }
+
+    #[test]
+    fn the_ringing_ends_when_the_filter_says() {
+        let sr = 48_000.0;
+        for (kind, hz, q) in [(BiquadKind::Notch, 30.0, 18.0), (BiquadKind::HighPass, 20.0, 0.1), (BiquadKind::LowPass, 2000.0, 8.0), (BiquadKind::AllPass, 15_000.0, 0.2)] {
+            let coeffs = Coeffs::design(kind, hz, q, 0.0, sr);
+            // two stretches of the ringing, `n` frames apart: 40 dB, and no less than it says
+            let n = coeffs.decay_frames(40.0) as usize;
+            let mut bq = Biquad { coeffs, ..Default::default() };
+            let out: Vec<f32> = (0..4 * n).map(|i| bq.process(if i == 0 { 1.0 } else { 0.0 })).collect();
+            let peak = |from: usize| out[from..from + n].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let fell = 20.0 * (peak(n) / peak(2 * n)).log10();
+            assert!((fell - 40.0).abs() < 2.0, "{kind:?} at {hz} Hz: {fell} dB in {n} frames");
+        }
+        assert_eq!(Coeffs::IDENTITY.decay_frames(60.0), 0.0);
     }
 
     #[test]

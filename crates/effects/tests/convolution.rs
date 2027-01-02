@@ -114,6 +114,23 @@ fn stereo_ir_maps_channels_and_predelay_gain_apply() {
 }
 
 #[test]
+fn the_tail_covers_the_impulse_the_predelay_and_the_low_cut() {
+    // issue #185: a low cut rings on after an impulse that ends abruptly (one that keeps the level)
+    let n = 4_800;
+    let mut c = conv(ImpulseResponse { name: "flat".into(), sample_rate: 48_000, channels: vec![vec![0.0012; n]] }, false, false);
+    set(&mut c, convolution::P_PREDELAY, 200.0);
+    set(&mut c, convolution::P_LOWCUT, 22.0);
+    c.reset();
+    let input = 24_000;
+    let x: Vec<f32> = (0..input + 48_000).map(|i| if i < input { (std::f32::consts::TAU * 20.0 * i as f32 / SR as f32).cos() } else { 0.0 }).collect();
+    let (l, _) = run(&mut c, &x, &x, 256);
+    let rings = l.iter().rposition(|v| v.abs() > 1e-3).unwrap() + 1 - input - PARTITION;
+    let rawdawg_dsp::processor::Tail::Frames(reported) = c.tail() else { panic!("{:?}", c.tail()) };
+    assert!(rings > n + 9_600 + PARTITION, "the low cut rings on: {rings}");
+    assert!(rings <= reported as usize && (reported as usize) < rings * 2, "rings for {rings} frames, reports {reported}");
+}
+
+#[test]
 fn resampling_trim_normalize_and_length_cap() {
     // 44.1 kHz IR: 441 samples → 480 at 48 kHz
     let ir = ImpulseResponse { name: "44k".into(), sample_rate: 44_100, channels: vec![vec![1.0f32; 441]] };

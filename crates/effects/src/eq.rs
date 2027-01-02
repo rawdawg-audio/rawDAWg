@@ -1,9 +1,9 @@
 //! Parametric EQ (`native.fx.eq`): 8 bands (bell, shelves, low/high-pass, notch),
 //! output gain, stable coefficient interpolation per block, response for the UI.
 
-use crate::common::{Params, Preset};
+use crate::common::{Params, Preset, TAIL_DB};
 use rawdawg_dsp::biquad::{Biquad, BiquadKind, Coeffs};
-use rawdawg_dsp::processor::{PrepareError, PrepareSpec, ProcessContext, Processor};
+use rawdawg_dsp::processor::{PrepareError, PrepareSpec, ProcessContext, Processor, Tail};
 use rawdawg_types::params::{ParamCategory, ParamMapping, ParamUnit};
 use rawdawg_types::{ParamDescriptor, ParamId};
 
@@ -238,6 +238,14 @@ impl Processor for ParametricEq {
         self.start_at_curve();
         self.playing = false;
         self.out_gain = rawdawg_dsp::math::db_to_lin(self.params.phys(P_OUTPUT));
+    }
+    /// The bands ring one into the next, and a boost is heard for longer.
+    fn tail(&self) -> Tail {
+        let bands = || (0..BANDS).filter(|b| self.params.as_bool(band_param(*b, B_ENABLED)));
+        let boosts = |b: &usize| self.params.as_index(band_param(*b, B_KIND)) < 3; // bells and shelves
+        let boost: f32 = bands().filter(boosts).map(|b| self.params.phys(band_param(b, B_GAIN)).max(0.0)).sum::<f32>() + self.params.phys(P_OUTPUT).max(0.0);
+        let frames: f32 = bands().filter_map(|b| Self::band_target(&self.params, b, self.sample_rate)).map(|c| c.decay_frames(TAIL_DB + boost)).sum();
+        if frames > 0.0 { Tail::Frames(frames as u32) } else { Tail::None }
     }
     fn param(&self, id: ParamId) -> Option<f32> {
         self.params.param(id)

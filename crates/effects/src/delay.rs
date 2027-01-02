@@ -3,9 +3,9 @@
 //! Time in ms or tempo-synced; feedback bounded below unity with a soft clip;
 //! damping low-pass and high-pass in the feedback path.
 
-use crate::common::{Params, Preset};
+use crate::common::{Params, Preset, TAIL_DB};
 use rawdawg_dsp::delayline::DelayLine;
-use rawdawg_dsp::math::{db_to_lin, fast_tanh};
+use rawdawg_dsp::math::{db_to_lin, decay_frames, fast_tanh, lin_to_db};
 use rawdawg_dsp::processor::{PrepareError, PrepareSpec, ProcessContext, Processor, Tail};
 use rawdawg_types::events::EventKind;
 use rawdawg_types::params::{ParamCategory, ParamMapping, ParamUnit};
@@ -124,6 +124,8 @@ pub struct Delay {
     seg_len: usize,
     seg_pos: usize,
     latency: u32,
+    /// The host's tempo in the last block: a synced delay's echoes last as long as it says.
+    tempo: f64,
 }
 
 impl Default for Delay {
@@ -149,6 +151,7 @@ impl Delay {
             seg_len: 1,
             seg_pos: 0,
             latency: 0,
+            tempo: 120.0,
         }
     }
 
@@ -165,6 +168,11 @@ impl Delay {
         } else {
             self.params.phys(P_TIME).clamp(1.0, MAX_TIME_MS)
         }
+    }
+
+    /// The longest delay the lines hold, in samples.
+    fn max_delay(&self) -> f32 {
+        (self.ch[0].line.capacity() - 4096) as f32
     }
 
     fn configure_reverse(&mut self, tempo_bpm: f64) {
@@ -227,6 +235,7 @@ impl Processor for Delay {
             return;
         }
         let tempo = ctx.transport.tempo_bpm;
+        self.tempo = tempo;
         let mode = self.mode();
         let base_ms = if self.params.as_index(P_SYNC) > 0 { self.base_time_ms(tempo) } else { self.params.phys_smoothed(P_TIME, frames).clamp(1.0, MAX_TIME_MS) };
         let fb = (self.params.phys_smoothed(P_FEEDBACK, frames) / 100.0).clamp(0.0, MAX_FEEDBACK);
@@ -241,7 +250,7 @@ impl Processor for Delay {
         let damp_c = 1.0 - (-std::f32::consts::TAU * damp_hz / self.sr).exp();
         let hp_c = 1.0 - (-std::f32::consts::TAU * hp_hz / self.sr).exp();
         let base_smp = base_ms / 1000.0 * self.sr;
-        let max_smp = (self.ch[0].line.capacity() - 4096) as f32;
+        let max_smp = self.max_delay();
         let (first, rest) = ctx.audio.outputs.split_at_mut(1);
         let (l, r) = (&mut first[0][..frames], &mut rest[0][..frames]);
         let inputs = ctx.audio.inputs;
@@ -375,13 +384,40 @@ impl Processor for Delay {
         self.latency
     }
     fn tail(&self) -> Tail {
-        let fb = self.params.phys(P_FEEDBACK) / 100.0;
+        let mode = self.mode();
+        // the tape's drive is part of its loop's gain for quiet sounds
+        let drive = if mode == 2 { db_to_lin(self.params.phys(P_DRIVE)).max(1.0).sqrt() } else { 1.0 };
+        let fb = self.params.phys(P_FEEDBACK) / 100.0 * drive;
         if fb >= 0.97 {
             return Tail::Unknown;
         }
-        // repeats until −60 dB
-        let reps = if fb <= 0.0 { 1.0 } else { (-60.0 / (20.0 * fb.max(1e-3).log10())).ceil().clamp(1.0, 200.0) };
-        Tail::Frames((self.params.phys(P_TIME) / 1000.0 * self.sr * reps * 4.0) as u32)
+        let ms = |ms: f32| ms / 1000.0 * self.sr;
+        let base = ms(self.base_time_ms(self.tempo));
+        // one round of the loop, and the last echo it is heard through
+        let (round, out, boost_db) = match mode {
+            3 => {
+                let on = || self.taps().into_iter().filter(|t| t.0);
+                let gain: f32 = on().map(|t| db_to_lin(t.2) * std::f32::consts::SQRT_2).sum();
+                (base, on().map(|t| t.1 * base).fold(0.0, f32::max).min(self.max_delay()), lin_to_db(gain).max(0.0))
+            }
+            // a segment is heard after it ends, backwards: its start comes last
+            4 => (base, 2.0 * base, 0.0),
+            _ => {
+                let offset = 1.0 + self.params.phys(P_OFFSET).abs() / 100.0;
+                let wow = if mode == 2 { ms(self.params.phys(P_WOW_DEPTH)) } else { 0.0 };
+                let echo = (base * offset).min(self.max_delay()) + wow;
+                (echo, echo, 0.0)
+            }
+        };
+        // while the input lasts, its echoes add up, in all but the reverse mode no louder than the
+        // soft clip lets them
+        let sum_db = -lin_to_db(1.0 - fb);
+        let db = TAIL_DB + boost_db + if mode == 4 { sum_db } else { sum_db.min(6.0) };
+        // the damping delays every round a little, and the low cut rings once
+        let filter = |hz: f32, frames: f32| if fb > 0.0 { frames / std::f32::consts::TAU / hz * self.sr } else { 0.0 };
+        let round = round + filter(self.params.phys(P_DAMP), 1.0);
+        let low_cut = filter(self.params.phys(P_HIGHPASS), db * std::f32::consts::LN_10 / 20.0);
+        Tail::Frames((round * decay_frames(fb, db).ceil() + out + low_cut) as u32 + 64)
     }
     fn param(&self, id: ParamId) -> Option<f32> {
         self.params.param(id)
