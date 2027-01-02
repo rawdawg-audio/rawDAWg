@@ -280,6 +280,18 @@ fn check_exe_icon(exe: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A Windows package's `rawdawg.exe` must be a GUI program: Windows opens a terminal beside the
+/// window of a console one (ADR 0026).
+pub fn require_gui_program(exe: &Path) -> anyhow::Result<()> {
+    let bytes = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+    let file = object::read::pe::PeFile64::parse(&*bytes).map_err(|e| anyhow::anyhow!("{} is not a 64-bit Windows executable: {e}", exe.display()))?;
+    let subsystem = file.nt_headers().optional_header.subsystem.get(object::LittleEndian);
+    if subsystem != object::pe::IMAGE_SUBSYSTEM_WINDOWS_GUI {
+        bail!("{} is not a Windows GUI program (subsystem {subsystem}): a terminal would open beside its window. crates/app/src/main.rs sets `windows_subsystem`.", exe.display());
+    }
+    Ok(())
+}
+
 #[derive(serde::Deserialize)]
 struct Metadata {
     packages: Vec<MetaPackage>,
@@ -776,6 +788,7 @@ pub fn require_asio(binary: &Path) -> anyhow::Result<()> {
 fn windows_payload(root: &Path, release: &Path, dir: &Path) -> anyhow::Result<()> {
     require_asio(&release.join(format!("{PACKAGE}.exe")))?;
     require_icon(&release.join(format!("{PACKAGE}.exe")))?;
+    require_gui_program(&release.join(format!("{PACKAGE}.exe")))?;
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir)?;
     std::fs::copy(release.join(format!("{PACKAGE}.exe")), dir.join(format!("{PACKAGE}.exe")))?;
@@ -1147,6 +1160,20 @@ mod tests {
         std::fs::write(&with, &exe).unwrap();
         require_icon(&with).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_program_that_opens_a_terminal_is_refused() {
+        let exe = std::env::temp_dir().join(format!("rawdawg-subsystem-{}.exe", std::process::id()));
+        let check = |subsystem: u8| {
+            let mut pe = test_pe(&[], b"code");
+            pe[0x58 + 68] = subsystem; // in the optional header
+            std::fs::write(&exe, pe).unwrap();
+            require_gui_program(&exe).map_err(|e| e.to_string())
+        };
+        assert_eq!(check(2), Ok(()));
+        assert!(check(3).unwrap_err().contains("not a Windows GUI program (subsystem 3)"));
+        std::fs::remove_file(&exe).unwrap();
     }
 
     /// A GRPICONDIR (the RT_GROUP_ICON resource rc.exe writes) listing (size, image id, bytes).

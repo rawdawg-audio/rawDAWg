@@ -60,7 +60,8 @@ Assert (Select-String $guide -Pattern $mark -SimpleMatch -Quiet) 'with the later
 $exe = Join-Path $installed 'rawdawg.exe'
 $plugins = @((Join-Path $env:CommonProgramFiles 'CLAP/rawDAWg.clap'), (Join-Path $env:CommonProgramFiles 'VST3/rawDAWg.vst3/Contents/x86_64-win/rawDAWg.vst3'))
 Assert ((Test-Path $exe) -and -not ($plugins | Where-Object { -not (Test-Path $_) })) 'the program and both plugins are there'
-$reported = & $exe --version
+# piped: PowerShell does not wait for a GUI program otherwise, nor take its output (ADR 0026)
+$reported = (& $exe --version | Out-String).Trim()
 Assert ($LASTEXITCODE -eq 0) "the program runs: $reported"
 
 Invoke-Msi 'uninstall' "/x $($after[0].PSChildName)"

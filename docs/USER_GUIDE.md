@@ -36,6 +36,8 @@ Options:
 
 Exit codes: 0 ok, 2 usage/IO error, 3 the render was written but is not complete (each reason is a `warning:` line: a third-party plugin or a media file left out, or an engine health counter), 4 no usable device, 5 device opened but audio did not flow.
 
+On Windows, rawDAWg opens its window and no terminal. Started from a terminal with one of the options that print and exit, it prints there, but an interactive prompt does not wait for it: the prompt comes back at once and the output follows. To wait, and to have the exit code in `%ERRORLEVEL%`, use `start /wait rawdawg …` in `cmd`; in PowerShell, also in a script, pipe the output (its `>` is not enough): `rawdawg --list-audio-devices | Out-Host`, or `$devices = rawdawg --list-audio-devices | Out-String`, which sets `$LASTEXITCODE` too. Batch files wait by themselves.
+
 ## Audio device and latency
 
 **Settings › Audio** has four choices and then shows what is really running.
@@ -195,6 +197,7 @@ The menu bar (**File**, **Edit**, **View**, **Help**): click a title to open its
 
 ## Troubleshooting
 
+- **Reading the log**: on Ubuntu, start `rawdawg` from a terminal. On Windows, start it from `cmd` with the log sent to a file, in the folder of `rawdawg.exe`: `rawdawg 2> "%TEMP%\rawdawg-log.txt"`.
 - **"Audio unavailable"** in the status bar: no output device could be opened. Check `rawdawg --list-audio-devices`, pick a device in **Settings › Audio**, then **Apply** (or **Retry audio** in the status bar; **Start audio** when audio was turned off). A long error is cut in the status bar; point at it for the whole text. Everything except playback keeps working.
 - **Too much delay between a key and its sound (Windows)**: you are on WASAPI. Choose **ASIO** as the audio system in **Settings › Audio** (see "Audio device and latency"); set the buffer in the driver's control panel to 64 or 128 frames.
 - **The buffer I asked for is not the one running**: the line under **Apply** says why. WASAPI has one size per sample rate; an ASIO driver may accept only certain steps (its message is quoted) or have its size fixed in its control panel.
