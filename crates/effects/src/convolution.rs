@@ -35,6 +35,8 @@ pub const HEAD_LEN: usize = 2 * TAIL_PART;
 /// Small blocks per tail chunk: the tail work is spread over this many `convolve_block` calls.
 pub const SPREAD: usize = TAIL_PART / PARTITION;
 pub const MAX_IR_SECONDS: f32 = 30.0;
+/// Normalize makes a response as loud as one of unity energy at this rate.
+const NORMALIZE_RATE: f32 = 48_000.0;
 
 pub const P_MIX: u32 = 1;
 pub const P_PREDELAY: u32 = 2;
@@ -80,6 +82,58 @@ pub struct IrInfo {
     pub used_frames: usize,
     pub truncated: bool,
     pub resampled: bool,
+}
+
+/// Lobes of the resampling filter on each side.
+const LOBES: f64 = 16.0;
+
+/// Impulse responses at another rate: a windowed sinc below both Nyquist frequencies. A convolution
+/// adds its samples up, so each sample of the file is spread over the new ones in shares that add up
+/// to it, and the response is as loud at every rate (issue #191). The first samples have no room
+/// before them for all of their shares: the others get more.
+fn resample(chans: &[Vec<f32>], from: u32, to: u32) -> Vec<Vec<f32>> {
+    let (mut gcd, mut rest) = (from, to);
+    while rest > 0 {
+        (gcd, rest) = (rest, gcd % rest);
+    }
+    // every `period` samples fall on the new ones in the same way, `step` of them later
+    let (period, step) = ((from / gcd) as usize, (to / gcd) as usize);
+    let position = |k: usize| k as f64 * f64::from(to) / f64::from(from);
+    let scale = (f64::from(from) / f64::from(to)).min(1.0);
+    let reach = LOBES / scale;
+    let longest = chans.iter().map(Vec::len).max().unwrap_or(0);
+    let shares: Vec<(i64, Vec<f32>)> = (0..period.min(longest))
+        .map(|k| {
+            let first = (position(k) - reach).ceil() as i64;
+            let share = |i: i64| {
+                let x = (i as f64 - position(k)) * scale * std::f64::consts::PI;
+                let sinc = if x.abs() < 1e-9 { 1.0 } else { x.sin() / x };
+                sinc * (0.5 + 0.5 * (x / LOBES).cos())
+            };
+            let row: Vec<f64> = (first..=(position(k) + reach).floor() as i64).map(share).collect();
+            let sum: f64 = row.iter().sum();
+            (first, row.iter().map(|v| (v / sum) as f32).collect())
+        })
+        .collect();
+    let spread = |c: &Vec<f32>| {
+        let mut out = vec![0.0f32; (position(c.len()) as usize).max(1)];
+        for (k, v) in c.iter().enumerate() {
+            let (first, row) = &shares[k % period];
+            let first = first + (k / period * step) as i64;
+            let fits = (-first).max(0) as usize..row.len().min((out.len() as i64 - first).max(0) as usize);
+            let all = fits.len() == row.len();
+            let Some(row) = row.get(fits) else { continue };
+            let sum = if all { 1.0 } else { row.iter().sum() };
+            if sum > 0.1 {
+                let gain = v / sum;
+                for (y, share) in out[first.max(0) as usize..].iter_mut().zip(row) {
+                    *y += gain * share;
+                }
+            }
+        }
+        out
+    };
+    chans.iter().map(spread).collect()
 }
 
 struct ChannelConv {
@@ -266,8 +320,8 @@ impl Convolution {
             self.info = None;
             return;
         };
-        let max_frames = (MAX_IR_SECONDS * self.sr) as usize;
-        let resampled = ir.sample_rate != self.sr as u32;
+        let resampled = ir.sample_rate > 0 && ir.sample_rate != self.sr as u32;
+        let source_rate = if resampled { ir.sample_rate as f32 } else { self.sr };
         let mut info = IrInfo {
             name: ir.name.clone(),
             source_rate: ir.sample_rate,
@@ -277,33 +331,12 @@ impl Convolution {
             truncated: false,
             resampled,
         };
-        let mut chans: Vec<Vec<f32>> = ir
-            .channels
-            .iter()
-            .take(2)
-            .map(|c| {
-                if !resampled {
-                    return c.clone();
-                }
-                // linear resampling to the project rate (slight high-frequency loss; documented)
-                let ratio = f64::from(ir.sample_rate) / f64::from(self.sr);
-                let n = (c.len() as f64 / ratio).floor() as usize;
-                (0..n)
-                    .map(|i| {
-                        let pos = i as f64 * ratio;
-                        let k = pos.floor() as usize;
-                        let f = (pos - k as f64) as f32;
-                        let a = c.get(k).copied().unwrap_or(0.0);
-                        let b = c.get(k + 1).copied().unwrap_or(0.0);
-                        a + (b - a) * f
-                    })
-                    .collect()
-            })
-            .collect();
+        let mut chans: Vec<Vec<f32>> = ir.channels.iter().take(2).cloned().collect();
         if chans.is_empty() {
             self.info = None;
             return;
         }
+        // trimmed, cut and normalized at the file's own rate: the same at every project rate
         if self.params.as_bool(P_TRIM) {
             // drop trailing silence below −80 dBFS (keep at least one partition)
             for c in &mut chans {
@@ -311,22 +344,28 @@ impl Convolution {
                 c.truncate(last.max(PARTITION.min(c.len())));
             }
         }
+        let max_frames = (MAX_IR_SECONDS * source_rate) as usize;
         for c in &mut chans {
             if c.len() > max_frames {
                 c.truncate(max_frames);
                 info.truncated = true;
             }
         }
+        let mut gain = 1.0;
         if self.params.as_bool(P_NORMALIZE) {
-            // unity energy: a dry impulse through the IR keeps its loudness
+            // unity energy at 48 kHz: a dry impulse through the IR keeps its loudness. (A file at
+            // another rate holds the same room in more or fewer samples.)
             let energy: f32 = chans.iter().map(|c| c.iter().map(|v| v * v).sum::<f32>()).sum::<f32>() / chans.len() as f32;
             if energy > 1e-12 {
-                let g = 1.0 / energy.sqrt();
-                for c in &mut chans {
-                    for v in c.iter_mut() {
-                        *v *= g;
-                    }
-                }
+                gain = (NORMALIZE_RATE / source_rate / energy).sqrt();
+            }
+        }
+        if resampled {
+            chans = resample(&chans, ir.sample_rate, self.sr as u32);
+        }
+        if gain != 1.0 {
+            for v in chans.iter_mut().flatten() {
+                *v *= gain;
             }
         }
         let len = chans.iter().map(|c| c.len()).max().unwrap_or(0);
