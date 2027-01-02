@@ -154,6 +154,24 @@ Load the exported CLAP and VST3 plugins in an independent host on each system, w
 record versions and paths. Include the synth's Transpose and arpeggiator parameters, and a
 third-party instrument hosted in rawDAWg.
 
+### Third-party plugins in an export (IO-06, PLUG-02, ADR 0025) — NOT RUN
+
+Automated with rawDAWg's own plugins hosted as CLAP and VST3. Not run with independent plugins,
+on either system. On Windows and on Ubuntu, in a project that plays at least one independent
+instrument and one independent effect in each format, one of them a sample player:
+
+- **File › Export…** while the song plays: the file has every plugin as it is heard, from its
+  first note (a sample player that starts silent ignores offline mode: record which), and
+  playback is not disturbed.
+- Change a setting in a plugin's own window and export at once: the file has it.
+- Export at another sample rate than the project's, and with **Stems**.
+- Cancel during the render, and close rawDAWg during the render: no crash, no plugin left
+  running, the earlier file stays.
+- Remove a plugin from the catalog (or start with `--safe-mode`): the dialog asks before it
+  renders and names the plugin with the reason; **Cancel** writes nothing.
+- `rawdawg --headless-render` of the same project: the same file, exit code 0.
+- A plugin that allows one instance only, if one is at hand: it is named, not silently missing.
+
 ## Packaging, performance and licences
 
 ### Packaging (PLAT-04) — PARTIAL

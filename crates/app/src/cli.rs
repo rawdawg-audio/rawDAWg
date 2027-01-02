@@ -3,7 +3,7 @@
 use anyhow::{Context, bail};
 use clap::Parser;
 use rawdawg_audio_engine::commands::TransportMode;
-use rawdawg_audio_engine::offline::{ExportFormat, OfflineOptions, WavFormat, export_project, export_with_stems};
+use rawdawg_audio_engine::offline::{Export, ExportFormat, OfflineOptions, WavFormat};
 use rawdawg_types::units::Tick;
 use std::path::PathBuf;
 
@@ -204,15 +204,26 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
         {
             std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
-        let stats = if let Some(dir) = &args.stems {
-            let (files, stats) = export_with_stems(&project, &opts, format, &output, dir, &[], &mut |_| true).context("render failed")?;
-            for f in &files {
-                println!("stem {} → {}", f.name, f.path.display());
+        // The third-party plugins play through copies made from the user's catalog, as in the
+        // Export dialog (ADR 0025). This thread is their main thread, and the render's.
+        let mut host = crate::plugins::PluginHost::for_render(args.safe_mode, args.catalog.clone());
+        let (plugins, prepared) = crate::plugins::ExportPlugins::prepare(&mut host, &std::collections::HashMap::new(), &project, &opts.prepare_spec(&project));
+        let rendered = {
+            let mut prepared = prepared;
+            // (what the file lacks is printed below; a script is not asked)
+            let mut go_on = |_: &[String]| true;
+            let export = Export::of(&project, &opts, &mut prepared, &mut go_on);
+            match &args.stems {
+                Some(dir) => export.with_stems(format, &output, dir, &[], &mut |_| true),
+                None => export.to_file(format, &output, &mut |_| true).map(|stats| (Vec::new(), stats)),
             }
-            stats
-        } else {
-            export_project(&project, &opts, format, &output, &mut |_| true).context("render failed")?
         };
+        // the render is over and the audio halves are back: the copies go
+        let failed = plugins.finish(rendered.as_ref().map_or(&[], |(_, stats)| &stats.plugins_played));
+        let (files, stats) = rendered.context("render failed")?;
+        for f in &files {
+            println!("stem {} → {}", f.name, f.path.display());
+        }
         println!(
             "rendered {} frames at {} Hz to {} (peak {:.3}, clipped {}, nonfinite blocks {}, dropped events {}, {:.1}x realtime)",
             stats.frames,
@@ -227,7 +238,8 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
         for f in &stats.still_there {
             eprintln!("warning: a file of an earlier export could not be removed: {}", f.display());
         }
-        let warnings = stats.warnings();
+        let mut warnings = stats.warnings();
+        warnings.extend(failed);
         for w in &warnings {
             eprintln!("warning: {w}");
         }

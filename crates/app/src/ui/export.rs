@@ -2,15 +2,20 @@
 //! on a worker thread with the same offline engine as playback; progress and cancel are
 //! shared through atomics, the result (clipped samples, path) is shown when done. No
 //! normalization, no hidden processing.
+//!
+//! Third-party plugins play in it through copies made here, on the main thread, when the
+//! export starts (ADR 0025): the worker gets their audio halves, the job keeps the rest until
+//! the worker has ended. What the file will lack is asked about before anything is rendered.
 
 use super::{App, TransportMode};
+use crate::plugins::ExportPlugins;
 use crate::theme;
-use rawdawg_audio_engine::offline::{ExportFormat, ExportStep, OfflineOptions, RenderStats, StemFile, export_project, export_with_stems, is_stem_file};
+use rawdawg_audio_engine::offline::{Export, ExportFormat, ExportStep, OfflineOptions, RenderStats, StemFile, is_stem_file};
 use rawdawg_project::{LoopRange, Project};
 use rawdawg_types::units::Tick;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExportRange {
@@ -62,7 +67,13 @@ impl ExportState {
     /// Tests: an export that is where `progress` says.
     #[cfg(test)]
     pub(crate) fn run_for_tests(&mut self, progress: Arc<Progress>) {
-        self.job = Some(Job { progress, result: Arc::new(Mutex::new(None)), path: PathBuf::new(), handle: None });
+        self.job = Some(Job { progress, result: Arc::new(Mutex::new(None)), path: PathBuf::new(), handle: None, plugins: None });
+    }
+
+    /// Tests: the running export's progress, which its worker shares.
+    #[cfg(test)]
+    pub(crate) fn progress_for_tests(&self) -> Option<Arc<Progress>> {
+        self.job.as_ref().map(|j| j.progress.clone())
     }
 
     pub fn running(&self) -> bool {
@@ -101,6 +112,18 @@ pub(crate) struct Progress {
     done: AtomicUsize,
     total: AtomicUsize,
     state: AtomicU8,
+    /// What the worker asks before it renders, and the answer.
+    question: Mutex<Question>,
+    answered: Condvar,
+}
+
+/// The worker's question: the file will lack these; go on without them?
+#[derive(Default)]
+struct Question {
+    /// What the file will lack, a line each, while the answer is awaited.
+    lines: Option<Vec<String>>,
+    /// The answer: go on without them.
+    go_on: bool,
 }
 
 /// Rendering; Cancel is taken.
@@ -113,6 +136,12 @@ const CANCELLED: u8 = 2;
 const PUBLISHING: u8 = 3;
 
 impl Progress {
+    /// Tests: the frames rendered so far.
+    #[cfg(test)]
+    pub(crate) fn rendered_for_tests(&self) -> usize {
+        self.done.load(Ordering::Relaxed)
+    }
+
     /// The worker's side: whether to go on. The change to `PUBLISHING` and a Cancel exclude each
     /// other, so an export that was cancelled never replaces anything.
     pub(crate) fn on_step(&self, step: ExportStep) -> bool {
@@ -134,7 +163,51 @@ impl Progress {
 
     /// Whether the export stops here (`false`: it is putting its files in place).
     pub(crate) fn cancel(&self) -> bool {
-        self.go_to(CANCELLED)
+        let stops = self.go_to(CANCELLED);
+        // (a worker that waits for an answer has it)
+        self.answered.notify_all();
+        stops
+    }
+
+    /// The worker's side, before it renders anything: the file will lack `lines`. Waits for the
+    /// answer and gives it: whether to go on without them. A Cancel meanwhile is a no.
+    pub(crate) fn ask(&self, lines: &[String]) -> bool {
+        let cancelled = || self.state.load(Ordering::Acquire) == CANCELLED;
+        let Ok(mut question) = self.question.lock() else { return false };
+        *question = Question { lines: Some(lines.to_vec()), go_on: false };
+        while question.lines.is_some() && !cancelled() {
+            question = match self.answered.wait_timeout(question, std::time::Duration::from_millis(50)) {
+                Ok((question, _)) => question,
+                Err(_) => return false,
+            };
+        }
+        question.lines = None;
+        // (a Cancel left it unanswered)
+        question.go_on
+    }
+
+    /// Tests: run `f` while the worker cannot get on with its question (it waits here).
+    #[cfg(test)]
+    pub(crate) fn hold_the_question_for_tests(&self, f: impl FnOnce()) {
+        let _held = self.question.lock().unwrap();
+        f();
+    }
+
+    /// What the export waits to be answered: what its file will lack.
+    pub(crate) fn asked(&self) -> Option<Vec<String>> {
+        // (a Cancel is its answer, also before the worker has taken it)
+        let cancelled = self.state.load(Ordering::Acquire) == CANCELLED;
+        self.question.lock().ok().filter(|_| !cancelled).and_then(|q| q.lines.clone())
+    }
+
+    /// The answer to what is asked: go on without them.
+    pub(crate) fn go_on(&self) {
+        if let Ok(mut question) = self.question.lock()
+            && question.lines.take().is_some()
+        {
+            question.go_on = true;
+        }
+        self.answered.notify_all();
     }
 
     /// Nothing follows a cancelled export or one that publishes.
@@ -161,6 +234,23 @@ struct Job {
     result: Arc<Mutex<Option<JobResult>>>,
     path: PathBuf,
     handle: Option<std::thread::JoinHandle<()>>,
+    /// The copies of the project's third-party plugins the worker renders with: their
+    /// main-thread halves, which outlive the worker (ADR 0025).
+    plugins: Option<ExportPlugins>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // An export that still runs when its job goes (rawDAWg closes) ends first: the copies of
+        // its plugins are destroyed only once its thread has let go of them (ADR 0025, invariant
+        // 2). One without plugins is left to end with the program, as before.
+        if self.plugins.as_ref().is_some_and(|p| !p.is_empty())
+            && let Some(worker) = self.handle.take()
+        {
+            self.progress.cancel();
+            let _ = worker.join();
+        }
+    }
 }
 
 /// The part of the song an audio or MIDI export covers: the loop when it is chosen (and set), else
@@ -387,33 +477,50 @@ pub(crate) fn start(app: &mut App) {
     let opts = options_for(app, &app.export);
     let format = app.export.format;
     let stems = app.export.stems;
+    // a copy of each third-party plugin, holding what the one that plays holds now (ADR 0025):
+    // made here, on their main thread; the worker gets the audio halves
+    let (plugins, prepared) = ExportPlugins::prepare(&mut app.plugin_host, &app.other_mirrors, &project, &opts.prepare_spec(&project));
     let progress = Arc::new(Progress::default());
     let result = Arc::new(Mutex::new(None));
     let (worker, r2, p2) = (progress.clone(), result.clone(), path.clone());
-    let handle = std::thread::Builder::new()
-        .name("rawdawg-export".into())
-        .spawn(move || {
-            let mut on_step = |step| worker.on_step(step);
-            let out = if stems {
-                export_with_stems(&project, &opts, format, &p2, &stems_dir(&p2), &superseded, &mut on_step).map(|(files, stats)| (stats, files))
-            } else {
-                export_project(&project, &opts, format, &p2, &mut on_step).map(|stats| (stats, Vec::new()))
-            };
-            if let Ok(mut r) = r2.lock() {
-                *r = Some(out.map_err(|e| e.to_string()));
-            }
-        })
-        .ok();
+    let spawned = std::thread::Builder::new().name("rawdawg-export".into()).spawn(move || {
+        let mut prepared = prepared;
+        let mut on_step = |step| worker.on_step(step);
+        let mut incomplete = |lines: &[String]| worker.ask(lines);
+        let export = Export::of(&project, &opts, &mut prepared, &mut incomplete);
+        let out = if stems {
+            export.with_stems(format, &p2, &stems_dir(&p2), &superseded, &mut on_step).map(|(files, stats)| (stats, files))
+        } else {
+            export.to_file(format, &p2, &mut on_step).map(|stats| (stats, Vec::new()))
+        };
+        // (every audio half is on its way back before the result is seen)
+        drop(prepared);
+        if let Ok(mut r) = r2.lock() {
+            *r = Some(out.map_err(|e| e.to_string()));
+        }
+    });
     app.export.warnings.clear();
     app.export.still_there.clear();
-    app.export.job = Some(Job { progress, result, path, handle });
-    app.export.last_result = None;
+    match spawned {
+        Ok(handle) => {
+            app.export.job = Some(Job { progress, result, path, handle: Some(handle), plugins: Some(plugins) });
+            app.export.last_result = None;
+        }
+        // (the audio halves went with the closure; the copies go here)
+        Err(e) => app.export.last_result = Some(format!("Export failed: its thread could not be started ({e})")),
+    }
 }
 
 /// Poll the running job (called every frame).
 pub(crate) fn poll(app: &mut App) {
     let Some(job) = app.export.job.as_mut() else { return };
-    let finished = job.result.lock().ok().map(|r| r.is_some()).unwrap_or(false);
+    // a question is seen: the dialog comes back when it was closed meanwhile, or the export
+    // would wait for an answer nobody is asked for
+    if job.progress.asked().is_some() {
+        app.export.open = true;
+    }
+    // (a worker that ended without a result is over too)
+    let finished = job.result.lock().ok().map(|r| r.is_some()).unwrap_or(false) || job.handle.as_ref().is_some_and(|h| h.is_finished());
     if !finished {
         return;
     }
@@ -422,17 +529,22 @@ pub(crate) fn poll(app: &mut App) {
         let _ = h.join();
     }
     let outcome = job.result.lock().ok().and_then(|mut r| r.take());
+    // the worker has ended: the copies of the plugins take their audio halves back and go, here
+    // where they were made. Those that played and had problems while rendering are named
+    let played = outcome.as_ref().and_then(|o| o.as_ref().ok()).map(|(stats, _)| stats.plugins_played.clone()).unwrap_or_default();
+    let failed = job.plugins.take().map(|plugins| plugins.finish(&played)).unwrap_or_default();
     app.export.warnings.clear();
     app.export.still_there.clear();
     app.export.last_result = Some(match outcome {
-        Some(Ok((stats, files))) => {
+        Some(Ok((mut stats, files))) => {
             let stems = if files.is_empty() {
                 String::new()
             } else {
                 format!(", {} stems in {}", files.len(), files[0].path.parent().map(|p| p.display().to_string()).unwrap_or_default())
             };
             app.export.warnings = stats.warnings();
-            app.export.still_there = stats.still_there;
+            app.export.warnings.extend(failed);
+            app.export.still_there = std::mem::take(&mut stats.still_there);
             format!(
                 "Exported {} frames at {} Hz to {} (peak {:.3}, clipped samples {}{}){}",
                 stats.frames,
@@ -446,6 +558,16 @@ pub(crate) fn poll(app: &mut App) {
         }
         Some(Err(e)) => format!("Export failed: {e}"),
         None => "Export ended without a result".into(),
+    });
+}
+
+/// What a file lacks, a line each: in a list of a bounded height, so that what comes below it (the
+/// buttons that answer a question) stays in the window however many lines there are.
+fn lacks_list(ui: &mut egui::Ui, salt: &str, lines: &[String]) {
+    egui::ScrollArea::vertical().id_salt(salt).max_height(140.0).auto_shrink([false, true]).show(ui, |ui| {
+        for line in lines {
+            ui.colored_label(theme::WARNING, format!("• {line}"));
+        }
     });
 }
 
@@ -530,10 +652,24 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
         ui.separator();
         if running {
             let job = app.export.job.as_ref().unwrap();
-            let (part, text, can_cancel) = job.progress.shown();
-            ui.add(egui::ProgressBar::new(part).text(text));
-            if ui.add_enabled(can_cancel, egui::Button::new("Cancel")).clicked() {
-                job.progress.cancel();
+            if let Some(lacks) = job.progress.asked() {
+                // asked before anything is rendered (ADR 0025): nothing has been written
+                ui.colored_label(theme::WARNING, "The file will not be complete:");
+                lacks_list(ui, "export-will-lack", &lacks);
+                ui.horizontal(|ui| {
+                    if ui.button("Export without them").clicked() {
+                        job.progress.go_on();
+                    }
+                    if ui.button("Cancel").clicked() {
+                        job.progress.cancel();
+                    }
+                });
+            } else {
+                let (part, text, can_cancel) = job.progress.shown();
+                ui.add(egui::ProgressBar::new(part).text(text));
+                if ui.add_enabled(can_cancel, egui::Button::new("Cancel")).clicked() {
+                    job.progress.cancel();
+                }
             }
         } else {
             match app.export.confirm.clone() {
@@ -585,9 +721,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
             }));
             if r.starts_with("Exported") && !app.export.warnings.is_empty() {
                 ui.colored_label(theme::WARNING, "The file is not complete:");
-                for w in &app.export.warnings {
-                    ui.colored_label(theme::WARNING, format!("• {w}"));
-                }
+                lacks_list(ui, "export-lacks", &app.export.warnings);
             }
             if r.starts_with("Exported") && !app.export.still_there.is_empty() {
                 ui.colored_label(theme::WARNING, "These files of the earlier export could not be removed and do not belong to this one (does another program have them open?):");
@@ -597,6 +731,13 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
             }
         }
     });
+    // closing the dialog at its question answers it: no export without an answer
+    if !open
+        && let Some(job) = &app.export.job
+        && job.progress.asked().is_some()
+    {
+        job.progress.cancel();
+    }
     app.export.open = open;
 }
 
@@ -653,5 +794,38 @@ mod tests {
         let p = Progress::default();
         assert!(steps.iter().all(|s| p.on_step(*s)));
         assert!(!p.cancel(), "too late");
+    }
+
+    /// ADR 0025: the worker's question before it renders, and its two answers.
+    #[test]
+    fn the_question_before_a_render_waits_for_its_answer_and_a_cancel_is_a_no() {
+        let lines = vec!["plugin Lead: Example (Clap)".to_owned()];
+        for go_on in [true, false] {
+            let p = Arc::new(Progress::default());
+            assert!(p.asked().is_none());
+            let (worker, asked) = (p.clone(), lines.clone());
+            let answer = std::thread::spawn(move || worker.ask(&asked));
+            let started = std::time::Instant::now();
+            while p.asked().is_none() {
+                assert!(started.elapsed().as_secs() < 10, "it never asked");
+                std::thread::yield_now();
+            }
+            assert_eq!(p.asked(), Some(lines.clone()));
+            assert!(!answer.is_finished(), "it waits");
+            if go_on {
+                p.go_on()
+            } else {
+                assert!(p.cancel())
+            }
+            assert_eq!(answer.join().unwrap(), go_on);
+            assert!(p.asked().is_none(), "answered");
+        }
+        // a Cancel is the answer at once, also before the worker has taken it: nothing is asked
+        // any more (the dialog is not brought back for it)
+        let p = Progress::default();
+        *p.question.lock().unwrap() = Question { lines: Some(lines), go_on: false };
+        assert!(p.asked().is_some());
+        assert!(p.cancel());
+        assert!(p.asked().is_none());
     }
 }

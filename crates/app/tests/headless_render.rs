@@ -41,6 +41,57 @@ fn a_render_that_left_sounds_out_says_which_and_exits_3() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Issue #101, ADR 0025: a render left third-party plugins out. With the catalog that has them it
+/// plays them (here rawDAWg's own synth, hosted as a CLAP plugin); without it, or in safe mode, it
+/// says which it left out and why, and exits 3.
+#[test]
+fn a_render_plays_the_hosted_plugins_of_its_catalog_and_names_those_it_cannot() {
+    let root = std::env::temp_dir().join(format!("rawdawg-cli-hosted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (clap_root, home) = (root.join("clap"), root.join("home"));
+    std::fs::create_dir_all(&clap_root).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    // our own CLAP module, scanned into a catalog of this test
+    assert!(Command::new(env!("CARGO")).args(["build", "-q", "-p", "rawdawg-plugin-clap"]).status().unwrap().success());
+    let built = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join(if cfg!(windows) { "rawdawg_clap.dll" } else { "librawdawg_clap.so" });
+    std::fs::copy(&built, clap_root.join("rawDAWg.clap")).unwrap();
+    let catalog = root.join("plugins.json");
+    let scan = Command::new(env!("CARGO_BIN_EXE_rawdawg"))
+        .args(["--scan-plugins", "--catalog"])
+        .arg(&catalog)
+        .env("CLAP_PATH", &clap_root)
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", &home)
+        .env("COMMONPROGRAMFILES", &home)
+        .output()
+        .unwrap();
+    assert!(scan.status.success(), "{}", String::from_utf8_lossy(&scan.stderr));
+    // the demo, its instruments replaced by the hosted synth
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/demo.rawdawg");
+    let mut project = rawdawg_project::load_project_dir(&fixture).unwrap();
+    for channel in &mut project.channels {
+        channel.instrument = rawdawg_project::Instance::external(rawdawg_project::PluginFormat::Clap, "rawdawg.synth", "rawDAWg Synth", "rawDAWg", "0.1.0", None);
+    }
+    let dir = root.join("hosted.rawdawg");
+    rawdawg_project::persist::save_project_dir(&dir, &project).unwrap();
+    let render = |name: &str, with: &[&str]| {
+        let out =
+            Command::new(env!("CARGO_BIN_EXE_rawdawg")).arg("--headless-render").arg(&dir).args(["--tail", "0", "--output"]).arg(root.join(name)).args(with).output().unwrap();
+        let samples: Vec<f32> = hound::WavReader::open(root.join(name)).unwrap().samples::<f32>().map(|s| s.unwrap()).collect();
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).to_string(), samples.iter().fold(0.0f32, |m, s| m.max(s.abs())))
+    };
+    let (code, err, peak) = render("hosted.wav", &["--catalog", catalog.to_str().unwrap()]);
+    assert_eq!((code, err.contains("warning:")), (Some(0), false), "{err}");
+    assert!(peak > 0.05, "the hosted synth is in the file: peak {peak}");
+    let (code, err, peak) = render("safe.wav", &["--catalog", catalog.to_str().unwrap(), "--safe-mode"]);
+    assert_eq!((code, peak), (Some(3), 0.0), "{err}");
+    assert!(err.contains("warning: plugin ") && err.contains("rawDAWg Synth (Clap) — safe mode"), "{err}");
+    let (code, err, peak) = render("unknown.wav", &["--catalog", root.join("none.json").to_str().unwrap()]);
+    assert_eq!((code, peak), (Some(3), 0.0), "{err}");
+    assert!(err.contains("rawDAWg Synth (Clap) — not in the plugin catalog"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Review of 2026-12-31 (6569786974): two renders to the same files left the mix of one with the
 /// stems of the other. Here one is this process and the other the program.
 #[test]

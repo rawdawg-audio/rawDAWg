@@ -24277,11 +24277,353 @@ fn cancelling_a_replace_keeps_the_stems_and_an_incomplete_export_says_what_it_la
     let audio = h.app.project.assets.iter().find(|a| a.kind == rawdawg_project::AssetKind::Audio).unwrap().clone();
     std::fs::remove_file(rawdawg_project::assets::asset_path(&dir, &audio).unwrap()).unwrap();
     super::export::start(&mut h.app);
+    // asked before anything is rendered (ADR 0025), and said again with the result
+    let texts = export_question(&mut h);
+    assert!(texts.iter().any(|t| t.contains(&audio.source_name) && t.contains("is missing")), "{texts:?}");
+    click(&mut h, "Export without them");
     assert!(finish(&mut h).starts_with("Exported"));
     let texts = h.drawn_texts();
     assert!(texts.iter().any(|t| t == "The file is not complete:"), "{texts:?}");
     assert!(texts.iter().any(|t| t.contains(&audio.source_name) && t.contains("is missing")), "{texts:?}");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Frames until the running export asks whether to go on without what its file will lack: what
+/// the dialog shows then.
+fn export_question(h: &mut Harness) -> Vec<String> {
+    let started = std::time::Instant::now();
+    loop {
+        h.frame(vec![]);
+        let texts = h.drawn_texts();
+        if texts.iter().any(|t| t == "The file will not be complete:") {
+            assert!(h.app.export.running(), "it waits for the answer");
+            return texts;
+        }
+        assert!(h.app.export.running() && started.elapsed().as_secs() < 60, "the export never asked: {:?}", h.app.export.last_result);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Frames until the running export is over: its result.
+fn export_result(h: &mut Harness) -> String {
+    let started = std::time::Instant::now();
+    while h.app.export.running() && started.elapsed().as_secs() < 60 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.frame(vec![]);
+    }
+    h.frame(vec![]);
+    h.app.export.last_result.clone().expect("a result")
+}
+
+/// A new project whose channel plays one long A on rawDAWg's own synth hosted as a CLAP plugin,
+/// its instance live (its panel was drawn), and the Export dialog set to write the pattern into
+/// a folder of its own: the harness, that folder and the plugin's instance.
+fn hosted_synth_to_export(tag: &str) -> (Harness, PathBuf, rawdawg_types::InstanceId) {
+    let root = std::env::temp_dir().join(format!("rawdawg-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let mut h = Harness::new(None);
+    let lib = hosted_catalog();
+    let module_path = lib.path.clone();
+    h.app.plugin_host.catalog.insert_library(lib);
+    let (pid, channel) = (h.app.project.selected_pattern.unwrap(), h.app.project.channels[0].id);
+    let note = rawdawg_project::Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: rawdawg_types::NoteId::new(),
+        tick: Tick(0),
+        duration_ticks: Tick(1920),
+        pitch: 69,
+        velocity: 0.9,
+        channel: 0,
+    };
+    h.app.apply(rawdawg_project::Command::AddNotes { pattern_id: pid, channel_id: channel, notes: vec![note] });
+    h.app.selected_channel = Some(channel);
+    let synth = h.app.plugin_host.catalog.find(rawdawg_plugin_host::Format::Clap, "rawdawg.synth", None).map(|(_, p)| p.clone()).unwrap();
+    let master = h.app.project.mixer.master_id;
+    h.app.add_catalog_plugin(&synth, &module_path, master);
+    h.frame(vec![]);
+    let id = h.app.project.channels[0].instrument.id;
+    assert!(h.app.other_mirrors.get(&id).is_some_and(|m| rawdawg_plugin_host::is_hosted(m.as_ref())), "the hosted synth lives");
+    h.app.export.open = true;
+    h.app.export.song = false;
+    h.app.export.tail_seconds = 0.0;
+    h.app.export.path = root.join("mix.wav").display().to_string();
+    h.app.export.path_custom_for_tests();
+    h.frame(vec![]);
+    (h, root, id)
+}
+
+/// The level (RMS, full scale 1) of the first second of an exported 24-bit WAV.
+fn exported_level(path: &std::path::Path) -> f32 {
+    let mut reader = hound::WavReader::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    assert_eq!(reader.spec().bits_per_sample, 24);
+    let samples: Vec<f32> = reader.samples::<i32>().take(96_000).map(|s| s.unwrap() as f32 / 8_388_608.0).collect();
+    rawdawg_dsp::math::rms(&samples)
+}
+
+/// ADR 0025, issue #101: an export left third-party plugins out. Now it plays them, with what
+/// the ones that play hold when Export is pressed, and leaves those and the project as they were.
+#[test]
+fn an_export_plays_a_hosted_plugin_with_what_it_holds_now() {
+    let (mut h, root, id) = hosted_synth_to_export("export-hosted");
+    let export = |h: &mut Harness, name: &str| {
+        h.app.export.path = root.join(name).display().to_string();
+        super::export::request_audio(&mut h.app);
+        let result = export_result(h);
+        assert!(result.starts_with("Exported"), "{result}");
+        let texts = h.drawn_texts();
+        assert!(h.app.export.warnings.is_empty() && !texts.iter().any(|t| t.contains("not complete")), "{:?}", h.app.export.warnings);
+        exported_level(&root.join(name))
+    };
+    let loud = export(&mut h, "loud.wav");
+    assert!(loud > 0.02, "the hosted synth is in the file: {loud}");
+    // its level is turned down in the plugin itself; the project has not heard of it
+    let (stored, undo) = (h.app.project.instance(id).unwrap().state.clone(), h.app.history.undo_len());
+    let gain = rawdawg_types::ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
+    let live = h.app.other_mirrors.get_mut(&id).unwrap();
+    let was = live.param(gain).unwrap();
+    assert!(live.set_param(gain, was * 0.5));
+    let quiet = export(&mut h, "quiet.wav");
+    assert!(quiet > 0.0 && quiet < loud * 0.8, "what the plugin holds now: {quiet} after {loud}");
+    // the export changed neither the project nor the plugin that plays
+    assert_eq!((h.app.project.instance(id).unwrap().state.clone(), h.app.history.undo_len()), (stored.clone(), undo));
+    let live = h.app.other_mirrors.get_mut(&id).unwrap();
+    assert_eq!(live.param(gain), Some(was * 0.5));
+    assert!(!rawdawg_plugin_host::hosted_mut(live.as_mut()).unwrap().is_active(), "no audio here: the export activated its copy, not this one");
+    // where rawDAWg has not loaded the plugin, the copy gets what the project stores
+    h.app.commit_plugin_state(id, "plugin window edit");
+    assert_ne!(h.app.project.instance(id).unwrap().state, stored, "the quiet setting is in the project");
+    h.app.other_mirrors.remove(&id);
+    let from_project = export(&mut h, "stored.wav");
+    assert!((from_project - quiet).abs() < quiet * 0.01, "the stored setting: {from_project}, as {quiet}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Review of 2027-01-02, issue #240: without audio no plan is compiled, and only a plan loaded the
+/// project's state into a hosted plugin. After an undo, or with the project opened again, the plugin
+/// kept what was given up, and an export had that in the file.
+#[test]
+fn without_audio_an_export_has_the_state_undo_redo_and_open_give_a_hosted_plugin() {
+    let (mut h, root, id) = hosted_synth_to_export("export-undone");
+    assert!(!matches!(h.app.audio, AudioState::Running(_)));
+    let gain = rawdawg_types::ParamId(rawdawg_synthesizer::params::MASTER_GAIN);
+    // what the plugin's own controls show, and the level of an export
+    let heard = |h: &mut Harness, name: &str| {
+        h.frame(vec![]);
+        h.app.export.path = root.join(name).display().to_string();
+        super::export::request_audio(&mut h.app);
+        let result = export_result(h);
+        assert!(result.starts_with("Exported") && h.app.export.warnings.is_empty(), "{result} {:?}", h.app.export.warnings);
+        (h.app.other_mirrors[&id].param(gain).unwrap(), exported_level(&root.join(name)))
+    };
+    let same = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < b.1 * 0.01;
+    let turn = |h: &mut Harness, to: f32| {
+        assert!(h.app.other_mirrors.get_mut(&id).unwrap().set_param(gain, to));
+        h.app.commit_plugin_state(id, "plugin window edit");
+    };
+    let added = heard(&mut h, "added.wav");
+    assert!(h.app.project.instance(id).unwrap().state.is_null());
+    turn(&mut h, added.0 * 0.9);
+    let first = heard(&mut h, "first.wav");
+    turn(&mut h, added.0 * 0.5);
+    let second = heard(&mut h, "second.wav");
+    assert!(second.1 < first.1 * 0.9 && first.1 < added.1 * 0.99, "{added:?} {first:?} {second:?}");
+    // back to the first change, and forth
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    let undone = heard(&mut h, "undone.wav");
+    assert!(same(undone, first), "{undone:?}, not {first:?}");
+    h.app.redo();
+    let redone = heard(&mut h, "redone.wav");
+    assert!(same(redone, second), "{redone:?}, not {second:?}");
+    // an undo of something else leaves the plugin what it holds, also what is not committed yet
+    let channel = h.app.project.channels[0].id;
+    h.app.apply(rawdawg_project::Command::RenameChannel { id: channel, name: "Lead".into() });
+    assert!(h.app.other_mirrors.get_mut(&id).unwrap().set_param(gain, first.0));
+    h.app.undo();
+    let kept = heard(&mut h, "kept.wav");
+    assert!(same(kept, first), "{kept:?}, not {first:?}");
+    h.app.other_mirrors.get_mut(&id).unwrap().set_param(gain, second.0);
+    // before the first change the project stores no state: the plugin is as it was added
+    h.app.undo();
+    h.app.undo();
+    assert!(h.app.project.instance(id).unwrap().state.is_null());
+    let as_added = heard(&mut h, "as-added.wav");
+    assert!(same(as_added, added), "{as_added:?}, not {added:?}");
+    // the project is opened again, without the change made since it was saved
+    h.app.redo();
+    let dir = root.join("Saved.rawdawg");
+    rawdawg_project::persist::save_project_dir(&dir, &h.app.project).unwrap();
+    turn(&mut h, second.0);
+    assert!(h.app.open_project(dir), "{}", h.app.status_line);
+    h.app.selected_channel = Some(channel);
+    h.app.export.open = true;
+    h.app.export.song = false;
+    h.frame(vec![]);
+    let reopened = heard(&mut h, "reopened.wav");
+    assert!(same(reopened, first), "{reopened:?}, not {first:?}");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// ADR 0025: a plugin the export cannot play is named, with the reason, before anything is
+/// rendered; the export goes on only when told to.
+#[test]
+fn an_export_asks_before_it_renders_without_a_plugin() {
+    let (mut h, root, _) = hosted_synth_to_export("export-asks");
+    let file = root.join("mix.wav");
+    let click = |h: &mut Harness, label: &str| {
+        let r = h.node(label).unwrap_or_else(|| panic!("no {label}"));
+        h.click_at(r.center(), egui::PointerButton::Primary);
+    };
+    // an effect on the master that no catalog knows
+    let master = h.app.project.mixer.master_id;
+    let unknown = rawdawg_project::Instance::external(rawdawg_project::PluginFormat::Clap, "com.example.missing", "Missing FX", "Nobody", "1.0", None);
+    h.app.apply(rawdawg_project::Command::AddInsert { mixer_id: master, instance: unknown, index: None });
+    let asked = |texts: &[String], reason: &str| texts.iter().any(|t| t.contains("Missing FX") && t.contains(reason));
+    super::export::request_audio(&mut h.app);
+    let texts = export_question(&mut h);
+    assert!(asked(&texts, "not in the plugin catalog"), "{texts:?}");
+    let listed: Vec<&String> = texts.iter().filter(|t| t.starts_with("• ")).collect();
+    assert!(!listed.iter().any(|t| t.contains("rawDAWg Synth")), "the plugin it can play is not named: {listed:?}");
+    assert!(!file.exists() && std::fs::read_dir(&root).unwrap().count() == 0, "nothing is written while it asks");
+    // the dialog was closed before the question came? The question brings it back
+    h.app.export.open = false;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(h.app.export.open && h.node("Export without them").is_some(), "the question is seen");
+    let progress = h.app.export.progress_for_tests().unwrap();
+    click(&mut h, "Cancel");
+    assert_eq!(export_result(&mut h), "Export failed: export cancelled");
+    // closing the dialog at its question is a Cancel too, and the dialog stays closed
+    super::export::request_audio(&mut h.app);
+    export_question(&mut h);
+    click(&mut h, "Close window");
+    assert_eq!(export_result(&mut h), "Export failed: export cancelled");
+    assert!(!h.app.export.open && !file.exists());
+    h.app.export.open = true;
+    h.frame(vec![]);
+    assert_eq!(progress.rendered_for_tests(), 0, "no plugin played a frame");
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    // told to go on, it writes the file with the plugin it has, and names the other again
+    super::export::request_audio(&mut h.app);
+    export_question(&mut h);
+    click(&mut h, "Export without them");
+    assert!(export_result(&mut h).starts_with("Exported"));
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t == "The file is not complete:") && asked(&texts, "not in the plugin catalog"), "{texts:?}");
+    assert!(exported_level(&file) > 0.02, "the hosted synth is in the file");
+    // with many plugins missing the list scrolls, and the buttons that answer stay in the window
+    for n in 0..24 {
+        let unknown = rawdawg_project::Instance::external(rawdawg_project::PluginFormat::Clap, &format!("com.example.missing{n}"), &format!("Missing {n}"), "Nobody", "1.0", None);
+        h.app.apply(rawdawg_project::Command::AddInsert { mixer_id: master, instance: unknown, index: None });
+    }
+    h.app.export.path = root.join("many.wav").display().to_string();
+    super::export::request_audio(&mut h.app);
+    export_question(&mut h);
+    h.frame(vec![]);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, h.size);
+    for label in ["Export without them", "Cancel"] {
+        let button = h.node(label).unwrap_or_else(|| panic!("no {label}"));
+        assert!(screen.contains_rect(button), "{label} at {button:?} is outside the window {screen:?}");
+    }
+    click(&mut h, "Export without them");
+    assert!(export_result(&mut h).starts_with("Exported"));
+    assert_eq!(h.app.export.warnings.len(), 25, "{:?}", h.app.export.warnings);
+    for _ in 0..24 {
+        h.app.undo();
+    }
+    // in safe mode no third-party plugin is loaded, for an export either
+    h.app.plugin_host.safe_mode = true;
+    h.app.export.path = root.join("safe.wav").display().to_string();
+    super::export::request_audio(&mut h.app);
+    let texts = export_question(&mut h);
+    assert!(texts.iter().any(|t| t.contains("rawDAWg Synth") && t.contains("safe mode")) && asked(&texts, "safe mode"), "{texts:?}");
+    click(&mut h, "Export without them");
+    assert!(export_result(&mut h).starts_with("Exported"));
+    assert_eq!(exported_level(&root.join("safe.wav")), 0.0, "no plugin played");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// ADR 0025, decision 5: a plugin's adapter mutes the blocks the plugin fails in, and counts
+/// them. An export says so, or its file would lack them silently.
+#[test]
+fn an_export_names_a_plugin_that_failed_while_rendering() {
+    let (mut h, root, id) = hosted_synth_to_export("export-failed");
+    let spec = super::export::options_for(&h.app, &h.app.export).prepare_spec(&h.app.project);
+    let project = h.app.project.clone();
+    let (mut plugins, prepared) = crate::plugins::ExportPlugins::prepare(&mut h.app.plugin_host, &h.app.other_mirrors, &project, &spec);
+    assert_eq!((prepared.len(), plugins.copies_for_tests().count()), (1, 1), "a copy of the hosted synth, and its audio half");
+    let copy = plugins.copies_for_tests().next().unwrap();
+    assert!(rawdawg_plugin_host::hosted_mut(copy.as_mut()).unwrap().is_active());
+    assert!(!rawdawg_plugin_host::hosted_mut(h.app.other_mirrors.get_mut(&id).unwrap().as_mut()).unwrap().is_active(), "not the one that plays");
+    // the render is over (here: it never took the half); two of its blocks had failed
+    drop(prepared);
+    let clap = copy.as_any_mut().downcast_mut::<rawdawg_plugin_host::ClapInstance>().unwrap();
+    clap.problems.store(2, std::sync::atomic::Ordering::Relaxed);
+    let lines = plugins.finish(&[id]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with("plugin ") && lines[0].contains("rawDAWg Synth (Clap) had 2 problems while rendering"), "{lines:?}");
+    // one that had none is not named, nor one that the export did not play: the file lacks nothing of it
+    for (problems, played) in [(0, vec![id]), (2, vec![])] {
+        let (mut plugins, prepared) = crate::plugins::ExportPlugins::prepare(&mut h.app.plugin_host, &h.app.other_mirrors, &project, &spec);
+        drop(prepared);
+        let copy = plugins.copies_for_tests().next().unwrap().as_any_mut().downcast_mut::<rawdawg_plugin_host::ClapInstance>().unwrap();
+        copy.problems.store(problems, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(plugins.finish(&played), Vec::<String>::new(), "{problems} problems, played {played:?}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// ADR 0025, invariant 2: the copies of an export's plugins are destroyed only once its thread has
+/// let go of them, also when rawDAWg closes while it renders or while it asks.
+#[test]
+fn closing_while_an_export_with_plugins_runs_ends_the_export_first() {
+    for asking in [false, true] {
+        let (mut h, root, _) = hosted_synth_to_export(if asking { "export-close-asking" } else { "export-close" });
+        if asking {
+            let master = h.app.project.mixer.master_id;
+            let unknown = rawdawg_project::Instance::external(rawdawg_project::PluginFormat::Clap, "com.example.missing", "Missing FX", "Nobody", "1.0", None);
+            h.app.apply(rawdawg_project::Command::AddInsert { mixer_id: master, instance: unknown, index: None });
+        }
+        // ten minutes, so that it is still rendering
+        h.app.export.tail_seconds = 600.0;
+        super::export::request_audio(&mut h.app);
+        let progress = h.app.export.progress_for_tests().expect("an export runs");
+        if asking {
+            export_question(&mut h);
+        } else {
+            let started = std::time::Instant::now();
+            while progress.rendered_for_tests() == 0 {
+                assert!(h.app.export.running() && started.elapsed().as_secs() < 60, "it never rendered: {:?}", h.app.export.last_result);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert_eq!(std::sync::Arc::strong_count(&progress), 3, "the job, its thread and this test");
+        // while it asks, its thread is kept from ending for a while: closing has to wait for it
+        let holder = asking.then(|| {
+            let (progress, (held, is_held)) = (progress.clone(), std::sync::mpsc::channel());
+            let holder = std::thread::spawn(move || {
+                progress.hold_the_question_for_tests(|| {
+                    held.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                })
+            });
+            is_held.recv().unwrap();
+            holder
+        });
+        drop(h);
+        if let Some(holder) = holder {
+            holder.join().unwrap();
+        }
+        assert_eq!(std::sync::Arc::strong_count(&progress), 1, "asking {asking}: the export's thread ended before its plugins went");
+        assert_eq!(crate::plugins::LEAKED_COPIES.load(std::sync::atomic::Ordering::Relaxed), 0, "asking {asking}: a copy went while its audio half was out");
+        assert!(!root.join("mix.wav").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(unix)]

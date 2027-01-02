@@ -2,7 +2,7 @@
 //! persistence, background scans through the isolated scanner, crash marker, live
 //! CLAP instances as main-thread mirrors, and the engine's externals provider.
 
-use rawdawg_audio_engine::externals::{ExternalPlugins, PluginRole};
+use rawdawg_audio_engine::externals::{ExternalPlugins, PluginRole, PreparedExternals};
 use rawdawg_dsp::processor::{PrepareSpec, Processor};
 use rawdawg_plugin_host::clap::{ClapInstance, ModuleCache};
 use rawdawg_plugin_host::hosted_mut;
@@ -77,6 +77,13 @@ impl PluginHost {
             previous_crash,
             marker_written: false,
         }
+    }
+
+    /// The host of a command-line render: the user's catalog (or the one named), read and never
+    /// written, and no crash marker.
+    pub fn for_render(safe_mode: bool, catalog_override: Option<PathBuf>) -> Self {
+        let catalog = catalog_path(catalog_override).as_deref().map(Catalog::load).unwrap_or_default();
+        Self { catalog, ..Self::load(safe_mode, false, None) }
     }
 
     pub fn save(&self) {
@@ -191,17 +198,22 @@ impl PluginHost {
         }
     }
 
-    /// Create the main-thread instance for a project instance and load its saved state.
-    pub fn create_instance(&mut self, inst: &Instance) -> Result<Box<dyn Processor>, String> {
+    /// A new main-thread instance of the plugin of a project instance, as the plugin starts out.
+    fn new_instance(&mut self, inst: &Instance) -> Result<Box<dyn Processor>, String> {
         if let Some(reason) = self.unavailable_reason(inst) {
             return Err(reason);
         }
         let (path, desc) = self.lookup(inst).map(|(l, d)| (l.path.clone(), d.clone())).ok_or_else(|| "not in the plugin catalog".to_owned())?;
         // SAFETY: the module passed the isolated scan and the user placed it in the project.
-        let mut live: Box<dyn Processor> = match desc.format {
+        Ok(match desc.format {
             Format::Clap => Box::new(ClapInstance::new(unsafe { self.modules.load(&path) }?, &desc)?),
             Format::Vst3 => Box::new(Vst3Instance::new(unsafe { self.vst3_modules.load(&path) }?, &desc)?),
-        };
+        })
+    }
+
+    /// Create the main-thread instance for a project instance and load its saved state.
+    pub fn create_instance(&mut self, inst: &Instance) -> Result<Box<dyn Processor>, String> {
+        let mut live = self.new_instance(inst)?;
         if !inst.state.is_null() {
             let bytes = serde_json::to_vec(&inst.state).map_err(|e| e.to_string())?;
             // PLUGIN_API.md §3: a state that fails to restore keeps its bytes and shows a
@@ -209,6 +221,38 @@ impl PluginHost {
             live.load_state(&bytes).map_err(|e| format!("its saved state could not be restored ({e}); the stand-in keeps the state"))?;
         }
         Ok(live)
+    }
+
+    /// A second instance of the plugin of `inst`, for an export to play (ADR 0025): in offline
+    /// mode, with the state the `live` instance holds now (the state the project stores where
+    /// there is none), activated for `spec`. Gives the instance, which stays on this thread, and
+    /// its audio half, which the export's render plays; or why the export has to do without.
+    fn export_copy(&mut self, inst: &Instance, live: Option<&dyn Processor>, spec: &PrepareSpec) -> Result<ExportCopy, String> {
+        let live = live.filter(|m| rawdawg_plugin_host::is_hosted(*m));
+        let mut copy =
+            self.new_instance(inst).map_err(|e| if self.unavailable_reason(inst).is_some() { e } else { format!("a second copy of it could not be made for the export ({e})") })?;
+        fn hosted(copy: &mut Box<dyn Processor>) -> Result<&mut dyn rawdawg_plugin_host::HostedInstance, String> {
+            hosted_mut(copy.as_mut()).ok_or_else(|| "not a hosted plugin".to_owned())
+        }
+        // before its state: a plugin that waits for its samples in offline mode does so from here
+        hosted(&mut copy)?.set_offline()?;
+        let refused = |e: String| format!("its copy for the export did not take the plugin's state ({e})");
+        match (live.map(|m| m.save_state()).filter(|state| !state.is_empty()), live) {
+            // what is heard, also what has not reached the project yet
+            (Some(state), _) => copy.load_state(&state).map_err(refused)?,
+            // a plugin that gives no state: what its parameters are set to
+            (None, Some(live)) => {
+                for d in live.descriptors() {
+                    if let Some(v) = live.param(d.id) {
+                        copy.set_param(d.id, v);
+                    }
+                }
+            }
+            (None, None) if !inst.state.is_null() => copy.load_state(&serde_json::to_vec(&inst.state).map_err(|e| e.to_string())?).map_err(refused)?,
+            (None, None) => {}
+        }
+        let half = hosted(&mut copy)?.activate_for_rt(spec).map_err(|e| format!("its copy for the export could not be started ({e})"))?;
+        Ok(ExportCopy { instance: copy, audio: half })
     }
 
     /// Write/refresh the crash marker with the live plugin ids (clean exit clears it).
@@ -299,6 +343,98 @@ impl ExternalPlugins for AppExternals<'_> {
             Err(e) => {
                 self.unavailable.push(format!("{name}: {e}"));
                 Ok(None)
+            }
+        }
+    }
+}
+
+/// A second instance of a plugin, made for an export to play.
+struct ExportCopy {
+    /// Its main-thread half, which stays on the thread that made it.
+    instance: Box<dyn Processor>,
+    /// Its audio half, which the export's render plays.
+    audio: Box<dyn Processor>,
+}
+
+/// The copies of a project's third-party plugins that one export plays (ADR 0025).
+///
+/// Each is a second instance of a plugin of the project, made on the main thread, as the live
+/// ones are (ADR 0004). Its audio half is in the [`PreparedExternals`] the export's render is
+/// given, and plays on the render's thread. Its main-thread half is here: on the thread that made
+/// it, until the render has ended and that thread with it. Only then may this be finished or
+/// dropped: the halves come back, and the copies are deactivated and destroyed here.
+pub struct ExportPlugins {
+    /// The main-thread half of each copy, with its instance and its plugin as messages name it.
+    copies: Vec<(InstanceId, String, Box<dyn Processor>)>,
+}
+
+impl ExportPlugins {
+    /// A copy of every third-party plugin of `project`, for a render with `spec`
+    /// (`OfflineOptions::prepare_spec`). `live` are the instances that play now (the app's
+    /// mirrors; none on the command line): a copy starts with what its live instance holds. A
+    /// plugin that gets no copy is left out of the render, with the reason.
+    pub fn prepare(host: &mut PluginHost, live: &HashMap<InstanceId, Box<dyn Processor>>, project: &rawdawg_project::Project, spec: &PrepareSpec) -> (Self, PreparedExternals) {
+        let mut copies = Vec::new();
+        let mut prepared = PreparedExternals::default();
+        let instruments = project.channels.iter().map(|c| (&c.instrument, c.name.clone()));
+        let inserts = project.mixer.channels.iter().flat_map(|m| m.inserts.iter().map(|i| (i, format!("{} / {}", m.name, i.display_name))));
+        for (inst, owner) in instruments.chain(inserts).filter(|(i, _)| i.format != PluginFormat::Native) {
+            match host.export_copy(inst, live.get(&inst.id).map(|m| m.as_ref()), spec) {
+                Ok(copy) => {
+                    copies.push((inst.id, rawdawg_audio_engine::plan::plugin_label(inst, &owner), copy.instance));
+                    prepared.insert(inst.id, copy.audio);
+                }
+                Err(reason) => prepared.leave_out(inst.id, reason),
+            }
+        }
+        (Self { copies }, prepared)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.copies.is_empty()
+    }
+
+    /// Tests: the main-thread half of each copy.
+    #[cfg(test)]
+    pub(crate) fn copies_for_tests(&mut self) -> impl Iterator<Item = &mut Box<dyn Processor>> {
+        self.copies.iter_mut().map(|(_, _, copy)| copy)
+    }
+
+    /// The render has ended, and its thread: the copies take their audio halves back and go.
+    /// Gives a line for each plugin among `played` (`RenderStats::plugins_played`: those the
+    /// chosen range plays) whose adapter counted problems: a block the plugin failed or filled
+    /// with invalid samples is muted, a note or a setting it could not take is dropped, so the
+    /// file lacks them. What a plugin that the range does not play did is not missing from it.
+    pub fn finish(mut self, played: &[InstanceId]) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (id, name, copy) in &mut self.copies {
+            let problems = hosted_mut(copy.as_mut()).map_or(0, |h| h.problem_count());
+            if problems > 0 && played.contains(id) {
+                let s = if problems == 1 { "" } else { "s" };
+                lines.push(format!("plugin {name} had {problems} problem{s} while rendering: a block it failed is silent, a note or a setting it could not take is missing"));
+            }
+        }
+        lines
+    }
+}
+
+/// Tests: the copies that were leaked because their audio half was still out.
+#[cfg(test)]
+pub(crate) static LEAKED_COPIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl Drop for ExportPlugins {
+    fn drop(&mut self) {
+        for (_, name, mut copy) in self.copies.drain(..) {
+            let still_out = hosted_mut(copy.as_mut()).is_some_and(|h| {
+                h.collect_returns();
+                h.is_active()
+            });
+            if still_out {
+                // never destroyed under a render that may still call it (ADR 0025, invariant 2)
+                log::warn!("{name}: the export's copy did not get its audio half back; leaking it");
+                #[cfg(test)]
+                LEAKED_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::mem::forget(copy);
             }
         }
     }

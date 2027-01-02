@@ -20,7 +20,7 @@ pub mod timing;
 pub use assets::{AssetResolver, NoAssets, ProjectAssetCache};
 pub use commands::{EngineCommand, LiveInput, Recorded, RecordedEvent, TransportMode};
 pub use engine::{BlockStamp, Engine, EngineHandle, EngineStatus, LiveInputSender, Playhead};
-pub use externals::{ExternalPlugins, NoExternals, PluginRole};
+pub use externals::{ExternalPlugins, NoExternals, PluginRole, PreparedExternals};
 pub use offline::{OfflineOptions, RenderStats, render_project, render_project_to_wav};
 pub use plan::{CompileError, CompileOutput, Plan, compile, compile_with, fingerprint_state};
 pub use record::Take;

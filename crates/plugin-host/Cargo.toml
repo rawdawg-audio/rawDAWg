@@ -30,6 +30,10 @@ rawdawg-effects = { path = "../effects" }
 rawdawg-synthesizer = { path = "../synthesizer" }
 rawdawg-plugin-api = { path = "../plugin-api" }
 rawdawg-rt = { path = "../rt", features = ["alloc-guard"] }
+# a plugin of the tests' own, linked into the test (clap_offline.rs)
+clack-plugin = { workspace = true }
+clack-host = { workspace = true, features = ["clack-plugin"] }
+clack-extensions = { workspace = true, features = ["clack-plugin", "clack-host"] }
 egui = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
