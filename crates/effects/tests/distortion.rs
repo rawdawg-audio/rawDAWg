@@ -125,6 +125,28 @@ fn clip_modes_add_odd_harmonics_and_tube_bias_adds_even_ones() {
 }
 
 #[test]
+fn silence_stays_silent_at_every_bias_and_while_it_moves() {
+    // issue #201: a negative bias left a part of its offset, a thump on every start
+    let silence = vec![0.0f32; 4800];
+    for (mode, name) in rawdawg_effects::distortion::MODE_LABELS.iter().enumerate() {
+        for oversampling in [0.0, 1.0, 2.0] {
+            let mut p = rawdawg_effects::make_effect(single::TYPE_ID, None).unwrap();
+            set(p.as_mut(), single::P_MODE, mode as f64);
+            set(p.as_mut(), single::P_DRIVE, 20.0);
+            set(p.as_mut(), single::P_OVERSAMPLE, oversampling);
+            p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+            for bias in [-1.0, -0.5, -0.1, 0.0, 0.1, 0.5, 1.0] {
+                set(p.as_mut(), single::P_BIAS, bias);
+                let moved = peak(&run(p.as_mut(), &silence));
+                p.reset();
+                let started = peak(&run(p.as_mut(), &silence));
+                assert!(moved == 0.0 && started == 0.0, "{name}, bias {bias}: {moved} while it moves there, {started} on a start");
+            }
+        }
+    }
+}
+
+#[test]
 fn bitcrush_quantizes_levels_and_holds_samples() {
     let mut p = prepared(single::TYPE_ID);
     neutral(p.as_mut(), 5.0, 0.0);
