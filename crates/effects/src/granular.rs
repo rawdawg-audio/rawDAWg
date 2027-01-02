@@ -1,4 +1,4 @@
-//! Granular processor (`native.fx.granular`): grains are cut from a 2 s buffer of the
+//! Granular processor (`native.fx.granular`): grains are cut from up to 2 s back in the
 //! incoming audio at a density, size, position and jitter, each with its own pitch
 //! (spread), direction, pan and window; 64 bounded grain voices, no latency, deterministic
 //! (seeded) randomness so renders repeat exactly. Freeze stops the buffer so the grains
@@ -15,8 +15,15 @@ pub const TYPE_ID: &str = "native.fx.granular";
 pub const DISPLAY_NAME: &str = "Granular";
 pub const STATE_VERSION: u32 = 1;
 pub const MAX_GRAINS: usize = 64;
-pub const BUFFER_SECONDS: f32 = 2.0;
+/// How far back a grain can be taken from (Position and Jitter together).
+pub const REACH_SECONDS: f32 = 2.0;
 pub const MAX_SIZE_MS: f32 = 500.0;
+/// The fastest a grain can play: Pitch and Pitch spread at their highest, 36 semitones up.
+const MAX_RATE: f32 = 8.0;
+/// The buffer goes on being written while a grain plays. A reversed grain moves away from the
+/// newest sample at its own speed plus the recording's, so without this much room behind the
+/// reach the recording overtakes it and it plays the live sound (issue #195).
+const ROOM_SECONDS: f32 = MAX_SIZE_MS / 1000.0 * (1.0 + MAX_RATE);
 
 pub const P_SIZE: u32 = 1;
 pub const P_DENSITY: u32 = 2;
@@ -130,7 +137,7 @@ impl Granular {
         Self::with_rate(48_000.0)
     }
     fn with_rate(sr: f32) -> Self {
-        let len = (BUFFER_SECONDS * sr) as usize + 1;
+        let len = ((REACH_SECONDS + ROOM_SECONDS) * sr).ceil() as usize + 4;
         Self {
             params: Params::new(&DESCRIPTORS),
             sr,
@@ -159,15 +166,16 @@ impl Granular {
     #[allow(clippy::too_many_arguments)]
     fn spawn(&mut self, size_smp: f32, position_smp: f32, jitter_smp: f32, pitch_st: f32, spread_st: f32, reverse_p: f32, pan_spread: f32, window: usize, gain: f32) {
         let Some(slot) = self.grains.iter().position(|g| !g.active) else { return };
-        let len = self.buf[0].len() as f32;
         let semis = pitch_st + (self.rng.bipolar_f32()) * spread_st;
         let rate = 2f32.powf(semis / 12.0);
         let reverse = self.rng.unit_f32() < reverse_p;
         let jitter = self.rng.unit_f32() * jitter_smp;
         let span = size_smp * rate;
-        // forward grains must end before the newest sample; nothing may reach past the buffer
-        let back = if reverse { (position_smp + jitter).min(len - 2.0 - span) } else { (position_smp + jitter).max(span + 1.0).min(len - 2.0) };
-        let start = self.write as f64 - back.max(0.0) as f64;
+        // forward grains must end before the newest sample, reversed ones start at it at the
+        // latest; the buffer has room for what either reads from there (`ROOM_SECONDS`)
+        let newest = if reverse { 1.0 } else { span + 1.0 };
+        let back = (position_smp + jitter).min(REACH_SECONDS * self.sr).max(newest);
+        let start = self.write as f64 - back as f64;
         let pan = self.rng.bipolar_f32() * pan_spread;
         let a = (pan * 0.5 + 0.5) * std::f32::consts::FRAC_PI_2;
         let g = &mut self.grains[slot];
@@ -276,7 +284,15 @@ impl Processor for Granular {
         self.params.snap_all();
     }
     fn tail(&self) -> Tail {
-        if self.params.as_bool(P_FREEZE) { Tail::Infinite } else { Tail::Frames((BUFFER_SECONDS * self.sr) as u32 + (MAX_SIZE_MS / 1000.0 * self.sr) as u32) }
+        if self.params.as_bool(P_FREEZE) {
+            return Tail::Infinite;
+        }
+        // the last sound is heard by a grain that starts while the sound is within its reach: a
+        // reversed one also reads that far again, and a fast forward one starts earlier
+        let semis = self.params.phys(P_PITCH) + self.params.phys(P_SPREAD);
+        let span = self.params.phys(P_SIZE) / 1000.0 * 2f32.powf(semis / 12.0);
+        let heard = if self.params.phys(P_REVERSE) > 0.0 { REACH_SECONDS + span } else { REACH_SECONDS.max(span) };
+        Tail::Frames(((heard + MAX_SIZE_MS / 1000.0) * self.sr).ceil() as u32)
     }
     fn param(&self, id: ParamId) -> Option<f32> {
         self.params.param(id)
