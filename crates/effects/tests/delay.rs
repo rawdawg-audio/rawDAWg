@@ -171,7 +171,11 @@ fn tape_mode_modulates_and_stays_bounded_at_maximum_feedback() {
     assert!(l.iter().all(|v| v.is_finite()));
     assert!(peak(&l) < 2.0, "feedback loop bounded by the soft clip: {}", peak(&l));
     assert!(peak(&l[80_000..]) > 0.01, "near-unity feedback keeps repeating");
-    // wow moves the repeats: repeat positions are not all exactly 4800 apart
+    // wow moves the repeats: repeat positions are not all exactly 4800 apart (with less drive, which
+    // holds loud repeats down)
+    set(p.as_mut(), delay::P_DRIVE, 6.0);
+    p.reset();
+    let (l, _) = run_t(p.as_mut(), &x, &x, 120.0);
     let mut onsets = Vec::new();
     let mut i = 200;
     while i < 40_000 {
@@ -185,6 +189,48 @@ fn tape_mode_modulates_and_stays_bounded_at_maximum_feedback() {
     let spacings: Vec<i64> = onsets.windows(2).map(|w| w[1] as i64 - w[0] as i64).collect();
     assert!(spacings.len() >= 3 && spacings.iter().any(|s| (s - 4_800).abs() > 10), "wow modulates the repeat spacing: {spacings:?}");
     assert!(matches!(p.tail(), rawdawg_dsp::processor::Tail::Unknown));
+}
+
+#[test]
+fn tape_echoes_fade_at_the_rate_of_the_feedback_whatever_the_drive() {
+    // issue #189: the drive was a gain in the loop, and the echoes of a short sound never faded
+    let db = |v: f32| 20.0 * v.max(1e-9).log10();
+    let levels = |drive: f64, amp: f32| -> [f32; 6] {
+        let mut p = prepared();
+        clean(p.as_mut());
+        for (id, value) in [(delay::P_MODE, 2.0), (delay::P_TIME, 200.0), (delay::P_FEEDBACK, 60.0), (delay::P_DRIVE, drive), (delay::P_WOW_DEPTH, 0.0)] {
+            set(p.as_mut(), id, value);
+        }
+        let x = burst(72_000, amp);
+        let (l, _) = run_t(p.as_mut(), &x, &x, 120.0);
+        std::array::from_fn(|k| db(window_peak(&l, 9_600 * (k + 1) + 48, 300)))
+    };
+    for amp in [0.01, 0.25, 1.0] {
+        let plain = levels(0.0, amp);
+        for drive in [6.0, 12.0, 24.0] {
+            let driven = levels(drive, amp);
+            // the drive squashes a loud sound on its first rounds; after that it fades like any other
+            assert!(((driven[2] - driven[5]) - (plain[2] - plain[5])).abs() < 1.0, "drive {drive} dB, level {amp}: {driven:?}, without drive {plain:?}");
+            assert!(driven.iter().zip(&plain).all(|(d, p)| *d < p + 0.5), "no echo is louder for the drive: {driven:?}, without drive {plain:?}");
+            assert!((driven[0] - plain[0]).abs() < 0.1, "the first echo is not driven: {driven:?}");
+        }
+        if amp < 0.1 {
+            assert!(levels(12.0, amp).iter().zip(&plain).all(|(d, p)| (d - p).abs() < 0.5), "a quiet sound is not squashed");
+        }
+    }
+    // the drive still saturates: a loud second echo is held down
+    assert!(levels(24.0, 1.0)[1] < levels(0.0, 1.0)[1] - 12.0);
+    // the reported settings: half a second of sound is gone ten seconds later
+    for (feedback, drive, damp) in [(40.0, 24.0, 6_000.0), (60.0, 12.0, 20_000.0), (60.0, 9.0, 2_500.0)] {
+        let mut p = prepared();
+        for (id, value) in [(delay::P_MODE, 2.0), (delay::P_TIME, 380.0), (delay::P_FEEDBACK, feedback), (delay::P_DRIVE, drive), (delay::P_DAMP, damp)] {
+            set(p.as_mut(), id, value);
+        }
+        let x: Vec<f32> = (0..12 * 48_000).map(|i| if i < 24_000 { 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / SR as f32).sin() } else { 0.0 }).collect();
+        let (l, _) = run_t(p.as_mut(), &x, &x, 120.0);
+        let end = db(peak(&l[10 * 48_000..]));
+        assert!(end < -90.0, "feedback {feedback} %, drive {drive} dB: {end} dB after ten seconds");
+    }
 }
 
 #[test]

@@ -136,7 +136,7 @@ fn the_tail_is_as_long_as_the_settings_make_it_ring() {
         (delay::TYPE_ID, &[("sync", 12.0), ("time", 20.0), ("feedback", 40.0)], 120.0),
         // as long at half the tempo with half the division: the host's tempo counts
         (delay::TYPE_ID, &[("sync", 9.0), ("time", 20.0), ("feedback", 40.0)], 60.0),
-        (delay::TYPE_ID, &[("mode", 2.0), ("time", 300.0), ("feedback", 35.0), ("drive", 12.0)], 120.0),
+        (delay::TYPE_ID, &[("mode", 2.0), ("time", 300.0), ("feedback", 60.0), ("drive", 12.0)], 120.0),
         (delay::TYPE_ID, &offset_taps, 120.0),
         (reverb::TYPE_ID, &shaped, 120.0),
         (reverb::TYPE_ID, &[("mode", 3.0), ("decay", 0.1), ("size", 200.0), ("diffusion", 100.0)], 120.0),
@@ -150,9 +150,7 @@ fn the_tail_is_as_long_as_the_settings_make_it_ring() {
         let (rings, reported) = measured(type_id, settings, tempo).unwrap();
         assert!(rings <= reported && reported < rings * 5, "{type_id} rings for {rings} frames, reports {reported}: {settings:?}");
     }
-    // tape drive is gain in the loop: with this much the echoes go on, and no number would do
-    assert_eq!(measured(delay::TYPE_ID, &[("mode", 2.0), ("feedback", 60.0), ("drive", 12.0)], 120.0), None);
-    // nor for a strong shimmer, whose return can outlast the decay
+    // a strong shimmer's return can outlast the decay: no number would do
     assert_eq!(measured(reverb::TYPE_ID, &[("mode", 5.0), ("shimmer_amount", 70.0)], 120.0), None);
     // nothing switched on, nothing rings
     assert_eq!(measured(eq::TYPE_ID, &[("band0.on", 0.0), ("band1.on", 0.0)], 120.0), Some((0, 0)));
