@@ -244,7 +244,7 @@ impl Processor for Delay {
         let hp_hz = self.params.phys_smoothed(P_HIGHPASS, frames);
         let offset = self.params.phys_smoothed(P_OFFSET, frames) / 100.0;
         let width = (self.params.phys_smoothed(P_WIDTH, frames) / 100.0).clamp(0.0, 1.0);
-        let drive = db_to_lin(self.params.phys_smoothed(P_DRIVE, frames));
+        let drive = db_to_lin(self.params.phys_smoothed(P_DRIVE, frames)).max(1.0);
         let wow_rate = self.params.phys(P_WOW_RATE);
         let wow_depth = self.params.phys_smoothed(P_WOW_DEPTH, frames);
         let damp_c = 1.0 - (-std::f32::consts::TAU * damp_hz / self.sr).exp();
@@ -335,8 +335,10 @@ impl Processor for Delay {
                 *v = lp - ch.hp_z;
             }
             if mode == 2 {
-                wet_in_l = fast_tanh(wet_in_l * drive) / drive.max(1.0).sqrt();
-                wet_in_r = fast_tanh(wet_in_r * drive) / drive.max(1.0).sqrt();
+                // no gain for quiet sounds: in the loop it would add to the feedback, and the echoes
+                // would never fade (issue #189)
+                wet_in_l = fast_tanh(wet_in_l * drive) / drive;
+                wet_in_r = fast_tanh(wet_in_r * drive) / drive;
             } else {
                 wet_in_l = fast_tanh(wet_in_l);
                 wet_in_r = fast_tanh(wet_in_r);
@@ -385,9 +387,7 @@ impl Processor for Delay {
     }
     fn tail(&self) -> Tail {
         let mode = self.mode();
-        // the tape's drive is part of its loop's gain for quiet sounds
-        let drive = if mode == 2 { db_to_lin(self.params.phys(P_DRIVE)).max(1.0).sqrt() } else { 1.0 };
-        let fb = self.params.phys(P_FEEDBACK) / 100.0 * drive;
+        let fb = self.params.phys(P_FEEDBACK) / 100.0;
         if fb >= 0.97 {
             return Tail::Unknown;
         }
