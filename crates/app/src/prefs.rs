@@ -37,7 +37,7 @@ pub struct Preferences {
     /// Route the live input into the mixer (off by default; beware of feedback).
     #[serde(default)]
     pub monitor_input: bool,
-    /// Browser favorites: asset ids and effect type ids.
+    /// Favorites: asset ids, effect type ids and factory presets (`preset:<name>`).
     #[serde(default)]
     pub favorites: Vec<String>,
     /// The folder the last Save As went to (where the next one starts for a new project).

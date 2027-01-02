@@ -7367,7 +7367,7 @@ fn committing_a_sound_ends_the_preview_playing_on_its_instrument() {
     assert!(super::presets::same_sound(&state(&h), &first), "the sound before the audition");
     // the other way round: an Evolve card selected (auditioned), then a preset previewed
     super::evolve::preview(&mut h.app, instance, &variation);
-    h.app.synth_panel.evolve.selected = Some(0);
+    h.app.synth_panel.evolve.selected = Some(super::evolve::Card::Variation(0));
     pause(&mut h);
     let at = h.scroll_into_view("👤 My Bass", |h| h.node("👤 My Bass")).center();
     h.click_at(at, egui::PointerButton::Primary);
@@ -7425,7 +7425,7 @@ fn undo_during_a_preview_steps_through_the_committed_sounds() {
     let mut variation = b.clone();
     variation.master_db -= 9.0;
     super::evolve::preview(&mut h.app, instance, &variation);
-    h.app.synth_panel.evolve.selected = Some(0);
+    h.app.synth_panel.evolve.selected = Some(super::evolve::Card::Variation(0));
     h.app.undo();
     h.frame(vec![]);
     assert!(h.app.synth_panel.audition.is_none() && h.app.synth_panel.evolve.selected.is_none(), "the variation's preview ended");
@@ -9213,6 +9213,78 @@ fn a_sound_panned_hard_right_randomizes_evolves_and_previews_at_its_own_level() 
         assert_ne!(c.patch, parent, "card {i} is the unchanged parent");
         assert!(rawdawg_dsp::math::peak(&c.thumb) > 0.01, "card {i} draws a flat line");
     }
+}
+
+/// Issue #258: a variation marked ★ could be neither found nor heard again, and the factory preset
+/// of its name took the star.
+#[test]
+fn a_favorite_variation_can_be_played_and_used_after_more_generations() {
+    let mut h = Harness::new(None);
+    let instance = h.app.project.channels[0].instrument.id;
+    press(&mut h, "New generation from current");
+    press(&mut h, "variation 4");
+    let kept = h.app.synth_mirrors[&instance].patch().clone();
+    let starred = h.app.prefs.favorites.clone();
+    press(&mut h, "★ Favorite");
+    press(&mut h, "New generation from current");
+    press(&mut h, "Cancel preview");
+    press(&mut h, "New generation from current");
+    assert!(!super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &kept), "CONTROL: another sound plays");
+    press(&mut h, "favorite 1");
+    assert!(super::presets::same_sound(h.app.synth_mirrors[&instance].patch(), &kept), "the favorite plays");
+    press(&mut h, "Use sound");
+    let state = rawdawg_synthesizer::Patch::from_json(&serde_json::to_vec(&h.app.project.channels[0].instrument.state).unwrap()).unwrap();
+    assert!(super::presets::same_sound(&state, &kept), "the favorite is the channel's sound");
+    assert_eq!(h.app.prefs.favorites, starred, "no preset takes the star");
+}
+
+#[test]
+fn a_favorite_is_kept_once_can_be_taken_out_and_is_a_parent_to_breed() {
+    let mut h = Harness::new(None);
+    press(&mut h, "New generation from current");
+    let [second, fifth] = [1, 4].map(|i: usize| h.app.synth_panel.evolve.history[0].cards[i].patch.clone());
+    press(&mut h, "variation 2");
+    press(&mut h, "★ Favorite");
+    press(&mut h, "variation 5");
+    press(&mut h, "★ Favorite");
+    // the button takes out what is kept already, from its card in either place
+    press(&mut h, "variation 2");
+    press(&mut h, "★ Favorite");
+    let kept = |h: &Harness| h.app.synth_panel.evolve.favorites.iter().map(|f| f.patch.clone()).collect::<Vec<_>>();
+    assert_eq!(kept(&h), std::slice::from_ref(&fifth));
+    press(&mut h, "★ Favorite");
+    assert_eq!(kept(&h), [fifth.clone(), second.clone()]);
+    press(&mut h, "favorite 1");
+    press(&mut h, "★ Favorite");
+    assert_eq!(kept(&h), std::slice::from_ref(&second));
+    assert_eq!(h.app.synth_panel.evolve.selected, None, "the card is gone: Use sound has nothing to keep");
+
+    press(&mut h, "favorite 1");
+    let other = h.scroll_into_view("variation 5", |h| h.node("variation 5")).center();
+    h.frame(vec![egui::Event::ModifiersChanged(egui::Modifiers::CTRL)]);
+    h.click_at(other, egui::PointerButton::Primary);
+    h.frame(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+    press(&mut h, "Breed selected two");
+    let evolve = &h.app.synth_panel.evolve;
+    let bred = evolve.history.last().unwrap();
+    assert_eq!(evolve.history.len(), 2);
+    assert_eq!(bred.parent, Some(rawdawg_synthesizer::mutate::breed(&second, &fifth, bred.seed, &evolve.locks)));
+}
+
+/// Issue #258: the stars of the presets were gone after a restart.
+#[test]
+fn a_star_on_a_factory_preset_is_saved_in_the_preferences() {
+    let mut h = Harness::new(None);
+    let name = rawdawg_synthesizer::presets::factory_presets()[1].name;
+    let (starred, key) = (format!("★ {name}"), format!("preset:{name}"));
+    let saves = h.app.prefs_saves.get();
+    let at = h.scroll_into_view(name, |h| h.node(name)).center();
+    h.click_at(at, egui::PointerButton::Secondary);
+    assert!(h.app.prefs.favorites.contains(&key) && h.app.prefs_saves.get() == saves + 1);
+    let at = h.node(&starred).expect("the star shows").center();
+    h.click_at(at, egui::PointerButton::Secondary);
+    assert!(!h.app.prefs.favorites.contains(&key) && h.app.prefs_saves.get() == saves + 2);
+    assert!(h.node(name).is_some() && h.node(&starred).is_none());
 }
 
 #[test]

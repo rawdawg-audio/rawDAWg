@@ -15,6 +15,7 @@ use rawdawg_types::InstanceId;
 use rawdawg_types::params::ParamCategory;
 use std::collections::HashMap;
 
+#[derive(Clone)]
 pub(crate) struct Candidate {
     pub patch: Patch,
     pub features: Option<SoundFeatures>,
@@ -29,6 +30,23 @@ pub(crate) struct Generation {
     pub cards: Vec<Candidate>,
 }
 
+/// A card of the Evolve view, by its place.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Card {
+    /// Of the generation shown.
+    Variation(usize),
+    Favorite(usize),
+}
+
+impl std::fmt::Display for Card {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Card::Variation(i) => write!(f, "variation {}", i + 1),
+            Card::Favorite(i) => write!(f, "favorite {}", i + 1),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct EvolveState {
     pub chaos: f32,
@@ -38,9 +56,10 @@ pub(crate) struct EvolveState {
     pub show_morph: bool,
     pub history: Vec<Generation>,
     pub cursor: usize,
-    pub selected: Option<usize>,
-    pub second: Option<usize>,
-    pub favorites: Vec<Patch>,
+    pub selected: Option<Card>,
+    pub second: Option<Card>,
+    /// The cards kept with ★ Favorite, until the app closes.
+    pub favorites: Vec<Candidate>,
     pub cache: HashMap<u64, Audition>,
     pub seed_counter: u64,
     pub morph_corners: [Option<Patch>; 4],
@@ -61,6 +80,32 @@ impl EvolveState {
     pub fn new() -> Self {
         // a different sequence every launch (the status line shows each seed used)
         Self { chaos: 35.0, locks: Locks::default(), seed_counter: launch_entropy(), show_evolve: true, match_levels: true, ..Default::default() }
+    }
+
+    fn card(&self, card: Card) -> Option<&Candidate> {
+        match card {
+            Card::Variation(i) => self.history.get(self.cursor)?.cards.get(i),
+            Card::Favorite(i) => self.favorites.get(i),
+        }
+    }
+
+    fn sound(&self, card: Option<Card>) -> Option<Patch> {
+        self.card(card?).map(|c| c.patch.clone())
+    }
+
+    /// ★ Favorite: keeps the selected card, or takes it out when it is kept already.
+    fn toggle_favorite(&mut self) {
+        let Some(card) = self.selected.and_then(|c| self.card(c)).cloned() else { return };
+        let Some(i) = self.favorites.iter().position(|f| f.patch == card.patch) else {
+            self.favorites.push(card);
+            return;
+        };
+        self.favorites.remove(i);
+        // the places of the favorites have moved
+        self.second = None;
+        if let Some(Card::Favorite(_)) = self.selected {
+            self.selected = None;
+        }
     }
 }
 
@@ -249,23 +294,17 @@ fn evolve_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
                 let seed = next_seed(&mut app.synth_panel.evolve);
                 spawn_generation(app, parent, seed);
             }
-            let has_sel = app.synth_panel.evolve.selected.is_some();
-            if ui.add_enabled(has_sel, egui::Button::new("Evolve selected")).clicked()
-                && let Some(i) = app.synth_panel.evolve.selected
-                && let Some(g) = app.synth_panel.evolve.history.get(app.synth_panel.evolve.cursor)
-                && let Some(c) = g.cards.get(i)
+            let (selected, second) = (app.synth_panel.evolve.selected, app.synth_panel.evolve.second);
+            if ui.add_enabled(selected.is_some(), egui::Button::new("Evolve selected")).clicked()
+                && let Some(parent) = app.synth_panel.evolve.sound(selected)
             {
-                let parent = c.patch.clone();
                 let seed = next_seed(&mut app.synth_panel.evolve);
                 spawn_generation(app, parent, seed);
             }
-            let two = app.synth_panel.evolve.selected.is_some() && app.synth_panel.evolve.second.is_some();
+            let two = selected.is_some() && second.is_some();
             if ui.add_enabled(two, egui::Button::new("Breed selected two")).on_hover_text("Ctrl-click a second card to pick the other parent").clicked()
-                && let (Some(a), Some(b)) = (app.synth_panel.evolve.selected, app.synth_panel.evolve.second)
-                && let Some(g) = app.synth_panel.evolve.history.get(app.synth_panel.evolve.cursor)
-                && let (Some(ca), Some(cb)) = (g.cards.get(a), g.cards.get(b))
+                && let (Some(pa), Some(pb)) = (app.synth_panel.evolve.sound(selected), app.synth_panel.evolve.sound(second))
             {
-                let (pa, pb) = (ca.patch.clone(), cb.patch.clone());
                 let seed = next_seed(&mut app.synth_panel.evolve);
                 let locks = app.synth_panel.evolve.locks.clone();
                 let child = mutate::breed(&pa, &pb, seed, &locks);
@@ -292,61 +331,16 @@ fn evolve_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
             );
             return;
         };
-        let mut clicked: Option<(usize, bool)> = None;
-        let card_w = (ui.available_width() / 3.0 - 8.0).max(120.0);
-        egui::Grid::new("evolve-grid").num_columns(3).spacing([6.0, 6.0]).show(ui, |ui| {
-            let st = &app.synth_panel.evolve;
-            let g = &st.history[gen_idx];
-            for (i, c) in g.cards.iter().enumerate() {
-                let selected = st.selected == Some(i);
-                let second = st.second == Some(i);
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(card_w, 64.0), egui::Sense::click());
-                let painter = ui.painter_at(rect);
-                let fill = if selected {
-                    theme::ACCENT.linear_multiply(0.25)
-                } else if second {
-                    theme::WARNING.linear_multiply(0.25)
-                } else {
-                    theme::RAISED
-                };
-                painter.rect_filled(rect, 4.0, fill);
-                if selected || second {
-                    painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, if selected { theme::ACCENT } else { theme::WARNING }), egui::StrokeKind::Inside);
-                }
-                let mid = rect.center().y + 6.0;
-                let pts: Vec<egui::Pos2> =
-                    c.thumb.iter().enumerate().map(|(k, v)| egui::pos2(rect.min.x + 4.0 + (rect.width() - 8.0) * k as f32 / 255.0, mid - v.clamp(-1.0, 1.0) * 22.0)).collect();
-                painter.add(egui::Shape::line(pts, egui::Stroke::new(1.0, theme::TEXT)));
-                let tags = c.features.map(|f| f.tags().join(" · ")).unwrap_or_else(|| "no preview".into());
-                painter.text(rect.min + egui::vec2(6.0, 4.0), egui::Align2::LEFT_TOP, format!("{} — {}", i + 1, tags), egui::FontId::proportional(11.0), theme::TEXT_SECONDARY);
-                if resp.clicked() {
-                    clicked = Some((i, ui.input(|inp| inp.modifiers.ctrl)));
-                }
-                if (i + 1) % 3 == 0 {
-                    ui.end_row();
-                }
-            }
-        });
-        if let Some((i, ctrl)) = clicked {
-            if ctrl && app.synth_panel.evolve.selected.is_some_and(|s| s != i) {
-                app.synth_panel.evolve.second = Some(i);
-            } else {
-                let patch = app.synth_panel.evolve.history[gen_idx].cards[i].patch.clone();
-                if preview(app, instance, &patch) {
-                    app.synth_panel.evolve.selected = Some(i);
-                    app.synth_panel.evolve.second = None;
-                    app.status_line = format!("Previewing variation {} — play keys to hear it; Use sound to keep it", i + 1);
-                }
-            }
-        }
+        let clicked = card_grid(ui, &app.synth_panel.evolve, &app.synth_panel.evolve.history[gen_idx].cards, Card::Variation);
+        card_clicked(app, instance, clicked);
         ui.horizontal(|ui| {
             let sel = app.synth_panel.evolve.selected;
             if ui.add_enabled(sel.is_some(), egui::Button::new("Use sound")).clicked()
-                && let Some(i) = sel
+                && let Some(card) = sel
+                && let Some(patch) = app.synth_panel.evolve.sound(sel)
             {
-                let patch = app.synth_panel.evolve.history[gen_idx].cards[i].patch.clone();
                 use_sound(app, instance, &patch);
-                app.status_line = format!("Kept variation {}", i + 1);
+                app.status_line = format!("Kept {card}");
             }
             let parent = app.synth_panel.evolve.history.get(gen_idx).and_then(|g| g.parent.clone());
             if ui.add_enabled(parent.is_some(), egui::Button::new("Compare parent")).on_hover_text("Play the sound these variations came from").clicked()
@@ -378,18 +372,77 @@ fn evolve_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
                 ui.label(egui::RichText::new(format!("preview {t:+.1} dB")).small().color(theme::TEXT_SECONDARY))
                     .on_hover_text("Level match for listening only: Use sound keeps the variation at its own level");
             }
-            if ui.add_enabled(sel.is_some(), egui::Button::new("★ Favorite")).clicked()
-                && let Some(i) = sel
+            let st = &mut app.synth_panel.evolve;
+            let kept = st.selected.and_then(|c| st.card(c)).is_some_and(|c| st.favorites.iter().any(|f| f.patch == c.patch));
+            if ui
+                .add_enabled(st.selected.is_some(), egui::Button::new("★ Favorite").selected(kept))
+                .on_hover_text("Keep this card below until rawDAWg closes; click again to take it out")
+                .clicked()
             {
-                let patch = app.synth_panel.evolve.history[gen_idx].cards[i].patch.clone();
-                app.synth_panel.evolve.favorites.push(patch);
-            }
-            let favs = app.synth_panel.evolve.favorites.len();
-            if favs > 0 {
-                ui.label(egui::RichText::new(format!("{favs} favorite(s)")).color(theme::TEXT_SECONDARY));
+                st.toggle_favorite();
             }
         });
+        if !app.synth_panel.evolve.favorites.is_empty() {
+            ui.label(egui::RichText::new("Favorites").strong());
+            let clicked = card_grid(ui, &app.synth_panel.evolve, &app.synth_panel.evolve.favorites, Card::Favorite);
+            card_clicked(app, instance, clicked);
+        }
     });
+}
+
+/// Draws `cards`, three in a row; the one clicked, and whether with Ctrl.
+fn card_grid(ui: &mut egui::Ui, st: &EvolveState, cards: &[Candidate], card: fn(usize) -> Card) -> Option<(Card, bool)> {
+    let mut clicked = None;
+    let card_w = (ui.available_width() / 3.0 - 8.0).max(120.0);
+    egui::Grid::new(("evolve-grid", card(0))).num_columns(3).spacing([6.0, 6.0]).show(ui, |ui| {
+        for (i, c) in cards.iter().enumerate() {
+            let card = card(i);
+            let selected = st.selected == Some(card);
+            let second = st.second == Some(card);
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(card_w, 64.0), egui::Sense::click());
+            let painter = ui.painter_at(rect);
+            let fill = if selected {
+                theme::ACCENT.linear_multiply(0.25)
+            } else if second {
+                theme::WARNING.linear_multiply(0.25)
+            } else {
+                theme::RAISED
+            };
+            painter.rect_filled(rect, 4.0, fill);
+            if selected || second {
+                painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, if selected { theme::ACCENT } else { theme::WARNING }), egui::StrokeKind::Inside);
+            }
+            let mid = rect.center().y + 6.0;
+            let pts: Vec<egui::Pos2> =
+                c.thumb.iter().enumerate().map(|(k, v)| egui::pos2(rect.min.x + 4.0 + (rect.width() - 8.0) * k as f32 / 255.0, mid - v.clamp(-1.0, 1.0) * 22.0)).collect();
+            painter.add(egui::Shape::line(pts, egui::Stroke::new(1.0, theme::TEXT)));
+            let tags = c.features.map(|f| f.tags().join(" · ")).unwrap_or_else(|| "no preview".into());
+            let star = if let Card::Favorite(_) = card { "★ " } else { "" };
+            painter.text(rect.min + egui::vec2(6.0, 4.0), egui::Align2::LEFT_TOP, format!("{star}{} — {}", i + 1, tags), egui::FontId::proportional(11.0), theme::TEXT_SECONDARY);
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, card));
+            if resp.clicked() {
+                clicked = Some((card, ui.input(|inp| inp.modifiers.ctrl)));
+            }
+            if (i + 1) % 3 == 0 {
+                ui.end_row();
+            }
+        }
+    });
+    clicked
+}
+
+/// A click on a card plays it; with Ctrl it picks the other parent to breed.
+fn card_clicked(app: &mut App, instance: InstanceId, clicked: Option<(Card, bool)>) {
+    let Some((card, ctrl)) = clicked else { return };
+    if ctrl && app.synth_panel.evolve.selected.is_some_and(|s| s != card) {
+        app.synth_panel.evolve.second = Some(card);
+    } else if let Some(patch) = app.synth_panel.evolve.sound(Some(card))
+        && preview(app, instance, &patch)
+    {
+        app.synth_panel.evolve.selected = Some(card);
+        app.synth_panel.evolve.second = None;
+        app.status_line = format!("Previewing {card} — play keys to hear it; Use sound to keep it");
+    }
 }
 
 fn spawn_generation(app: &mut App, parent: Patch, seed: u64) {

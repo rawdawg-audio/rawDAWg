@@ -1133,11 +1133,11 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
     let search = app.synth_panel.presets.search.to_lowercase();
     let character = app.synth_panel.presets.character;
     let favorites_only = app.synth_panel.presets.favorites_only;
-    let fav_names: Vec<String> = app.synth_panel.evolve.favorites.iter().map(|p| p.name.clone()).collect();
+    let fav_key = |name: &str| format!("preset:{name}");
     // a sound to preview or load, with the 👤 preset it is (`None`: a factory preset)
     let mut to_preview: Option<(Patch, Option<PresetRef>)> = None;
     let mut to_load: Option<(Patch, Option<PresetRef>)> = None;
-    let mut to_fav: Option<Patch> = None;
+    let mut to_fav: Option<String> = None;
     egui::ScrollArea::horizontal().id_salt("preset-list").max_height(96.0).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             for fp in factory_presets() {
@@ -1146,7 +1146,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
                 {
                     continue;
                 }
-                let fav = fav_names.iter().any(|n| n == fp.name);
+                let fav = app.prefs.favorites.contains(&fav_key(fp.name));
                 if favorites_only && !fav {
                     continue;
                 }
@@ -1158,7 +1158,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
                     to_preview = Some((fp.patch.clone(), None));
                 }
                 if r.secondary_clicked() {
-                    to_fav = Some(fp.patch.clone());
+                    to_fav = Some(fav_key(fp.name));
                 }
             }
             for up in &app.synth_panel.presets.user {
@@ -1185,13 +1185,8 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
             }
         });
     });
-    if let Some(p) = to_fav {
-        let favs = &mut app.synth_panel.evolve.favorites;
-        if let Some(i) = favs.iter().position(|f| f.name == p.name) {
-            favs.remove(i);
-        } else {
-            favs.push(p);
-        }
+    if let Some(key) = to_fav {
+        app.toggle_favorite(&key);
     }
     if let Some((p, from)) = to_load {
         load(app, instance, &p, from);
